@@ -1,19 +1,25 @@
 # GitHub Actions による実リレーへの接続テスト
 #
 # - secrets.TEST_MOQT_URI が指す MOQT リレーへ実ブラウザ (Chromium) から接続し、
-#   SETUP の交換、publish / subscribe、FETCH を検証する
+#   SETUP の交換、publish / subscribe、FETCH などを検証する
 # - secrets.TEST_MOQT_URI には moqt:// の URI を指定する
-# - secret が未設定の場合 (fork からの PR など) はテストを実行せず、ジョブは成功させる。
-#   テスト側も TEST_MOQT_URI が未設定なら skip する (二重の防御)
-# - 公開ログにリレーのホストやトークンを残さないよう、接続先 (host / authority) と
-#   fragment を ::add-mask:: でマスクする
+# - 複数のリレーをまたぐ経路のテストは secrets.TEST_MOQT_URIS (カンマ区切り) を使う。
+#   未設定、または 2 本に満たない場合はそのテストだけを skip する
+# - TEST_MOQT_URI と TEST_MOQT_URIS のどちらかが設定されていればテストを実行する。
+#   どちらも未設定の場合 (fork からの PR など) はジョブを成功させる。テスト側も
+#   接続先が無ければ skip する (二重の防御)
+# - 公開ログにリレーのホストやトークンを残さないよう、TEST_MOQT_URI と
+#   TEST_MOQT_URIS の各 URI について、接続先 (host / authority) と fragment を
+#   ::add-mask:: でマスクする
 # - 接続先には draft-23 の ALPN (moqt-23) に対応したリレーが必要である。実装は
 #   moqt-23 を提示し、リレーが選択した ALPN が一致しなければ接続を拒否する
 #   (src/connect.ts)。検証環境のリレーは draft-23 に対応しており、CI は secret で
 #   提供された実リレーへ接続して relay project を実行する。secret が未設定の環境
 #   (fork からの PR など) ではテストを skip し、ジョブは成功させる
-# - 複数のリレーをまたぐ経路のテストは secrets.TEST_MOQT_URIS (カンマ区切り) を使う。
-#   未設定、または 2 本に満たない場合はそのテストだけを skip する
+#
+# ジョブ名の "shard 1/2" と "shard 2/2" は Playwright の --shard による分割番号である。
+# カテゴリ別の分割ではなく、テスト件数を半分ずつに分けているだけである。各ジョブが
+# どのテストを実行するかは、ジョブのサマリーに表示する一覧で確認できる。
 
 name: e2e-test
 
@@ -30,11 +36,12 @@ permissions:
 
 jobs:
   relay:
+    name: relay shard ${{ matrix.part }}/2
     # 実リレーの試験を分割し、失敗した場合も各試行が完了して結果を残せる時間を確保する。
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        part: [1, 2]
     # 実リレーへ接続する E2E テスト。判定は絶対値 (音声の基準の遅れが 10〜30 ms に収まる)
     # ではなく、実装が保証する不変条件に切り替えた (tests/e2e/relay/audio-timestamp.spec.ts)。
     # 基準の遅れの値そのものは runner の処理能力で変わるため判定には使わず、失敗したときに
@@ -63,53 +70,92 @@ jobs:
           node-version: "22"
           cache: true
 
-      - name: TEST_MOQT_URI が未設定の場合はスキップする
-        if: env.TEST_MOQT_URI == ''
-        run: echo "TEST_MOQT_URI is not set; skipping the relay e2e test"
+      - name: 実リレーの設定を確認する
+        id: relay_config
+        run: |
+          if [ -n "${TEST_MOQT_URI}" ] || [ -n "${TEST_MOQT_URIS}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "TEST_MOQT_URI and TEST_MOQT_URIS are not set; skipping the relay e2e test"
+          fi
 
       # secrets 全体は GitHub が自動でマスクするが、ログには host や authority が
       # 単体で現れることがある (Playwright のエラー出力、Chromium のログなど)
       - name: 接続先の host と fragment をマスクする
-        if: env.TEST_MOQT_URI != ''
+        if: steps.relay_config.outputs.configured == 'true'
         run: |
           set -euo pipefail
 
-          authority="${TEST_MOQT_URI#*://}"
-          authority="${authority%%/*}"
-          authority="${authority%%[?#]*}"
-          if [ "${authority#\[}" != "$authority" ]; then
-            # IPv6 リテラルは `[...]` の中身を host とする
-            host="${authority#[}"
-            host="${host%%]*}"
-          else
-            host="${authority%%:*}"
-          fi
-          echo "::add-mask::$host"
-          echo "::add-mask::$authority"
-          if [ "${TEST_MOQT_URI#*#}" != "$TEST_MOQT_URI" ]; then
-            echo "::add-mask::${TEST_MOQT_URI#*#}"
-          fi
+          # 1 本の MOQT URI について、host / authority / fragment をマスクする
+          mask_uri() {
+            local uri="$1"
+            if [ -z "$uri" ]; then
+              return 0
+            fi
+            local authority="${uri#*://}"
+            authority="${authority%%/*}"
+            authority="${authority%%[?#]*}"
+            local host
+            if [ "${authority#\[}" != "$authority" ]; then
+              # IPv6 リテラルは `[...]` の中身を host とする
+              host="${authority#[}"
+              host="${host%%]*}"
+            else
+              host="${authority%%:*}"
+            fi
+            echo "::add-mask::$host"
+            echo "::add-mask::$authority"
+            if [ "${uri#*#}" != "$uri" ]; then
+              echo "::add-mask::${uri#*#}"
+            fi
+          }
+
+          mask_uri "${TEST_MOQT_URI}"
+          # TEST_MOQT_URIS はカンマ区切りである。空の要素は無視する
+          while IFS= read -r uri; do
+            uri="${uri#"${uri%%[![:space:]]*}"}"
+            uri="${uri%"${uri##*[![:space:]]}"}"
+            mask_uri "$uri"
+          done < <(printf '%s' "${TEST_MOQT_URIS}" | tr ',' '\n')
 
       - name: 依存関係をインストールする
-        if: env.TEST_MOQT_URI != ''
+        if: steps.relay_config.outputs.configured == 'true'
         run: vp install
 
       - name: Chromium をインストールする
-        if: env.TEST_MOQT_URI != ''
+        if: steps.relay_config.outputs.configured == 'true'
         run: vp exec playwright install --with-deps chromium
 
       - name: SDK をビルドする
-        if: env.TEST_MOQT_URI != ''
+        if: steps.relay_config.outputs.configured == 'true'
         run: vp run build
+
+      # relay 1/2 / 2/2 が何を実行するかをジョブのサマリーで分かるようにする。
+      # --list はテストを実行しないため、ここではブラウザも実リレーも使わない
+      - name: このジョブが実行するテストを一覧する
+        if: steps.relay_config.outputs.configured == 'true'
+        timeout-minutes: 2
+        run: |
+          {
+            echo "### relay shard ${{ matrix.part }}/2 が実行するテスト"
+            echo ""
+            vp exec playwright test \
+              --project=relay \
+              --project=chromium-production-relay \
+              --list \
+              --grep-invert='調査:' \
+              --shard=${{ matrix.part }}/2
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # 手動調査を除く試験をテスト単位で分割する。1 worker を保ち、媒体の計測を並行しない。
       # 各 8 分、再試行を含め 16 分を割り当て、準備と終了処理の余裕を残す。
       - name: 実リレーへ接続する E2E テストを実行する
         id: relay
-        if: env.TEST_MOQT_URI != ''
+        if: steps.relay_config.outputs.configured == 'true'
         timeout-minutes: 8
         continue-on-error: true
-        run: vp exec playwright test --project=relay --project=chromium-production-relay --fully-parallel --workers=1 --grep-invert='調査:' --shard=${{ matrix.shard }}/2
+        run: vp exec playwright test --project=relay --project=chromium-production-relay --fully-parallel --workers=1 --grep-invert='調査:' --shard=${{ matrix.part }}/2
       # Playwright は起動時に test-results/ を消すため、再実行すると 1 回目の診断情報が
       # 失われる。1 回目が失敗したら、再実行で成功した場合でもフレーキーの証拠を
       # 残せるよう、再実行の前に artifact へ退避する。
@@ -126,16 +172,16 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-relay-test-results-shard${{ matrix.shard }}-attempt1
+          name: e2e-relay-test-results-shard${{ matrix.part }}-attempt1
           path: test-results/
           retention-days: 7
           if-no-files-found: ignore
 
       - name: 実リレーへ接続する E2E テストを再実行する
         id: rerun
-        if: env.TEST_MOQT_URI != '' && steps.relay.outcome == 'failure'
+        if: steps.relay_config.outputs.configured == 'true' && steps.relay.outcome == 'failure'
         timeout-minutes: 8
-        run: vp exec playwright test --project=relay --project=chromium-production-relay --fully-parallel --workers=1 --grep-invert='調査:' --shard=${{ matrix.shard }}/2
+        run: vp exec playwright test --project=relay --project=chromium-production-relay --fully-parallel --workers=1 --grep-invert='調査:' --shard=${{ matrix.part }}/2
 
       # 再実行も失敗した場合は、再実行が残した診断情報を保存する。
       # 1 回目の分は再実行の前 (上の step) で退避済みなので、ここでは再実行の結果だけを
@@ -144,7 +190,7 @@ jobs:
         if: steps.rerun.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-relay-test-results-shard${{ matrix.shard }}-attempt2
+          name: e2e-relay-test-results-shard${{ matrix.part }}-attempt2
           path: test-results/
           retention-days: 7
           if-no-files-found: ignore
