@@ -359,6 +359,8 @@ export const PLAYOUT_TIMING_HELP: SectionHelp = {
 const AUDIO_MISS_REASON_DESCRIPTIONS: Record<AudioMissReason, string> = {
   backlog:
     "The sound was dropped because the playout was too far behind (the queued sounds exceeded the delay plus the backlog limit).",
+  staleMedia:
+    "Out-of-order audio did not fit in any still-writable gap. It was not appended after newer media.",
   catchUp:
     "The sound was not played because it was received from the relay cache before the subscription caught up. Decoded but skipped on purpose.",
   error: "Playing the sound failed (stretch, concealment or scheduling threw).",
@@ -383,7 +385,7 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
     {
       term: "lateness",
       description:
-        "start - target (ms). How much later than the playout time the sound starts; 0 means on time. The sound is never dropped for being late. While the sound is still playing, it keeps playing late (the media time is not skipped); only a sound that arrives more than the lateness limit (500 ms) late with nothing playing is re-planned by arrival, which jumps the media time.",
+        "start - target (ms). How much later than the playout time the sound starts; 0 means on time. Late audio can still play if it advances the media position. Reordered audio must fit a still-writable gap.",
     },
     {
       term: "receiveDelayMs / maxReceiveDelayMs",
@@ -399,6 +401,11 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
       term: "playedFrames / playedMs",
       description:
         "Sounds scheduled to play, and their total length after the stretch (cumulative). Includes the sounds played by arrival.",
+    },
+    {
+      term: "repairScheduledFrames / repairRejectedFrames / repairRejectedMs",
+      description:
+        "Out-of-order sounds scheduled inside an existing gap, and the count and duration rejected by the AudioWorklet. Scheduled does not mean rendered.",
     },
     {
       term: "arrivalPlannedFrames",

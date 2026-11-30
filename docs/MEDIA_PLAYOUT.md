@@ -243,7 +243,7 @@ interface MediaPlayoutDecodeInputOptions {
   // 覚えておく上限 (件)。既定は 256。1 以上の整数。超えたら古い方から忘れる
   maxTracked?: number;
   // 音声の同じ TIMESTAMP の入力が重なったときに、その分を忘れるか。既定は false
-  // true は位置 (Object の位置) を選別に使うとき (どちらの位置か決められないため)。
+  // true は Object の位置を選別や順序の確認に使うとき (どちらの位置か決められないため)。
   // false は後から来た種類で上書きする (種類しか使わないとき)。映像は常に FIFO で対応する
   forgetOnDuplicate?: boolean;
 }
@@ -435,7 +435,7 @@ type PlayoutTimestampKind = "none" | "wallClock" | "mediaTime";
 interface MediaPlayoutAudioDecodeInput {
   // "none" の音は記録しない (同じ TIMESTAMP の古い記録は消す)
   timestampKind: PlayoutTimestampKind;
-  // LOC の Object の位置 (Group ID と Object ID)。音声の選別 (admit) にだけ使う。省略できる
+  // LOC の Object の位置 (Group ID と Object ID)。配送順序の確認と admit に使う。省略できる
   location?: Location | null;
   // 受信の入口で測った入力の遅れ (ミリ秒)。測れないときは省略する
   inputLagMs?: number | null;
@@ -457,7 +457,7 @@ interface MediaPlayoutVideoDecodeInput {
 import type { Location, MediaPlayout } from "moqt-js";
 
 // 受信した Object を復号へ渡す直前に呼ぶ。track と decode をこの関数にまとめる。
-// audioLocation は音声 Object の位置 (音声の admit にだけ使う)、videoLocation は映像
+// audioLocation は音声 Object の位置 (配送順序の確認と admit に使う)、videoLocation は映像
 // Object の位置、inputLagMs と intentionalDelayMs は受信側で測った値である
 function onEncodedObject(
   playout: MediaPlayout,
@@ -525,7 +525,7 @@ type MediaPlayoutAudioResult =
     }
   | {
       status: "dropped";
-      reason: "backlog";
+      reason: "backlog" | "staleMedia";
       rebased: boolean;
       catchUpStarted: boolean;
       timestampKind: PlayoutTimestampKind;
@@ -541,8 +541,9 @@ type MediaPlayoutAudioResult =
   | { status: "skipped"; timestampKind: PlayoutTimestampKind };
 ```
 
-`played` は鳴らすと決めて予約した音、`dropped` は並べすぎで捨てた音、`error` は鳴らす準備の
-途中で失敗した音 (計器には「鳴らなかった (error)」として記録する) か、`admit` /
+`played` は鳴らすと決めて予約した音であり、実際の描画の確認ではない。`dropped` は並べすぎ
+(`backlog`) か、順序が逆転した音を既存の空きに差し込めず (`staleMedia`) 捨てた音である。
+`error` は鳴らす準備の途中で失敗した音 (計器には「鳴らなかった (error)」として記録する) か、`admit` /
 `hasCounterpart` が throw した音 (計器へは記録しない) である。`notAdmitted` は
 `audio.admit` が false を返した音 (時間軸へも計器へも記録しない)、`skipped` は音声を構成して
 いないか、鳴らす先が無い音である。`admit` は鳴らす先が無いときも呼ばれるが、戻り値は

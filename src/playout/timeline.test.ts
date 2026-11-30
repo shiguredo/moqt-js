@@ -1299,9 +1299,9 @@ test("observe: 一過性の動きが去って差が戻ったら、保持を待�
 /**
  * 2 つのトラックの到着列を作り、映像の復号の出力だけを遅らせる
  *
- * 音声は 20 ms ごと (Opus)、映像は 30 fps で、どちらも同じ時刻に届く。時間軸へ記録する
- * 時刻 (復号の出力) だけが `lagMsOf` の分だけ遅れる。遅れは映像の基準「復号の出力 -
- * TIMESTAMP」をその分だけ大きくする。
+ * 音声は 20 ms ごと (Opus)、映像は 30 fps で、復号の出力だけが `lagMsOf` の分だけ遅れる。
+ * 遅れは映像の基準「復号の出力 - TIMESTAMP」を大きくする。遅延したフレームの追い越しも
+ * 含め、両トラックを実際の出力時刻の順に観測する。
  *
  * @param timeline - 観測させる時間軸
  * @param durationMs - 観測する長さ (ミリ秒)
@@ -1314,27 +1314,25 @@ function observeVideoDecoderLag(
   lagMsOf: (mediaMs: number) => number,
 ): string[] {
   const audioFrameMs = 20;
+  const arrivals: { atMs: number; mediaMs: number; stream: "audio" | "video" }[] = [];
+  for (let mediaMs = 0; mediaMs < durationMs; mediaMs += audioFrameMs) {
+    arrivals.push({ atMs: mediaMs, mediaMs, stream: "audio" });
+  }
+  for (let mediaMs = 0; mediaMs < durationMs; mediaMs += FRAME_MS) {
+    arrivals.push({ atMs: mediaMs + lagMsOf(mediaMs), mediaMs, stream: "video" });
+  }
+  arrivals.sort((left, right) => left.atMs - right.atMs);
+
   const reasons: string[] = [];
-  let nextVideoMs = 0;
-  let nextAudioMs = 0;
-  let nextSampleMs = 0;
-  for (let wallMs = 0; wallMs < durationMs; wallMs += 5) {
-    while (nextVideoMs <= wallMs) {
-      timeline.observe(
-        "video",
-        EPOCH_MS + nextVideoMs + lagMsOf(nextVideoMs),
-        timestampOf(nextVideoMs),
-      );
-      nextVideoMs += FRAME_MS;
+  let index = 0;
+  for (let sampleMs = 0; sampleMs < durationMs; sampleMs += 1000) {
+    let arrival = arrivals[index];
+    while (arrival !== undefined && arrival.atMs <= sampleMs) {
+      timeline.observe(arrival.stream, EPOCH_MS + arrival.atMs, timestampOf(arrival.mediaMs));
+      index++;
+      arrival = arrivals[index];
     }
-    while (nextAudioMs <= wallMs) {
-      timeline.observe("audio", EPOCH_MS + nextAudioMs, timestampOf(nextAudioMs));
-      nextAudioMs += audioFrameMs;
-    }
-    while (nextSampleMs <= wallMs) {
-      reasons.push(timeline.delayBreakdown.unsharedReason);
-      nextSampleMs += 1_000;
-    }
+    reasons.push(timeline.delayBreakdown.unsharedReason);
   }
   return reasons;
 }
@@ -1500,24 +1498,7 @@ test("observe: 閾値が行き来する間は解除を早めない", () => {
   );
 });
 
-/**
- * 片方のトラックが 2 秒以上届かなくなっても、保持 (PLAYOUT_BASE_UNSHARED_HOLD_MS) は満了し、
- * 共有は戻る。
- *
- * 保持と解除の期限は「基準の差を最後に記録した時刻」を時計にしており、その記録は両トラックの
- * 直近 2 秒の観測を要求する。片方が届かなくなると記録が止まるため、期限の時計も止まる。
- * それでも共有が戻るのは、届かなくなった直後の 2 秒の間はまだ両方を記録できており、その間に
- * 解除を早める条件 (差が閾値の内側へ戻り、動きが解けている) が満了するためである
- * (`PLAYOUT_BASE_UNSHARED_RELEASE_MS` は直近の観測の窓と同じ 2 秒)。
- *
- * この経路が失われると、映像が数秒止まっただけで保持が満了しなくなり、共有が戻らなくなる。
- * 期限そのものを実時刻で測る形へ変えるときも、この振る舞いを保つこと。
- *
- * 基準の遅れは窓 (10 秒) の最小値であるため、ずれは窓が埋まるまで動かない。閾値は表示の
- * 遅れの上限から決まるため、ここでは上限を 150 ms にして、段差とみなす幅 (200 ms) より
- * 小さく閾値 (100 ms 以上) より大きい差 (130 ms) を作る
- */
-test("observe: 片方のトラックが届かなくなっても保持は満了して共有が戻る", () => {
+test("observe: 片側の停止中に保持が満了しても、両側を再観測してから共有する", () => {
   const timeline = new PlayoutTimeline({
     timeOriginMs: EPOCH_MS,
     maxQueuedFrames: MAX_QUEUED_FRAMES,
@@ -1542,12 +1523,18 @@ test("observe: 片方のトラックが届かなくなっても保持は満了�
   assert.isFalse(timeline.sharingBases, "保持の間は共有しないこと");
   assert.equal(timeline.delayBreakdown.unsharedReason, "hold", "理由が保持であること");
 
-  // 映像が届かなくなり、音声だけが届く。記録が止まっても、保持は満了して共有が戻る
-  const silentUntilMs = 19_000 + PLAYOUT_BASE_UNSHARED_HOLD_MS + 2_000;
+  // 音声の観測で保持の時計は進むが、同期には両側の新しい観測が必要である。
+  const silentUntilMs = 19_000 + PLAYOUT_BASE_UNSHARED_HOLD_MS + 100;
   for (let mediaMs = 19_000; mediaMs < silentUntilMs; mediaMs += FRAME_MS) {
     timeline.observe("audio", EPOCH_MS + mediaMs, timestampOf(mediaMs));
   }
-  assert.isTrue(timeline.sharingBases, "映像が届かない間も保持が満了して共有が戻ること");
+  assert.equal(timeline.delayBreakdown.unsharedReason, "unobserved");
+  assert.isFalse(timeline.sharingBases, "保持が満了しても停止した相手とは同期しないこと");
+  for (const mediaMs of [silentUntilMs, silentUntilMs + FRAME_MS]) {
+    timeline.observe("audio", EPOCH_MS + mediaMs, timestampOf(mediaMs));
+    timeline.observe("video", EPOCH_MS + mediaMs, timestampOf(mediaMs));
+  }
+  assert.isTrue(timeline.sharingBases, "過去の保持を復帰後の同期へ残さないこと");
 });
 
 // 経路の基準は保ちつつ、古い揺らぎだけが短い窓から消えることを検証する。

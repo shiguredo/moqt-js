@@ -17,7 +17,7 @@ import { MAX_PRE_DECODE_DELAY_MS } from "./playout/preDecodeDelay";
 
 import { PreDecodeDelayStage } from "./playout/preDecodeDelayStage";
 
-import type { Subscriber, RequestUpdateOptions } from "./subscriber";
+import { SubscriberImpl, type Subscriber, type RequestUpdateOptions } from "./subscriber";
 
 import type { MediaSubscriberState } from "./codec/types";
 
@@ -31,6 +31,7 @@ import * as LOC from "./loc";
 import { type MoqtObject } from "./dataStream";
 
 import { GROUP_SWITCH_HOLD_MS } from "./groupSwitchGate";
+import { GROUP_OBJECT_MAX_WAIT_MS } from "./groupObjectOrderer";
 
 import type { AuthorizationToken, Location } from "./message";
 
@@ -909,6 +910,117 @@ test("receiveVideoObject: 前の Group の stream が終わらなくても上限
     setTimeout(resolve, GROUP_SWITCH_HOLD_MS + 30);
   });
   assert.deepEqual(decoded, [0x10, 0x20]);
+});
+
+function createObjectMappingSubscriber() {
+  const subscriber = new MediaSubscriberImpl("moqt://example.com/live", {
+    namespace: ["live"],
+    video: {},
+  });
+  const control = subscriber as unknown as SubscriberInitialConfigControl & {
+    configureVideoOrdering(track: CatalogTrack): void;
+    receiveVideoObject(object: MoqtObject): void;
+    receiveVideoSubgroupEnd(end: { groupId: bigint; subgroupId: bigint; reason: "fin" }): void;
+  };
+  // ブラウザーの復号器を置き換えず、復号前に実際に使われる初期構成キューで順序を読む。
+  control.videoInitialConfigPending = true;
+  control.configureVideoOrdering({
+    name: "video",
+    packaging: "loc",
+    packagingMetadata: "streamMapping=object",
+    isLive: true,
+  });
+  return { subscriber, control };
+}
+
+test("Object 単位配送の映像には Group 間の FIN 待ちを足さない", () => {
+  const { subscriber, control } = createObjectMappingSubscriber();
+  // Object 0 の FIN を通知しないまま次の Group の独立キーを渡す。
+  control.receiveVideoObject(makeStreamVideoObject(1n, 0n));
+  control.receiveVideoObject(makeStreamVideoObject(2n, 0n));
+  assert.deepEqual(
+    control.pendingVideoObjects.map(({ groupId }) => groupId),
+    [1n, 2n],
+  );
+  assert.equal(subscriber.getStats().video?.staleFramesDropped, 0);
+});
+
+test("Object 単位配送は Subgroup の FIN でも欠けた参照を飛ばさず、ライブのタイマーで保留を破棄する", async () => {
+  const { subscriber, control } = createObjectMappingSubscriber();
+  control.receiveVideoObject(makeStreamVideoObject(1n, 0n));
+  control.receiveVideoObject({ ...makeStreamVideoObject(1n, 2n), subgroupId: 2n });
+  control.receiveVideoSubgroupEnd({ groupId: 1n, subgroupId: 2n, reason: "fin" });
+  assert.deepEqual(
+    control.pendingVideoObjects.map(({ objectId }) => objectId),
+    [0n],
+  );
+  await sleep(GROUP_OBJECT_MAX_WAIT_MS + 30);
+  assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 1);
+  control.receiveVideoObject({ ...makeStreamVideoObject(1n, 1n), subgroupId: 1n });
+  assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 2);
+  control.receiveVideoObject(makeStreamVideoObject(2n, 0n));
+  assert.deepEqual(
+    control.pendingVideoObjects.map(({ groupId, objectId }) => [groupId, objectId]),
+    [
+      [1n, 0n],
+      [2n, 0n],
+    ],
+  );
+});
+
+test("終了要求で Object 単位配送の保留を破棄し、終了後にタイマーで処理しない", async () => {
+  const { subscriber, control } = createObjectMappingSubscriber();
+  control.receiveVideoObject({ ...makeStreamVideoObject(1n, 1n), subgroupId: 1n });
+  assert.isEmpty(control.pendingVideoObjects);
+
+  await subscriber.close();
+  await sleep(GROUP_OBJECT_MAX_WAIT_MS + 30);
+  assert.equal(subscriber.state, "closed");
+  assert.isEmpty(control.pendingVideoObjects);
+  assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 0);
+});
+
+test("映像の切替先が届き始めるまでは旧購読を使い、その後は遅着した旧購読に順序器を触らせない", () => {
+  const { control } = createObjectMappingSubscriber();
+  const sourceControl = control as typeof control & {
+    readonly sessionGeneration: number;
+    prepareVideoSource(
+      track: CatalogTrack,
+      sessionGeneration: number,
+    ): {
+      activate: () => boolean;
+      object: (object: MoqtObject) => void;
+    };
+  };
+  const currentTrack = { name: "current", packaging: "loc", isLive: true } as const;
+  const targetTrack = {
+    ...currentTrack,
+    name: "target",
+    packagingMetadata: "streamMapping=object",
+  };
+  const current = sourceControl.prepareVideoSource(currentTrack, sourceControl.sessionGeneration);
+  assert.isTrue(current.activate());
+  const oldTransport = new SubscriberImpl(["live"], currentTrack.name, 0n, 0n, current.object);
+  oldTransport.handleObject(makeStreamVideoObject(1n, 0n));
+  const target = sourceControl.prepareVideoSource(targetTrack, sourceControl.sessionGeneration);
+  const newTransport = new SubscriberImpl(["live"], targetTrack.name, 2n, 1n, target.object);
+  // 新しい購読の開始通知より前は、まだ旧購読から取り込む。
+  oldTransport.handleObject(makeStreamVideoObject(1n, 1n));
+  // 実物の受信コールバックが、購読確立を待つ上位の Promise より先に来る場合も受け取る。
+  newTransport.handleObject(makeStreamVideoObject(2n, 0n));
+  // 切替先の復号順に無関係な旧購読の Group は、たとえ位置が大きいキーでも無視する。
+  oldTransport.handleObject(makeStreamVideoObject(9n, 0n));
+  assert.isTrue(target.activate());
+  newTransport.handleObject(makeStreamVideoObject(2n, 1n));
+  assert.deepEqual(
+    control.pendingVideoObjects.map(({ groupId, objectId }) => [groupId, objectId]),
+    [
+      [1n, 0n],
+      [1n, 1n],
+      [2n, 0n],
+      [2n, 1n],
+    ],
+  );
 });
 
 /**

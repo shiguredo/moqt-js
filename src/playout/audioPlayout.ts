@@ -253,6 +253,11 @@ export class AudioPlayoutScheduler {
     this.concealedSeconds += seconds;
     this.concealCount += count;
   }
+
+  /** 未確定の区間へ戻せなかった音は、通常の予約を進めず破棄だけを数える。 */
+  recordMediaDrop(): void {
+    this.dropCount++;
+  }
   reset(): void {
     this.anchor = null;
     this.lastEnd = null;
@@ -305,6 +310,40 @@ export class AudioClockBridge {
   private lastAudioProgressMs: number | null = null;
   private rebasePending = false;
   private firstMappedRenderSeconds = 0;
+  private outputUsable = false;
+
+  /** レンダラーが読んだ時計から、旧観測の失効と新しい先行量を判断する。 */
+  observeOutputTimestamp(
+    timestamp: AudioTimestamp,
+    currentTimeSeconds: number,
+    nowMs: number,
+  ): { invalidate: boolean; recordLead: boolean } {
+    const contextTime = timestamp.contextTime ?? 0;
+    const performanceTime = timestamp.performanceTime ?? 0;
+    // Chromium は再開時に contextTime だけ非ゼロの組を返すことがある。その組は出力時計ではない。
+    const hasMapping =
+      Number.isFinite(contextTime) &&
+      contextTime >= 0 &&
+      Number.isFinite(performanceTime) &&
+      performanceTime > 0;
+    if (!hasMapping && currentTimeSeconds === 0 && this.offsetMs === null)
+      return { invalidate: false, recordLead: false };
+    const wasUsable = this.outputUsable;
+    const wasOutputClock = this.offsetMs !== null && !this.fallback;
+    // 代用ではその読み取り時点の 2 時計をそのまま対応付ける。
+    if (!hasMapping && this.fallback) this.reset();
+    const change = this.update(
+      hasMapping ? { contextTime, performanceTime } : null,
+      currentTimeSeconds,
+      nowMs,
+    );
+    const usable = this.hasFreshOutputClock(nowMs);
+    const invalidate =
+      wasUsable !== usable || (change === "rebased" && (wasOutputClock || hasMapping));
+    if (invalidate) this.firstMappedRenderSeconds = currentTimeSeconds;
+    this.outputUsable = usable;
+    return { invalidate, recordLead: usable && change !== "unchanged" };
+  }
 
   /**
    * 対応を取り直す (予約のたびに呼ぶ)
@@ -401,6 +440,7 @@ export class AudioClockBridge {
   reset(): void {
     this.offsetMs = null;
     this.fallback = false;
+    this.outputUsable = false;
     this.lastObservationMs = null;
     // 作り直した Context の進み方を前の Context と比較しない。
     this.lastCurrentTimeSeconds = null;

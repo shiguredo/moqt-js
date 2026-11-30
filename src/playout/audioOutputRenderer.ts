@@ -5,10 +5,19 @@ import type { AudioPlayoutOutput } from "./audioPlayoutSession";
 import type { AudioRenderControl } from "./audioRenderConcealer";
 import type { AudioRenderedPositionSpan } from "./audioRenderPosition";
 import type { AudioSamples } from "./audioTimeStretch";
-import { audioRenderFrameAtOrAfter, type AudioRenderPresentation } from "./audioRenderQueue";
+import {
+  audioRenderFrameAtOrAfter,
+  type AudioRenderBlockMessage,
+  type AudioRenderPresentation,
+} from "./audioRenderQueue";
 
 export interface AudioRenderedPresentation extends Omit<AudioRenderPresentation, "unmodified"> {
   readonly contextTimeSeconds: number;
+}
+
+export interface AudioRenderRepairRejected {
+  readonly type: "repairRejected";
+  readonly durationMs: number;
 }
 
 /** 自動再生や停止との競合で resume が失敗しても、通知の失敗を未処理の rejection にしない。 */
@@ -91,6 +100,7 @@ export class AudioOutputRenderer {
     private readonly onPosition: (
       spans: readonly AudioRenderedPositionSpan[],
     ) => void = ignorePosition,
+    private readonly onRepairRejected?: (durationMs: number) => void,
   ) {
     this.context = output.destination.context;
     if (preparations.get(this.context)?.ready === true) {
@@ -145,6 +155,7 @@ export class AudioOutputRenderer {
             spans?: readonly AudioRenderedPositionSpan[];
           }
         | { type: "position"; spans: readonly AudioRenderedPositionSpan[] }
+        | AudioRenderRepairRejected
         | { type: "finished" }
       >,
     ) => {
@@ -159,6 +170,10 @@ export class AudioOutputRenderer {
       }
       if (event.data.type === "position") {
         this.onPosition(event.data.spans);
+        return;
+      }
+      if (event.data.type === "repairRejected") {
+        this.onRepairRejected?.(event.data.durationMs);
         return;
       }
       const statistics = event.data;
@@ -230,19 +245,23 @@ export class AudioOutputRenderer {
     sampleRate: number,
     draining: boolean,
     presentation?: AudioRenderPresentation,
+    repair = false,
   ): void {
     this.assertReady();
-    // 後続のモノラル予約で、まだ鳴っているステレオを先にダウンミックスしない。
-    if (this.node !== null && this.node.channelCount < channels.length)
-      this.node.channelCount = channels.length;
-    if (Number.isFinite(this.stopFrame) && !draining) {
-      this.send({ type: "reset" });
-      this.stopFrame = Infinity;
+    // 修復は通常予約の間に同じ形式の音を入れる。停止時刻や出力幅は変更しない。
+    if (!repair) {
+      // 後続のモノラル予約で、まだ鳴っているステレオを先にダウンミックスしない。
+      if (this.node !== null && this.node.channelCount < channels.length)
+        this.node.channelCount = channels.length;
+      if (Number.isFinite(this.stopFrame) && !draining) {
+        this.send({ type: "reset" });
+        this.stopFrame = Infinity;
+      }
+      const endFrame =
+        (startSeconds + (channels[0]?.length ?? 0) / sampleRate) * this.context.sampleRate;
+      if (Number.isFinite(this.stopFrame))
+        this.stopFrame = Math.max(this.stopFrame, audioRenderFrameAtOrAfter(endFrame));
     }
-    const endFrame =
-      (startSeconds + (channels[0]?.length ?? 0) / sampleRate) * this.context.sampleRate;
-    if (Number.isFinite(this.stopFrame))
-      this.stopFrame = Math.max(this.stopFrame, audioRenderFrameAtOrAfter(endFrame));
     // 前の PCM は伸長の履歴としてメインスレッドにも残る。コピーだけを transfer する。
     const samples = channels.map((channel) => new Float32Array(channel));
     this.node?.port.postMessage(
@@ -254,7 +273,8 @@ export class AudioOutputRenderer {
           channels: samples,
           ...(presentation === undefined ? {} : { presentation }),
         },
-      },
+        ...(repair ? { repair: true } : {}),
+      } satisfies AudioRenderBlockMessage,
       samples.map((channel) => channel.buffer),
     );
   }

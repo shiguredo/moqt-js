@@ -65,3 +65,55 @@ test("補完の FIN が先行しても、購読応答の後に保留中のライ
   fill.finish();
   assert.deepEqual(fill.start({ group: 1n, object: 1n }), [key, live]);
 });
+
+test("Object 単位配送ではキャッシュの境界だけを保持し、ライブの順序逆転を後段へ渡す", () => {
+  const fill = new VideoInitialFill((object) => object.objectId === 0n, { deferLiveOrder: true });
+  const historical = received(1n, 0n, true);
+  fill.start({ group: 1n, object: 0n });
+  assert.deepEqual(fill.push(historical), [historical]);
+  const successor = received(1n, 2n);
+  const predecessor = received(1n, 1n);
+  assert.deepEqual(fill.push(successor), [successor]);
+  // 先着によって境界を 2 へ進めると、期限内に届いた 1 が後段へ届かず回復できない。
+  assert.deepEqual(fill.push(predecessor), [predecessor]);
+  assert.deepEqual(fill.push(historical), []);
+  assert.deepEqual(fill.push(received(1n, 0n)), []);
+});
+
+test("新しい Group のキーで初回補完を打ち切っても、ライブの欠けを確定しない", () => {
+  const fill = new VideoInitialFill((object) => object.objectId === 0n, { deferLiveOrder: true });
+  fill.start({ group: 1n, object: 0n });
+  const successor = received(2n, 2n);
+  assert.deepEqual(fill.push(successor), []);
+  const key = received(2n, 0n);
+  assert.deepEqual(fill.push(key), [key, successor]);
+  assert.isTrue(fill.takeCancelRequest());
+  const predecessor = received(2n, 1n);
+  assert.deepEqual(fill.push(predecessor), [predecessor]);
+});
+
+test("Object 単位配送で補完に失敗したら、新しい Group はライブの期限に委ねる", () => {
+  const fill = new VideoInitialFill((object) => object.objectId === 0n, { deferLiveOrder: true });
+  fill.start({ group: 1n, object: 9n });
+  fill.abandon();
+  // 参照を補完できなかった Group のライブは渡さない。新しい Group の delta はここに溜めず、
+  // 到着時刻付きでライブの並べ替えに渡し、キーが来なければその期限で破棄させる。
+  assert.deepEqual(fill.push(received(1n, 10n)), []);
+  assert.deepEqual(fill.push(received(1n, 0n, true)), []);
+  const futureDelta = received(2n, 1n);
+  assert.deepEqual(fill.push(futureDelta), [futureDelta]);
+  const nextKey = received(2n, 0n);
+  assert.deepEqual(fill.push(nextKey), [nextKey]);
+});
+
+test("Object 単位配送では購読応答までに揃った履歴を使ってからライブを処理する", () => {
+  const fill = new VideoInitialFill((object) => object.objectId === 0n, { deferLiveOrder: true });
+  const cachedKey = received(1n, 0n, true);
+  const newerDelta = received(1n, 2n);
+  const olderDelta = received(1n, 1n);
+  assert.deepEqual(fill.push(cachedKey), []);
+  assert.deepEqual(fill.push(newerDelta), []);
+  assert.deepEqual(fill.push(olderDelta), []);
+  // SUBSCRIBE_OK より前に既に揃っていた連続区間を、並べ直し期限を過ぎた未着と誤判定しない。
+  assert.deepEqual(fill.start({ group: 1n, object: 0n }), [cachedKey, olderDelta, newerDelta]);
+});

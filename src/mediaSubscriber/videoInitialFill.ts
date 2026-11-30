@@ -35,6 +35,12 @@ function locationOf({ object }: { readonly object: MoqtObject }): Location {
   return { group: object.groupId, object: object.objectId };
 }
 
+function sortByLocation<T extends { readonly object: MoqtObject }>(items: T[]): T[] {
+  if (items.length > 1)
+    items.sort((left, right) => compareLocations(locationOf(left), locationOf(right)));
+  return items;
+}
+
 /**
  * draft-ietf-moq-transport-23 §3.4 / §3.5 の初回 fill と Next Object のライブをつなぐ。
  * fill は閉じた範囲を Object ID 順に運ぶ。ライブは別ストリームのため先着しうる。
@@ -48,8 +54,14 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
   private lastReleased: Location | null = null;
   private readonly held = new Map<string, T>();
   private heldBytes = 0;
+  private readonly deferLiveOrder: boolean;
 
-  constructor(private readonly isKeyFrame: (object: MoqtObject) => boolean) {}
+  constructor(
+    private readonly isKeyFrame: (object: MoqtObject) => boolean,
+    options: { readonly deferLiveOrder?: boolean } = {},
+  ) {
+    this.deferLiveOrder = options.deferLiveOrder ?? false;
+  }
 
   get pending(): boolean {
     return this.phase === "filling";
@@ -65,7 +77,10 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
   start(boundary: Location | null): T[] {
     this.boundary = boundary;
     if (boundary === null) this.phase = "live";
-    const ready = this.takeHeld().flatMap((item) => this.push(item));
+    const held = this.takeHeld();
+    // 応答までに揃っている分は、ライブの期限判定へ渡す前に補完と連続部分から使う。
+    if (this.deferLiveOrder) sortByLocation(held);
+    const ready = held.flatMap((item) => this.push(item));
     if (this.endedBeforeResponse) ready.push(...this.finish());
     return ready;
   }
@@ -80,6 +95,13 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
     const location = locationOf(item);
     if (this.phase === "live") {
       if (object.fillDelivered) return [];
+      if (this.deferLiveOrder) {
+        // Object 単位の配送では、先着したライブで位置を進めると遅着した参照を捨ててしまう。
+        // 補完の境界だけを扱い、ライブの重複・順序・期限は後段の並べ直しへ委ねる。
+        return this.boundary !== null && compareLocations(location, this.boundary) <= 0
+          ? []
+          : [item];
+      }
       // 合流した Group の重複を省く。その次の Group からは通常の復号順の判定に任せる。
       if (this.lastReleased?.group !== location.group) return [item];
       if (location.object <= this.lastReleased.object) return [];
@@ -100,11 +122,18 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
       return ready;
     }
     if (compareLocations(location, boundary) <= 0) return [];
+    if (this.deferLiveOrder && this.phase === "waiting-for-key") {
+      // 補完失敗後は不足した Group の suffix を使わない。次の Group のライブは、キーが
+      // 届くまでこの段に溜めず、通常の短い期限と容量がある並べ直しへ渡す。
+      if (location.group === boundary.group) return [];
+      if (this.isKeyFrame(object)) this.phase = "live";
+      return [item];
+    }
     if (location.group > boundary.group && this.isKeyFrame(object)) {
       if (this.pending) this.cancelRequested = true;
       this.phase = "live";
       // 参照を持つ旧 Group を捨てる。先着した同じ Group の delta はキーフレームの後に使う。
-      return this.release([
+      return this.releaseLive([
         item,
         ...this.takeHeld().filter(
           (held) =>
@@ -125,6 +154,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
     }
     this.phase = "live";
     const held = this.takeHeld();
+    if (this.deferLiveOrder) return this.releaseLive(held);
     const group = this.boundary?.group;
     return [
       ...this.release(held.filter(({ object }) => object.groupId === group)),
@@ -160,9 +190,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
   }
 
   private release(items: T[]): T[] {
-    if (items.length > 1)
-      items.sort((left, right) => compareLocations(locationOf(left), locationOf(right)));
-    return items.filter((item) => {
+    return sortByLocation(items).filter((item) => {
       const location = locationOf(item);
       if (this.lastReleased !== null && compareLocations(location, this.lastReleased) <= 0) {
         return false;
@@ -170,5 +198,10 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
       this.lastReleased = location;
       return true;
     });
+  }
+
+  private releaseLive(items: T[]): T[] {
+    // 同じタイミングで手元に揃った分だけ並べる。未着のライブをここで待つことはしない。
+    return this.deferLiveOrder ? sortByLocation(items) : this.release(items);
   }
 }

@@ -16,6 +16,7 @@ import {
 import {
   TrackSubscriptions,
   resolveAuthorizationToken,
+  subscribeTrack,
 } from "./mediaSubscriber/trackSubscriptions";
 
 // 認可トークンの解決は track 購読の共有実装が持つ。従来どおりこのモジュールから
@@ -26,6 +27,7 @@ import {
   VIDEO_INITIAL_FILL_OPTIONS,
   VIDEO_INITIAL_FILL_TIMEOUT_MS,
   VideoInitialFill,
+  type ReceivedVideoObject,
 } from "./mediaSubscriber/videoInitialFill";
 import { fullTrackNameKey } from "./fullTrackName";
 import { compareLocations } from "./session/params";
@@ -62,7 +64,7 @@ import { AudioDecoderWrapper } from "./codec/AudioDecoder";
 import { VideoDecoderWrapper } from "./codec/VideoDecoder";
 import { VideoDecodeOrder, priorObjectIdGapOf } from "./videoDecodeOrder";
 import { GroupSwitchGate } from "./groupSwitchGate";
-import { GroupObjectOrderer } from "./groupObjectOrderer";
+import { GroupObjectOrderer, type GroupObjectOrderResult } from "./groupObjectOrderer";
 import { CatchUpGate } from "./catchUpGate";
 import {
   AudioPlayoutTimingStats,
@@ -663,7 +665,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    */
   private readonly audioCatchUpGate = new CatchUpGate();
   private readonly videoCatchUpGate = new CatchUpGate();
-  private videoInitialFill: VideoInitialFill<{ readonly object: MoqtObject }> | null = null;
+  private videoInitialFill: VideoInitialFill | null = null;
   private videoInitialFillTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly republishRoutes = new Map<
     "audio" | "video",
@@ -833,11 +835,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   // 前の Group の Subgroup の stream が開いている間、次の Group の映像 Object を保留する
   // (groupSwitchGate.ts)。Object は Group ごとに別の stream で届き、前の Group の末尾が
   // 次の Group の先頭より後に届くと、videoDecodeOrder が古い Group として捨てるため
-  private readonly videoGroupGate = new GroupSwitchGate<MoqtObject>();
-  // 保留の上限で保留を解くタイマー
+  private readonly videoGroupGate = new GroupSwitchGate<ReceivedVideoObject>();
+  // 配送方式ごとに使う一方の順序待ちを発火させるタイマー。
   private videoGroupGateTimer: ReturnType<typeof setTimeout> | null = null;
   // 直近に受信した映像 Object の位置。track 切替の切替点計算に使う (§6.3.2)
   private lastVideoLocation: { groupId: bigint; objectId: bigint } | null = null;
+  // 切替中は旧 SUBSCRIBE がまだ生きている。順序器へ入れる購読を 1 つに限定する。
+  private videoSourceGeneration = 0;
+  private activeVideoSourceGeneration = 0;
   // draft-02 §4.1.1: streamMapping=object のときだけ Group 内の Object を Object ID 順に
   // 並べ直す。group モード (既定) では null のまま並べ替えを挟まない
   private videoObjectOrderer: GroupObjectOrderer | null = null;
@@ -939,12 +944,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         get: () => this.videoTrackInfo,
         set: (value) => {
           this.videoTrackInfo = value;
-          // §4.1.1: object モードのときだけ並べ直しを有効にする。catalog の適用で track が
-          // 差し替わった場合も追従する
-          this.videoObjectOrderer =
-            value !== null && resolveLocStreamMapping(value) === "object"
-              ? new GroupObjectOrderer()
-              : null;
         },
       },
     };
@@ -953,6 +952,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       catalogStateDescriptors,
     ) as CatalogSubscriptionState;
     this.playout = createMediaPlayout({
+      // 同じ TIMESTAMP の入力が重なる場合は、復号の出力に曖昧な Object の位置を割り当てない。
+      decodeInputs: { forgetOnDuplicate: true },
       // 音声は購読していないときも構成する。AudioContext と出力は createOutputStream が
       // 作ったときに setAudioOutput で付ける (構成する理由と計器の引き継ぎは playout
       // フィールドの JSDoc を参照)
@@ -1676,6 +1677,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.audioCatchUpGate.reset();
     this.videoCatchUpGate.reset();
     this.clearInitialVideoFill();
+    this.clearVideoOrdering();
     for (const { handoff } of this.republishRoutes.values()) handoff.reset();
     this.republishRoutes.clear();
     const republishSubscriptions = [...this.republishSubscriptions.values()];
@@ -1821,13 +1823,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 復号前の遅延の段も破棄する。タイマーが残っていると、閉じた購読で復号が走る
     this.audioPreDecodeStage?.stop();
     this.videoPreDecodeStage?.stop();
-    // Group の切り替えで保留していた映像 Object も破棄する
-    if (this.videoGroupGateTimer !== null) {
-      clearTimeout(this.videoGroupGateTimer);
-      this.videoGroupGateTimer = null;
-    }
-    this.videoGroupGate.reset();
-    this.videoObjectOrderer?.reset();
+    this.videoObjectOrderer = null;
     // 復号順の判定も初期化する (setupDecoders の成功パスでも初期化するが、
     // 前世代で最後に許可した Object を持ち越さないようここでも戻す)
     this.videoDecodeOrder.reset();
@@ -2242,7 +2238,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    *   現在位置が切替点でない)
    */
   async switchVideoTrack(trackName: string): Promise<void> {
-    if (!this.session) {
+    const session = this.session;
+    if (session === null) {
       throw new Error("cannot switch track: session not connected");
     }
     if (this.receivedCatalog === null) {
@@ -2257,35 +2254,44 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     const point = planTrackSwitch(current, target, location);
     // §6.3.1: 最も近い有効な切替点の track を購読する。切替先の購読が確立してから
     // 旧購読を解除し、映像が途切れる時間を最小にする
-    const previous = this.trackSubscriptions.videoSubscriber;
-    this.videoTrackInfo = target;
+    const sessionGeneration = this.sessionGeneration;
+    const source = this.prepareVideoSource(target, sessionGeneration);
     const namespace = this.resolveTrackNamespace(target);
     const lifecycle = this.prepareTrackEnd(
-      this.session,
+      session,
       "video",
       namespace,
       target.name,
-      this.sessionGeneration,
+      sessionGeneration,
       false,
+      source.isCurrent,
     );
-    const subscriber = await this.trackSubscriptions.subscribeVideo(
-      this.session,
+    const subscriber = await subscribeTrack(
+      session,
       namespace,
       target.name,
       {
-        object: (obj) => this.receiveVideoObject(obj),
+        object: source.object,
+        subgroupEnd: source.subgroupEnd,
         end: lifecycle.end,
-        error: (error) => this.callbacks.onError?.(error),
+        error: (error) => {
+          if (source.isCurrent()) this.callbacks.onError?.(error);
+        },
       },
       {
         authInfo: target.authInfo,
         getAuthorizationToken: this.options.getAuthorizationToken,
-        setupAuthorizationToken: this.session.setupAuthorizationToken,
+        setupAuthorizationToken: session.setupAuthorizationToken,
         filter: { startGroup: point.startGroupId, startObject: 0n },
+        assertNotDisposed: () => this.assertStartNotDisposed(sessionGeneration),
       },
     );
-    this.clearInitialVideoFill();
-    this.videoCatchUpGate.reset();
+    if (!source.activate()) {
+      if (subscriber.state === "active") await subscriber.unsubscribe();
+      throw new Error("video track switch superseded or stopped");
+    }
+    const previous = this.trackSubscriptions.videoSubscriber;
+    this.trackSubscriptions.adopt("video", subscriber);
     lifecycle.ready(subscriber);
     // 切替先の購読が確立した後に旧購読を解除する (解除の失敗は切替の失敗として伝える)
     if (previous !== null && previous !== subscriber) {
@@ -2315,6 +2321,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     trackName: string,
     generation: number,
     watchImmediately = true,
+    ownsVideoSource?: () => boolean,
   ): { end: (done: PublishDoneInfo) => void; ready: (subscriber: Subscriber) => void } {
     const watchRepublish = () =>
       this.options.resumeOnRepublish
@@ -2331,8 +2338,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     return {
       end: (done) => {
         if (this.closed || generation !== this.sessionGeneration) return;
-        if (kind === "video" && primary === this.trackSubscriptions.videoSubscriber) {
+        if (primary !== null && ownsVideoSource?.() === false) return;
+        if (ownsVideoSource?.()) {
           this.clearInitialVideoFill();
+          this.clearVideoOrdering();
         }
         ended = true;
         this.handlePublishDone(done);
@@ -2340,10 +2349,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       },
       ready: (subscriber) => {
         if (this.closed || generation !== this.sessionGeneration) return;
+        if (ownsVideoSource?.() === false) return;
         // 映像切替では、切替先の購読が確立してから復帰先も切り替える。
         if (!watchImmediately) handoff = watchRepublish();
         primary = subscriber;
-        if (kind === "video" && ended) this.clearInitialVideoFill();
+        if (kind === "video" && ended) {
+          this.clearInitialVideoFill();
+          this.clearVideoOrdering();
+        }
         endPrimary();
       },
     };
@@ -2366,7 +2379,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         else this.receiveAudioObject(object, delivery);
       },
       ...(video ? { onSubgroupEnd: (end) => this.receiveVideoSubgroupEnd(end) } : {}),
-      onEnd: (done) => this.handlePublishDone(done),
+      onEnd: (done) => {
+        if (video) this.clearVideoOrdering();
+        this.handlePublishDone(done);
+      },
       onError: (error) => this.callbacks.onError?.(error),
     });
     this.republishRoutes.get(kind)?.handoff.reset();
@@ -2437,8 +2453,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.clearInitialVideoFill();
     this.videoCatchUpGate.reset();
     this.videoPreDecodeStage?.stop();
-    this.videoGroupGate.reset();
-    this.videoObjectOrderer?.reset();
+    this.clearVideoOrdering();
     this.videoDecodeOrder.reset();
     this.videoDecoder?.resetKeyframeWait();
     this.playout.clearVideoQueue();
@@ -2468,8 +2483,29 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
   }
 
-  private releaseInitialVideoFill(objects: readonly { readonly object: MoqtObject }[]): void {
-    for (const { object } of objects) this.handleVideoObject(object);
+  private releaseInitialVideoFill(objects: readonly ReceivedVideoObject[]): void {
+    if (this.closed || this.activeDisposals > 0) return;
+    const orderer = this.videoObjectOrderer;
+    const nowMs = performance.now();
+    for (const received of objects) {
+      const { object } = received;
+      if (orderer === null) {
+        this.handleVideoObject(object);
+        continue;
+      }
+      const metadata = {
+        isKeyFrame: isIndependentVideoObject(object),
+        priorObjectIdGap: priorObjectIdGapOf(object.properties),
+      };
+      if (object.fillDelivered) {
+        // 補完の順序は FETCH 側で確定済み。履歴の実在する連続位置だけをライブへ引き継ぐ。
+        orderer.observeFill(received, metadata);
+        this.handleVideoObject(object);
+      } else {
+        this.releaseVideoOrderResult(orderer.push(received, metadata, nowMs));
+      }
+    }
+    this.scheduleVideoOrdering();
     const fill = this.videoInitialFill;
     if (fill === null || fill.pending) return;
     if (this.videoInitialFillTimer !== null) clearTimeout(this.videoInitialFillTimer);
@@ -2477,13 +2513,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     if (fill.takeCancelRequest()) this.trackSubscriptions.videoSubscriber?.cancelInitialFill?.();
   }
 
-  private receiveOrderedVideoObject(object: MoqtObject): void {
+  private receiveVideoObjects(objects: readonly ReceivedVideoObject[]): void {
     const fill = this.videoInitialFill;
-    if (fill === null) {
-      if (!object.fillDelivered) this.handleVideoObject(object);
-    } else {
-      this.releaseInitialVideoFill(fill.push({ object }));
-    }
+    this.releaseInitialVideoFill(
+      fill === null
+        ? objects.filter(({ object }) => !object.fillDelivered)
+        : objects.flatMap((received) => fill.push(received)),
+    );
   }
 
   /**
@@ -2573,17 +2609,25 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
     // 映像サブスクライバー
     if (this.videoTrackInfo) {
-      const trackName = this.videoTrackInfo.name;
-      const namespace = this.resolveTrackNamespace(this.videoTrackInfo);
+      const track = this.videoTrackInfo;
+      const source = this.prepareVideoSource(track, startGeneration);
+      this.assertStartNotDisposed(startGeneration);
+      source.activate();
+      const trackName = track.name;
+      const namespace = this.resolveTrackNamespace(track);
       const lifecycle = this.prepareTrackEnd(
         this.session,
         "video",
         namespace,
         trackName,
         startGeneration,
+        true,
+        source.isCurrent,
       );
       const fill = this.options.video?.initialFill
-        ? new VideoInitialFill<{ readonly object: MoqtObject }>(isIndependentVideoObject)
+        ? new VideoInitialFill(isIndependentVideoObject, {
+            deferLiveOrder: this.videoObjectOrderer !== null,
+          })
         : null;
       this.videoInitialFill = fill;
       // 購読要求より前に保留を有効化し、購読確立前後に届く Object を落とさない
@@ -2599,13 +2643,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         namespace,
         trackName,
         {
-          object: (obj) => {
-            this.receiveVideoObject(obj);
-          },
-          // Subgroup の stream の終わりで、保留していた次の Group の Object を渡す
-          subgroupEnd: (end) => {
-            this.receiveVideoSubgroupEnd(end);
-          },
+          object: source.object,
+          subgroupEnd: source.subgroupEnd,
           end: lifecycle.end,
           ...(fill === null
             ? {}
@@ -2619,13 +2658,17 @@ export class MediaSubscriberImpl implements MediaSubscriber {
                   this.releaseInitialVideoFill([]);
                 },
               }),
-          error: (error) => this.callbacks.onError?.(error),
+          error: (error) => {
+            if (source.isCurrent()) this.callbacks.onError?.(error);
+          },
           // リクエストストリームの GOAWAY もアプリへ渡す (直前と同じ URI のときだけ抑止する)
-          goaway: (newSessionUri) => this.notifyGoaway(newSessionUri),
+          goaway: (newSessionUri) => {
+            if (source.isCurrent()) this.notifyGoaway(newSessionUri);
+          },
         },
         {
           ...(fill === null ? {} : VIDEO_INITIAL_FILL_OPTIONS),
-          authInfo: this.videoTrackInfo.authInfo,
+          authInfo: track.authInfo,
           getAuthorizationToken: this.options.getAuthorizationToken,
           setupAuthorizationToken: this.session?.setupAuthorizationToken,
           rendezvousTimeout: this.rendezvousTimeout,
@@ -3144,7 +3187,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 入力の遅れ (Object の到着の壁時計 - LOC TIMESTAMP) は壁時計の TIMESTAMP を持つ音だけ
     // 測れる (メディア時刻は壁時計と対応しないため測れない)。TIMESTAMP が無い音も、同じ
     // TIMESTAMP に残った古い記録を入口 (MediaPlayout.trackAudioDecodeInput) が消せるよう、
-    // 種類 "none" として記録する。位置は記録しない (音声の選別 (admit) を使わないため)
+    // 種類 "none" として記録する。位置は時計補正と受信の順序逆転を区別するために渡す。
     const timestampKind: PlayoutTimestampKind =
       locProperties.timestamp === undefined
         ? "none"
@@ -3153,6 +3196,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
           : "mediaTime";
     this.playout.trackAudioDecodeInput(timestamp, {
       timestampKind,
+      location: { group: obj.groupId, object: obj.objectId },
       ...(timestampKind === "wallClock"
         ? { inputLagMs: arrivalWallClockMs - timestamp / 1_000 }
         : {}),
@@ -3348,64 +3392,115 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
   }
 
-  /**
-   * 受信した映像 Object を、Group の切り替えの保留 (videoGroupGate) を通して処理する
-   *
-   * draft-ietf-moq-transport-23 §2.1.2: Object は順不同で届きうる。前の Group の
-   * stream が開いている間に次の Group の Object が届いたら保留し、前の Group の Object を
-   * 先に処理する
-   */
+  /** 切替先が確立するまでは旧購読を使い、活性化後はその購読だけを順序器へ流す。 */
+  private prepareVideoSource(track: CatalogTrack, sessionGeneration: number) {
+    const generation = ++this.videoSourceGeneration;
+    const hasSession = () =>
+      !this.closed && this.activeDisposals === 0 && sessionGeneration === this.sessionGeneration;
+    const isCurrent = () => hasSession() && this.activeVideoSourceGeneration === generation;
+    const activate = (): boolean => {
+      if (isCurrent()) return true;
+      if (!hasSession() || generation !== this.videoSourceGeneration) return false;
+
+      // 切替先の購読を確立したときだけ、旧購読の位置・FILL・ライブ保留を手放す。
+      this.configureVideoOrdering(track);
+      this.clearInitialVideoFill();
+      this.videoCatchUpGate.reset();
+      this.republishRoutes.get("video")?.handoff.reset();
+      this.videoTrackInfo = track;
+      this.lastVideoLocation = null;
+      this.activeVideoSourceGeneration = generation;
+      return true;
+    };
+    return {
+      activate,
+      isCurrent,
+      object: (object: MoqtObject): void => {
+        // 切替先には FILL を要求せず、ライブの配送は SUBSCRIBE_OK の後だけ始まる。
+        // 確立を待つ側が復帰する前に受け取った場合は最初の Object を失わずに切り替える。
+        if (activate()) this.receiveVideoObject(object);
+      },
+      subgroupEnd: (end: SubgroupStreamEnd): void => {
+        if (isCurrent()) this.receiveVideoSubgroupEnd(end);
+      },
+    };
+  }
+
+  /** draft-ietf-moq-msf-02 §4.1.1 の配送方式を、開始する購読ごとに確定する。 */
+  private configureVideoOrdering(track: CatalogTrack): void {
+    this.clearVideoOrdering();
+    // Object 単位の Subgroup の FIN では、Group の完了を判定できない。通常の Group 保留を
+    // 重ねず、Group 内の欠けだけを短く待つ。この仕様の節番号と要件は将来の版で変わり得る。
+    this.videoObjectOrderer =
+      resolveLocStreamMapping(track) === "object" ? new GroupObjectOrderer() : null;
+  }
+
+  /** 受信の時刻を保持し、配送方式に応じた一段の順序待ちだけを通す。 */
   private receiveVideoObject(obj: MoqtObject): void {
+    if (this.closed || this.activeDisposals > 0) return;
     this.lastVideoLocation = { groupId: obj.groupId, objectId: obj.objectId };
-    // 閉じた後は Group の保留に入れず復号もしない。保留した Object は閉じた購読では
-    // 復号されず、保留の期限まで保持されるだけになる (解放は await を挟むため state では
-    // 判定できない)
-    if (this.closed) return;
-    if (obj.fillDelivered) {
-      // FILL は Subgroup FIN を通知しないためライブの Group 保留には入れない。
-      this.receiveOrderedVideoObject(obj);
+    const received: ReceivedVideoObject = { object: obj, receivedAtMs: performance.now() };
+    if (obj.fillDelivered || this.videoObjectOrderer !== null) {
+      // FILL と Object 単位のライブは Group 間の FIN 待ちに入れない。
+      this.receiveVideoObjects([received]);
       return;
     }
-    this.handleVideoObjects(
-      this.videoGroupGate.push(obj, obj.groupId, obj.subgroupId, performance.now()),
+    this.receiveVideoObjects(
+      this.videoGroupGate.push(received, obj.groupId, obj.subgroupId, received.receivedAtMs),
     );
   }
 
   /** 映像の Subgroup の stream の終わりで、保留を解いてよくなった Object を処理する */
   private receiveVideoSubgroupEnd(end: SubgroupStreamEnd): void {
-    this.handleVideoObjects(
+    if (this.closed || this.activeDisposals > 0 || this.videoObjectOrderer !== null) return;
+    this.receiveVideoObjects(
       this.videoGroupGate.endSubgroup(end.groupId, end.subgroupId, performance.now()),
     );
   }
 
-  /** 保留を通った映像 Object を順に処理し、保留が残っていれば上限のタイマーを張り直す */
-  private handleVideoObjects(objects: MoqtObject[]): void {
-    if (this.closed) return;
-    for (const obj of objects) {
-      // MSF draft-02 §4.1.1 の object モードでは Object ごとに Subgroup が異なる。
-      // 到着時に Group の保留へ入れ、保留を解いた順に Group 内を並べ直す。FIN が
-      // 並べ直しより先に届いても、Group の保留は到着と FIN を受信順に記録できる。
-      // 仕様の節番号と要件は将来の版で変わり得る。
-      if (this.videoObjectOrderer === null) {
-        this.receiveOrderedVideoObject(obj);
-      } else {
-        for (const ordered of this.videoObjectOrderer.push(obj)) {
-          this.receiveOrderedVideoObject(ordered);
-        }
-      }
+  private releaseVideoOrderResult(result: GroupObjectOrderResult): void {
+    for (const { received, isKeyFrame, reason } of result.dropped) {
+      this.videoStats.framesReceived++;
+      this.videoStats.bytesReceived += moqtObjectBufferedBytes(received.object);
+      if (isKeyFrame) this.videoStats.keyFramesReceived++;
+      if (reason === "stale") this.videoStats.staleFramesDropped++;
+      else this.videoStats.missingReferenceFramesDropped++;
     }
+    for (const { object } of result.ready) this.handleVideoObject(object);
+  }
+
+  private cancelVideoOrderingTimer(): void {
     if (this.videoGroupGateTimer !== null) {
       clearTimeout(this.videoGroupGateTimer);
       this.videoGroupGateTimer = null;
     }
-    const deadlineMs = this.videoGroupGate.holdDeadlineMs;
-    if (deadlineMs === null) {
-      return;
-    }
+  }
+
+  private clearVideoOrdering(): void {
+    this.cancelVideoOrderingTimer();
+    this.videoGroupGate.reset();
+    this.videoObjectOrderer?.reset();
+  }
+
+  /** 未着のまま無通信になった場合も、選ばれた順序待ちを期限で終える。 */
+  private scheduleVideoOrdering(): void {
+    this.cancelVideoOrderingTimer();
+    if (this.closed || this.activeDisposals > 0) return;
+    const orderer = this.videoObjectOrderer;
+    const deadlineMs =
+      orderer === null ? this.videoGroupGate.holdDeadlineMs : orderer.holdDeadlineMs;
+    if (deadlineMs === null) return;
     this.videoGroupGateTimer = setTimeout(
       () => {
         this.videoGroupGateTimer = null;
-        this.handleVideoObjects(this.videoGroupGate.expire(performance.now()));
+        if (this.closed || this.activeDisposals > 0) return;
+        const nowMs = performance.now();
+        if (orderer === null) {
+          this.receiveVideoObjects(this.videoGroupGate.expire(nowMs));
+        } else {
+          this.releaseVideoOrderResult(orderer.expire(nowMs));
+          this.scheduleVideoOrdering();
+        }
       },
       Math.max(0, deadlineMs - performance.now()),
     );

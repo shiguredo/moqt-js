@@ -87,7 +87,7 @@ export class VideoDecodeOrder {
   private decodingGroupId: bigint | null = null;
 
   /**
-   * 復号中の Group で最後に復号した Object ID。欠落で連続性を失った場合は null
+   * 復号中の Group で最後に復号を許可した Object ID。参照を失っても同じ Group 内では保持する。
    */
   private lastDecodedObjectId: bigint | null = null;
 
@@ -166,8 +166,10 @@ export class VideoDecodeOrder {
   }
 
   private awaitMissingReference(groupId: bigint): void {
-    this.decodingGroupId = groupId;
-    this.lastDecodedObjectId = null;
+    if (groupId !== this.decodingGroupId) {
+      this.decodingGroupId = groupId;
+      this.lastDecodedObjectId = null;
+    }
     this.awaitingKeyFrame = true;
   }
 }

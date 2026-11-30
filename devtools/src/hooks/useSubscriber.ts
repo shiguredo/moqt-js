@@ -6,6 +6,7 @@ import {
   getAudioTracks,
   getVideoTracks,
   resolveInitData,
+  resolveLocStreamMapping,
   CATALOG_TRACK_NAME,
   supportsDynamicGroups,
   type Catalog,
@@ -55,6 +56,7 @@ import {
   VideoInitialFill,
   type ReceivedVideoObject,
 } from "../../../src/mediaSubscriber/videoInitialFill";
+import { GroupObjectOrderer, type GroupObjectOrderResult } from "../../../src/groupObjectOrderer";
 import { PublishedTrackHandoff } from "../../../src/mediaSubscriber/publishedTrackHandoff";
 import type { TrackEndState } from "../types";
 import { logDebugMessage } from "./debugMessageLog";
@@ -1305,6 +1307,8 @@ export function useSubscriber(
   // 次の Group の先頭より後に届くと、VideoDecodeOrder が古い Group として捨てるため。
   // 購読を始めるたびと停止で初期化する
   const videoGroupGateRef = useRef(new GroupSwitchGate<ReceivedVideoObject>());
+  // `object` 配送では Group 間の FIN 待ちの代わりに同じ Group の参照だけを期限まで待つ。
+  const videoObjectOrdererRef = useRef<GroupObjectOrderer | null>(null);
   const videoGroupGateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoInitialFillRef = useRef<VideoInitialFill | null>(null);
   const videoInitialFillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1585,18 +1589,19 @@ export function useSubscriber(
   }
 
   function prepareInitialVideoFill(
-    instance: sub.SubscriberInstance,
+    track: CatalogTrack,
     newGroupRequestEnabled: boolean,
   ): VideoInitialFill | null {
     resetInitialVideoFill();
     resetVideoGroupGate();
+    // draft-ietf-moq-msf-02 §4.1.1: Object ごとに Subgroup が異なる配送でだけ同一 Group を
+    // 並べ直す。仕様の節番号と要件は将来の版で変わり得る。
+    const objectMapping = resolveLocStreamMapping(track) === "object";
+    videoObjectOrdererRef.current = objectMapping ? new GroupObjectOrderer() : null;
     videoCatchUpGateRef.current.waitForBoundary();
     const fill = newGroupRequestEnabled
       ? null
-      : new VideoInitialFill(
-          (object) =>
-            buildVideoChunkPlan(instance.subscriber.value?.trackProperties, object).type === "key",
-        );
+      : new VideoInitialFill(isIndependentVideoObject, { deferLiveOrder: objectMapping });
     videoInitialFillRef.current = fill;
     return fill;
   }
@@ -1616,7 +1621,7 @@ export function useSubscriber(
     isCurrentAttempt: () => boolean,
   ): void {
     if (fill === null || videoInitialFillRef.current !== fill) return;
-    queueVideoForDecode(fill.start(boundary));
+    queueReleasedVideoObjects(fill.start(boundary));
     if (fill.pending) {
       videoInitialFillTimerRef.current = setTimeout(() => {
         if (!isCurrentAttempt() || videoInitialFillRef.current !== fill) return;
@@ -1628,27 +1633,86 @@ export function useSubscriber(
     updateInitialVideoFill();
   }
 
-  /**
-   * ライブの Group 保留を通った Object と、別ストリームから来た fill を復号順に結合する。
-   * Group 保留の期限は残っている分へ張り直す。
-   */
+  /** 歴史の補完とライブを結合する。Object 単位配送のライブだけ後段で並べ直す。 */
   function enqueueVideoObjects(objects: ReceivedVideoObject[]): void {
     const fill = videoInitialFillRef.current;
-    queueVideoForDecode(
+    queueReleasedVideoObjects(
       fill === null ? objects : objects.flatMap((received) => fill.push(received)),
     );
     updateInitialVideoFill();
+  }
+
+  function queueReleasedVideoObjects(objects: ReceivedVideoObject[]): void {
+    const orderer = videoObjectOrdererRef.current;
+    if (orderer === null) {
+      queueVideoForDecode(objects);
+    } else {
+      const receivedNowMs = nowMs();
+      const ready: ReceivedVideoObject[] = [];
+      for (const received of objects) {
+        const { object } = received;
+        const metadata = {
+          isKeyFrame: isIndependentVideoObject(object),
+          priorObjectIdGap: priorObjectIdGapOf(object.properties),
+        };
+        if (object.fillDelivered) {
+          // 順序済みの履歴は待たず、連続性だけをライブの並べ直しへ引き継ぐ。
+          orderer.observeFill(received, metadata);
+          ready.push(received);
+        } else {
+          const result = orderer.push(received, metadata, receivedNowMs);
+          recordVideoOrderDrops(result.dropped);
+          ready.push(...result.ready);
+        }
+      }
+      queueVideoForDecode(ready);
+    }
+    scheduleVideoOrdering();
+  }
+
+  function recordVideoOrderDrops(dropped: GroupObjectOrderResult["dropped"]): void {
+    if (dropped.length === 0) return;
+    const instance = sub.getSubscriber(subscriberId);
+    if (instance === undefined) return;
+    for (const { received, reason } of dropped) {
+      const { object } = received;
+      instance.objectsReceived.value += 1;
+      instance.bytesReceived.value += objectBufferedBytes(object);
+      if (object.properties && object.properties.length > 0) {
+        instance.objectsWithExtensions.value += 1;
+      }
+      if (reason === "stale") instance.staleFramesDropped.value += 1;
+      else instance.missingReferenceFramesDropped.value += 1;
+      const plan = buildVideoChunkPlan(instance.subscriber.value?.trackProperties, object);
+      if (plan.timestampKind !== "none") playoutTimingRef.current.recordDiscarded(plan.timestamp);
+    }
+  }
+
+  /** 受信が止まっても、配送方式ごとに選んだ一方の保留を期限で終える。 */
+  function scheduleVideoOrdering(): void {
     if (videoGroupGateTimerRef.current !== null) {
       clearTimeout(videoGroupGateTimerRef.current);
       videoGroupGateTimerRef.current = null;
     }
-    const deadlineMs = videoGroupGateRef.current.holdDeadlineMs;
+    const orderer = videoObjectOrdererRef.current;
+    const deadlineMs =
+      orderer === null ? videoGroupGateRef.current.holdDeadlineMs : orderer.holdDeadlineMs;
     if (deadlineMs === null) {
       return;
     }
     videoGroupGateTimerRef.current = setTimeout(
       () => {
         videoGroupGateTimerRef.current = null;
+        const instance = sub.getSubscriber(subscriberId);
+        if (instance === undefined || instance.videoTrackEnd.value !== null) {
+          resetVideoGroupGate();
+          return;
+        }
+        if (orderer !== null) {
+          recordVideoOrderDrops(orderer.expire(performance.now()).dropped);
+          scheduleVideoOrdering();
+          return;
+        }
         const expired = videoGroupGateRef.current.expire(performance.now());
         if (expired.length > 0) {
           // 前の Group の stream の終わりを待たずに保留を解いた
@@ -1660,13 +1724,14 @@ export function useSubscriber(
     );
   }
 
-  /** 保留している映像 Object を捨て、Group の切り替えの保留を初期状態に戻す */
+  /** 保留している映像 Object を捨て、両方の順序待ちを初期状態に戻す。 */
   function resetVideoGroupGate(): void {
     if (videoGroupGateTimerRef.current !== null) {
       clearTimeout(videoGroupGateTimerRef.current);
       videoGroupGateTimerRef.current = null;
     }
     videoGroupGateRef.current.reset();
+    videoObjectOrdererRef.current?.reset();
   }
 
   /** 復号前の段の上限超過をログに残す (購読期間あたりメディアごとに 1 回) */
@@ -3564,7 +3629,10 @@ export function useSubscriber(
       markVideoSubscribing(instance);
       // 購読する音声と映像のトラックから targetLatency を解決して時間軸へ渡す
       if (!(await startPlayoutTiming(catalogState.tracks, signal))) return;
-      const videoInitialFill = prepareInitialVideoFill(instance, newGroupRequestEnabled);
+      const videoInitialFill = prepareInitialVideoFill(
+        videoTrackFromCatalog,
+        newGroupRequestEnabled,
+      );
 
       // 購読の作法 (トークンの解決、RENDEZVOUS_TIMEOUT と NEW_GROUP_REQUEST の組み立て) を
       // ライブラリの共有実装に任せる。トークンは authInfo を持つ track には MUST 付与であり
@@ -3583,13 +3651,6 @@ export function useSubscriber(
       // ここへ流して表示を戻す (instance.publishedVideoHandler)。
       const enqueueVideoObject = (obj: MoqtObject): void => {
         if (!isCurrentAttempt()) return;
-        // stream の間の到着順は保証されない (draft-ietf-moq-transport-23 Section 2.3.1).
-        // 前の Group の stream が開いている間は次の Group の Object を保留し
-        // (videoGroupGateRef)、前の Group の Object を先に Promise チェーンへ積む。
-        // handleObject は Group の順序と欠落を見て、復号してよい Object だけを decoder へ
-        // 渡す (VideoDecodeOrder)。保留の上限を過ぎてから届いた前の Group の Object は
-        // 捨てる。1 Group を複数の Subgroup に分ける publisher の Object ID の飛びも
-        // 欠落として扱い、次のキーフレームまで待つ
         // 受け取った時刻で到着を記録し、時刻を Object と一緒に保留へ渡す
         const received: ReceivedVideoObject = { object: obj, receivedAtMs: performance.now() };
         // TIMESTAMP の種類は Track の TIMESCALE でも変わるため、Track Properties も渡す
@@ -3605,6 +3666,11 @@ export function useSubscriber(
           if (videoInitialFillRef.current === videoInitialFill && videoInitialFill !== null) {
             enqueueVideoObjects([received]);
           }
+          return;
+        }
+        if (videoObjectOrdererRef.current !== null) {
+          // Object 単位のライブは同一 Group の待ちだけを使い、別 Group の FIN は待たない。
+          enqueueVideoObjects([received]);
           return;
         }
         enqueueVideoObjects(
@@ -3636,6 +3702,7 @@ export function useSubscriber(
             errorCode: formatStreamResetCode(end.errorCode ?? null),
           });
         }
+        if (videoObjectOrdererRef.current !== null) return;
         enqueueVideoObjects(
           videoGroupGateRef.current.endSubgroup(end.groupId, end.subgroupId, performance.now()),
         );
@@ -3654,7 +3721,7 @@ export function useSubscriber(
               videoInitialFillRef.current !== videoInitialFill
             )
               return;
-            queueVideoForDecode(videoInitialFill.finish());
+            queueReleasedVideoObjects(videoInitialFill.finish());
             updateInitialVideoFill();
           },
           fillError: (error) => {
@@ -3672,6 +3739,7 @@ export function useSubscriber(
           end: (publishDone) => {
             if (isCurrentAttempt() && videoInitialFillRef.current === videoInitialFill) {
               resetInitialVideoFill();
+              resetVideoGroupGate();
             }
             // PUBLISH_DONE はトラック単位の購読の終了であり、後始末はしない (handleTrackEnd を参照)
             handleTrackEnd(

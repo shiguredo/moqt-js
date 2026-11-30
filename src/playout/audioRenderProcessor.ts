@@ -1,11 +1,15 @@
 import {
   AudioRenderConcealer,
-  audioRenderRangeOf,
+  enqueueAudioRenderBlock,
   type AudioRenderControl,
   type AudioRenderOptions,
 } from "./audioRenderConcealer";
-import { AudioRenderQueue, type AudioRenderBlock } from "./audioRenderQueue";
-import type { AudioRenderedPresentation } from "./audioOutputRenderer";
+import {
+  AudioRenderQueue,
+  type AudioRenderBlock,
+  type AudioRenderBlockMessage,
+} from "./audioRenderQueue";
+import type { AudioRenderRepairRejected, AudioRenderedPresentation } from "./audioOutputRenderer";
 
 // AudioWorklet 専用のグローバルだけを宣言し、メインスレッドの DOM 型へ追加しない。
 declare const sampleRate: number;
@@ -115,7 +119,7 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (
       event: MessageEvent<
         | AudioRenderControl
-        | { type: "block"; block: AudioRenderBlock }
+        | AudioRenderBlockMessage
         | { type: "dispose"; frame: number }
         | { type: "synchronize" }
       >,
@@ -125,9 +129,14 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
         event.ports[0]?.postMessage(null);
         event.ports[0]?.close();
       } else if (event.data.type === "block") {
-        const block = event.data.block;
-        this.queue.enqueue(block);
-        this.concealer.control(audioRenderRangeOf(block, sampleRate));
+        const { block, repair } = event.data;
+        // 既に出力したサンプルには、報告された時計が後ろにあっても書き戻さない。
+        const firstWritableFrame = repair ? Math.max(currentFrame, this.nextFrame) : undefined;
+        if (!enqueueAudioRenderBlock(this.queue, this.concealer, block, firstWritableFrame))
+          this.port.postMessage({
+            type: "repairRejected",
+            durationMs: (1000 * (block.channels[0]?.length ?? 0)) / block.sampleRate,
+          } satisfies AudioRenderRepairRejected);
       } else if (event.data.type === "dispose") {
         this.disposeFrame = event.data.frame;
         this.concealer.control({ type: "stop", frame: event.data.frame });

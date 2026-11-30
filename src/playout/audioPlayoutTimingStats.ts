@@ -48,14 +48,14 @@ export const AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD = 0.05;
  * 鳴らさなかった理由
  *
  * - `backlog`: 並べすぎて捨てた (再生が追いついていない)
+ * - `staleMedia`: 順序が逆転した古い音を未確定の空きへ差し込めなかった
  * - `catchUp`: relay の cache から追いつく途中で鳴らさなかった (意図的なもの)
  * - `error`: 鳴らす準備 (詰め・補間・予約) の途中で失敗した
  * - `stopped`: 予約したまま再生を止めた (予約済みの音が切り捨てられた)
  *
- * 鳴り遅れを理由に捨てることはない。音がまだ鳴っている間は遅れたまま鳴らし続け、音が
- * 途切れたときだけ到着基準へ並べ直す (src/playout/audioPlayout.ts)
+ * 媒体順が正しい音は単なる鳴り遅れだけでは捨てない。
  */
-export const AUDIO_MISS_REASONS = ["backlog", "catchUp", "error", "stopped"] as const;
+export const AUDIO_MISS_REASONS = ["backlog", "staleMedia", "catchUp", "error", "stopped"] as const;
 
 /** 鳴らさなかった理由 */
 export type AudioMissReason = (typeof AUDIO_MISS_REASONS)[number];
@@ -179,6 +179,12 @@ export interface AudioPlayoutTimingSnapshot {
   readonly playedFrames: number;
   /** 鳴らすと決めた音の長さの合計 (ミリ秒、累積。詰めた分を引いた後) */
   readonly playedMs: number;
+  /** 既存の空きへ差し込むため Worklet へ送った音の数。実際の描画回数ではない。 */
+  readonly repairScheduledFrames: number;
+  /** 差し込み予約のうち Worklet が受理しなかった音の数。未予約の破棄とは分ける。 */
+  readonly repairRejectedFrames: number;
+  /** Worklet が受理しなかった差し込み予約の媒体長 (ミリ秒)。 */
+  readonly repairRejectedMs: number;
   /**
    * 到着基準の計画で鳴らした音の数 (累積)
    *
@@ -293,6 +299,9 @@ export const EMPTY_AUDIO_PLAYOUT_TIMING: AudioPlayoutTimingSnapshot = {
   latenessMs: null,
   playedFrames: 0,
   playedMs: 0,
+  repairScheduledFrames: 0,
+  repairRejectedFrames: 0,
+  repairRejectedMs: 0,
   arrivalPlannedFrames: 0,
   unplannedFrames: 0,
   missedFrames: 0,
@@ -364,6 +373,9 @@ export class AudioPlayoutTimingStats {
   private pending: { startMs: number; endMs: number }[] = [];
   private playedFrames = 0;
   private playedMs = 0;
+  private repairScheduledFrames = 0;
+  private repairRejectedFrames = 0;
+  private repairRejectedMs = 0;
   private arrivalPlannedFrames = 0;
   private unplannedFrames = 0;
   private missedFrames = 0;
@@ -570,6 +582,9 @@ export class AudioPlayoutTimingStats {
       latenessMs: summarizeTimings(this.latenesses.current()),
       playedFrames: this.playedFrames,
       playedMs: this.playedMs,
+      repairScheduledFrames: this.repairScheduledFrames,
+      repairRejectedFrames: this.repairRejectedFrames,
+      repairRejectedMs: this.repairRejectedMs,
       arrivalPlannedFrames: this.arrivalPlannedFrames,
       unplannedFrames: this.unplannedFrames,
       missedFrames: this.missedFrames,
@@ -726,6 +741,17 @@ export class AudioPlayoutTimingStats {
     }
   }
 
+  /** 主スレッドから Worklet へ差し込みの予約を送った回数を記録する。 */
+  recordRepairScheduled(): void {
+    this.repairScheduledFrames++;
+  }
+
+  /** 描画側で期限などを満たさなかった差し込みを、主スレッドでの破棄と区別する。 */
+  recordRepairRejected(durationMs: number): void {
+    this.repairRejectedFrames++;
+    this.repairRejectedMs += durationMs;
+  }
+
   /** 記録をすべて捨てて初期状態に戻す */
   reset(): void {
     this.slacks.clear();
@@ -735,6 +761,9 @@ export class AudioPlayoutTimingStats {
     this.pending = [];
     this.playedFrames = 0;
     this.playedMs = 0;
+    this.repairScheduledFrames = 0;
+    this.repairRejectedFrames = 0;
+    this.repairRejectedMs = 0;
     this.arrivalPlannedFrames = 0;
     this.unplannedFrames = 0;
     this.missedFrames = 0;

@@ -256,12 +256,12 @@ export type MediaPlayoutAudioResult =
       readonly timestampKind: PlayoutTimestampKind;
     }
   | {
-      /** 並べすぎで鳴らさずに捨てた */
+      /** 予約上限を超えるか、古い媒体を差し込めずに捨てた */
       readonly status: "dropped";
       readonly rebased: boolean;
       readonly catchUpStarted: boolean;
       /** 捨てた理由 */
-      readonly reason: "backlog";
+      readonly reason: "backlog" | "staleMedia";
       readonly timestampKind: PlayoutTimestampKind;
     }
   | {
@@ -688,6 +688,7 @@ export class MediaPlayout {
     const result = session.handleDecodedAudio({
       data,
       timestampKind,
+      location: matched?.location ?? null,
       // 入力の遅れは、記録から引けた音だけ使う。種類を直前の値で補った出力では、どの音の
       // 遅れか決められない
       inputLagMs: matched?.inputLagMs ?? null,

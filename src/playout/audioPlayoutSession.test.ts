@@ -4,8 +4,10 @@
  * 予約・圧縮・補間の境界値は各処理の単体テストと PBT が担当する。
  */
 import { assert, test } from "vite-plus/test";
-import { AudioPlayoutSession } from "./audioPlayoutSession";
+import { AudioPlayoutSession, updateAudioOutputClock } from "./audioPlayoutSession";
 import { AudioPlayoutTimingStats } from "./audioPlayoutTimingStats";
+import { PlayoutTimeline } from "./timeline";
+import { AudioOutputSync } from "./audioOutputSync";
 
 function createSession(): { session: AudioPlayoutSession; timing: AudioPlayoutTimingStats } {
   const timing = new AudioPlayoutTimingStats(10_000, performance.timeOrigin);
@@ -68,6 +70,71 @@ test("releaseAudioContext: 出力時計を消し、累積の計器を残す", ()
   session.releaseAudioContext();
   assert.isNull(session.clock.currentOffsetMs);
   assert.equal(timing.snapshot(0).playedFrames, 1);
+});
+
+test("代用時計への切り替えと実時計の復帰は、旧時計の残差と描画位置を失効させる", () => {
+  const { session } = createSession();
+  const timeOriginMs = performance.timeOrigin;
+  const timeline = new PlayoutTimeline({ timeOriginMs, maxQueuedFrames: 24 });
+  const history = new AudioOutputSync(48_000);
+  const epoch = timeline.audioPresentationEpoch;
+  const timestampMicroseconds = Math.round((timeOriginMs + 1_000) * 1_000);
+  timeline.observe("audio", timeOriginMs + 1_000, timestampMicroseconds);
+  timeline.observe("video", timeOriginMs + 1_000, timestampMicroseconds);
+  // 実時計で観測した残差を入れる。次の 0 の組は Chrome の再開直後と同じ代用条件。
+  updateAudioOutputClock(
+    session.clock,
+    timeline,
+    history,
+    { contextTime: 1, performanceTime: 1_000 },
+    1.02,
+    1_000,
+    48_000,
+  );
+  timeline.recordPresentation(
+    "audio",
+    timestampMicroseconds,
+    BigInt(timestampMicroseconds + 80_000),
+    BigInt(timestampMicroseconds + 50_000),
+  );
+  assert.isAbove(timeline.delayBreakdown.audioPlayoutCorrectionMs, 0);
+  const oldSpan = {
+    kind: "real" as const,
+    epoch,
+    firstFrame: 49_000,
+    endFrame: 49_100,
+    timestampMicroseconds: 1_000_000,
+  };
+  history.record([oldSpan], epoch);
+  assert.isNotNull(history.positionAt(49_000, epoch));
+
+  updateAudioOutputClock(
+    session.clock,
+    timeline,
+    history,
+    { contextTime: 1.02, performanceTime: 0 },
+    1.04,
+    1_020,
+    48_000,
+  );
+  assert.isTrue(session.clock.usingFallback);
+  assert.equal(timeline.delayBreakdown.audioPlayoutCorrectionMs, 0);
+  assert.isNull(history.positionAt(49_000, epoch));
+
+  // 復帰時に旧描画通知が運ばれても、新しい出力の座標より前は使わない。
+  updateAudioOutputClock(
+    session.clock,
+    timeline,
+    history,
+    { contextTime: 1.05, performanceTime: 1_050 },
+    1.07,
+    1_055,
+    48_000,
+  );
+  history.record([oldSpan], epoch);
+  assert.isTrue(session.clock.hasFreshOutputClock(1_055));
+  assert.isFalse(session.clock.hasFreshOutputClock(1_055, 1.02));
+  assert.isNull(history.positionAt(49_000, epoch));
 });
 
 // 実時計で未来の予約を待つ。時計や sleep は置き換えない。

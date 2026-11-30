@@ -806,6 +806,23 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 testId: "subscriber-audio-playback-gap-max-ms",
               },
               {
+                label: "repairScheduledFrames",
+                value: stats.audio.playoutTiming.repairScheduledFrames,
+                testId: "subscriber-audio-playback-repair-scheduled",
+              },
+              {
+                label: "repairRejectedFrames",
+                value: stats.audio.playoutTiming.repairRejectedFrames,
+                tone: "warn",
+                testId: "subscriber-audio-playback-repair-rejected",
+              },
+              {
+                label: "repairRejectedMs",
+                value: Math.round(stats.audio.playoutTiming.repairRejectedMs),
+                tone: "warn",
+                testId: "subscriber-audio-playback-repair-rejected-ms",
+              },
+              {
                 // 予約できる最も早い時刻 (今 + 余裕) より前だった穴。事後には埋められない
                 label: "unrecoverableGapCount",
                 value: stats.audio.playoutTiming.unrecoverableGapCount,

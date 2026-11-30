@@ -89,6 +89,158 @@ test("映像が 3 秒間遅れた後も、10 秒の基準窓や同期の保持�
   );
 });
 
+test("映像が止まったら音声の補償だけを期限から戻す", () => {
+  const timeline = timelineOf();
+  const observeAudio = (atMs: number): void => {
+    timeline.observe("audio", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+  };
+  // 基準が音声 0 ms、映像 130 ms の定常状態を作り、5 秒を最後に映像を止める。
+  for (let atMs = 0; atMs <= 5000; atMs += 20) {
+    observeAudio(atMs);
+    timeline.observe("video", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs - 130) * 1000);
+  }
+  assert.equal(timeline.delayBreakdown.audio.syncExtraDelayMs, 80);
+
+  observeAudio(5499);
+  // 次の tick に提示する映像の実績は、復号の観測時計を未来へ進めたり期限を延ばしたりしない。
+  timeline.recordPresentation(
+    "video",
+    (TIME_ORIGIN_MS + 4870) * 1000,
+    BigInt(TIME_ORIGIN_MS + 5515) * 1000n,
+  );
+  assert.isTrue(timeline.sharingBases, "500 ms に達する前は同期を保つこと");
+  observeAudio(5500);
+  assert.isFalse(timeline.sharingBases, "500 ms に達したら新たな同期補償を止めること");
+  assert.equal(timeline.delayBreakdown.audio.syncExtraDelayMs, 80, "急に予約を詰めないこと");
+
+  // 次の制御までの 500 ms だけ、毎秒 20 ms の減衰予算を使う。
+  observeAudio(6000);
+  assert.equal(timeline.delayBreakdown.audio.syncExtraDelayMs, 70);
+  for (let atMs = 6020; atMs <= 60_000; atMs += 20) observeAudio(atMs);
+  assert.isFalse(timeline.sharingBases);
+  assert.equal(timeline.delayBreakdown.audio.syncExtraDelayMs, 0);
+  assert.equal(timeline.delayBreakdown.audio.presentationDelayMs, 50);
+});
+
+test("音声が止まっても映像に明示した待ちは保持し、復帰したばかりの音声では増やさない", () => {
+  const timeline = timelineOf();
+  timeline.setTargetLatencyMs(90);
+  const observeVideo = (atMs: number): void => {
+    timeline.observe("video", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+  };
+  const observeAudio = (atMs: number, mediaMs: number): void => {
+    timeline.observe("audio", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + mediaMs) * 1000);
+  };
+  for (let atMs = 0; atMs <= 1000; atMs += 20) {
+    observeAudio(atMs, atMs - 80);
+    observeVideo(atMs);
+  }
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 80);
+  // 期限後の 1 秒分だけ減らす。利用者が指定した 90 ms は同期用の余分な待ちではない。
+  for (let atMs = 1020; atMs <= 2500; atMs += 20) observeVideo(atMs);
+  assert.closeTo(timeline.delayBreakdown.video.syncExtraDelayMs, 60, 1e-9);
+  assert.isFalse(timeline.sharingBases);
+  for (let atMs = 2520; atMs <= 5500; atMs += 20) observeVideo(atMs);
+  observeVideo(5510);
+  assert.equal(timeline.videoDelayMs, 90);
+  assert.equal(timeline.targetLatencyMs, 90);
+  assert.equal(timeline.targetLatencyLimitedMs, 0);
+
+  // 古い描画実績が届いても、音声トラックが継続して復号されている証拠にはならない。
+  timeline.recordPresentation(
+    "audio",
+    (TIME_ORIGIN_MS + 920) * 1000,
+    BigInt(TIME_ORIGIN_MS + 1200) * 1000n,
+  );
+  assert.isFalse(timeline.sharingBases);
+  // まとまった復号出力の到着だけでは共有を再開せず、通常の周期を再観測する。
+  observeAudio(5520, 5420);
+  observeAudio(5520, 5440);
+  assert.isFalse(timeline.sharingBases);
+  assert.equal(timeline.videoDelayMs, 90);
+  observeAudio(5540, 5460);
+  assert.isTrue(timeline.sharingBases, "復帰後の通常の到着で基準を共有すること");
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 80);
+});
+
+test("映像の周期が長い場合は数周期を許し、長い無着の許容には上限を置く", () => {
+  for (const { periodMs, lifetimeMs } of [
+    { periodMs: 1000, lifetimeMs: 3000 },
+    { periodMs: 2000, lifetimeMs: 5000 },
+  ]) {
+    const timeline = timelineOf();
+    const lastVideoMs = periodMs * 4;
+    const observeAudio = (atMs: number): void => {
+      timeline.observe("audio", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+    };
+    for (let atMs = 0; atMs <= lastVideoMs; atMs += 20) {
+      observeAudio(atMs);
+      // 低 fps の定常状態で映像を 1 枚だけ欠落させても共有を切らない。
+      if (atMs % periodMs === 0 && atMs !== periodMs * 3)
+        timeline.observe("video", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+      if (atMs >= periodMs) assert.isTrue(timeline.sharingBases);
+    }
+    for (let atMs = lastVideoMs + 20; atMs < lastVideoMs + lifetimeMs; atMs += 20) {
+      observeAudio(atMs);
+    }
+    observeAudio(lastVideoMs + lifetimeMs - 1);
+    assert.isTrue(timeline.sharingBases);
+    observeAudio(lastVideoMs + lifetimeMs);
+    assert.isFalse(timeline.sharingBases);
+  }
+});
+
+test("音声の到着基準へ合わせていた映像も、音声の鮮度が切れたら待ちを増やさない", () => {
+  const timeline = new PlayoutTimeline({
+    timeOriginMs: 0,
+    maxQueuedFrames: 24,
+    maxPresentationDelayMs: 150,
+  });
+  // 大きい基準差で音声を到着基準にし、映像には初期の到着予算 50 ms から許容幅を引いた待ちが入る。
+  for (let atMs = 0; atMs <= 1000; atMs += 20) {
+    timeline.observe("audio", atMs, (atMs - 200) * 1000);
+    timeline.observe("video", atMs, atMs * 1000);
+  }
+  assert.equal(timeline.delayBreakdown.unsharedReason, "difference");
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 45);
+  timeline.observe("video", 1500, 1_500_000);
+  assert.equal(timeline.delayBreakdown.unsharedReason, "unobserved");
+
+  // 古い予約の観測と現在の時計を混ぜても、停止した音声を同期相手として復活させない。
+  timeline.observeAudioArrivalDelay(130, 1800);
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 39);
+  timeline.observeAudioArrivalDelay(130, 1600);
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 39, "制御時計を戻さないこと");
+  timeline.observe("video", 1900, 1_900_000);
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 37);
+});
+
+test("失効済みの映像を古い観測や描画通知で同期に戻さない", () => {
+  const timeline = timelineOf();
+  for (let atMs = 0; atMs <= 1000; atMs += 20) {
+    timeline.observe("audio", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+    timeline.observe("video", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+  }
+  for (let atMs = 1020; atMs <= 1600; atMs += 20) {
+    timeline.observe("audio", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + atMs) * 1000);
+  }
+  const observeVideo = (atMs: number, mediaMs: number): void => {
+    timeline.observe("video", TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + mediaMs) * 1000);
+  };
+  // 失効済みのトラックに古い壁時計で未観測の時刻を渡しても、戻ってきたとは扱わない。
+  observeVideo(1499, 1499);
+  assert.isFalse(timeline.sharingBases);
+  observeVideo(1600, 1600);
+  timeline.recordPresentation(
+    "video",
+    (TIME_ORIGIN_MS + 1600) * 1000,
+    BigInt(TIME_ORIGIN_MS + 1630) * 1000n,
+  );
+  assert.isFalse(timeline.sharingBases);
+  observeVideo(1620, 1620);
+  assert.isTrue(timeline.sharingBases);
+});
+
 for (const stream of ["audio", "video", "arrival"] as const) {
   test(`出力時計の観測が止まっても ${stream} の到着で先行量の 1 秒窓を更新する`, () => {
     const timeline = timelineOf();

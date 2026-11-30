@@ -106,6 +106,21 @@ test("recordMiss: 理由ごとの件数と長さを数え、直近の一覧に�
   assert.isNull(snapshot.recentMisses[1]?.slackMs, "予定が無ければ余裕は null であること");
 });
 
+test("差し込みの予約と描画側の拒否を分け、未予約と混ぜない", () => {
+  const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
+  // 主スレッドでは既存の隙間へ予約できても、配送が遅れると描画側では使えない。
+  stats.recordRepairScheduled();
+  stats.recordRepairScheduled();
+  stats.recordRepairRejected(20);
+  const result = stats.snapshot(100);
+  assert.equal(result.repairScheduledFrames, 2);
+  assert.equal(result.repairRejectedFrames, 1);
+  assert.equal(result.repairRejectedMs, 20);
+  assert.equal(result.missedFrames, 0);
+  stats.reset();
+  assert.equal(stats.snapshot(100).repairRejectedFrames, 0);
+});
+
 // 完了条件: 直近の一覧は上限 (30 件) を超えたら古い方から捨てる。累積の数は捨てない
 test("recordMiss: 直近の一覧は上限を超えたら古い方から捨てる", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);

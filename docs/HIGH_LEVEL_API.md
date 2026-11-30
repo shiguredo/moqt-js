@@ -1121,6 +1121,10 @@ interface AudioPlayoutTimingSnapshot {
   // 鳴らすと決めた音の数と長さの合計 (累積。arrivalPlannedFrames を内数に含み、長さは詰めた後)
   playedFrames: number;
   playedMs: number;
+  // 既存の空きへの差し込み予約数と、Worklet で拒否された数と媒体長 (ms、累積)
+  repairScheduledFrames: number;
+  repairRejectedFrames: number;
+  repairRejectedMs: number;
   // 時間軸の再生予定時刻を使えず、到着基準の計画で鳴らした音の数 (累積)。壁時計の
   // TIMESTAMP を持たない、jitter buffer が無効、トラックの基準が共有されていない
   // (TIMESTAMP が壁時計からずれている) ときのほか、予定を決められても使わなかった音
@@ -1134,10 +1138,9 @@ interface AudioPlayoutTimingSnapshot {
   // 鳴らさなかった音の数と長さの合計 (累積)。理由ごとの和に一致する
   missedFrames: number;
   missedMs: number;
-  // 理由ごとの数と長さ (累積)。backlog (並べすぎて捨てた)、catchUp (relay の cache から
-  // 追いつく途中で鳴らさなかった)、error (鳴らす準備に失敗した)、stopped (予約したまま
-  // 再生を止めて切り捨てられた)。鳴り遅れでは捨てない (遅れたまま鳴らすか、音が途切れて
-  // いたときだけ到着基準へ並べ直す)
+  // 理由ごとの数と長さ (累積)。backlog (並べすぎ)、staleMedia (差し込めない逆順の音)、
+  // catchUp (relay の cache から追いつく途中)、error (鳴らす準備の失敗)、
+  // stopped (停止時に切った予約)。Worklet での差し込み拒否は repairRejectedFrames に数える
   missedByReason: Readonly<Record<AudioMissReason, AudioMissTotal>>;
   // 直近に鳴らさなかった音 (古い順、最大 30 件)
   recentMisses: readonly AudioMissEvent[];
