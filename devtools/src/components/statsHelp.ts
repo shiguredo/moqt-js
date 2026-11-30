@@ -303,16 +303,22 @@ export const PUBLISHER_WARNINGS_HELP: SectionHelp = {
 
 /** subscriber の Playback Timing */
 export const PLAYOUT_TIMING_HELP: SectionHelp = {
-  summary: `Timing of received video frames. Distributions are p50 / p95 / max over the last ${PLAYOUT_WINDOW_SECONDS} s (ms). Counters are cumulative since subscribing started.`,
+  summary: `Timing of received and rendered video frames. Distributions are p50 / p95 / max over the last ${PLAYOUT_WINDOW_SECONDS} s (ms). Counters are cumulative since subscribing started.`,
   items: [
     {
       term: "arrivalJitter",
       description:
-        "Arrival time minus TIMESTAMP, relative to the minimum in the window. Not affected by clock offset.",
+        "Arrival time minus TIMESTAMP, relative to the minimum in the window. Not affected by clock offset. Includes frames replayed from the relay cache.",
+    },
+    {
+      term: "arrivalLatency",
+      description:
+        "Arrival wall clock minus TIMESTAMP, for every received frame. Includes frames replayed from the relay cache that are not drawn, so it can be much larger than latency right after subscribing.",
     },
     {
       term: "latency",
-      description: "Arrival wall clock minus TIMESTAMP, for every received frame.",
+      description:
+        "TIMESTAMP to rendered, for frames actually drawn. Same as displayLatency in the Latency Breakdown.",
     },
     {
       term: "decodeTime",
@@ -343,7 +349,10 @@ export const PLAYOUT_TIMING_HELP: SectionHelp = {
         "Frames not presented because they missed their display time or another frame was chosen for the same display period.",
     },
   ],
-  notes: [`latency: ${CLOCK_OFFSET_NOTE}`],
+  notes: [
+    `latency, arrivalLatency: ${CLOCK_OFFSET_NOTE}`,
+    "arrivalLatency and arrivalJitter include frames replayed from the relay cache, which are not drawn. latency and the Latency Breakdown use only drawn frames.",
+  ],
 };
 
 /** 鳴らさなかった理由ごとの説明 (src/playout/audioPlayoutTimingStats.ts の理由の定義) */
