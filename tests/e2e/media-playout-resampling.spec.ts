@@ -3,6 +3,7 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
+import type { AudioWaveformSession } from "./playoutWaveformProbe";
 
 for (const [contextRate, decodedRate] of [
   [48000, 48000],
@@ -32,22 +33,7 @@ for (const [contextRate, decodedRate] of [
             // 実 OfflineAudioContext で駆動する。音声 API の代用品は使わない。
             const session = new AudioPlayoutSession({
               timing: new AudioPlayoutTimingStats(10000, performance.timeOrigin),
-            }) as unknown as {
-              prepareOutput(output: {
-                context: BaseAudioContext;
-                destination: AudioNode;
-              }): Promise<void>;
-              copyChannels(data: AudioData): Float32Array[];
-              playSound(
-                output: { context: OfflineAudioContext; destination: AudioNode },
-                decision: Extract<
-                  import("../../src/playout/audioPlayout").AudioPlayoutDecision,
-                  { kind: "play" }
-                >,
-                data: AudioData,
-                channels: Float32Array[],
-              ): { playedSeconds: number; startAtSeconds: number };
-            };
+            }) as AudioWaveformSession;
             await session.prepareOutput({ context, destination: context.destination });
             const firstStart = 0.12 + fractionalStart / contextRate;
             let startAt = firstStart;
@@ -77,6 +63,7 @@ for (const [contextRate, decodedRate] of [
                   },
                   data,
                   session.copyChannels(data),
+                  data.timestamp,
                 );
                 startAt = played.startAtSeconds + played.playedSeconds;
                 timestamp += (frames / decodedRate) * 1000000;

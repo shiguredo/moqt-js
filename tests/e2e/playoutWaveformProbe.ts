@@ -1,20 +1,26 @@
 /** ソース版と配布版の同じ実出力を、分割しない Web Audio の出力と照合する。 */
-import type { AudioPlayoutDecision } from "../../src/playout/audioPlayout";
+import type {
+  AudioPlayoutOutput,
+  AudioPlayoutSession,
+} from "../../src/playout/audioPlayoutSession";
 
 interface WaveformOutput {
   context: BaseAudioContext;
   destination: AudioNode;
 }
 
-/** 出力経路は実セッションのものを呼び、AudioData と Web Audio の代用品は使わない。 */
-export interface AudioWaveformSession {
+type PlaySound = AudioPlayoutSession["playSound"];
+type PlaySoundInput =
+  Parameters<PlaySound> extends [AudioPlayoutOutput, ...infer Input] ? Input : never;
+
+/** オフライン描画でも実セッションを使う。引数の変化を型検査で検出する。 */
+export interface AudioWaveformSession extends Pick<
+  AudioPlayoutSession,
+  "playout" | "reset" | "drainReserved"
+> {
   prepareOutput(output: WaveformOutput): Promise<void>;
-  playSound(
-    output: WaveformOutput,
-    decision: Extract<AudioPlayoutDecision, { kind: "play" }>,
-    data: AudioData,
-    channels: Float32Array[],
-  ): { playedSeconds: number; startAtSeconds: number };
+  copyChannels: AudioPlayoutSession["copyChannels"];
+  playSound(output: WaveformOutput, ...input: PlaySoundInput): ReturnType<PlaySound>;
 }
 
 export interface AudioWaveformResult {
@@ -78,6 +84,7 @@ export async function compareContinuousWaveform(
         },
         data,
         channels,
+        data.timestamp,
       );
       startAt = played.startAtSeconds + played.playedSeconds;
     } finally {

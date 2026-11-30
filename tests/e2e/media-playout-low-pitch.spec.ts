@@ -3,6 +3,7 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
+import type { AudioWaveformSession } from "./playoutWaveformProbe";
 
 for (const sampleRate of [44100, 48000]) {
   for (const frequency of [68, 80, 100, 170, 492]) {
@@ -22,23 +23,7 @@ for (const sampleRate of [44100, 48000]) {
           const context = new OfflineAudioContext(1, sampleRate, sampleRate);
           const session = new AudioPlayoutSession({
             timing: new AudioPlayoutTimingStats(10000, performance.timeOrigin),
-          }) as unknown as {
-            playout: import("../../src/playout/audioPlayout").AudioPlayoutScheduler;
-            prepareOutput(output: {
-              context: BaseAudioContext;
-              destination: AudioNode;
-            }): Promise<void>;
-            copyChannels(data: AudioData): Float32Array[];
-            playSound(
-              output: { context: OfflineAudioContext; destination: AudioNode },
-              decision: Extract<
-                import("../../src/playout/audioPlayout").AudioPlayoutDecision,
-                { kind: "play" }
-              >,
-              data: AudioData,
-              channels: Float32Array[],
-            ): { playedSeconds: number; startAtSeconds: number };
-          };
+          }) as AudioWaveformSession;
           const frames = sampleRate / 50;
           const sampleAt = (position: number): number => {
             if (frequency === 492) {
@@ -81,12 +66,18 @@ for (const sampleRate of [44100, 48000]) {
                 presentationDelaySeconds: 0.05,
               });
               if (decision.kind !== "play") throw new Error("音声がレンダリング前に破棄された");
-              lastStart = session.playSound(
+              const played = session.playSound(
                 { context, destination: context.destination },
                 decision,
                 data,
                 session.copyChannels(data),
-              ).startAtSeconds;
+                timestamp,
+              );
+              session.playout.commit(decision, {
+                startAt: played.startAtSeconds,
+                playedSeconds: played.playedSeconds,
+              });
+              lastStart = played.startAtSeconds;
             } finally {
               data.close();
             }
