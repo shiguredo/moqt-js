@@ -15,21 +15,43 @@ function noise(length: number): Float32Array<ArrayBuffer> {
 const rms = (samples: Float32Array): number =>
   Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
 
-test("80 Hz の低い有声音を、連続する 30 ms の履歴から補間する", () => {
-  for (const sampleRate of [44100, 48000]) {
-    const history = Float32Array.from(
-      { length: Math.round(sampleRate * 0.03) },
-      (_, index) => Math.sin((index * 2 * Math.PI * 80) / sampleRate) * 0.2,
+test("低い有声音の静かな位相を発声の終了とみなさない", () => {
+  const frequency = 68;
+  for (const sampleRate of [44_100, 48_000]) {
+    const availableFrames = Math.round(sampleRate * 0.04);
+    const historyFrames = Math.round(sampleRate * 0.03);
+    const currentFrames = Math.round(sampleRate * 0.02);
+    const sampleAt = (frame: number): number => {
+      const phase = (2 * Math.PI * frequency * frame) / sampleRate;
+      return 0.2 * Math.sin(phase) + 0.06 * Math.sin(2 * phase) + 0.03 * Math.sin(3 * phase);
+    };
+    const history = Float32Array.from({ length: historyFrames }, (_, index) =>
+      sampleAt(availableFrames - historyFrames + index),
     );
-    const current = history.subarray(-Math.round(sampleRate * 0.02));
-    const result = expandAudio([current], sampleRate, [history]);
-    assert.equal(result[0]?.length, Math.round(sampleRate * 0.1));
-    assert.isAbove(rms(result[0] ?? new Float32Array(0)), 0.04);
+    const current = history.subarray(-currentFrames);
+    const [predicted] = expandAudio([current], sampleRate, [history]);
+    assert.isDefined(predicted);
+    if (predicted === undefined) return;
+    assert.lengthOf(predicted, Math.round(sampleRate * 0.1));
     assert.isBelow(
-      Math.abs((result[0]?.[0] ?? 0) - (history.at(-1) ?? 0)),
+      Math.abs((predicted[0] ?? 0) - (history.at(-1) ?? 0)),
       0.01,
       "補間の先頭が急に跳ばないこと",
     );
+    // 最後の 5 ms は約 15 ms の周期の一部にすぎない。倍音の山を含まない位相のレベルで
+    // 予測を制限すると、波形の一部だけで補間全体が弱くなる。欠落の中央で真の続きと比べる。
+    let referenceEnergy = 0;
+    let errorEnergy = 0;
+    for (
+      let index = Math.round(sampleRate * 0.002);
+      index < Math.round(sampleRate * 0.018);
+      index++
+    ) {
+      const expected = sampleAt(availableFrames + index);
+      referenceEnergy += expected ** 2;
+      errorEnergy += ((predicted[index] ?? 0) - expected) ** 2;
+    }
+    assert.isBelow(10 * Math.log10(errorEnergy / referenceEnergy), -15, "低い周期の波形を保つこと");
   }
 });
 

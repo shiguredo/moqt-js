@@ -1,8 +1,8 @@
 /**
  * 実際の未着時に出力側で生成する、最大 100 ms の続き音。
  * NetEq Expand の有声 / 無声の分離を参考に、周期が確かな場合は既存の周期補間を使い、
- * それ以外は線形予測フィルターに非周期の励振を入れる。解析履歴の長さと補間の音量を決める
- * 区間を分け、末尾が静かになった後に過去の音量へ戻さない。上流とビット一致する移植ではない。
+ * それ以外は線形予測フィルターに非周期の励振を入れる。周期音の音量は周期全体を含む区間で、
+ * 非周期音の音量は末尾の短い区間で求める。上流とビット一致する移植ではない。
  * 根拠: WebRTC 031cc215615895d7ae039d4098c2716d7acf2dc3 の Expand::AnalyzeSignal / Process。
  * 上流の処理は変更され得るため、係数だけの一致を互換性の根拠にしない。
  */
@@ -168,11 +168,18 @@ function unvoiced(
   return result;
 }
 
-/** 解析に使う過去が大きな音でも、最新の実音より音量やピークを増やさない。 */
-function constrainLevel(expansion: AudioSamples[], levels: readonly SignalLevel[]): AudioSamples[] {
+/** 周期の谷を発声の終わりと誤認しないよう、実音の周期全体を含む区間で音量を制限する。 */
+function constrainPeriodicLevel(
+  expansion: AudioSamples[],
+  channels: readonly AudioSamples[],
+  recentLevels: readonly SignalLevel[],
+): AudioSamples[] {
   return expansion.map((samples, index) => {
-    const current = levels[index];
-    if (current === undefined || current.peak === 0) return new Float32Array(samples.length);
+    const channel = channels[index];
+    // 短い実音の窓は、周期音の振幅ではなく、出力を完全に無音にする判定だけに使う。
+    if (channel === undefined || recentLevels[index]?.peak === 0)
+      return new Float32Array(samples.length);
+    const current = signalLevel(channel);
     const { rms: expandedRms, peak: expandedPeak } = signalLevel(samples);
     const scale = Math.min(
       1,
@@ -230,7 +237,8 @@ export function expandAudio(
       AUDIO_EXPANSION_SECONDS,
       AUDIO_EXPANSION_END_GAIN,
     );
-  if (periodic.generatedSamples > 0) return constrainLevel(periodic.channels, levels);
+  if (periodic.generatedSamples > 0)
+    return constrainPeriodicLevel(periodic.channels, channels, levels);
   const defaultDecay =
     UNVOICED_DECAY_REFERENCE_GAIN ** (1 / (sampleRate * UNVOICED_DECAY_REFERENCE_SECONDS));
   return channels.map((channel, index) => {
