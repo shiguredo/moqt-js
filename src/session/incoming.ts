@@ -17,10 +17,12 @@ import { decodeIncomingDatagramHeader, decodeObjectDatagramBody } from "../dataS
 import {
   ObjectStatus,
   MessageType,
+  encodeRequestOkPayload,
   encodeRequestErrorPayload,
   decodeParameters,
   decodeTrackNamespace,
   isRejectedReceiveNamespace,
+  type Parameter,
   type TrackNamespace,
 } from "../message";
 import { decodeFullTrackName } from "../message/parameter";
@@ -43,22 +45,25 @@ import type { SubscriberImpl } from "../subscriber";
 import type { FullTrackNameKey } from "../fullTrackName";
 import { receivedPriority, type ReceivedPriority } from "./receivedPriority";
 import type { SessionInternal } from "./types";
+import { incomingTrackStatusDecide } from "./incomingTrackStatus";
+import type { Property } from "../properties";
 
 // ============================================================================
-// 受信 bidi ストリームの先頭メッセージ 3 分類
+// 受信 bidi ストリームの先頭メッセージ分類
 // ============================================================================
 
 /**
- * 受信 bidi ストリームの先頭メッセージを 4 分類する
+ * 受信 bidi ストリームの先頭メッセージを 5 分類する
  *
  * draft-ietf-moq-transport-23 §6.3 (Session initialization):
  * リクエストストリームの先頭として許可されるメッセージは 7 種
  * (TRACK_STATUS / SUBSCRIBE / PUBLISH / FETCH / PUBLISH_NAMESPACE /
  * SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS)。
- * - "publish": 対応済み (moqt-js はクライアントのため受信 PUBLISH のみ処理する)
+ * - "publish": 対応済み (subscriber ロールとして受信 PUBLISH を処理する)
  * - "subscribe-tracks": 対応済み (publisher ロールとして受理する。実処理は
  *   incomingPublishHandleBidirectionalStream が専用ハンドラへ渡す)
- * - "unsupported-request": 残る 5 種。
+ * - "track-status": 対応済み (publisher ロールとして応答する)
+ * - "unsupported-request": 残る 4 種。
  *   draft-ietf-moq-transport-23 §1.6 (Modularity):
  *   「Limited endpoints SHOULD respond to any unsupported messages with the
  *   appropriate NOT_SUPPORTED error code, rather than ignoring them.」
@@ -70,13 +75,14 @@ import type { SessionInternal } from "./types";
  */
 export function incomingClassifyFirstBidiMessage(
   type: number,
-): "publish" | "subscribe-tracks" | "unsupported-request" | "protocol-violation" {
+): "publish" | "subscribe-tracks" | "track-status" | "unsupported-request" | "protocol-violation" {
   switch (type) {
     case MessageType.PUBLISH:
       return "publish";
     case MessageType.SUBSCRIBE_TRACKS:
       return "subscribe-tracks";
     case MessageType.TRACK_STATUS:
+      return "track-status";
     case MessageType.SUBSCRIBE:
     case MessageType.FETCH:
     case MessageType.PUBLISH_NAMESPACE:
@@ -105,6 +111,56 @@ export interface IncomingRequestErrorOptions {
    * UNSUPPORTED_EXTENSION 以外の Error Code では指定してはならない。
    */
   readonly unsupportedPropertyTypes?: readonly bigint[];
+}
+
+/**
+ * REQUEST_OK を送信し、送信方向を FIN で閉じた後に受信方向をキャンセルする
+ *
+ * draft-ietf-moq-transport-23 §9.12 (TRACK_STATUS):
+ * "The bidi stream is closed with a FIN after TRACK_STATUS_OK or
+ *  TRACK_STATUS_ERROR are sent."
+ *
+ * TRACK_STATUS は単発の要求であり、応答を送った後に同じストリームで追加の
+ * メッセージをやり取りしない。REQUEST_ERROR 経路
+ * (incomingSendRequestErrorAndClose) と同じ順序で FIN を送り、受信方向を
+ * STOP_SENDING 相当で閉じる。
+ */
+export async function incomingSendRequestOkAndClose(
+  session: SessionInternal,
+  stream: WebTransportBidirectionalStream,
+  parameters: Parameter[],
+  trackProperties: Property[],
+): Promise<void> {
+  let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  try {
+    writer = stream.writable.getWriter();
+    const payload = encodeRequestOkPayload({
+      type: MessageType.REQUEST_OK,
+      parameters,
+      trackProperties,
+    });
+    const controlWriter = new ControlStreamWriter(session.peerMaxControlMessageSize);
+    const framed = controlWriter.encode(MessageType.REQUEST_OK, payload);
+    await writer.write(framed);
+    session.emitDebug("send", MessageType.REQUEST_OK, payload);
+    await writer.close();
+  } catch {
+    // 書き込みに失敗した場合はストリームが既に閉じている。close() を試みても
+    // 失敗するだけなので FIN は送らない (REQUEST_ERROR 経路と同じ扱い)。
+  } finally {
+    if (writer !== null) {
+      try {
+        writer.releaseLock();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  try {
+    await stream.readable.cancel("request completed");
+  } catch {
+    /* ignore */
+  }
 }
 
 /**
@@ -240,9 +296,11 @@ export function incomingValidateRequestId(
  *   メッセージを保持している呼び出し側 (incomingPublishHandleBidirectionalStream)
  *   が専用ハンドラへ渡す。ここで処理すると同一チャンクに連結された後続
  *   メッセージを失うためである。
- * - 分類 3 (unsupported-request): Request ID と本文を検証し、Authorization Token を処理する。
+ * - 分類 3 (track-status): TRACK_STATUS を検証し、TRACK_STATUS_OK または
+ *   REQUEST_ERROR を応答して FIN で閉じる。
+ * - 分類 4 (unsupported-request): Request ID と本文を検証し、Authorization Token を処理する。
  *   有効な要求は REQUEST_ERROR を応答して FIN で閉じ、true を返す (§1.6 / §8.9)。
- * - 分類 4 (protocol-violation): UNEXPECTED_MESSAGE でセッションを閉じ、
+ * - 分類 5 (protocol-violation): UNEXPECTED_MESSAGE でセッションを閉じ、
  *   true を返す (§6.3 MUST)。
  *
  * @returns 先頭メッセージの処理を完了した場合は true、呼び出し側が継続する
@@ -257,12 +315,37 @@ export async function incomingHandleFirstBidiMessage(
   if (classification === "publish" || classification === "subscribe-tracks") {
     return false;
   }
+  if (classification === "track-status") {
+    // 受信メッセージをデバッグ出力する (moqlog / debug コールバックで観測できるようにする)
+    session.emitDebug("recv", firstMsg.type, firstMsg.payload);
+    const decision = incomingTrackStatusDecide(session, firstMsg.payload);
+    if (decision === null) {
+      // 検証違反でセッションを閉じた。応答は送らない
+      return true;
+    }
+    if (decision.kind === "error") {
+      await incomingSendRequestErrorAndClose(
+        stream,
+        decision.code,
+        decision.reasonPhrase,
+        session.peerMaxControlMessageSize,
+      );
+      return true;
+    }
+    await incomingSendRequestOkAndClose(
+      session,
+      stream,
+      decision.parameters,
+      decision.trackProperties,
+    );
+    return true;
+  }
   if (classification === "unsupported-request") {
     // 受信メッセージをデバッグ出力する (moqlog / debug コールバックで
     // 未対応リクエストの受信を観測できるようにする)
     session.emitDebug("recv", firstMsg.type, firstMsg.payload);
     // draft-ietf-moq-transport-23 §6.4.2.1 (Request ID):
-    // 未対応 5 種の先頭は Request ID であり、分類 4 (先頭許可 7 種外)
+    // 未対応 4 種の先頭は Request ID であり、分類 5 (先頭許可 7 種外)
     // は Request ID としては扱わない。PUBLISH 経路と同一の検証でパリティ・重複を検証し、
     // NOT_SUPPORTED 応答でも ID を消費して記録する (検証→応答の順)。
     // 先頭 varint が取れない空・切詰めはペイロード破損として閉じる。
@@ -319,7 +402,7 @@ export async function incomingHandleFirstBidiMessage(
 
 /**
  * §8.9: セッションエラーにならない場合、要求を拒否しても REGISTER は有効にする。
- * 未対応の 5 種も名前に続く Parameters をデコードし、トークンを処理する。
+ * 未対応の 4 種も名前に続く Parameters をデコードし、トークンを処理する。
  *
  * @returns 要求の拒否コードと理由。セッションを閉じた場合は null。
  */
@@ -332,11 +415,7 @@ function incomingProcessUnsupportedRequest(
   try {
     let trackNamespace: TrackNamespace;
     let nameConsumed: number;
-    if (
-      type === MessageType.SUBSCRIBE ||
-      type === MessageType.FETCH ||
-      type === MessageType.TRACK_STATUS
-    ) {
+    if (type === MessageType.SUBSCRIBE || type === MessageType.FETCH) {
       [trackNamespace, , nameConsumed] = decodeFullTrackName(
         payload,
         offset,

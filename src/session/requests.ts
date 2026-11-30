@@ -468,7 +468,14 @@ function requestsPublishInternal(
   // (送信を開始する時点) に行う。アプリの公開では、既に受理済みの
   // SUBSCRIBE_TRACKS のうち一致する要求へ結果 PUBLISH を送る。
   if (origin === "app") {
-    publishedTracksRegisterPublisher(bidiSession, impl, namespace, trackName, trackProperties);
+    publishedTracksRegisterPublisher(
+      bidiSession,
+      impl,
+      namespace,
+      trackName,
+      trackProperties,
+      options?.expires,
+    );
   }
   // 派生 subscription の PublisherImpl へ registry のキーと購読フィルタを設定する。
   // 送信開始前に設定することで、PUBLISH_OK の直後から fan-out の対象にできる。

@@ -55,6 +55,27 @@ export const PUBLISH_STATE_NOTIFY_ALLOWED_PARAMS = new Set<number>([
 ]);
 
 /**
+ * TRACK_STATUS メッセージの許可パラメータ (受信側)
+ *
+ * draft-ietf-moq-transport-23 §9.12 (TRACK_STATUS):
+ * "The TRACK_STATUS message format is identical to the SUBSCRIBE message
+ *  (Section 9.6), but subscriber parameters related to Track delivery
+ *  (e.g. SUBSCRIBER_PRIORITY) are not included."
+ * そのため、SUBSCRIBE の許可パラメータのうち配送条件を指定するもの
+ * (SUBSCRIBER_PRIORITY / timeouts / LOCATION_FILTER / Range Filters など) は
+ * TRACK_STATUS には載らない。載っているものは §9.19.1 (Parameter Scope) の MUST に
+ * 従い INVALID_PARAMETER でセッションを閉じる。
+ *
+ * 載りうるのは次の 2 つである。
+ * - AUTHORIZATION TOKEN (§9.19.2): TRACK_STATUS にも出現できる
+ * - INCLUDE_PROPERTIES (§9.19.22): 応答の Track Properties を空にするかどうか
+ */
+export const TRACK_STATUS_ALLOWED_PARAMS = new Set<number>([
+  MessageParameterType.AUTHORIZATION_TOKEN,
+  MessageParameterType.INCLUDE_PROPERTIES,
+]);
+
+/**
  * REQUEST_OK (TRACK_STATUS_OK) の許可パラメータ
  *
  * draft-ietf-moq-transport-23 §9.3 (REQUEST_OK):
