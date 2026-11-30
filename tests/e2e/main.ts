@@ -28,6 +28,7 @@ import {
   type NamespacePublication,
   type NamespaceSubscription,
   type Session,
+  type Subscriber,
   type TracksSubscription,
 } from "moqt-js";
 
@@ -48,6 +49,14 @@ const CLOSE_NOTIFICATION_TIMEOUT_MS = 10_000;
  * 何を待っていたかをメッセージに残す。
  */
 const FETCH_RESPONSE_TIMEOUT_MS = 30_000;
+
+/**
+ * TRACK_STATUS の応答 (REQUEST_OK) を待つ上限 (ミリ秒)
+ *
+ * relay が TRACK_STATUS を処理できない場合は応答が返らないことがある。テストの
+ * タイムアウトまで原因が分からない状態を避けるため、上限で打ち切って結果へ残す。
+ */
+const TRACK_STATUS_RESPONSE_TIMEOUT_MS = 15_000;
 
 /** 実リレーへ接続して切断する操作の入力 */
 export interface ConnectRelayOptions {
@@ -395,6 +404,75 @@ export interface FetchStatus {
   errors: string[];
 }
 
+/** TRACK_STATUS_OK が運んだパラメータの観測値 */
+export interface TrackStatusParameterObservation {
+  /** Message Parameter の Type */
+  type: number;
+  /** 値のバイト列 (16 進) */
+  valueHex: string;
+}
+
+/** TRACK_STATUS_OK が運んだ Track Property の観測値 */
+export interface TrackStatusPropertyObservation {
+  /** Track Property の Type (bigint は精度を保つため文字列で返す) */
+  id: string;
+  /** 数値の値 (無ければ null) */
+  value: string | null;
+  /** バイト列の値 (16 進。無ければ null) */
+  dataHex: string | null;
+}
+
+/** TRACK_STATUS の観測結果 */
+export interface TrackStatusObservation {
+  /** "ok" / "error" / "timeout" */
+  state: string;
+  /** REQUEST_ERROR (RequestError) として届いたか */
+  isRequestError: boolean;
+  /** RequestError の code (RequestError でなければ null) */
+  code: number | null;
+  /** Retry Interval の生値 (「ミリ秒 + 1」)。無ければ null */
+  retryInterval: string | null;
+  /** TRACK_STATUS_OK のパラメータ */
+  parameters: TrackStatusParameterObservation[];
+  /** TRACK_STATUS_OK の Track Properties */
+  trackProperties: TrackStatusPropertyObservation[];
+  /** 失敗のメッセージ (接続先は伏せたもの。成功時は null) */
+  error: string | null;
+  /** 要求から結果までの経過時間 (ミリ秒) */
+  elapsedMs: number;
+}
+
+/** TRACK_STATUS を問い合わせる操作の入力 */
+export interface StartTrackStatusOptions {
+  url: string;
+  namespace: string[];
+  trackName: string;
+  /**
+   * Track Properties を応答に含めるよう要求する
+   * draft-ietf-moq-transport-23 §9.19.22 (INCLUDE_PROPERTIES Parameter)
+   */
+  includeProperties?: boolean;
+}
+
+/** 低レベル API の購読を開始する操作の入力 */
+export interface StartLowLevelSubscriberOptions {
+  url: string;
+  namespace: string[];
+  trackName: string;
+}
+
+/** 低レベル API の購読の観測結果 */
+export interface LowLevelSubscriberStatus {
+  /** 購読の状態 ("active" など) */
+  state: string;
+  /** PAUSED の状態 (true = paused) */
+  paused: boolean;
+  /** 受信した Object の数 */
+  objectCount: number;
+  /** 購読とセッションで起きたエラー (接続先は伏せたもの) */
+  errors: string[];
+}
+
 /** Namespace の告知 (PUBLISH_NAMESPACE) を開始する操作の入力 */
 export interface StartPublishNamespaceOptions {
   url: string;
@@ -500,12 +578,22 @@ interface SubscribeNamespaceHandle {
   errors: string[];
 }
 
+interface LowLevelSubscriberHandle {
+  session: Session;
+  subscriber: Subscriber;
+  observation: {
+    objectCount: number;
+    errors: string[];
+  };
+}
+
 const publishers = new Map<HandleId, PublisherHandle>();
 const subscribers = new Map<HandleId, SubscriberHandle>();
 const tracksSubscribers = new Map<HandleId, TracksSubscriberHandle>();
 const fetchers = new Map<HandleId, FetchHandle>();
 const publishNamespaces = new Map<HandleId, PublishNamespaceHandle>();
 const subscribeNamespaces = new Map<HandleId, SubscribeNamespaceHandle>();
+const lowLevelSubscribers = new Map<HandleId, LowLevelSubscriberHandle>();
 
 let nextHandleId = 0;
 
@@ -559,6 +647,15 @@ function redactRelayUri(text: string): string {
 function toErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return redactRelayUri(message);
+}
+
+/** バイト列を 16 進の文字列にする (page.evaluate で運べる形にするため) */
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 /**
@@ -1197,6 +1294,178 @@ async function stopFetch(id: HandleId): Promise<FetchStatus> {
 }
 
 /**
+ * TRACK_STATUS を 1 回だけ送り、結果を観測する
+ *
+ * draft-ietf-moq-transport-23 §9.12 (TRACK_STATUS) / §9.3 (REQUEST_OK)
+ *
+ * TRACK_STATUS は単発の要求であり、応答を受け取ったらセッションを閉じてよい。
+ * 応答が返らない場合にテストのタイムアウトまで待たないよう、独自の上限で打ち切る。
+ */
+async function queryTrackStatus(options: StartTrackStatusOptions): Promise<TrackStatusObservation> {
+  rememberRelayUri(options.url);
+  const startedAtMs = performance.now();
+  const session = await connect(options.url, {}, {});
+  let timeoutId: number | undefined;
+
+  try {
+    const trackStatusPromise = session.trackStatus(
+      options.namespace,
+      options.trackName,
+      options.includeProperties === undefined
+        ? {}
+        : { includeProperties: options.includeProperties },
+    );
+    // 応答待ちで打ち切ったときに未処理の rejection を残さないための受け皿。
+    // 元の Promise は reject したままなので Promise.race には影響しない
+    trackStatusPromise.catch(() => {});
+    const result = await Promise.race([
+      trackStatusPromise,
+      new Promise<never>((_resolve, reject) => {
+        timeoutId = window.setTimeout(() => {
+          reject(
+            new Error(`TRACK_STATUS did not respond within ${TRACK_STATUS_RESPONSE_TIMEOUT_MS} ms`),
+          );
+        }, TRACK_STATUS_RESPONSE_TIMEOUT_MS);
+      }),
+    ]);
+    return {
+      state: "ok",
+      isRequestError: false,
+      code: null,
+      retryInterval: null,
+      parameters: result.parameters.map((parameter) => ({
+        type: parameter.type,
+        valueHex: bytesToHex(parameter.value),
+      })),
+      trackProperties: result.trackProperties.map((property) => ({
+        id: property.id.toString(),
+        value: property.value?.toString() ?? null,
+        dataHex: property.data === undefined ? null : bytesToHex(property.data),
+      })),
+      error: null,
+      elapsedMs: Math.round(performance.now() - startedAtMs),
+    };
+  } catch (error) {
+    const message = toErrorMessage(error);
+    const requestError = error instanceof RequestError ? error : null;
+    return {
+      state: message.includes("did not respond") ? "timeout" : "error",
+      isRequestError: requestError !== null,
+      code: requestError?.code ?? null,
+      retryInterval: requestError?.retryInterval?.toString() ?? null,
+      parameters: [],
+      trackProperties: [],
+      error: message,
+      elapsedMs: Math.round(performance.now() - startedAtMs),
+    };
+  } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
+    await session.close().catch(() => {});
+  }
+}
+
+/**
+ * 低レベル API の SUBSCRIBE を開始する
+ *
+ * draft-ietf-moq-transport-23 §9.6 (SUBSCRIBE)
+ *
+ * high level API は購読の Subscriber を外へ出さないため、pause / resume のように
+ * Subscriber.update() を直接呼ぶ検証では低レベル API の購読を使う。
+ */
+async function startLowLevelSubscriber(options: StartLowLevelSubscriberOptions): Promise<HandleId> {
+  rememberRelayUri(options.url);
+  const observation: { objectCount: number; errors: string[] } = {
+    objectCount: 0,
+    errors: [],
+  };
+  const session = await connect(options.url, {
+    error: (error) => {
+      observation.errors.push(toErrorMessage(error));
+    },
+  });
+
+  let subscriber: Subscriber;
+  try {
+    subscriber = await session.subscribe(options.namespace, options.trackName, {
+      object: () => {
+        observation.objectCount += 1;
+      },
+      error: (error) => {
+        observation.errors.push(toErrorMessage(error));
+      },
+    });
+  } catch (error) {
+    await session.close().catch(() => {});
+    throw new Error(toErrorMessage(error), { cause: error });
+  }
+
+  const id = createHandleId("low-level-subscriber");
+  lowLevelSubscribers.set(id, { session, subscriber, observation });
+  return id;
+}
+
+/** 低レベル API の購読の観測結果を読む */
+function readLowLevelSubscriber(handle: LowLevelSubscriberHandle): LowLevelSubscriberStatus {
+  return {
+    state: handle.subscriber.state,
+    paused: handle.subscriber.paused,
+    objectCount: handle.observation.objectCount,
+    errors: [...handle.observation.errors],
+  };
+}
+
+function getLowLevelSubscriber(id: HandleId): LowLevelSubscriberStatus {
+  const handle = lowLevelSubscribers.get(id);
+  if (handle === undefined) {
+    throw new Error(`unknown low level subscriber handle: ${id}`);
+  }
+  return readLowLevelSubscriber(handle);
+}
+
+/**
+ * 低レベル API の購読の PAUSED を更新する
+ *
+ * draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE) / §9.19.18 (PAUSED Parameter)
+ *
+ * REQUEST_UPDATE の REQUEST_OK を待つ。publisher が実際に送信を止めたかは
+ * Object の受信数で確かめる (REQUEST_OK は relay が受けた時点で返り得る)。
+ */
+async function setLowLevelSubscriberPaused(
+  id: HandleId,
+  paused: boolean,
+): Promise<LowLevelSubscriberStatus> {
+  const handle = lowLevelSubscribers.get(id);
+  if (handle === undefined) {
+    throw new Error(`unknown low level subscriber handle: ${id}`);
+  }
+  await handle.subscriber.update({ paused });
+  return readLowLevelSubscriber(handle);
+}
+
+/** 低レベル API の購読を止め、セッションも閉じる */
+async function stopLowLevelSubscriber(id: HandleId): Promise<LowLevelSubscriberStatus> {
+  const handle = lowLevelSubscribers.get(id);
+  if (handle === undefined) {
+    throw new Error(`unknown low level subscriber handle: ${id}`);
+  }
+  lowLevelSubscribers.delete(id);
+
+  try {
+    await handle.subscriber.unsubscribe();
+  } catch (error) {
+    handle.observation.errors.push(toErrorMessage(error));
+  }
+  try {
+    await handle.session.close();
+  } catch (error) {
+    handle.observation.errors.push(toErrorMessage(error));
+  }
+  return readLowLevelSubscriber(handle);
+}
+
+/**
  * namespace の告知 (PUBLISH_NAMESPACE) を開始する
  *
  * REQUEST_OK まで待つため、解決した時点で告知は確立している。relay が
@@ -1410,6 +1679,11 @@ export interface MoqtE2EApi {
   startFetch(options: StartFetchOptions): Promise<HandleId>;
   getFetch(id: HandleId): FetchStatus;
   stopFetch(id: HandleId): Promise<FetchStatus>;
+  queryTrackStatus(options: StartTrackStatusOptions): Promise<TrackStatusObservation>;
+  startLowLevelSubscriber(options: StartLowLevelSubscriberOptions): Promise<HandleId>;
+  getLowLevelSubscriber(id: HandleId): LowLevelSubscriberStatus;
+  setLowLevelSubscriberPaused(id: HandleId, paused: boolean): Promise<LowLevelSubscriberStatus>;
+  stopLowLevelSubscriber(id: HandleId): Promise<LowLevelSubscriberStatus>;
   startPublishNamespace(options: StartPublishNamespaceOptions): Promise<HandleId>;
   getPublishNamespace(id: HandleId): PublishNamespaceStatus;
   stopPublishNamespace(id: HandleId): Promise<PublishNamespaceStatus>;
@@ -1433,6 +1707,11 @@ window.__moqtE2E = {
   startFetch,
   getFetch,
   stopFetch,
+  queryTrackStatus,
+  startLowLevelSubscriber,
+  getLowLevelSubscriber,
+  setLowLevelSubscriberPaused,
+  stopLowLevelSubscriber,
   startPublishNamespace,
   getPublishNamespace,
   stopPublishNamespace,
