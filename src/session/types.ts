@@ -201,6 +201,15 @@ export interface PublishedTrackState {
   /** PUBLISH に載せた Track Properties (TRACK_PROPERTY_FILTER の評価に使う) */
   readonly trackProperties: Property[];
   /**
+   * PUBLISH に載せた EXPIRES (ミリ秒)
+   *
+   * draft-ietf-moq-transport-23 §9.19.16 (EXPIRES Parameter):
+   * TRACK_STATUS_OK の EXPIRES には、同じ Track の SUBSCRIBE_OK に載せる値を
+   * 使う。PUBLISH で指定した値を保持し、TRACK_STATUS への応答で返す。
+   * 未指定 (期限なし) の場合は undefined。
+   */
+  readonly expires?: bigint;
+  /**
    * Track 全体で共有する Subgroup の値
    *
    * draft-ietf-moq-transport-23 §7.1 / §12.1:

@@ -232,8 +232,8 @@ function createUnsupportedRequestTestContext(): {
 /**
  * 未対応リクエストの共通 prefix を組み立てる
  *
- * draft-ietf-moq-transport-23 §9.6 (SUBSCRIBE) / §9.11 (FETCH) / §9.12
- * (TRACK_STATUS) は Request ID + Track Namespace + Track Name Length + Track Name、
+ * draft-ietf-moq-transport-23 §9.6 (SUBSCRIBE) / §9.11 (FETCH) は
+ * Request ID + Track Namespace + Track Name Length + Track Name、
  * namespace 系 3 種 (PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS) は
  * Request ID + Track Namespace を持つ。
  *
@@ -253,11 +253,7 @@ function buildUnsupportedRequestPayload(
     encodeVarint(requestId),
     encodeTrackNamespace(createTrackNamespace(namespace)),
   ];
-  if (
-    type === MessageType.SUBSCRIBE ||
-    type === MessageType.FETCH ||
-    type === MessageType.TRACK_STATUS
-  ) {
+  if (type === MessageType.SUBSCRIBE || type === MessageType.FETCH) {
     const nameBytes = new TextEncoder().encode(trackName);
     parts.push(encodeVarint(nameBytes.length), nameBytes);
   }
@@ -270,7 +266,7 @@ test("未対応リクエストの REGISTER は REQUEST_ERROR を返しても有�
   impl.receivedAuthTokens = new AuthTokenCache(18);
   const { stream, written } = createTestBidirectionalStream();
   const tokenValue = Uint8Array.of(0, 255);
-  const payload = buildUnsupportedRequestPayload(MessageType.TRACK_STATUS, 1n, ["live"], "track", [
+  const payload = buildUnsupportedRequestPayload(MessageType.SUBSCRIBE, 1n, ["live"], "track", [
     {
       type: MessageParameterType.AUTHORIZATION_TOKEN,
       value: encodeAuthorizationToken({
@@ -282,7 +278,7 @@ test("未対応リクエストの REGISTER は REQUEST_ERROR を返しても有�
     },
   ]);
   await incomingHandleFirstBidiMessage(session, stream, {
-    type: MessageType.TRACK_STATUS,
+    type: MessageType.SUBSCRIBE,
     payload,
   });
 
@@ -433,12 +429,12 @@ test("incomingHandleFirstBidiMessage: 未対応リクエストの .session names
 
 /**
  * draft-ietf-moq-transport-23 §2.4.1:
- * 未対応 SUBSCRIBE / FETCH / TRACK_STATUS の Track Name も 1 バイト以上でなければ
+ * 未対応 SUBSCRIBE / FETCH の Track Name も 1 バイト以上でなければ
  * ならない。空の場合は NOT_SUPPORTED で処理せず PROTOCOL_VIOLATION でセッションを
  * 閉じる。
  */
 test("incomingHandleFirstBidiMessage: 未対応トラック要求の空 Track Name は PROTOCOL_VIOLATION", async () => {
-  for (const type of [MessageType.SUBSCRIBE, MessageType.FETCH, MessageType.TRACK_STATUS]) {
+  for (const type of [MessageType.SUBSCRIBE, MessageType.FETCH]) {
     const written: Uint8Array[] = [];
     const writable = new WritableStream<Uint8Array>({
       write(chunk) {
@@ -487,8 +483,8 @@ test("incomingHandleFirstBidiMessage: 未対応リクエストの単一ピリオ
   const stream = { readable, writable } as unknown as WebTransportBidirectionalStream;
 
   const ctx = createUnsupportedRequestTestContext();
-  const payload = buildUnsupportedRequestPayload(MessageType.TRACK_STATUS, 1n, ["."]);
-  const firstMsg: ControlMessage = { type: MessageType.TRACK_STATUS, payload };
+  const payload = buildUnsupportedRequestPayload(MessageType.SUBSCRIBE, 1n, ["."]);
+  const firstMsg: ControlMessage = { type: MessageType.SUBSCRIBE, payload };
 
   const result = await incomingHandleFirstBidiMessage(ctx.session, stream, firstMsg);
 
@@ -504,15 +500,14 @@ test("incomingHandleFirstBidiMessage: 未対応リクエストの単一ピリオ
 /**
  * draft-ietf-moq-transport-23 §2.4.3 (Reserved Namespaces) / §6.5
  * (Session-Level Tracks and Namespaces):
- * 未対応 5 種はいずれも Request ID の直後に Track Namespace (SUBSCRIBE_NAMESPACE は
+ * 未対応 4 種はいずれも Request ID の直後に Track Namespace (SUBSCRIBE_NAMESPACE は
  * Track Namespace Prefix) を置く。種類によらず先頭の Namespace を読んで判定
- * できることを、5 種すべてで検証する。
+ * できることを、4 種すべてで検証する。
  */
-test("incomingHandleFirstBidiMessage: 未対応 5 種すべてで予約名前空間は DOES_NOT_EXIST", async () => {
+test("incomingHandleFirstBidiMessage: 未対応 4 種すべてで予約名前空間は DOES_NOT_EXIST", async () => {
   const types = [
     MessageType.SUBSCRIBE,
     MessageType.FETCH,
-    MessageType.TRACK_STATUS,
     MessageType.PUBLISH_NAMESPACE,
     MessageType.SUBSCRIBE_NAMESPACE,
   ];
@@ -710,7 +705,7 @@ test("incomingHandleFirstBidiMessage: 同一検証関数・同一 Set では重�
  * ペイロード破損として MALFORMED_MESSAGE で閉じることを検証する。
  */
 test("incomingHandleFirstBidiMessage: 空ペイロードの未対応リクエストで MALFORMED_MESSAGE で閉じる", async () => {
-  // 未対応 5 種の先頭は Request ID のため、空は破損である
+  // 未対応 4 種の先頭は Request ID のため、空は破損である
   const ctx = createUnsupportedRequestTestContext();
   const stream = {
     readable: new ReadableStream<Uint8Array>(),

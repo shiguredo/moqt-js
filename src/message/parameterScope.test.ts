@@ -11,6 +11,7 @@ import {
   PUBLISH_ALLOWED_PARAMS,
   REQUEST_UPDATE_ALLOWED_PARAMS,
   REQUEST_UPDATE_OK_ALLOWED_PARAMS,
+  TRACK_STATUS_ALLOWED_PARAMS,
   TRACK_STATUS_OK_ALLOWED_PARAMS,
   SUBSCRIBE_OK_ALLOWED_PARAMS,
   FETCH_OK_ALLOWED_PARAMS,
@@ -308,6 +309,34 @@ test("INCLUDE_PROPERTIES の応答への混入は INVALID_PARAMETER のエラー
     );
     assertProtocolViolation(error);
   }
+});
+
+/**
+ * draft-ietf-moq-transport-23 §9.12 (TRACK_STATUS) / §9.19.1 (Parameter Scope):
+ * TRACK_STATUS に載りうるのは AUTHORIZATION_TOKEN と INCLUDE_PROPERTIES だけである。
+ * SUBSCRIBER_PRIORITY のような配送条件は SUBSCRIBE には載るが TRACK_STATUS には
+ * 載らないため、INVALID_PARAMETER になる。
+ */
+test("TRACK_STATUS の許可パラメータは AUTHORIZATION_TOKEN と INCLUDE_PROPERTIES のみ", () => {
+  assert.deepEqual(
+    [...TRACK_STATUS_ALLOWED_PARAMS].sort((a, b) => a - b),
+    [MessageParameterType.AUTHORIZATION_TOKEN, MessageParameterType.INCLUDE_PROPERTIES].sort(
+      (a, b) => a - b,
+    ),
+  );
+  for (const type of [
+    MessageParameterType.AUTHORIZATION_TOKEN,
+    MessageParameterType.INCLUDE_PROPERTIES,
+  ]) {
+    assert.isNull(validateParameterScope([{ type }], TRACK_STATUS_ALLOWED_PARAMS, "TRACK_STATUS"));
+  }
+  assertProtocolViolation(
+    validateParameterScope(
+      [{ type: MessageParameterType.SUBSCRIBER_PRIORITY }],
+      TRACK_STATUS_ALLOWED_PARAMS,
+      "TRACK_STATUS",
+    ),
+  );
 });
 
 /**

@@ -135,6 +135,7 @@ export function publishedTracksRegisterPublisher(
   namespace: string[],
   trackName: string,
   trackProperties: Property[],
+  expires?: bigint,
 ): PublishedTrackState {
   const key = fullTrackNameKey(namespace, trackName);
   let track = session.publishedTracks.get(key);
@@ -145,6 +146,11 @@ export function publishedTracksRegisterPublisher(
       namespace: namespace.map((field) => field.toWellFormed()),
       trackName: trackName.toWellFormed(),
       trackProperties: [...trackProperties],
+      // draft-ietf-moq-transport-23 §9.19.16 (EXPIRES Parameter):
+      // TRACK_STATUS_OK の EXPIRES は、同じ Track の SUBSCRIBE_OK に載せる値である。
+      // PUBLISH で指定した値を保持する。同じ Track を複数回 PUBLISH した場合は
+      // 最初の PUBLISH の値を registry の代表値とする。
+      ...(expires === undefined ? {} : { expires }),
       // draft-ietf-moq-transport-23 §7.1 / §12.1:
       // 同じ Track の同じ (Group, Object) は、どの PUBLISH subscription へ送るときも
       // 同じ Subgroup ID / Publisher Priority で送る。Track で最初に Subgroup を
