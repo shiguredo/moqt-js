@@ -21,7 +21,8 @@ test("80 Hz の低い有声音を、連続する 30 ms の履歴から補間す�
       { length: Math.round(sampleRate * 0.03) },
       (_, index) => Math.sin((index * 2 * Math.PI * 80) / sampleRate) * 0.2,
     );
-    const result = expandAudio([history], sampleRate);
+    const current = history.subarray(-Math.round(sampleRate * 0.02));
+    const result = expandAudio([current], sampleRate, [history]);
     assert.equal(result[0]?.length, Math.round(sampleRate * 0.1));
     assert.isAbove(rms(result[0] ?? new Float32Array(0)), 0.04);
     assert.isBelow(
@@ -44,8 +45,14 @@ test("周期を推定できない音でも、元のスペクトルと振幅を�
   if (result === undefined) return;
   assert.equal(result.length, 4800);
   assert.isTrue(result.every((value) => Number.isFinite(value)));
-  assert.isAbove(rms(result), rms(input) * 0.2);
-  assert.isBelow(rms(result), rms(input) * 1.2);
+  // 単発欠落の接続に使う続き音は残すが、予測が長引いても同じ強さの摩擦音を鳴らさない。
+  const firstLevel = rms(result.subarray(0, 960));
+  assert.isAbove(firstLevel, rms(input) * 0.5, "短い欠落を無音で置き換えないこと");
+  assert.isBelow(
+    rms(result.subarray(-960)),
+    firstLevel * 0.3,
+    "長い欠落では短い欠落より予測の非周期音を減衰させること",
+  );
   assert.isAtMost(
     Math.max(...result.map((value) => Math.abs(value))),
     Math.max(...input.map((value) => Math.abs(value))) + 1e-6,
@@ -74,20 +81,36 @@ test("同一と逆相のチャンネルを、異なる雑音へばらさない",
     assert.closeTo(left[index] ?? 0, -(opposite[index] ?? 0), 1e-6);
 });
 
-test("過去が大きな音でも、静かになった末尾の音量を再び持ち上げない", () => {
-  const older = noise(480).map((value) => value * 5);
-  const current = noise(960).map((value) => value * 0.1);
-  const history = new Float32Array(1440);
-  history.set(older);
-  history.set(current, 480);
-  const output = expandAudio([current], 48000, [history])[0];
-  assert.isDefined(output);
-  if (output === undefined) return;
-  assert.isBelow(rms(output), rms(current) * 1.1, "過去の強い発声を補間へ戻さないこと");
-  assert.isAtMost(
-    Math.max(...output.map((value) => Math.abs(value))),
-    Math.max(...current.map((value) => Math.abs(value))) + 1e-6,
-  );
+test("摩擦音のあとに静かになった片側から、欠落時に雑音を作り直さない", () => {
+  const sampleRate = 48_000;
+  const recentFrames = 240;
+  const packetFrames = 960;
+  const active = noise(1440);
+  for (const quietGain of [0, 0.01]) {
+    // 静かになったのは最後の 5 ms だけで、20 ms と 30 ms の解析範囲には摩擦音が残る。
+    const fading = active.slice();
+    const tail = fading.subarray(-recentFrames);
+    for (const [index, value] of tail.entries()) tail[index] = value * quietGain;
+    const [quiet, unchanged] = expandAudio(
+      [fading.subarray(-packetFrames), active.subarray(-packetFrames)],
+      sampleRate,
+      [fading, active],
+    );
+    assert.isDefined(quiet);
+    assert.isDefined(unchanged);
+    if (quiet === undefined || unchanged === undefined) return;
+    assert.lengthOf(quiet, unchanged.length, "片側の静音で出力の長さを変えないこと");
+    assert.isAtMost(
+      rms(quiet.subarray(0, packetFrames)),
+      rms(tail),
+      "静音に入った直後の欠落で過去の音量を戻さないこと",
+    );
+    assert.isAbove(
+      rms(unchanged.subarray(0, packetFrames)),
+      rms(active.subarray(-recentFrames)) * 0.5,
+      "もう片側で続く非周期音まで消さないこと",
+    );
+  }
 });
 
 test("無音から勝手に音を作らず、壊れた入力を拒否する", () => {

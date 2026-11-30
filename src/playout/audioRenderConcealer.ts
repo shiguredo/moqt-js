@@ -194,6 +194,16 @@ export class AudioRenderConcealer {
     this.expansionIndex = 0;
   }
 
+  /** 欠落と復帰で同じ波形を読むため、予測の末尾を描画前に減衰させる。 */
+  private fadeExpansionTail(): void {
+    for (const samples of this.expansion) {
+      for (let remaining = Math.min(this.fadeFrames, samples.length); remaining > 0; remaining--) {
+        const index = samples.length - remaining;
+        samples[index] = (samples[index] ?? 0) * (remaining / this.fadeFrames);
+      }
+    }
+  }
+
   /** 実音の開始と形式変更だけを処理し、サンプルの混合と履歴更新から分ける。 */
   private beginReal(range: AudioRenderRange, outputChannels: number): void {
     const formatChannels = range.channels ?? outputChannels;
@@ -284,15 +294,15 @@ export class AudioRenderConcealer {
   private renderGap(output: readonly Float32Array[], index: number): boolean {
     if (this.wasReal) {
       this.predict();
+      this.fadeExpansionTail();
       this.concealments++;
     }
     const length = this.expansion[0]?.length ?? 0;
     const covered = this.expansionIndex < length;
-    const tailGain = Math.max(0, Math.min(1, (length - this.expansionIndex) / this.fadeFrames));
     for (let channel = 0; channel < output.length; channel++) {
       const samples = output[channel];
       if (samples !== undefined)
-        samples[index] = (this.expansion[channel]?.[this.expansionIndex] ?? 0) * tailGain;
+        samples[index] = this.expansion[channel]?.[this.expansionIndex] ?? 0;
     }
     this.expansionIndex++;
     if (covered) {

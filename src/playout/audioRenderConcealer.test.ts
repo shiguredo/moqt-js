@@ -151,6 +151,66 @@ test("予測音を使い切ったときは、末尾を短く 0 へ落として�
   );
 });
 
+test("補間末尾の減衰中に実音へ戻っても減衰前の波形へ跳ばない", () => {
+  const sampleRate = 48_000;
+  const input = Float32Array.from(
+    { length: 1440 },
+    (_, index) => 0.3 * Math.cos((index * 2 * Math.PI) / 240),
+  );
+  const gapFrames = 4788;
+  const resumeFrame = input.length + gapFrames;
+  const resumedInput = new Float32Array(128).fill(0.07);
+  const initialRange = { start: 0, end: input.length };
+  const renderer = new AudioRenderConcealer(sampleRate, {
+    ranges: [initialRange, { start: resumeFrame, end: resumeFrame + resumedInput.length }],
+  });
+  const reference = new AudioRenderConcealer(sampleRate, { ranges: [initialRange] });
+  for (const current of [renderer, reference])
+    current.process([input], [new Float32Array(input.length)], 0);
+
+  // 99.75 ms の欠落は、予測音を使い切る直前の減衰中に終わる。
+  // 実音が戻った最初のサンプルは、欠落が続いた場合と同じ減衰済みの予測値になる。
+  const predicted = new Float32Array(gapFrames + 1);
+  reference.process([], [predicted], input.length);
+  const gap = new Float32Array(gapFrames);
+  renderer.process([], [gap], input.length);
+  const boundaryStepsBefore = renderer.boundaryStepCount;
+  const resumed = new Float32Array(resumedInput.length);
+  renderer.process([resumedInput], [resumed], resumeFrame);
+
+  assert.equal(resumed[0], predicted[gapFrames], "既に始まった減衰を復帰側でも続けること");
+  assert.isBelow(Math.abs((resumed[0] ?? 0) - (gap.at(-1) ?? 0)), 0.004);
+  assert.equal(renderer.boundaryStepCount, boundaryStepsBefore, "復帰で大きな段差を数えないこと");
+  assert.equal(renderer.concealedFrames, gapFrames, "実音に復帰した区間は補間時間に含めないこと");
+  assert.equal(renderer.uncoveredFrames, 0);
+  assert.deepEqual(
+    resumed.subarray(renderer.fadeFrames),
+    resumedInput.subarray(renderer.fadeFrames),
+  );
+});
+
+test("予測できない短い履歴の減衰中に実音へ戻っても減衰前の値へ跳ばない", () => {
+  const input = new Float32Array(120).fill(0.3);
+  const gapFrames = 48;
+  const resumeFrame = input.length + gapFrames;
+  const renderer = new AudioRenderConcealer(48_000, {
+    ranges: [
+      { start: 0, end: input.length },
+      { start: resumeFrame, end: resumeFrame + 128 },
+    ],
+  });
+  renderer.process([input], [new Float32Array(input.length)], 0);
+  renderer.process([], [new Float32Array(gapFrames)], input.length);
+  const resumed = new Float32Array(128);
+  renderer.process([new Float32Array(128)], [resumed], resumeFrame);
+
+  // 履歴が 2.5 ms しかないので周期や音色を予測せず、直前の値を 2 ms でゼロへ落とす。
+  // その半分で無音の実音が戻っても、最後の値 0.3 ではなく減衰した 0.15 から繋ぐ。
+  assert.closeTo(resumed[0] ?? 0, 0.15, 1e-6);
+  assert.equal(renderer.concealedFrames, gapFrames);
+  assert.equal(renderer.uncoveredFrames, 0);
+});
+
 test("reset 後は古い声を補間せず、次の実音まで無音にする", () => {
   const renderer = new AudioRenderConcealer(48000, { ranges: [{ start: 0, end: 1440 }] });
   renderer.process([tone(1440)], [new Float32Array(1440)], 0);
