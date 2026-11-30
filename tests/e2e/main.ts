@@ -28,6 +28,7 @@ import {
   type NamespacePublication,
   type NamespaceSubscription,
   type Session,
+  type Subscriber,
   type TracksSubscription,
 } from "moqt-js";
 
@@ -395,6 +396,25 @@ export interface FetchStatus {
   errors: string[];
 }
 
+/** 低レベル API の購読を開始する操作の入力 */
+export interface StartLowLevelSubscriberOptions {
+  url: string;
+  namespace: string[];
+  trackName: string;
+}
+
+/** 低レベル API の購読の観測結果 */
+export interface LowLevelSubscriberStatus {
+  /** 購読の状態 ("active" など) */
+  state: string;
+  /** PAUSED の状態 (true = paused) */
+  paused: boolean;
+  /** 受信した Object の数 */
+  objectCount: number;
+  /** 購読とセッションで起きたエラー (接続先は伏せたもの) */
+  errors: string[];
+}
+
 /** Namespace の告知 (PUBLISH_NAMESPACE) を開始する操作の入力 */
 export interface StartPublishNamespaceOptions {
   url: string;
@@ -500,12 +520,22 @@ interface SubscribeNamespaceHandle {
   errors: string[];
 }
 
+interface LowLevelSubscriberHandle {
+  session: Session;
+  subscriber: Subscriber;
+  observation: {
+    objectCount: number;
+    errors: string[];
+  };
+}
+
 const publishers = new Map<HandleId, PublisherHandle>();
 const subscribers = new Map<HandleId, SubscriberHandle>();
 const tracksSubscribers = new Map<HandleId, TracksSubscriberHandle>();
 const fetchers = new Map<HandleId, FetchHandle>();
 const publishNamespaces = new Map<HandleId, PublishNamespaceHandle>();
 const subscribeNamespaces = new Map<HandleId, SubscribeNamespaceHandle>();
+const lowLevelSubscribers = new Map<HandleId, LowLevelSubscriberHandle>();
 
 let nextHandleId = 0;
 
@@ -1197,6 +1227,105 @@ async function stopFetch(id: HandleId): Promise<FetchStatus> {
 }
 
 /**
+ * 低レベル API の SUBSCRIBE を開始する
+ *
+ * draft-ietf-moq-transport-23 §9.6 (SUBSCRIBE)
+ *
+ * high level API は購読の Subscriber を外へ出さないため、pause / resume のように
+ * Subscriber.update() を直接呼ぶ検証では低レベル API の購読を使う。
+ */
+async function startLowLevelSubscriber(options: StartLowLevelSubscriberOptions): Promise<HandleId> {
+  rememberRelayUri(options.url);
+  const observation: { objectCount: number; errors: string[] } = {
+    objectCount: 0,
+    errors: [],
+  };
+  const session = await connect(options.url, {
+    error: (error) => {
+      observation.errors.push(toErrorMessage(error));
+    },
+  });
+
+  let subscriber: Subscriber;
+  try {
+    subscriber = await session.subscribe(options.namespace, options.trackName, {
+      object: () => {
+        observation.objectCount += 1;
+      },
+      error: (error) => {
+        observation.errors.push(toErrorMessage(error));
+      },
+    });
+  } catch (error) {
+    await session.close().catch(() => {});
+    throw new Error(toErrorMessage(error), { cause: error });
+  }
+
+  const id = createHandleId("low-level-subscriber");
+  lowLevelSubscribers.set(id, { session, subscriber, observation });
+  return id;
+}
+
+/** 低レベル API の購読の観測結果を読む */
+function readLowLevelSubscriber(handle: LowLevelSubscriberHandle): LowLevelSubscriberStatus {
+  return {
+    state: handle.subscriber.state,
+    paused: handle.subscriber.paused,
+    objectCount: handle.observation.objectCount,
+    errors: [...handle.observation.errors],
+  };
+}
+
+function getLowLevelSubscriber(id: HandleId): LowLevelSubscriberStatus {
+  const handle = lowLevelSubscribers.get(id);
+  if (handle === undefined) {
+    throw new Error(`unknown low level subscriber handle: ${id}`);
+  }
+  return readLowLevelSubscriber(handle);
+}
+
+/**
+ * 低レベル API の購読の PAUSED を更新する
+ *
+ * draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE) / §9.19.18 (PAUSED Parameter)
+ *
+ * REQUEST_UPDATE の REQUEST_OK を待つ。publisher が実際に送信を止めたかは
+ * Object の受信数で確かめる (REQUEST_OK は relay が受けた時点で返り得る)。
+ */
+async function setLowLevelSubscriberPaused(
+  id: HandleId,
+  paused: boolean,
+): Promise<LowLevelSubscriberStatus> {
+  const handle = lowLevelSubscribers.get(id);
+  if (handle === undefined) {
+    throw new Error(`unknown low level subscriber handle: ${id}`);
+  }
+  await handle.subscriber.update({ paused });
+  return readLowLevelSubscriber(handle);
+}
+
+/** 低レベル API の購読を止め、セッションも閉じる */
+async function stopLowLevelSubscriber(id: HandleId): Promise<LowLevelSubscriberStatus> {
+  const handle = lowLevelSubscribers.get(id);
+  if (handle === undefined) {
+    throw new Error(`unknown low level subscriber handle: ${id}`);
+  }
+  lowLevelSubscribers.delete(id);
+
+  try {
+    await handle.subscriber.unsubscribe();
+  } catch (error) {
+    handle.observation.errors.push(toErrorMessage(error));
+  }
+  try {
+    await handle.session.close();
+  } catch (error) {
+    handle.observation.errors.push(toErrorMessage(error));
+  }
+  return readLowLevelSubscriber(handle);
+}
+
+/**
  * namespace の告知 (PUBLISH_NAMESPACE) を開始する
  *
  * REQUEST_OK まで待つため、解決した時点で告知は確立している。relay が
@@ -1410,6 +1539,10 @@ export interface MoqtE2EApi {
   startFetch(options: StartFetchOptions): Promise<HandleId>;
   getFetch(id: HandleId): FetchStatus;
   stopFetch(id: HandleId): Promise<FetchStatus>;
+  startLowLevelSubscriber(options: StartLowLevelSubscriberOptions): Promise<HandleId>;
+  getLowLevelSubscriber(id: HandleId): LowLevelSubscriberStatus;
+  setLowLevelSubscriberPaused(id: HandleId, paused: boolean): Promise<LowLevelSubscriberStatus>;
+  stopLowLevelSubscriber(id: HandleId): Promise<LowLevelSubscriberStatus>;
   startPublishNamespace(options: StartPublishNamespaceOptions): Promise<HandleId>;
   getPublishNamespace(id: HandleId): PublishNamespaceStatus;
   stopPublishNamespace(id: HandleId): Promise<PublishNamespaceStatus>;
@@ -1433,6 +1566,10 @@ window.__moqtE2E = {
   startFetch,
   getFetch,
   stopFetch,
+  startLowLevelSubscriber,
+  getLowLevelSubscriber,
+  setLowLevelSubscriberPaused,
+  stopLowLevelSubscriber,
   startPublishNamespace,
   getPublishNamespace,
   stopPublishNamespace,
