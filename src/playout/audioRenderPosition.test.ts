@@ -1,7 +1,9 @@
 import { assert, test } from "vite-plus/test";
 import { AUDIO_EXPANSION_SECONDS } from "./audioExpansion";
+import { AudioOutputSync } from "./audioOutputSync";
 import { AudioRenderConcealer, audioRenderRangeOf } from "./audioRenderConcealer";
 import { AudioRenderQueue, type AudioRenderBlock } from "./audioRenderQueue";
+import { PlayoutTimeline } from "./timeline";
 
 const OUTPUT_RATE = 48_000;
 const MICROS_PER_FRAME = 1_000_000 / OUTPUT_RATE;
@@ -141,6 +143,51 @@ test("補間の上限で位置を失い、復帰の混合を終えた後は実�
       kind: "real",
     },
   ]);
+});
+
+test("静音で埋めた欠落でも時間を詰めず、映像と復帰後の実音を元の媒体時刻で照合する", () => {
+  const renderer = createRenderer();
+  const sync = new AudioOutputSync(OUTPUT_RATE);
+  const timeline = new PlayoutTimeline({ timeOriginMs: 0, maxQueuedFrames: 24 });
+  const packetFrames = 960;
+  const gapStart = 2 * packetFrames;
+  const resumeFrame = gapStart + packetFrames;
+  let state = 731;
+  const fricative = Float32Array.from({ length: gapStart }, (_, index) => {
+    // 周期性のない摩擦音の最後 5 ms を無音にして、次の 20 ms はそもそも予約しない。
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return index >= gapStart - 240 ? 0 : (state / 0xffffffff - 0.5) * 0.1;
+  });
+  renderer.enqueue({
+    start: 0,
+    sampleRate: OUTPUT_RATE,
+    channels: [fricative],
+    presentation: media(MEDIA_START),
+  });
+  renderer.render(0, gapStart);
+  sync.record(renderer.concealer.takePositions(), EPOCH);
+  const concealed = renderer.render(gapStart, packetFrames);
+  assert.isTrue(
+    concealed.every((sample) => sample === 0),
+    "欠落で過去の摩擦音を戻さないこと",
+  );
+  sync.record(renderer.concealer.takePositions(), EPOCH);
+
+  // 復帰ブロックを先読みできなくても、描画された補間を推定の位置として映像に照合できる。
+  const timestampAt = (milliseconds: number): number => MEDIA_START + milliseconds * 1000;
+  const positionAt = (milliseconds: number) => sync.positionAt(milliseconds * 48, EPOCH);
+  timeline.recordPresentation("video", timestampAt(50), 50_000n);
+  assert.deepEqual(timeline.audioOutputSkew(51, positionAt), { skewMs: 0, audioKind: "concealed" });
+
+  const resumed = sound(resumeFrame, packetFrames, media(timestampAt(60)));
+  renderer.enqueue(resumed);
+  const output = renderer.render(resumeFrame, packetFrames);
+  sync.record(renderer.concealer.takePositions(), EPOCH);
+  const fadeFrames = renderer.concealer.fadeFrames;
+  assert.deepEqual(output.subarray(fadeFrames), resumed.channels[0]?.subarray(fadeFrames));
+  assert.isNull(positionAt(61), "実音との混合区間を正確な媒体位置として扱わないこと");
+  timeline.recordPresentation("video", timestampAt(65), 65_000n);
+  assert.deepEqual(timeline.audioOutputSkew(66, positionAt), { skewMs: 0, audioKind: "real" });
 });
 
 for (const presentation of [media(MEDIA_START + 30_000, false), undefined]) {
