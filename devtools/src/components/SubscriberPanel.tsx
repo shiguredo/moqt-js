@@ -39,6 +39,7 @@ import { StartStopButton } from "./StartStopButton";
 import { SetupButton } from "./SetupButton";
 import { PANEL_OPTION_CAPTION_CLASS, PANEL_OPTION_ROW_CLASS } from "./panelLayout";
 import { formatLossEvent, formatStallEvent } from "../utils/playoutTimingStats";
+import { subscriberVideoLatency } from "../utils/subscriberVideoLatency";
 import {
   AUDIO_MISS_REASONS,
   AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD,
@@ -1165,8 +1166,15 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 testId: "subscriber-arrival-jitter",
               },
               {
-                label: "latency",
+                // 到着した全フレームの遅延。relay の cache replay のフレームも含む
+                label: "arrivalLatency",
                 summary: stats.playoutTiming.latencyMs,
+                testId: "subscriber-arrival-latency",
+              },
+              {
+                // 実際に描いたフレームの TIMESTAMP から表示までの遅延
+                label: "latency",
+                summary: subscriberVideoLatency(stats.playoutTiming),
                 testId: "subscriber-latency",
               },
               {
@@ -1571,7 +1579,7 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
 /**
  * Video カード
  *
- * 統計 (表示 fps、受信から表示までと復号の遅延、キーフレーム数、捨てたフレーム数) は
+ * 統計 (表示 fps、TIMESTAMP から表示までと復号の遅延、キーフレーム数、捨てたフレーム数) は
  * 1 秒ごとにまとめて読み直し、このコンポーネントだけを描き直す
  */
 function SubscriberVideoCard({
@@ -1604,7 +1612,7 @@ function SubscriberVideoCard({
       latency={[
         {
           label: "latency",
-          summary: stats.playoutTiming.latencyMs,
+          summary: subscriberVideoLatency(stats.playoutTiming),
           testId: "subscriber-video-latency",
         },
         {

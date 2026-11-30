@@ -89,12 +89,15 @@ export type LossEvent =
 export interface PlayoutTimingSnapshot {
   /**
    * 到着の揺らぎ。到着時刻 - メディア時刻 (LOC TIMESTAMP) の、窓の中の最小値からの差。
-   * 送信側と受信側の時計のずれに依らない
+   * 送信側と受信側の時計のずれに依らない。relay の cache replay で描かないフレームも
+   * 含むため、購読の直後は大きくなる
    */
   readonly arrivalJitterMs: TimingSummary | null;
   /**
-   * 遅延。受信側の壁時計 - 送信側の壁時計の LOC TIMESTAMP。
-   * Timescale の無い (壁時計の) TIMESTAMP だけで求める。別のマシンでは時計のずれを含む
+   * 到着した全フレームの遅延。受信側の壁時計 - 送信側の壁時計の LOC TIMESTAMP。
+   * Timescale の無い (壁時計の) TIMESTAMP だけで求める。別のマシンでは時計のずれを含む。
+   * relay の cache replay で描かないフレームも含むため、購読の直後は実際の再生の遅延より
+   * 大きい。描いたフレームの遅延は `latencyBreakdown.displayLatency` を使う
    */
   readonly latencyMs: TimingSummary | null;
   /** 復号時間。decoder に渡してから出力されるまで */

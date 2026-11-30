@@ -35,7 +35,7 @@ const LIGHTBOX_VERTICAL_RESERVED_PX = 96;
 /** 映像の縦横比 (幅 / 高さ)。ライトボックスが画面の高さに収まるかを決める */
 const VIDEO_ASPECT_RATIO = 16 / 9;
 
-/** 映像の遅延の 1 項目 (符号化 / 送信 / 受信から表示まで / 復号) */
+/** 映像の遅延の 1 項目 (符号化 / 送信 / TIMESTAMP から表示まで / 復号) */
 export interface VideoLatencyField {
   label: string;
   /** 直近の窓の分布。記録が無いときは null */
@@ -107,7 +107,7 @@ function lightboxWidthFor(card: HTMLElement): number {
  *
  * 映像を AudioMeter と同じ枠で囲み、見出しに映像そのものからは読み取れない値
  * (fps と遅延、キーフレーム数、捨てたフレーム数) を出す。遅延の区間は publisher が符号化 / 送信、
- * subscriber が受信から表示まで / 復号とする。コーデックと状態のバッジは
+ * subscriber が TIMESTAMP から表示まで / 復号とする。コーデックと状態のバッジは
  * これまでどおり映像の上に重ねる
  *
  * 映像の右下に 2 つの操作を置く。どちらも映像要素そのものを動かさず、カードの
