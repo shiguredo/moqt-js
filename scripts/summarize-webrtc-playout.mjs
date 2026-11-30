@@ -11,7 +11,12 @@ import {
 import { fingerprintFiles } from "./playout-source-fingerprint.mjs";
 
 const directory = process.argv[2];
-if (!directory) throw new Error("Usage: summarize-webrtc-playout.mjs <run-directory>");
+const usage = "Usage: vp exec node scripts/summarize-webrtc-playout.mjs <run-directory>";
+if (directory === "--help") {
+  console.log(usage);
+  process.exit(0);
+}
+if (!directory) throw new Error(usage);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const environmentBytes = readFileSync(join(directory, "environment.json"));
 const environment = JSON.parse(environmentBytes);
@@ -22,6 +27,8 @@ const actual = readdirSync(directory).filter(
   (name) => name.startsWith("webrtc|") && name.endsWith(".json"),
 );
 assert.equal(actual.length, cases.length, "全条件の収録が終了していること");
+const outputBranches = ["webrtc", "current"];
+const branchNames = ["input", ...outputBranches, "decoded"];
 const rows = [];
 for (const { caseName } of cases) {
   if (
@@ -38,26 +45,11 @@ for (const { caseName } of cases) {
   assert.equal(result.encodedReplay?.mismatchedFrames, 0, "全復号フレームが一致すること");
   assert.equal(result.encodedReplay?.decodedCount, packets.length, "再復号の件数が一致すること");
   assert.deepEqual(result.encodedReplay?.errors, [], "再復号でエラーがないこと");
-  const outputBranches = [
-    "webrtc",
-    "current",
-    ...(result.branchNames?.includes("comparison") ? ["comparison"] : []),
-  ];
-  assert.deepEqual(
-    result.branchNames,
-    [
-      "input",
-      "webrtc",
-      "current",
-      "decoded",
-      ...outputBranches.filter((branch) => branch === "comparison"),
-    ],
-    "同じ収録経路があること",
-  );
+  assert.deepEqual(result.branchNames, branchNames, "現在の 4 系統がそろっていること");
   const identity = matchReceivedOpusPackets(result.sentPackets, result.packets);
   const rawHashes = {};
   const recordings = Object.fromEntries(
-    result.branchNames.map((branch) => {
+    branchNames.map((branch) => {
       const raw = readFileSync(join(directory, `${caseName}-${branch}.f32`));
       rawHashes[branch] = digest(raw);
       return [branch, readFloat32Pcm(raw, result.captureSamples)];
@@ -119,11 +111,9 @@ for (const { caseName } of cases) {
     referenceCalibration: { stable: stableCalibration, delayMs: calibration },
     calibratedLatency,
     nativeStats: result.inbound,
-    commonClockReplay: result.commonClockReplay ?? null,
-    preemptiveExpansionMs: result.preemptiveExpansionMs ?? null,
-    contextPlayback: result.contextPlayback ?? null,
+    preemptiveExpansionMs: result.preemptiveExpansionMs,
+    contextPlayback: result.contextPlayback,
     sdkStats: result.playout,
-    comparisonStats: result.comparisonPlayout,
   });
 }
 process.stdout.write(

@@ -1,0 +1,138 @@
+import { assert, test } from "vite-plus/test";
+import { AudioReservationOrder, type OrderedAudioMedia } from "./audioReservationOrder";
+import { PlayoutTimeline } from "./timeline";
+
+function media(startMs: number, durationMs = 20, epoch = 1): OrderedAudioMedia {
+  return {
+    kind: "wallClock",
+    timestampMicroseconds: startMs * 1_000,
+    durationSeconds: durationMs / 1_000,
+    sampleRate: 48_000,
+    channelCount: 1,
+    epoch,
+  };
+}
+
+test("後続の予約を待たせず、まだ書き込める隙間へ逆順の音を差し込む", () => {
+  const order = new AudioReservationOrder();
+  // 0 → 40 ms の実音は、来ていない 20 ms の音のために保留しない。
+  assert.deepEqual(order.plan(media(0), 0.003), { kind: "append" });
+  order.commitAppend(media(0), 0.05, 0.02, "arrival");
+  assert.deepEqual(order.plan(media(40), 0.043), { kind: "append" });
+  order.commitAppend(media(40), 0.09, 0.02, "arrival");
+
+  const repair = order.plan(media(20), 0.048);
+  assert.equal(repair.kind, "repair");
+  if (repair.kind !== "repair") return;
+  assert.closeTo(repair.startAtSeconds, 0.07, 1e-12);
+  order.commitRepair(repair);
+  assert.deepEqual(order.plan(media(20), 0.05), { kind: "drop" }, "同じ区間は再投入しないこと");
+  assert.deepEqual(order.plan(media(60), 0.063), { kind: "append" });
+});
+
+test("締切を過ぎた入力と、出力上の穴を確保できなかった入力を末尾へ追記しない", () => {
+  const order = new AudioReservationOrder();
+  order.commitAppend(media(0), 1, 0.02, "timestamp");
+  order.commitAppend(media(40), 1.04, 0.02, "timestamp");
+  assert.equal(order.plan(media(20), 1.02).kind, "repair", "開始座標と同じ境界は書けること");
+  assert.equal(order.plan(media(20), 1.02001).kind, "drop", "開始を後ろへ押し直さないこと");
+  // 右の境界で一部が重なる入力も、予約済みの音を置き換えない。
+  assert.equal(order.plan(media(30), 1.001).kind, "drop");
+  const absorbed = new AudioReservationOrder();
+  absorbed.commitAppend(media(0), 1, 0.02, "timestamp");
+  absorbed.commitAppend(media(40), 1.02, 0.02, "timestamp");
+  assert.equal(absorbed.plan(media(20), 1.001).kind, "drop");
+  assert.equal(order.plan({ ...media(20), channelCount: 2 }, 1.001).kind, "drop");
+});
+
+test("同期の世代を取り直したら古い差し込み位置を使わず、購読の初期化でだけ順序を忘れる", () => {
+  const order = new AudioReservationOrder();
+  order.commitAppend(media(0), 1, 0.02, "timestamp");
+  order.commitAppend(media(40), 1.04, 0.02, "timestamp");
+  assert.equal(order.plan(media(20, 20, 2), 1.001).kind, "drop");
+  assert.equal(order.plan(media(60, 20, 2), 1.001).kind, "append");
+  order.reset();
+  assert.equal(order.plan(media(20, 20, 2), 1.001).kind, "append");
+});
+
+test("送信側の時計補正で時刻が少し重なっても、前へ進む新しい音は捨てない", () => {
+  const order = new AudioReservationOrder();
+  order.commitAppend(media(0), 1, 0.02, "timestamp");
+  // 時刻ラベルのわずかな重複は、別の Object の PCM が同じであるという証拠ではない。
+  assert.equal(order.plan(media(19.95), 1.001).kind, "append");
+  assert.equal(order.plan(media(19, 1), 1.001).kind, "drop", "終端が進まない区間は追記しないこと");
+});
+
+test("Object の位置が古い音は時刻だけが進んでも追記せず、本当に次の Object の時計補正は許す", () => {
+  const order = new AudioReservationOrder();
+  const entry = (startMs: number, object: bigint) => ({
+    ...media(startMs),
+    location: { group: 10n, object },
+  });
+  order.commitAppend(entry(0, 0n), 1, 0.02, "timestamp");
+  order.commitAppend(entry(40, 2n), 1.04, 0.02, "timestamp");
+  assert.equal(order.plan(entry(60, 1n), 1.001).kind, "drop");
+  assert.equal(order.plan(entry(60, 2n), 1.001).kind, "drop");
+  assert.equal(order.plan(entry(20, 1n), 1.001).kind, "repair");
+  const next = entry(-3_000, 3n);
+  assert.equal(order.plan(next, 1.001).kind, "append");
+  order.commitAppend(next, 1.06, 0.02, "arrival");
+  assert.equal(
+    order.plan(entry(20, 1n), 1.001).kind,
+    "drop",
+    "時刻が切り替わる前の隙間は使わないこと",
+  );
+  order.commitAppend(media(-2_980), 1.08, 0.02, "arrival"); // 復号の対応が引けなかった出力
+  assert.equal(
+    order.plan(entry(60, 1n), 1.001).kind,
+    "drop",
+    "位置の不明な出力で既知の位置を忘れないこと",
+  );
+});
+
+test("時間軸の初期化は古い時刻と隙間を捨てるが、既知の受信位置は戻さない", () => {
+  const order = new AudioReservationOrder();
+  const located = (startMs: number, object: bigint) => ({
+    ...media(startMs),
+    location: { group: 4n, object },
+  });
+  order.commitAppend(located(3000, 1n), 1, 0.02, "timestamp");
+  order.commitAppend(located(3040, 3n), 1.04, 0.02, "timestamp");
+  order.resetTimestampOrder();
+  assert.equal(order.plan(located(3020, 2n), 1.001).kind, "drop", "旧位置を差し込まないこと");
+  assert.equal(order.plan(located(3040, 3n), 1.001).kind, "drop", "旧位置の重複も捨てること");
+  assert.equal(order.plan(media(20, 20, 2), 1.001).kind, "append", "新しい時刻基準は使えること");
+});
+
+test("直前の位置が不明でも、壁時計の段差で進んだ受信位置から再開できる", () => {
+  const order = new AudioReservationOrder();
+  const located = (startMs: number, object: bigint) => ({
+    ...media(startMs),
+    location: { group: 4n, object },
+  });
+  order.commitAppend(located(3000, 2n), 1, 0.02, "timestamp");
+  order.commitAppend(media(3020), 1.02, 0.02, "timestamp");
+  // 壁時計の段差があっても、既知の位置に対して逆順か不明の音で古い基準を捨てない。
+  assert.equal(order.plan(located(20, 1n), 1.001, true).kind, "drop");
+  assert.equal(order.plan(media(20), 1.001, true).kind, "drop");
+  assert.equal(order.plan(located(20, 4n), 1.001).kind, "drop");
+  assert.equal(order.plan(located(20, 4n), 1.001, true).kind, "append");
+});
+
+test("時計が 2 秒戻る境界では 1 ブロックの進行を含めて新しい位置を判定する", () => {
+  const timeline = new PlayoutTimeline({ timeOriginMs: 0, maxQueuedFrames: 24 });
+  const order = new AudioReservationOrder();
+  const source = (object: bigint) => ({ group: 4n, object });
+  timeline.observe("audio", 3_000, 3_000_000);
+  order.commitAppend({ ...media(3_000), location: source(2n) }, 3.05, 0.02, "timestamp");
+  // このブロックだけ、復号出力から位置は特定できなかった。
+  timeline.observe("audio", 3_020, 3_020_000);
+  order.commitAppend(media(3_020), 3.07, 0.02, "timestamp");
+  const epoch = timeline.audioPresentationEpoch;
+  // 実際の時刻ラベル差は 1,980 ms だが、壁時計からのずれはちょうど 2 秒変わる。
+  const next = { ...media(1_040), location: source(4n) };
+  const jump = timeline.hasTimestampDiscontinuity("audio", 3_040, next.timestampMicroseconds);
+  assert.equal(order.plan(next, 3.043, jump).kind, "append");
+  timeline.observe("audio", 3_040, next.timestampMicroseconds);
+  assert.equal(timeline.audioPresentationEpoch, epoch + 1);
+});

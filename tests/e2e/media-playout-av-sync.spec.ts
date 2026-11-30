@@ -34,7 +34,7 @@ test("実際の音声再生経路と canvas の表示を同期し、音声の停
           output: videoOutput.output,
         },
         maxQueuedFrames: 24,
-        decodeInputs: { maxTracked: 24, forgetOnDuplicate: true },
+        maxTrackedDecodeInputs: 24,
       });
       await playout.prepareAudio();
       const skews: number[] = [];

@@ -89,7 +89,7 @@ test("AudioClockBridge: 対応の変更は上限まで、取り直しは観測�
           update.contextTimeSeconds,
           update.performanceTimeMs,
         );
-        const offsetMs = valueOf(bridge.currentOffsetMs);
+        const offsetMs = -valueOf(bridge.toPerformanceMs(0));
         const observedMs = update.contextTimeSeconds * 1_000 - update.performanceTimeMs;
         if (previousOffsetMs === null) {
           assert.equal(change, "rebased", "対応が無ければ取り直すこと");
@@ -135,7 +135,7 @@ test("AudioClockBridge: 対応から換算した値は元の軸に戻る", () =>
         const roundTripped = valueOf(bridge.toPerformanceMs(audioSeconds));
         // 往復の精度は、換算に使う対応 (offsetMs) の大きさで決まる。offsetMs は
         // contextTime * 1000 - performanceTime なので performanceTime と同じ桁になりうる
-        const offsetMs = Math.abs(valueOf(bridge.currentOffsetMs));
+        const offsetMs = Math.abs(contextTimeSeconds * 1_000 - performanceTimeMs);
         assert.closeTo(roundTripped, presentationMs, Math.max(1, presentationMs, offsetMs) * 1e-9);
       },
     ),
@@ -165,7 +165,7 @@ test("AudioClockBridge: reset 直後の update は前の対応に依存せず観
 
         bridge.reset();
         // 対応が無くなる (次の update は前の値との比較をしない)
-        assert.isNull(bridge.currentOffsetMs);
+        assert.isNull(bridge.toPerformanceMs(0));
 
         const mapping = last.useMapping
           ? { contextTime: last.contextTimeSeconds, performanceTime: last.performanceTimeMs }
@@ -178,7 +178,7 @@ test("AudioClockBridge: reset 直後の update は前の対応に依存せず観
             ? last.contextTimeSeconds * 1_000 - last.performanceTimeMs
             : mapping.contextTime * 1_000 - mapping.performanceTime;
         assert.closeTo(
-          valueOf(bridge.currentOffsetMs),
+          -valueOf(bridge.toPerformanceMs(0)),
           observedMs,
           Math.max(1, Math.abs(observedMs)) * 1e-9,
         );
@@ -211,7 +211,7 @@ test("AudioClockBridge: 定常誤差への収束は新規観測の頻度に依�
             2.03,
             2000,
           );
-          return valueOf(bridge.currentOffsetMs);
+          return -valueOf(bridge.toPerformanceMs(0));
         };
         assert.closeTo(run(intervalMs), run(1), 1e-6);
         assert.closeTo(run(intervalMs), offsetMs, 0.01);

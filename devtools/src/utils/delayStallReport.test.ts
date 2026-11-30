@@ -1,11 +1,11 @@
 import { test, assert } from "vite-plus/test";
 import { STALL_CAUSES, type StallCause } from "./stallAnalysis";
+import type { StallCauseTotal } from "./playoutTimingStats";
 import type { TimingSummary } from "../../../src/playout/timingSummary.ts";
 import {
   formatDelayStallSampleLine,
   readDelayStallSample,
   summarizeDelayStall,
-  type DelayStallCauseTotal,
   type DelayStallStatsInput,
 } from "./delayStallReport";
 
@@ -16,9 +16,9 @@ function summary(value: number): TimingSummary {
 
 /** 原因ごとの止まりを作る (指定しない原因は 0 回 0 ms) */
 function createStallCauses(
-  init: Partial<Record<StallCause, DelayStallCauseTotal>> = {},
-): Record<StallCause, DelayStallCauseTotal> {
-  const causes = {} as Record<StallCause, DelayStallCauseTotal>;
+  init: Partial<Record<StallCause, StallCauseTotal>> = {},
+): Record<StallCause, StallCauseTotal> {
+  const causes = {} as Record<StallCause, StallCauseTotal>;
   for (const cause of STALL_CAUSES) {
     causes[cause] = init[cause] ?? { count: 0, ms: 0 };
   }
@@ -57,7 +57,6 @@ const EMPTY_AUDIO: NonNullable<DelayStallStatsInput["audio"]> = {
     missedFrames: 0,
     missedMs: 0,
     gapMs: 0,
-    unrecoverableGapMs: 0,
   },
   playoutCatchUp: { catchUpStarts: 0, skippedMs: 0, catchingUp: false },
   playoutRebases: 0,
@@ -151,7 +150,6 @@ test("readDelayStallSample: 映像と音声の遅延と停止の値を取り出�
         missedFrames: 2,
         missedMs: 40,
         gapMs: 20,
-        unrecoverableGapMs: 10,
       },
       playoutCatchUp: { catchUpStarts: 1, skippedMs: 60, catchingUp: false },
     },
@@ -313,7 +311,6 @@ test("summarizeDelayStall: 累積値の差から、観測の間の停止と欠�
             missedFrames: 2,
             missedMs: 40,
             gapMs: 20,
-            unrecoverableGapMs: 10,
           },
           playoutCatchUp: { catchUpStarts: 1, skippedMs: 60, catchingUp: false },
         },
@@ -355,7 +352,6 @@ test("summarizeDelayStall: 累積値の差から、観測の間の停止と欠�
   assert.equal(report.audio?.missedFrames, 2);
   assert.equal(report.audio?.missedMs, 40);
   assert.equal(report.audio?.gapMs, 20);
-  assert.equal(report.audio?.unrecoverableGapMs, 10);
   assert.equal(report.audio?.catchUpStarts, 1);
   assert.equal(report.audio?.skippedMs, 60);
   assert.equal(report.audio?.rebases, 1);
@@ -375,7 +371,8 @@ test("summarizeDelayStall: 累積値の差から、観測の間の停止と欠�
   assert.include(lines, "Group 13 / Object 7");
   assert.include(lines, "到着 1 回 300.0 ms");
   assert.include(lines, "復号 1 回 200.0 ms");
-  assert.include(lines, "音声の欠落: 鳴らさなかった 2 件 40.0 ms");
+  assert.include(lines, "音声の欠落: 鳴らさなかった 2 件 40.0 ms、補間で埋まらない無音 20.0 ms");
+  assert.notInclude(lines, "回復できない無音", "同じ実出力の無音を別の値として表示しないこと");
   assert.include(lines, "映像=経路 (到着 40.0 ms、受信側 24.0 ms)");
   assert.include(lines, "音声=経路 (到着 80.0 ms、予定への遅れ 3.0 ms)");
 });

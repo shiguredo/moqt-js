@@ -47,6 +47,23 @@ export class AudioOutputSync {
           Math.abs(this.timestampAt(previous, previous.endFrame) - span.timestampMicroseconds) > 1)
       )
         continue;
+      if (span.kind === "real" && previous !== undefined) {
+        // 送信側の時刻補正や直前の推定位置が実音の先頭に先行した場合は、同一世代の
+        // 媒体位置を後ろへ戻さない。まだ前進していない前半だけを観測から除く。
+        const difference =
+          this.timestampAt(previous, previous.endFrame) - span.timestampMicroseconds;
+        if (difference > 1) {
+          const firstFrame = span.firstFrame + Math.ceil(difference / this.microsecondsPerFrame);
+          if (firstFrame < span.endFrame) {
+            this.spans.push({
+              ...span,
+              firstFrame,
+              timestampMicroseconds: this.timestampAt(span, firstFrame),
+            });
+          }
+          continue;
+        }
+      }
       this.spans.push(span);
     }
     const last = this.spans.at(-1);

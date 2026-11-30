@@ -479,7 +479,6 @@ test("isVideoSourceType: none を映像の入力として受理し、URL で往�
 });
 
 // トラック名は映像と音声で別々に設定でき、Copy URL で往復できる。
-// 旧 URL の trackName は映像トラック名として読み続ける (共有済みの URL を壊さない)
 test("buildQueryString / initFromUrl: 映像と音声のトラック名を URL で往復できる", () => {
   videoTrackName.value = "cam";
   audioTrackName.value = "mic";
@@ -488,7 +487,7 @@ test("buildQueryString / initFromUrl: 映像と音声のトラック名を URL �
   const params = new URLSearchParams(query);
   assert.equal(params.get("videoTrackName"), "cam");
   assert.equal(params.get("audioTrackName"), "mic");
-  // 書き出しは新しいキーだけにする (旧 trackName は載せない)
+  // 音声と映像に共通の trackName は書き出さない
   assert.isNull(params.get("trackName"));
 
   // 既定値へ戻してから、書き出した URL で復元する
@@ -498,12 +497,12 @@ test("buildQueryString / initFromUrl: 映像と音声のトラック名を URL �
   assert.equal(videoTrackName.value, "cam");
   assert.equal(audioTrackName.value, "mic");
 
-  // 旧 URL の trackName は映像トラック名として読む
+  // trackName だけを渡しても、現在選択されているトラック名は変更しない
   initFromUrl("trackName=legacy");
-  assert.equal(videoTrackName.value, "legacy");
+  assert.equal(videoTrackName.value, "cam");
   assert.equal(audioTrackName.value, "mic");
 
-  // 新しいキーがあるときは新しいキーを優先する
+  // 混在しても映像の名前として読むのは videoTrackName だけ
   initFromUrl("videoTrackName=new&trackName=legacy");
   assert.equal(videoTrackName.value, "new");
 

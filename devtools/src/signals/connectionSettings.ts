@@ -1138,8 +1138,7 @@ function buildQueryParams(targetMode: DevtoolsMode): URLSearchParams {
   // 空にした状態は §2.4.1 が許す 0 フィールドの指定であるため、省くと共有 URL を開いた
   // 相手が別の namespace へ繋ぐことになる
   params.set("namespace", namespace.value);
-  // トラック名は映像と音声で別のキーにする。旧 URL の trackName は映像トラック名として
-  // 読むだけにし (initFromUrl)、書き出しは videoTrackName / audioTrackName にする
+  // 映像と音声のトラック名は別のキーにする
   if (videoTrackName.value) {
     params.set("videoTrackName", videoTrackName.value);
   }
@@ -1689,9 +1688,7 @@ export function initFromUrl(search: string): void {
   // 見るかは refreshMsfFragmentSettings が buildConnectUrl と同じ規則で決める
   refreshMsfFragmentSettings();
 
-  // 共有済みの URL の trackName は映像トラック名として読み続ける (互換)。
-  // 新しい URL は videoTrackName を使う
-  const videoTrackNameParam = params.get("videoTrackName") ?? params.get("trackName");
+  const videoTrackNameParam = params.get("videoTrackName");
   if (videoTrackNameParam) {
     videoTrackName.value = videoTrackNameParam;
   }

@@ -6,9 +6,9 @@
  * 上流の処理は変更され得るため、係数だけの一致を互換性の根拠にしない。
  */
 import { concealSamples, type AudioSamples } from "./audioTimeStretch";
-import { AUDIO_PLAYOUT_CONCEAL_END_GAIN, AUDIO_PLAYOUT_MAX_CONCEAL_SECONDS } from "./audioPlayout";
 
-export const AUDIO_EXPANSION_SECONDS = AUDIO_PLAYOUT_MAX_CONCEAL_SECONDS;
+export const AUDIO_EXPANSION_SECONDS = 0.1;
+const AUDIO_EXPANSION_END_GAIN = 0.5;
 const PREDICTOR_ORDER = 12;
 const HISTORY_SIZE = 16;
 const HISTORY_MASK = HISTORY_SIZE - 1;
@@ -178,7 +178,7 @@ export function expandAudio(
     channels,
     sampleRate,
     AUDIO_EXPANSION_SECONDS,
-    AUDIO_PLAYOUT_CONCEAL_END_GAIN,
+    AUDIO_EXPANSION_END_GAIN,
   );
   const reference =
     history.length === channels.length && (history[0]?.length ?? 0) > (channels[0]?.length ?? 0)
@@ -189,7 +189,7 @@ export function expandAudio(
       reference,
       sampleRate,
       AUDIO_EXPANSION_SECONDS,
-      AUDIO_PLAYOUT_CONCEAL_END_GAIN,
+      AUDIO_EXPANSION_END_GAIN,
     );
   if (periodic.generatedSamples > 0) return constrainLevel(periodic.channels, channels);
   const frames = Math.round(sampleRate * AUDIO_EXPANSION_SECONDS);

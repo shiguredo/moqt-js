@@ -75,6 +75,15 @@ test("新しい出力観測が来るたびに古い履歴を捨てる", () => {
   assert.isNotNull(sync.positionAt(48_000, EPOCH));
 });
 
+test("同じ世代で媒体位置が戻る観測を同期に使わず、前へ進んだ範囲だけを採る", () => {
+  const sync = new AudioOutputSync(1000);
+  sync.record([span("real", 10, 20, 100_000)], EPOCH);
+  sync.record([span("real", 20, 25, 90_000), span("real", 25, 35, 108_000)], EPOCH);
+  assert.isNull(sync.positionAt(20, EPOCH), "前の実音より古い媒体位置は使わないこと");
+  assert.isNull(sync.positionAt(26, EPOCH), "音が前進するまでは観測なしとすること");
+  assert.deepEqual(sync.positionAt(27, EPOCH), { kind: "real", timestampMicroseconds: 110_000 });
+});
+
 test("補間中に音声が先に進んだ範囲で映像の候補を選ぶ", () => {
   const sampleRate = 1000;
   const timeOriginMs = 1_790_000_000_000;

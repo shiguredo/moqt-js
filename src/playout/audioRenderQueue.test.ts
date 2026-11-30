@@ -85,6 +85,52 @@ test("連続フレームの境界では次の実サンプルを使って補間�
   assert.closeTo(output[0]?.[6] ?? 0, 0.2, 1e-7);
 });
 
+test("逆順に届いた修復を端数のある空きへ差し込み、リサンプリングの連続性を保つ", () => {
+  const outputRate = 48000;
+  const inputRate = 96000;
+  const input = Float32Array.from({ length: 768 }, (_, index) => Math.sin(index * 0.12) * 0.2);
+  const chunk = (offset: number) => ({
+    start: 0.375 + (offset * outputRate) / inputRate,
+    sampleRate: inputRate,
+    channels: [input.slice(offset, offset + 192)],
+  });
+  const chronological = new AudioRenderQueue(outputRate);
+  for (const offset of [0, 192, 384, 576]) chronological.enqueue(chunk(offset));
+  const repaired = new AudioRenderQueue(outputRate);
+  repaired.enqueue(chunk(0));
+  repaired.enqueue(chunk(576));
+  // 出力サンプル 97 からの先頭は未描画。端数のある連続境界に 2 件を逆順で差し込む。
+  assert.isTrue(repaired.insertRepair(chunk(384), 97));
+  assert.isTrue(repaired.insertRepair(chunk(192), 97));
+  const expected = new Float32Array(384);
+  const actual = new Float32Array(384);
+  chronological.process([expected], 0);
+  repaired.process([actual], 0);
+  // 末尾へ追加しただけでは、欠落前後のフィルターにも同じ材料を与えられない。
+  assert.deepEqual(actual, expected, "時刻順で予約した同一 PCM と一致すること");
+});
+
+test("端数のある予約境界では整数開始と PCM の重複を分けて判定する", () => {
+  const sampleRate = 48000;
+  const queue = new AudioRenderQueue(sampleRate);
+  queue.enqueue({ start: 0.25, sampleRate, channels: [new Float32Array([0.1, 0.2])] });
+  queue.enqueue({ start: 6.25, sampleRate, channels: [new Float32Array([0.7, 0.8])] });
+  const repair = { start: 2.25, sampleRate, channels: [new Float32Array([0.3, 0.4, 0.5, 0.6])] };
+  queue.process([new Float32Array(3)], 0);
+  // 2.125 も実描画開始は 3 だが、直前の PCM の終了 2.25 をまたぐ。
+  assert.isFalse(queue.insertRepair({ ...repair, start: 2.125 }, 3));
+  assert.isFalse(
+    queue.insertRepair({ ...repair, start: 2.375 }, 3),
+    "次の予約とも重複させないこと",
+  );
+  assert.isTrue(queue.insertRepair(repair, 3), "端数開始でも最初の実描画サンプルが間に合うこと");
+  const output = new Float32Array(6);
+  queue.process([output], 3);
+  for (const [index, value] of [0.375, 0.475, 0.575, 0.675, 0.775, 0.8].entries()) {
+    assert.closeTo(output[index] ?? 0, value, 1e-7);
+  }
+});
+
 test("ダウンサンプリングの履歴と先読みは欠落・形式変更・reset を越えない", () => {
   for (const boundary of ["gap", "rate", "channels", "reset"] as const) {
     const queue = new AudioRenderQueue(48000);

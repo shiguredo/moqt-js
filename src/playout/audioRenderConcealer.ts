@@ -3,9 +3,11 @@ import { AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD } from "./audioPlayoutTimingStats
 import { crossFadeHead, smoothSpliceHead } from "../audioSpliceFade";
 import type { AudioSamples } from "./audioTimeStretch";
 import {
+  audioRenderBlockEnd,
   audioRenderFrameAtOrAfter,
   audioSourceChannelForOutput,
   type AudioRenderBlock,
+  type AudioRenderQueue,
 } from "./audioRenderQueue";
 import {
   AudioRenderPosition,
@@ -41,9 +43,7 @@ export function audioRenderRangeOf(
   return {
     type: "range",
     start: audioRenderFrameAtOrAfter(block.start),
-    end: audioRenderFrameAtOrAfter(
-      block.start + ((block.channels[0]?.length ?? 0) * outputRate) / block.sampleRate,
-    ),
+    end: audioRenderFrameAtOrAfter(audioRenderBlockEnd(block, outputRate)),
     channels: block.channels.length,
     ...(presentation?.unmodified === true
       ? {
@@ -147,6 +147,17 @@ export class AudioRenderConcealer {
       this.stopFadeRemaining = 0;
       this.uncoveredRunFrames = 0;
     }
+  }
+
+  /** 停止は動かさず、対応する PCM の採用が確定した区間だけを登録する。 */
+  insertRepairRange(range: AudioRenderRange, insertPcm: () => boolean): boolean {
+    if (this.fadingStop || range.end > this.stopFrame || !insertPcm()) return false;
+
+    // PCM 側はフィルター用に消費済みの領域も保持するため、配列の添字を共有しない。
+    let index = this.ranges.length;
+    while (index > 0 && (this.ranges[index - 1]?.start ?? -Infinity) > range.start) index--;
+    this.ranges.splice(index, 0, range);
+    return true;
   }
 
   /** 保持済みの末尾を時系列へ戻す。欠落を検出したときだけ割り当てる。 */
@@ -360,4 +371,19 @@ export class AudioRenderConcealer {
       if (step > AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD) this.boundaryStepCount++;
     }
   }
+}
+
+/** 通常は末尾へ追加し、修復の場合だけ PCM と実音区間を一緒に時刻順へ差し込む。 */
+export function enqueueAudioRenderBlock(
+  queue: AudioRenderQueue,
+  concealer: AudioRenderConcealer,
+  block: AudioRenderBlock,
+  firstWritableFrame?: number,
+): boolean {
+  const range = audioRenderRangeOf(block, concealer.sampleRate);
+  if (firstWritableFrame !== undefined)
+    return concealer.insertRepairRange(range, () => queue.insertRepair(block, firstWritableFrame));
+  queue.enqueue(block);
+  concealer.control(range);
+  return true;
 }

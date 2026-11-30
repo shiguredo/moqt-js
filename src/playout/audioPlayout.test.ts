@@ -86,6 +86,20 @@ test("終端超過で破棄した音は到着基準を移動しない", () => {
   assert.closeTo(play(scheduler.schedule(0, 20000, 0.02, target(0))).startAt, 0.07, EPSILON);
 });
 
+test("曖昧な音は出力の末尾へ並べ、次の音に時刻差の穴を残さない", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  const first = play(scheduler.schedule(1, 0, 0.02, target(1)));
+  scheduler.commit(first, { startAt: first.startAt, playedSeconds: 0.02 });
+  const untimed = play(scheduler.schedule(1, null, 0.02, target(1)));
+  assert.closeTo(untimed.startAt, 1.07, EPSILON);
+  scheduler.commit(untimed, { startAt: untimed.startAt, playedSeconds: 0.02 });
+
+  // 直前の音とどの媒体区間が連続するかは分からない。偽の時刻を起点に穴を予約しない。
+  const next = play(scheduler.schedule(1.04, 100_000, 0.02, target(1.04)));
+  assert.closeTo(next.startAt, 1.09, EPSILON);
+  assert.closeTo(next.totalGapSeconds, 0, EPSILON);
+});
+
 test("到着基準と時刻基準の両方で実適用した圧縮量だけを引き継ぐ", () => {
   for (const timestampBasis of [false, true]) {
     const scheduler = new AudioPlayoutScheduler();
@@ -164,7 +178,6 @@ test("AudioClockBridge: 代用と実出力時計の切り替えでは不感帯�
 
 test("AudioClockBridge: 対応を取る前は換算できない", () => {
   const bridge = new AudioClockBridge();
-  assert.isNull(bridge.currentOffsetMs);
   assert.isNull(bridge.toAudioSeconds(0));
   assert.isNull(bridge.toPerformanceMs(0));
 });
@@ -174,7 +187,6 @@ test("AudioClockBridge: 対応から換算して元の軸へ戻す", () => {
   // 対応: AudioContext の 100 秒が performance.now() の 5000 ms である
   bridge.update({ contextTime: 100, performanceTime: 5_000 }, 100, 5_000);
   assert.isFalse(bridge.usingFallback);
-  assert.closeTo(valueOf(bridge.currentOffsetMs), 95_000, EPSILON);
   const presentationMs = 5_250;
   const audioSeconds = valueOf(bridge.toAudioSeconds(presentationMs));
   assert.closeTo(audioSeconds, 100.25, EPSILON);
@@ -186,12 +198,11 @@ test("AudioClockBridge: 対応が無いときは currentTime で代用する", (
   // 代用: AudioContext の 12.5 秒が performance.now() の 4000 ms である
   bridge.update(null, 12.5, 4_000);
   assert.isTrue(bridge.usingFallback);
-  assert.closeTo(valueOf(bridge.currentOffsetMs), 8_500, EPSILON);
   assert.closeTo(valueOf(bridge.toAudioSeconds(5_000)), 13.5, EPSILON);
   // 対応が取れると同じ値のまま代用をやめる
   bridge.update({ contextTime: 12.51, performanceTime: 4_010 }, 12.51, 4_010);
   assert.isFalse(bridge.usingFallback);
-  assert.closeTo(valueOf(bridge.currentOffsetMs), 8_500, EPSILON);
+  assert.closeTo(valueOf(bridge.toAudioSeconds(5_000)), 13.5, EPSILON);
 });
 
 test("AudioClockBridge: 小さな実時計の変化も 1 秒以内に 1 ms 未満へ収束する", () => {
@@ -205,11 +216,11 @@ test("AudioClockBridge: 小さな実時計の変化も 1 秒以内に 1 ms 未�
         (1030 + elapsed) / 1000,
         1000 + elapsed,
       );
-      const actual = valueOf(bridge.currentOffsetMs);
+      const actual = -valueOf(bridge.toPerformanceMs(0));
       assert.isAtMost(Math.abs(actual), Math.abs(offsetMs));
       if (elapsed === 10) assert.isBelow(Math.abs(actual), 5);
     }
-    assert.closeTo(valueOf(bridge.currentOffsetMs), offsetMs, 1);
+    assert.closeTo(-valueOf(bridge.toPerformanceMs(0)), offsetMs, 1);
   }
 });
 
@@ -217,7 +228,7 @@ test("AudioClockBridge: 同じ出力観測を再読しても重みを増やさ�
   const bridge = new AudioClockBridge();
   bridge.update({ contextTime: 1, performanceTime: 1000 }, 1.03, 1000);
   bridge.update({ contextTime: 1.03, performanceTime: 1020 }, 1.05, 1020);
-  const offset = bridge.currentOffsetMs;
+  const mappedMs = bridge.toPerformanceMs(1.03);
   // 音声投入と描画通知が同じ getOutputTimestamp を読む場合も 1 観測として扱う。
   for (let repeat = 0; repeat < 20; repeat++)
     bridge.update(
@@ -225,29 +236,30 @@ test("AudioClockBridge: 同じ出力観測を再読しても重みを増やさ�
       1.05 + repeat / 1000,
       1020 + repeat,
     );
-  assert.equal(bridge.currentOffsetMs, offset);
+  assert.equal(bridge.toPerformanceMs(1.03), mappedMs);
   bridge.update({ contextTime: 1.5, performanceTime: 1010 }, 1.08, 1050);
-  assert.equal(bridge.currentOffsetMs, offset, "古い対応を採らないこと");
+  assert.equal(bridge.toPerformanceMs(1.03), mappedMs, "古い対応を採らないこと");
 });
 
 test("AudioClockBridge: 1 回の観測で動かす幅は上限を越えない", () => {
   const bridge = new AudioClockBridge();
   bridge.update({ contextTime: 1, performanceTime: 1000 }, 1.03, 1000);
   bridge.update({ contextTime: 2, performanceTime: 1020 }, 1.05, 1020);
-  assert.isAbove(valueOf(bridge.currentOffsetMs), 0);
-  assert.isAtMost(valueOf(bridge.currentOffsetMs), AUDIO_CLOCK_MAX_CHANGE_MS);
+  const offsetMs = -valueOf(bridge.toPerformanceMs(0));
+  assert.isAbove(offsetMs, 0);
+  assert.isAtMost(offsetMs, AUDIO_CLOCK_MAX_CHANGE_MS);
 });
 
 test("AudioClockBridge: 停止を検出したら対応をそのまま取り直す", () => {
   const bridge = new AudioClockBridge();
   bridge.update({ contextTime: 1, performanceTime: 2_000 }, 1, 2_000);
-  assert.closeTo(valueOf(bridge.currentOffsetMs), -1_000, EPSILON);
+  assert.closeTo(valueOf(bridge.toPerformanceMs(1)), 2_000, EPSILON);
 
   // 1 秒の停止: currentTime は 1 秒のまま、performance.now() だけが 3,000 ms へ進む
   bridge.update({ contextTime: 1, performanceTime: 3_000 }, 1, 3_000);
   assert.closeTo(
-    valueOf(bridge.currentOffsetMs),
-    -2_000,
+    valueOf(bridge.toPerformanceMs(1)),
+    3_000,
     EPSILON,
     "停止の段差を上限まで分割せず、観測値をそのまま採ること",
   );
@@ -258,7 +270,7 @@ test("AudioClockBridge: 停止を検出したら対応をそのまま取り直�
 
   // 停止していない (2 つの時計が同じだけ進んだ) ときは対応を変えない
   bridge.update({ contextTime: 2, performanceTime: 4_000 }, 2, 4_000);
-  assert.closeTo(valueOf(bridge.currentOffsetMs), -2_000, EPSILON);
+  assert.closeTo(valueOf(bridge.toPerformanceMs(1)), 3_000, EPSILON);
 });
 
 test("AudioClockBridge: 入力が続いても出力だけの停止を検出し、新しい対応で再開する", () => {
@@ -273,14 +285,13 @@ test("AudioClockBridge: 入力が続いても出力だけの停止を検出し�
   // 描画は先に動き出しても、機器の対応は次の読み出しまで古い場合がある。
   assert.equal(bridge.update(stoppedMapping, 1.04, 1620), "unchanged");
   assert.isFalse(bridge.hasFreshOutputClock(1620));
-  assert.equal(bridge.currentOffsetMs, 0, "古い組を再開時の対応として採らないこと");
+  assert.equal(bridge.toPerformanceMs(0), 0, "古い組を再開時の対応として採らないこと");
   assert.equal(bridge.update({ contextTime: 1.04, performanceTime: 1640 }, 1.06, 1640), "rebased");
   assert.isTrue(bridge.hasFreshOutputClock(1640));
   // 遅れて届いた旧実音の先頭を新しい対応で読むと、停止前の音を最近の実績に変えてしまう。
   assert.isFalse(bridge.hasFreshOutputClock(1640, 1));
   assert.isTrue(bridge.hasFreshOutputClock(1640, 1.06));
   assert.isFalse(bridge.hasFreshOutputClock(1640 + AUDIO_CLOCK_STALL_MS));
-  assert.closeTo(valueOf(bridge.currentOffsetMs), -600, EPSILON);
   assert.closeTo(valueOf(bridge.toAudioSeconds(1690)), 1.09, EPSILON);
 });
 
@@ -289,12 +300,11 @@ test("AudioClockBridge: reset で対応と代用の印を消す", () => {
   // 代用 (currentTime と performance.now の差) で対応を作る
   bridge.update(null, 12.5, 4_000);
   assert.isTrue(bridge.usingFallback);
-  assert.isNotNull(bridge.currentOffsetMs);
+  assert.closeTo(valueOf(bridge.toAudioSeconds(5_000)), 13.5, EPSILON);
 
   bridge.reset();
 
   // 対応が無くなり、換算もできなくなること
-  assert.isNull(bridge.currentOffsetMs);
   assert.isFalse(bridge.usingFallback);
   assert.isNull(bridge.toAudioSeconds(5_000));
   assert.isNull(bridge.toPerformanceMs(12.5));
@@ -302,6 +312,5 @@ test("AudioClockBridge: reset で対応と代用の印を消す", () => {
   // 次の予約で取り直すこと (古い対応との差の補正を待たない)
   bridge.update({ contextTime: 500, performanceTime: 400_000 }, 500, 400_000);
   assert.isFalse(bridge.usingFallback);
-  assert.closeTo(valueOf(bridge.currentOffsetMs), 100_000, EPSILON);
   assert.closeTo(valueOf(bridge.toAudioSeconds(401_000)), 501, EPSILON);
 });

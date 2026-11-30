@@ -1,6 +1,5 @@
 import { test, assert } from "vite-plus/test";
 import {
-  AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD,
   AUDIO_PLAYOUT_TIMING_WINDOW_MS,
   AudioPlayoutTimingStats,
   EMPTY_AUDIO_PLAYOUT_TIMING,
@@ -14,11 +13,11 @@ import {
 test("recordPlay: 直近の値と、余裕・鳴るまでの時間・遅れの分布を返す", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 1_000);
   // 余裕 80 ms (予定 180 - 到着 100)、鳴るまで 90 ms、予定から 10 ms 遅れ
-  stats.recordPlay(100, 180, 190, 20, "timestamp");
+  stats.recordPlay(100, 180, 190, 20, "timestamp", { startMs: 90, outputPositionMs: 0 });
   // 余裕 20 ms、鳴るまで 30 ms、予定から 10 ms 遅れ
-  stats.recordPlay(200, 220, 230, 20, "timestamp");
+  stats.recordPlay(200, 220, 230, 20, "timestamp", { startMs: 130, outputPositionMs: 100 });
   // 予定を過ぎて届いた音 (余裕 -20 ms)。鳴るまで 10 ms、予定から 30 ms 遅れ
-  stats.recordPlay(300, 280, 310, 20, "timestamp");
+  stats.recordPlay(300, 280, 310, 20, "timestamp", { startMs: 210, outputPositionMs: 200 });
 
   const snapshot = stats.snapshot(400);
   assert.equal(snapshot.lastTargetMs, 280, "直近の再生予定時刻を返すこと");
@@ -34,17 +33,16 @@ test("recordPlay: 直近の値と、余裕・鳴るまでの時間・遅れの�
   assert.equal(snapshot.playedFrames, 3, "鳴らすと決めた音の数を数えること");
   assert.equal(snapshot.playedMs, 60, "鳴らすと決めた音の長さを足すこと");
   assert.equal(snapshot.arrivalPlannedFrames, 0, "時間軸の予定で鳴らした音を数えないこと");
-  assert.equal(snapshot.unplannedFrames, 0);
   assert.equal(snapshot.missedFrames, 0);
   assert.equal(snapshot.missedMs, 0);
 });
 
 // 完了条件: 到着基準の計画で鳴らした音 (壁時計の TIMESTAMP を持たない、jitter buffer が
 // 無効、トラックの基準が共有されていない) は、余裕と遅れを持たないため分布へ入れず、
-// arrivalPlannedFrames に数える。計画には載っているため unplannedFrames には数えない
+// arrivalPlannedFrames に数える。
 test("recordPlay: 到着基準で鳴らした音は arrivalPlannedFrames に数える", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordPlay(100, null, 110, 20, "arrival");
+  stats.recordPlay(100, null, 110, 20, "arrival", { startMs: 10, outputPositionMs: 0 });
 
   const snapshot = stats.snapshot(200);
   assert.isNull(snapshot.lastTargetMs);
@@ -54,21 +52,8 @@ test("recordPlay: 到着基準で鳴らした音は arrivalPlannedFrames に数�
   assert.isNull(snapshot.slackMs, "到着基準の計画の音を分布へ入れないこと");
   assert.isNull(snapshot.latenessMs);
   assert.equal(snapshot.arrivalPlannedFrames, 1);
-  assert.equal(snapshot.unplannedFrames, 0, "計画に載っているため数えないこと");
   assert.equal(snapshot.playedFrames, 1);
   assert.equal(snapshot.playedMs, 20);
-});
-
-// 完了条件: 到着基準の計画も持たないまま鳴らした音は unplannedFrames に数える。どちらの
-// 計画も渡さなかった呼び出し側の取りこぼしであり、通常は 0 になる
-test("recordPlay: 計画を持たない音は unplannedFrames に数える", () => {
-  const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordPlay(100, null, 110, 20, "timestamp");
-
-  const snapshot = stats.snapshot(200);
-  assert.equal(snapshot.arrivalPlannedFrames, 0);
-  assert.equal(snapshot.unplannedFrames, 1);
-  assert.equal(snapshot.playedFrames, 1);
 });
 
 // 完了条件: 鳴らさなかった音を理由ごとに数え、長さも足す。理由ごとの和は合計に一致し、
@@ -106,6 +91,49 @@ test("recordMiss: 理由ごとの件数と長さを数え、直近の一覧に�
   assert.isNull(snapshot.recentMisses[1]?.slackMs, "予定が無ければ余裕は null であること");
 });
 
+test("同じ長さの差し込みを予約 ID で区別し、受理した区間だけを停止時に数える", () => {
+  const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
+  // 比較用の時刻目標を持つ場合でも、到着基準で作った空きに入れた音は到着基準で数える。
+  // 同じ長さの通常音と差し込み 2 件を送る。差し込みの結果が不明な間は停止台帳に入れない。
+  stats.recordPlay(0, null, 100, 20, "arrival", { startMs: 100, outputPositionMs: 0 });
+  stats.recordRepairScheduled(1, 10, 135, 140, 20, "arrival", {
+    startMs: 140,
+    outputPositionMs: 10,
+  });
+  stats.recordRepairScheduled(2, 20, 175, 180, 20, "timestamp", {
+    startMs: 180,
+    outputPositionMs: 20,
+  });
+  assert.equal(stats.pendingMs(50), 20);
+
+  // 受理された 2 件目だけが通常音に加わる。1 件目と長さが同じでも取り違えない。
+  stats.recordRepairResult(1, false);
+  stats.recordRepairResult(2, true);
+  assert.equal(stats.pendingEndMs(50), 200);
+  assert.equal(stats.pendingMs(50), 40);
+  stats.recordStopped(190, 190);
+
+  const result = stats.snapshot(190);
+  // played は送信時点の判断を記録し、Worklet の拒否は未予約や停止による切り捨てと分ける。
+  assert.equal(result.playedFrames, 3);
+  assert.equal(result.playedMs, 60);
+  assert.equal(result.arrivalPlannedFrames, 2);
+  assert.equal(result.repairScheduledFrames, 2);
+  assert.equal(result.repairRejectedFrames, 1);
+  assert.equal(result.repairRejectedMs, 20);
+  assert.equal(result.missedFrames, 1);
+  assert.deepEqual(result.missedByReason.stopped, { count: 1, ms: 10 });
+
+  // 購読の初期化後に旧出力の結果が届いても、初期化前の予約を持ち越さない。
+  stats.recordRepairScheduled(3, 190, null, 210, 20, "arrival", {
+    startMs: 210,
+    outputPositionMs: 190,
+  });
+  stats.reset();
+  stats.recordRepairResult(3, false);
+  assert.deepEqual(stats.snapshot(250), EMPTY_AUDIO_PLAYOUT_TIMING);
+});
+
 // 完了条件: 直近の一覧は上限 (30 件) を超えたら古い方から捨てる。累積の数は捨てない
 test("recordMiss: 直近の一覧は上限を超えたら古い方から捨てる", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
@@ -131,17 +159,17 @@ test("recordMiss: 直近の一覧は上限を超えたら古い方から捨て�
 test("recordStopped: 鳴り終わった音は数えず、まだ鳴っていない音を長さ付きで数える", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
   // 100 から 120 まで鳴る音 (止めたときには鳴り終わっている) と、200 から 220 まで鳴る音
-  stats.recordPlay(0, null, 100, 20, "arrival");
-  stats.recordPlay(0, null, 200, 20, "arrival");
+  stats.recordPlay(0, null, 100, 20, "arrival", { startMs: 100, outputPositionMs: 0 });
+  stats.recordPlay(0, null, 200, 20, "arrival", { startMs: 200, outputPositionMs: 0 });
   // 130 で止める。既に鳴り終わった 1 つ目は数えず、2 つ目は 20 ms すべてが鳴らなかった
-  stats.recordStopped(130);
+  stats.recordStopped(130, 130);
 
   const snapshot = stats.snapshot(200);
   assert.equal(snapshot.missedFrames, 1, "鳴り終わった音を数えないこと");
   assert.equal(snapshot.missedMs, 20);
   assert.deepEqual(snapshot.missedByReason.stopped, { count: 1, ms: 20 });
   // 一覧を消した後の停止では数えない (二重に数えないこと)
-  stats.recordStopped(300);
+  stats.recordStopped(300, 300);
   assert.equal(stats.snapshot(300).missedFrames, 1);
 });
 
@@ -149,17 +177,47 @@ test("recordStopped: 鳴り終わった音は数えず、まだ鳴っていな�
 // 鳴らなかったとはみなさない
 test("recordStopped: 鳴り始めている音は残りの長さだけを数える", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordPlay(0, null, 250, 20, "arrival");
-  stats.recordStopped(260);
+  stats.recordPlay(0, null, 250, 20, "arrival", { startMs: 250, outputPositionMs: 0 });
+  stats.recordStopped(260, 260);
   assert.equal(stats.snapshot(300).missedMs, 10, "残りの 10 ms だけを数えること");
+});
+
+test("停止台帳: 出力が止まっていれば、新しい到着や失敗で予約を鳴らしたことにしない", () => {
+  const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 10_000);
+  stats.recordPlay(1_000, null, 1_100, 20, "arrival", { startMs: 1_100, outputPositionMs: 1_020 });
+  const pendingAtStart = stats.capturePendingMs(1_050);
+
+  // drain 中に壁時計は古い予約の終端を過ぎ、flush の復号出力が追加される。
+  // 時計の取り直し後も AudioContext は 1050 ms で止まったままなので、両方を切る。
+  stats.recordPlay(1_150, null, 1_190, 20, "arrival", { startMs: 1_130, outputPositionMs: 1_050 });
+  stats.recordMiss({
+    atMs: 1_151,
+    reason: "error",
+    durationMs: 0,
+    targetMs: null,
+    arrivalMs: null,
+  });
+  assert.equal(pendingAtStart(), 20);
+  assert.equal(stats.pendingEndMs(1_050), 1_150);
+  assert.equal(stats.pendingMs(1_050), 40);
+  stats.recordStopped(1_180, 1_050);
+
+  const snapshot = stats.snapshot(1_180);
+  assert.equal(snapshot.lastStartMs, 1_190, "予定時刻の計器は performance 軸に残すこと");
+  assert.deepEqual(snapshot.missedByReason.stopped, { count: 2, ms: 40 });
+  assert.equal(
+    snapshot.recentMisses.at(-1)?.wallClockMs,
+    11_180,
+    "停止の記録時刻は壁時計に戻すこと",
+  );
 });
 
 // 完了条件: 分布は直近の窓 (既定 10 秒) の値から求める。窓より古い記録は分布から落ちるが、
 // 累積の数と直近の値は残る
 test("snapshot: 窓より古い記録は分布から落ち、累積は残る", () => {
   const stats = new AudioPlayoutTimingStats(1_000, 0);
-  stats.recordPlay(0, 10, 20, 20, "timestamp");
-  stats.recordPlay(500, 510, 520, 20, "timestamp");
+  stats.recordPlay(0, 10, 20, 20, "timestamp", { startMs: 20, outputPositionMs: 0 });
+  stats.recordPlay(500, 510, 520, 20, "timestamp", { startMs: 520, outputPositionMs: 500 });
   const snapshot = stats.snapshot(2_000);
   assert.isNull(snapshot.slackMs, "窓の外の値だけになれば null になること");
   assert.isNull(snapshot.startDelayMs);
@@ -167,10 +225,31 @@ test("snapshot: 窓より古い記録は分布から落ち、累積は残る", (
   assert.equal(snapshot.lastTargetMs, 510, "直近の値は窓に関係なく残ること");
 });
 
+test("出力位置を観測できない長時間の再生でも停止台帳と未応答を有限に保つ", () => {
+  const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
+  for (let index = 1; index <= 4_096; index++) {
+    const startMs = index * 40;
+    stats.recordPlay(startMs, null, startMs, 20, "arrival", { startMs, outputPositionMs: 0 });
+    stats.recordRepairScheduled(index, startMs, null, startMs + 20, 20, "arrival", {
+      startMs: startMs + 20,
+      outputPositionMs: 0,
+    });
+  }
+  // 観測の無い長い区間を無制限に未再生として残さない。直近の確定・未応答は維持する。
+  assert.isAtMost(stats.pendingMs(0), 2_048 * 20);
+  stats.recordRepairResult(1, false);
+  stats.recordRepairResult(4096, true);
+  const lastEndMs = 4_096 * 40 + 40;
+  assert.equal(stats.pendingEndMs(0), lastEndMs);
+  assert.equal(stats.pendingMs(lastEndMs - 40), 40);
+  assert.equal(stats.snapshot(lastEndMs).repairRejectedFrames, 0);
+  assert.equal(stats.snapshot(lastEndMs).repairScheduledFrames, 4096);
+});
+
 // 完了条件: reset で、すべての記録を捨てて初期状態へ戻す。購読をやり直すときに使う
 test("reset: すべての記録を捨てて初期状態へ戻す", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordPlay(0, 10, 20, 20, "timestamp");
+  stats.recordPlay(0, 10, 20, 20, "timestamp", { startMs: 20, outputPositionMs: 0 });
   stats.recordMiss({
     atMs: 30,
     reason: "error",
@@ -178,12 +257,12 @@ test("reset: すべての記録を捨てて初期状態へ戻す", () => {
     targetMs: 10,
     arrivalMs: 0,
   });
-  stats.recordStopped(40);
+  stats.recordStopped(40, 40);
   // 穴・予約の追い越し・境界の段差も reset で消えること (記録していないと、
   // 消し忘れても 0 のままで通ってしまう)
-  stats.recordGap({ uncoveredMs: 5, unrecoverableMs: 2 });
+  stats.recordRenderedGap(5, 1, 5);
   stats.recordLateStart(3);
-  stats.recordBoundaryStep(0.2);
+  stats.recordRenderedBoundary(0.2, 1);
   stats.recordSampleRate(44_100, 48_000);
   stats.reset();
   assert.deepEqual(stats.snapshot(100), EMPTY_AUDIO_PLAYOUT_TIMING);
@@ -193,7 +272,7 @@ test("reset: すべての記録を捨てて初期状態へ戻す", () => {
 // 遅れは負にしない (playout 側の遅れと同じ丸めにする)
 test("recordPlay: 予定より早く鳴った音の遅れを 0 にする", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordPlay(0, 100, 99.6, 20, "timestamp");
+  stats.recordPlay(0, 100, 99.6, 20, "timestamp", { startMs: 99.6, outputPositionMs: 0 });
   const snapshot = stats.snapshot(0);
   assert.equal(snapshot.lastLatenessMs, 0, "遅れを負にしないこと");
   assert.equal(snapshot.latenessMs?.max, 0, "分布にも負の値を入れないこと");
@@ -223,39 +302,32 @@ test("formatAudioMissEvent: UTC の時刻と理由と長さを 1 行にする", 
   );
 });
 
-// 完了条件: 補間で埋まらなかった無音の穴・予約の追い越し・バッファ境界の段差を累積で数える。
-// しきい値以下の段差は回数に数えず最大だけ残す
-test("recordGap / recordLateStart / recordBoundaryStep: 穴と追い越しと段差を数える", () => {
+// 実出力から届く未補間区間と段差の通知を集計する。予約時刻の追い越しは別に数える。
+test("出力の通知から未補間区間と段差を集計する", () => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordGap({ uncoveredMs: 20, unrecoverableMs: 20 });
-  stats.recordGap({ uncoveredMs: 8, unrecoverableMs: 0 });
-  stats.recordGap({ uncoveredMs: 0, unrecoverableMs: 0 });
-  // 予約できなかった長さが穴の長さを超えても、穴の長さまでに切り詰める
-  stats.recordGap({ uncoveredMs: 4, unrecoverableMs: 10 });
-  // 非有限値と負値は記録しない (NaN を表示用の分布へ混ぜない)
-  stats.recordGap({ uncoveredMs: Number.NaN, unrecoverableMs: 0 });
-  stats.recordGap({ uncoveredMs: -1, unrecoverableMs: 0 });
+  stats.recordRenderedGap(20, 1, 20);
+  // 同じ未補間区間が続いた通知では、長さと最大だけを更新する。
+  stats.recordRenderedGap(4, 0, 24);
+  stats.recordRenderedGap(8, 1, 8);
+  stats.recordRenderedGap(Number.NaN, 1, 0);
+  stats.recordRenderedGap(-1, 1, 0);
   stats.recordLateStart(2);
   stats.recordLateStart(0.5);
   stats.recordLateStart(0);
   stats.recordLateStart(Number.NaN);
-  stats.recordBoundaryStep(0.2);
-  stats.recordBoundaryStep(0.04);
-  // しきい値ちょうどは「超えた」ではないため数えない
-  stats.recordBoundaryStep(AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD);
-  stats.recordBoundaryStep(Number.NaN);
-  // 負の段差は絶対値を取る
-  stats.recordBoundaryStep(-0.3);
+  // しきい値を超えた回数は Worklet で決まり、通知の最大値とは独立に集計する。
+  stats.recordRenderedBoundary(0.04, 0);
+  stats.recordRenderedBoundary(0.3, 2);
+  stats.recordRenderedBoundary(0.2, 1);
+  stats.recordRenderedBoundary(Number.NaN, 1);
   const snapshot = stats.snapshot(0);
-  assert.equal(snapshot.gapCount, 3, "無音の穴を数えること");
+  assert.equal(snapshot.gapCount, 2, "新たな穴だけ数えること");
   assert.equal(snapshot.gapMs, 32, "穴の合計を数えること");
-  assert.equal(snapshot.gapMaxMs, 20, "穴の最大を数えること");
-  assert.equal(snapshot.unrecoverableGapCount, 2, "予約できない穴を数えること");
-  assert.equal(snapshot.unrecoverableGapMs, 24, "予約できない長さを数えること");
+  assert.equal(snapshot.gapMaxMs, 24, "継続した穴の最大を数えること");
   assert.equal(snapshot.lateStartCount, 2, "追い越した回数を数えること");
   assert.equal(snapshot.lateStartMaxMs, 2, "追い越した最大を残すこと");
-  assert.equal(snapshot.boundaryStepCount, 2, "しきい値を超えた段差だけ数えること");
-  assert.closeTo(snapshot.boundaryStepMax, 0.3, 1e-9, "段差の最大は残すこと");
+  assert.equal(snapshot.boundaryStepCount, 3, "段差の通知の回数を合計すること");
+  assert.equal(snapshot.boundaryStepMax, 0.3, "段差の最大は残すこと");
 });
 
 /**
@@ -300,9 +372,9 @@ test("pendingEndMs / pendingMs: 鳴り終わっていない予約の最後と残
   assert.isNull(stats.pendingEndMs(0), "予約が無ければ null");
   assert.equal(stats.pendingMs(0), 0);
 
-  // [100, 120] と [140, 160] の 2 つを予約する (時刻は performance.now 軸のミリ秒)
-  stats.recordPlay(0, 100, 100, 20, "timestamp");
-  stats.recordPlay(0, 140, 140, 20, "timestamp");
+  // AudioContext の座標で [100, 120] と [140, 160] の 2 つを予約する。
+  stats.recordPlay(0, 100, 100, 20, "timestamp", { startMs: 100, outputPositionMs: 0 });
+  stats.recordPlay(0, 140, 140, 20, "timestamp", { startMs: 140, outputPositionMs: 0 });
 
   assert.equal(stats.pendingEndMs(0), 160, "最後に鳴り終わる時刻を返すこと");
   assert.equal(stats.pendingMs(0), 40, "残りの合計を返すこと");
@@ -320,11 +392,11 @@ test("pendingEndMs / pendingMs: 鳴り終わっていない予約の最後と残
  */
 test("recordDrain: drain の結果を lastDrain に残す", (): void => {
   const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
-  stats.recordPlay(0, 100, 100, 20, "timestamp");
+  stats.recordPlay(0, 100, 100, 20, "timestamp", { startMs: 100, outputPositionMs: 0 });
   // drain の間に 1 つ鳴らせた (予約を追加した) ことにする
-  stats.recordPlay(10, 120, 120, 20, "timestamp");
+  stats.recordPlay(10, 120, 120, 20, "timestamp", { startMs: 120, outputPositionMs: 10 });
   const cutMs = stats.pendingMs(150);
-  stats.recordStopped(150);
+  stats.recordStopped(150, 150);
   stats.recordDrain({
     pendingMsAtStart: 40,
     requestedMs: 100,

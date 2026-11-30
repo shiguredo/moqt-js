@@ -8,11 +8,12 @@
  * 別の段 (受信・復号・音声出力) なのかを数値で切り分けるために使う。累積のカウンタだけでは
  * 「何ミリ秒分の音が鳴らなかったか」が分からないため、長さも数える。
  *
- * - 時刻はすべて `performance.now()` と同じ軸のミリ秒である。再生予定時刻は LOC の
+ * - 予定・到着・実際の開始の計器は `performance.now()` と同じ軸のミリ秒である。再生予定時刻は LOC の
  *   TIMESTAMP から `src/playout/timeline.ts` が決めた時刻であり、鳴り始める時刻は
  *   `AudioContext` の時計へ予約した時刻を `AudioClockBridge` で同じ軸へ換算した値である
  *   (出力時計で換算できた場合の AudioContext の予約時刻であり、下流の HTMLAudioElement や
  *   デバイスがさらに足す遅延は含まない)
+ * - 停止台帳の予約区間はそのまま AudioContext の軸で持つ。独立して計器を使う場合の既定は performance 軸。
  * - 分布 (p50 / p95 / max) は直近の窓 (既定 10 秒) の値から求める
  * - 鳴らなかった量は購読の開始 (reset) からの累積である。理由ごとに数え、和は合計に一致する
  * - 鳴ったが無音だった区間 (穴)、バッファ境界の段差、予約の追い越しも累積で数える。
@@ -21,7 +22,7 @@
  * - 時間軸の再生予定時刻を使わずに鳴らした音 (LOC TIMESTAMP が壁時計でない、jitter buffer
  *   が無効、トラックの基準が共有されていない) は、到着から一定の遅れで鳴らす計画に載せ、
  *   `arrivalPlannedFrames` に数える。時間軸が予定を決めていれば、その予定との差 (余裕と
- *   遅れ) は分布へ入れる (`unplannedFrames` は、どちらの計画も持たないまま鳴らした音の数)
+ *   遅れ) は分布へ入れる
  * - ブラウザ API に依存しない。時刻は呼び出し側が引数で渡す
  */
 
@@ -34,6 +35,8 @@ export const AUDIO_PLAYOUT_TIMING_WINDOW_MS = 10_000;
 
 /** 残す直近の「鳴らさなかった音」の数 */
 export const MAX_RECENT_AUDIO_MISSES = 30;
+// 実出力時計や Worklet の返答が得られなくても、計器が再生時間に比例して増えないようにする。
+const MAX_PENDING_RESERVATIONS = 2_048;
 
 /**
  * バッファ境界の段差を異常とみなす振幅 (0 から 1)
@@ -48,14 +51,14 @@ export const AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD = 0.05;
  * 鳴らさなかった理由
  *
  * - `backlog`: 並べすぎて捨てた (再生が追いついていない)
+ * - `staleMedia`: 順序が逆転した古い音を未確定の空きへ差し込めなかった
  * - `catchUp`: relay の cache から追いつく途中で鳴らさなかった (意図的なもの)
  * - `error`: 鳴らす準備 (詰め・補間・予約) の途中で失敗した
  * - `stopped`: 予約したまま再生を止めた (予約済みの音が切り捨てられた)
  *
- * 鳴り遅れを理由に捨てることはない。音がまだ鳴っている間は遅れたまま鳴らし続け、音が
- * 途切れたときだけ到着基準へ並べ直す (src/playout/audioPlayout.ts)
+ * 媒体順が正しい音は単なる鳴り遅れだけでは捨てない。
  */
-export const AUDIO_MISS_REASONS = ["backlog", "catchUp", "error", "stopped"] as const;
+export const AUDIO_MISS_REASONS = ["backlog", "staleMedia", "catchUp", "error", "stopped"] as const;
 
 /** 鳴らさなかった理由 */
 export type AudioMissReason = (typeof AUDIO_MISS_REASONS)[number];
@@ -125,7 +128,7 @@ export interface MediaPlayoutDrainOptions {
  * 待って鳴らせた量はこの値で読む。
  */
 export interface MediaPlayoutDrainStats {
-  /** drain を始めた時点で予約されていた長さ (ミリ秒) */
+  /** drain 開始時の予約残 (ミリ秒)。差し込みは終了までに Worklet の受理が分かった分だけ含む。 */
   readonly pendingMsAtStart: number;
   /** drain で待つと決めた上限の時間 (ミリ秒) */
   readonly requestedMs: number;
@@ -175,10 +178,16 @@ export interface AudioPlayoutTimingSnapshot {
   readonly startDelayMs: TimingSummary | null;
   /** 予定からどれだけ過ぎて鳴るかの分布 (直近の窓、ミリ秒)。0 なら予定どおり */
   readonly latenessMs: TimingSummary | null;
-  /** 鳴らすと決めた音の数 (累積。到着基準で鳴らした音を含む) */
+  /** 主スレッドで鳴らすと決めた音の数 (累積。Worklet へ送った差し込みを含む) */
   readonly playedFrames: number;
-  /** 鳴らすと決めた音の長さの合計 (ミリ秒、累積。詰めた分を引いた後) */
+  /** 主スレッドで鳴らすと決めた長さの合計 (ミリ秒、累積。加工後。差し込みの拒否分を引かない) */
   readonly playedMs: number;
+  /** 既存の空きへ差し込むため Worklet へ送った音の数。実際の描画回数ではない。 */
+  readonly repairScheduledFrames: number;
+  /** Worklet から拒否が通知された差し込みの数。未予約の破棄や停止による切り捨てとは分ける。 */
+  readonly repairRejectedFrames: number;
+  /** Worklet が受理しなかった差し込み予約の媒体長 (ミリ秒)。 */
+  readonly repairRejectedMs: number;
   /**
    * 到着基準の計画で鳴らした音の数 (累積)
    *
@@ -189,11 +198,9 @@ export interface AudioPlayoutTimingSnapshot {
    * `latenessMs` のどちらも null になるため、時間軸が予定を決められているかはその 2 つで読む
    */
   readonly arrivalPlannedFrames: number;
-  /** 到着基準の計画も持たないまま鳴らした音の数 (累積。通常は 0) */
-  readonly unplannedFrames: number;
-  /** 鳴らさなかった音の数 (累積) */
+  /** 鳴らさなかった音の数 (累積)。Worklet が拒否した差し込みは含まない。 */
   readonly missedFrames: number;
-  /** 鳴らさなかった音の長さの合計 (ミリ秒、累積) */
+  /** `missedFrames` に数えた音の長さの合計 (ミリ秒、累積) */
   readonly missedMs: number;
   /** 鳴らさなかった理由ごとの数と長さ (累積)。和は missedFrames / missedMs に一致する */
   readonly missedByReason: Readonly<Record<AudioMissReason, AudioMissTotal>>;
@@ -227,21 +234,12 @@ export interface AudioPlayoutTimingSnapshot {
    *
    * AudioWorklet が実際に描画した区間を非同期に通知する。初期の無音は含まないが、
    * DTX、配信の終了後や長い途絶は区別せず含む。発話中の音切れの回数とは異なる。
-   * 旧予約経路の比較計測では、予約の隙間から補間長を引いた値を記録する
    */
   readonly gapCount: number;
   /** 出力側の補間で埋まらなかった長さ (ミリ秒、累積)。発話中の無音とは範囲が異なる */
   readonly gapMs: number;
   /** 未補間の連続区間の最大 (ミリ秒)。継続中の区間も通知のたびに更新する */
   readonly gapMaxMs: number;
-  /**
-   * 未補間区間の回数 (累積)。現行の出力側補間では gapCount と同じである。
-   * 旧予約経路の比較計測では、先行予約できなかった区間だけを数える。
-   * 過去の計測との互換のため残す。再生予算を増やす入力には使わない
-   */
-  readonly unrecoverableGapCount: number;
-  /** 未補間の長さ (ミリ秒、累積)。現行出力では gapMs と同じ。旧予約計測ではその部分集合 */
-  readonly unrecoverableGapMs: number;
   /**
    * 予約した時刻を `AudioContext.currentTime` が追い越した回数 (累積)
    *
@@ -261,8 +259,8 @@ export interface AudioPlayoutTimingSnapshot {
   /**
    * 出力の切り替え位置の段差がしきい値を超えた回数 (累積)
    *
-   * 現行出力ではレート変換後の実 PCM を測る。フェード全体や発話の音質を評価する
-   * 値ではなく、正常な音声でも超えることがある。旧予約経路では予約サンプルの推定値
+   * レート変換後の実 PCM を測る。フェード全体や発話の音質を評価する値ではなく、
+   * 正常な音声でも超えることがある。
    */
   readonly boundaryStepCount: number;
   /** バッファ境界の段差の最大 (サンプル振幅単位。記録期間中の最大) */
@@ -293,8 +291,10 @@ export const EMPTY_AUDIO_PLAYOUT_TIMING: AudioPlayoutTimingSnapshot = {
   latenessMs: null,
   playedFrames: 0,
   playedMs: 0,
+  repairScheduledFrames: 0,
+  repairRejectedFrames: 0,
+  repairRejectedMs: 0,
   arrivalPlannedFrames: 0,
-  unplannedFrames: 0,
   missedFrames: 0,
   missedMs: 0,
   missedByReason: emptyMissTotals(),
@@ -306,8 +306,6 @@ export const EMPTY_AUDIO_PLAYOUT_TIMING: AudioPlayoutTimingSnapshot = {
   gapCount: 0,
   gapMs: 0,
   gapMaxMs: 0,
-  unrecoverableGapCount: 0,
-  unrecoverableGapMs: 0,
   lateStartCount: 0,
   lateStartMaxMs: 0,
   pushStartCount: 0,
@@ -344,6 +342,27 @@ interface LastPlayRecord {
   readonly latenessMs: number | null;
 }
 
+interface AudioReservationInterval {
+  readonly startMs: number;
+  readonly endMs: number;
+}
+
+interface AudioContextReservation {
+  /** AudioContext の時計上で予約した開始位置 (ミリ秒)。 */
+  readonly startMs: number;
+  /** 同じ時計上で既に鳴った位置 (ミリ秒)。 */
+  readonly outputPositionMs: number;
+}
+
+interface PendingAudioRepair extends AudioReservationInterval {
+  readonly durationMs: number;
+  state: "awaiting" | "accepted" | "stopped";
+}
+
+function remainingAudioMs(reservation: AudioReservationInterval, positionMs: number): number {
+  return Math.max(0, reservation.endMs - Math.max(reservation.startMs, positionMs));
+}
+
 /**
  * 音声の再生の観測を記録し、観測値を求める
  *
@@ -359,13 +378,17 @@ export class AudioPlayoutTimingStats {
   private readonly startDelays = new TimedValues();
   private readonly latenesses = new TimedValues();
   private lastPlay: LastPlayRecord | null = null;
-  // まだ鳴り終わっていない音の区間 (ミリ秒)。鳴らさずに止めた分を数えるために持つ
-  // (鳴り始めていても終わっていない区間を含む。`recordStopped` が残りの長さを数える)
-  private pending: { startMs: number; endMs: number }[] = [];
+  // 同じ出力の、まだ鳴り終わっていない区間。出力を取り直すときは座標ごと破棄する。
+  private pending: AudioReservationInterval[] = [];
+  private prunedPositionMs = Number.NEGATIVE_INFINITY;
+  // 差し込みの配送結果は予約 ID で引く。受理前は停止台帳へ入れず、PCM も保持しない。
+  private readonly awaitingRepairs = new Map<number, PendingAudioRepair>();
   private playedFrames = 0;
   private playedMs = 0;
+  private repairScheduledFrames = 0;
+  private repairRejectedFrames = 0;
+  private repairRejectedMs = 0;
   private arrivalPlannedFrames = 0;
-  private unplannedFrames = 0;
   private missedFrames = 0;
   private missedMs = 0;
   private missedTotals = emptyMissTotals();
@@ -377,12 +400,10 @@ export class AudioPlayoutTimingStats {
   private sampleRateMismatchFrames = 0;
   private contextSampleRate: number | null = null;
   private decodedSampleRate: number | null = null;
-  // 補間で埋まらなかった無音の穴 (回数・合計 ms・最大 ms) と、そのうち予約できなかった分
+  // 補間で埋まらなかった無音の区間 (回数・合計 ms・最大 ms)
   private gapCount = 0;
   private gapMs = 0;
   private gapMaxMs = 0;
-  private unrecoverableGapCount = 0;
-  private unrecoverableGapMs = 0;
   // 予約した時刻を currentTime が追い越した回数と最大 (ms)
   private lateStartCount = 0;
   private lateStartMaxMs = 0;
@@ -418,6 +439,7 @@ export class AudioPlayoutTimingStats {
    * @param playedMs - 鳴る長さ (ミリ秒。詰めた分を引いた後)
    * @param basis - 鳴らす時刻を決めるのに使った計画。到着基準 (`arrival`) の音は
    *   `arrivalPlannedFrames` に数える
+   * @param reservation - 停止台帳で使う AudioContext 上の予約開始位置と実出力の位置
    */
   recordPlay(
     arrivalMs: number,
@@ -425,8 +447,31 @@ export class AudioPlayoutTimingStats {
     startMs: number,
     playedMs: number,
     basis: AudioPlayoutBasis,
+    reservation: AudioContextReservation,
   ): void {
-    this.prunePending(arrivalMs);
+    const durationMs = Math.max(0, playedMs);
+    this.recordPlayPlan(arrivalMs, targetMs, startMs, durationMs, basis);
+    const interval = this.makeReservationInterval(reservation, durationMs);
+    this.appendPending(interval);
+  }
+
+  /** 既に鳴った予約を落とすときも、新しい予約と同じ出力座標を使う。 */
+  private makeReservationInterval(
+    reservation: AudioContextReservation,
+    durationMs: number,
+  ): AudioReservationInterval {
+    this.prunePending(reservation.outputPositionMs);
+    return { startMs: reservation.startMs, endMs: reservation.startMs + durationMs };
+  }
+
+  /** 主スレッドで決めた再生予定と停止台帳は別に持つ。 */
+  private recordPlayPlan(
+    arrivalMs: number,
+    targetMs: number | null,
+    startMs: number,
+    durationMs: number,
+    basis: AudioPlayoutBasis,
+  ): void {
     const startDelayMs = startMs - arrivalMs;
     const slackMs = targetMs === null ? null : targetMs - arrivalMs;
     // 前の音の終わりへ揃えるスナップで、音が予定より最大 0.5 ms 早く鳴ることがある。
@@ -436,10 +481,6 @@ export class AudioPlayoutTimingStats {
     if (basis === "arrival") {
       // 到着基準の計画に載せた音である (時間軸が予定を決めていても使っていない)
       this.arrivalPlannedFrames++;
-    } else if (targetMs === null) {
-      // 到着基準の計画も持たない音。呼び出し側が計画を渡していない取りこぼしであり、
-      // 通常は 0 になる
-      this.unplannedFrames++;
     }
     if (slackMs !== null && latenessMs !== null) {
       this.slacks.push(arrivalMs, slackMs);
@@ -447,8 +488,7 @@ export class AudioPlayoutTimingStats {
     }
     this.lastPlay = { targetMs, arrivalMs, startMs, slackMs, startDelayMs, latenessMs };
     this.playedFrames++;
-    this.playedMs += Math.max(0, playedMs);
-    this.pending.push({ startMs, endMs: startMs + Math.max(0, playedMs) });
+    this.playedMs += durationMs;
   }
 
   /**
@@ -457,7 +497,6 @@ export class AudioPlayoutTimingStats {
    * 音が捨てられた時刻で数える。予定と到着の両方が分かるときだけ、捨てた時点の余裕を残す
    */
   recordMiss(miss: AudioPlayoutMiss): void {
-    this.prunePending(miss.atMs);
     const slackMs =
       miss.targetMs === null || miss.arrivalMs === null ? null : miss.targetMs - miss.arrivalMs;
     this.addMiss({
@@ -475,35 +514,38 @@ export class AudioPlayoutTimingStats {
    * パネルの削除) と鳴らないまま切り捨てられる。ここで数えないと、この分はどの統計にも
    * 現れない。既に鳴り始めている音は、残りの長さだけを数える。
    *
-   * @param nowMs - 止めた時刻 (ミリ秒)
+   * @param atMs - 記録時刻 (`performance.now()` 軸のミリ秒)
+   * @param positionMs - 予約と同じ AudioContext 上で実際に鳴った位置 (ミリ秒)
    */
-  recordStopped(nowMs: number): void {
-    this.prunePending(nowMs);
+  recordStopped(atMs: number, positionMs: number): void {
+    this.prunePending(positionMs);
     for (const pending of this.pending) {
-      const remainingMs = pending.endMs - Math.max(pending.startMs, nowMs);
+      const remainingMs = remainingAudioMs(pending, positionMs);
       if (remainingMs <= 0) {
         continue;
       }
       this.addMiss({
-        wallClockMs: this.timeOriginMs + nowMs,
+        wallClockMs: this.timeOriginMs + atMs,
         reason: "stopped",
         durationMs: remainingMs,
         slackMs: null,
       });
     }
     this.pending = [];
+    // 期限後の受理で次の停止へ予約を戻さない。拒否の観測だけは返答が届けば記録する。
+    for (const repair of this.awaitingRepairs.values()) repair.state = "stopped";
   }
 
   /**
    * 最後に鳴り終わる予約の時刻 (ミリ秒)
    *
    * 停止時に「あとどれだけ待てば予約済みが鳴り終わるか」を決めるのに使う。鳴り終わって
-   * いない予約が無ければ null。時刻は `performance.now()` と同じ軸である
+   * いない予約が無ければ null。時刻は停止台帳の予約と同じ軸である
    *
-   * @param nowMs - 求める時刻 (ミリ秒)
+   * @param positionMs - 予約と同じ軸で実際に鳴った位置 (ミリ秒)
    */
-  pendingEndMs(nowMs: number): number | null {
-    this.prunePending(nowMs);
+  pendingEndMs(positionMs: number): number | null {
+    this.prunePending(positionMs);
     let endMs: number | null = null;
     for (const pending of this.pending) {
       if (endMs === null || pending.endMs > endMs) {
@@ -519,15 +561,40 @@ export class AudioPlayoutTimingStats {
    * 停止した時点で切ることになる量である。`recordStopped` の直前に読むと、上限で切る量を
    * 待ち時間の側から先に読める
    *
-   * @param nowMs - 求める時刻 (ミリ秒)
+   * @param positionMs - 予約と同じ軸で実際に鳴った位置 (ミリ秒)
    */
-  pendingMs(nowMs: number): number {
-    this.prunePending(nowMs);
+  pendingMs(positionMs: number): number {
+    this.prunePending(positionMs);
     let totalMs = 0;
     for (const pending of this.pending) {
-      totalMs += Math.max(0, pending.endMs - Math.max(pending.startMs, nowMs));
+      totalMs += remainingAudioMs(pending, positionMs);
     }
     return totalMs;
+  }
+
+  /**
+   * drain 開始時の位置と予約残を保持する。未応答の差し込みは後で受理が分かった分だけを、
+   * 返答時ではなく開始時の出力位置で数える。
+   */
+  capturePendingMs(positionMs: number): () => number {
+    const confirmedMs = this.pendingMs(positionMs);
+    const repairs = [...this.awaitingRepairs.values()].filter(
+      (repair) => repair.state === "awaiting",
+    );
+    return () => {
+      let totalMs = confirmedMs;
+      for (const repair of repairs) {
+        if (repair.state === "accepted") totalMs += remainingAudioMs(repair, positionMs);
+      }
+      return totalMs;
+    };
+  }
+
+  get hasUnconfirmedRepairs(): boolean {
+    for (const repair of this.awaitingRepairs.values()) {
+      if (repair.state === "awaiting") return true;
+    }
+    return false;
   }
 
   /**
@@ -570,8 +637,10 @@ export class AudioPlayoutTimingStats {
       latenessMs: summarizeTimings(this.latenesses.current()),
       playedFrames: this.playedFrames,
       playedMs: this.playedMs,
+      repairScheduledFrames: this.repairScheduledFrames,
+      repairRejectedFrames: this.repairRejectedFrames,
+      repairRejectedMs: this.repairRejectedMs,
       arrivalPlannedFrames: this.arrivalPlannedFrames,
-      unplannedFrames: this.unplannedFrames,
       missedFrames: this.missedFrames,
       missedMs: this.missedMs,
       missedByReason,
@@ -583,8 +652,6 @@ export class AudioPlayoutTimingStats {
       gapCount: this.gapCount,
       gapMs: this.gapMs,
       gapMaxMs: this.gapMaxMs,
-      unrecoverableGapCount: this.unrecoverableGapCount,
-      unrecoverableGapMs: this.unrecoverableGapMs,
       lateStartCount: this.lateStartCount,
       lateStartMaxMs: this.lateStartMaxMs,
       pushStartCount: this.pushStartCount,
@@ -595,46 +662,14 @@ export class AudioPlayoutTimingStats {
     };
   }
 
-  /**
-   * 穴として残した区間を 1 つ記録する
-   *
-   * 呼び出し側 (`AudioPlayoutSession`) が、隙間の合計から実際に補間で埋めた長さを引いた
-   * 残りを渡す。補間バッファ内のフェードは生成長に含めるが、出力の gain フェード自体で
-   * 補間の長さを追加することはない。
-   * 予約できる最も早い時刻より前だった長さは `unrecoverableMs` として別に数える
-   * (`unrecoverableMs` は `uncoveredMs` に含まれる)
-   *
-   * @param gap.uncoveredMs - 補間で埋まらなかった長さ (ミリ秒。0 以下と非有限は無視する)
-   * @param gap.unrecoverableMs - そのうち予約できる最も早い時刻より前だった長さ (ミリ秒)
-   */
-  recordGap(gap: { uncoveredMs: number; unrecoverableMs: number }): void {
-    if (!Number.isFinite(gap.uncoveredMs) || !Number.isFinite(gap.unrecoverableMs)) {
-      return;
-    }
-    const uncoveredMs = Math.max(0, gap.uncoveredMs);
-    if (uncoveredMs <= 0) {
-      return;
-    }
-    this.gapCount += 1;
-    this.gapMs += uncoveredMs;
-    this.gapMaxMs = Math.max(this.gapMaxMs, uncoveredMs);
-    const unrecoverableMs = Math.min(uncoveredMs, Math.max(0, gap.unrecoverableMs));
-    if (unrecoverableMs > 0) {
-      this.unrecoverableGapCount += 1;
-      this.unrecoverableGapMs += unrecoverableMs;
-    }
-  }
-
   /** 出力済みの未補間区間を反映する。到着時点の予約空白では判定しない。 */
-  recordRenderedGap(milliseconds: number, count: number, maximumMs = 0): void {
+  recordRenderedGap(milliseconds: number, count: number, maximumMs: number): void {
     if (!Number.isFinite(maximumMs) || maximumMs < 0) return;
     if (!Number.isFinite(milliseconds) || milliseconds < 0 || !Number.isInteger(count) || count < 0)
       return;
-    this.gapMs += Math.max(0, milliseconds);
-    this.gapCount += Math.max(0, count);
+    this.gapMs += milliseconds;
+    this.gapCount += count;
     this.gapMaxMs = Math.max(this.gapMaxMs, maximumMs);
-    this.unrecoverableGapMs += Math.max(0, milliseconds);
-    this.unrecoverableGapCount += Math.max(0, count);
   }
 
   /** 描画済みの境界だけを計上し、予約 PCM の差を実出力の差として扱わない。 */
@@ -669,25 +704,6 @@ export class AudioPlayoutTimingStats {
     }
     this.pushStartCount += 1;
     this.pushStartMaxMs = Math.max(this.pushStartMaxMs, pushMs);
-  }
-
-  /**
-   * バッファ境界の段差を 1 つ記録する
-   *
-   * 段差が `AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD` を超えたときだけ回数を数え、最大は
-   * しきい値以下でも更新する (実際にどれだけ近づいたかを読めるようにする)
-   *
-   * @param step - 境界の段差 (0 から 1 の振幅)。非有限なら記録しない
-   */
-  recordBoundaryStep(step: number): void {
-    if (!Number.isFinite(step)) {
-      return;
-    }
-    const amplitude = Math.abs(step);
-    this.boundaryStepMax = Math.max(this.boundaryStepMax, amplitude);
-    if (amplitude > AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD) {
-      this.boundaryStepCount += 1;
-    }
   }
 
   /**
@@ -726,17 +742,71 @@ export class AudioPlayoutTimingStats {
     }
   }
 
+  /** 差し込みを送信した計画を数え、Worklet の返答に備えて区間を予約 ID と対応付ける。 */
+  recordRepairScheduled(
+    repairId: number,
+    arrivalMs: number,
+    targetMs: number | null,
+    startMs: number,
+    mediaDurationMs: number,
+    basis: AudioPlayoutBasis,
+    reservation: AudioContextReservation,
+  ): void {
+    const durationMs = Math.max(0, mediaDurationMs);
+    this.repairScheduledFrames++;
+    // 遅着をきっかけに開始位置を決め直さない。比較用の目標の有無ではなく空きの基準を使う。
+    this.recordPlayPlan(arrivalMs, targetMs, startMs, durationMs, basis);
+    this.awaitingRepairs.set(repairId, {
+      ...this.makeReservationInterval(reservation, durationMs),
+      durationMs,
+      state: "awaiting",
+    });
+    if (this.awaitingRepairs.size > MAX_PENDING_RESERVATIONS) {
+      const oldest = this.awaitingRepairs.keys().next().value;
+      if (oldest !== undefined) this.awaitingRepairs.delete(oldest);
+    }
+  }
+
+  /** 受理した差し込みだけを停止台帳に登録し、拒否は専用の計器だけに記録する。 */
+  recordRepairResult(repairId: number, accepted: boolean): void {
+    const repair = this.awaitingRepairs.get(repairId);
+    if (repair === undefined) return;
+    this.awaitingRepairs.delete(repairId);
+    if (accepted) {
+      if (repair.state !== "awaiting") return;
+      repair.state = "accepted";
+      this.appendPending(repair);
+    } else {
+      this.repairRejectedFrames++;
+      this.repairRejectedMs += repair.durationMs;
+    }
+  }
+
+  /** 別の出力へ停止台帳の座標を持ち越さない。累積や予定時刻の計器はそのまま残す。 */
+  clearReservations(): void {
+    this.pending = [];
+    this.prunedPositionMs = Number.NEGATIVE_INFINITY;
+    this.discardUnconfirmedRepairs();
+  }
+
+  /** 出力を手放した後に届く返答では、停止台帳を更新しない。 */
+  discardUnconfirmedRepairs(): void {
+    this.awaitingRepairs.clear();
+  }
+
   /** 記録をすべて捨てて初期状態に戻す */
   reset(): void {
     this.slacks.clear();
     this.startDelays.clear();
     this.latenesses.clear();
     this.lastPlay = null;
-    this.pending = [];
+    this.clearReservations();
     this.playedFrames = 0;
     this.playedMs = 0;
+    this.repairScheduledFrames = 0;
+    this.repairRejectedFrames = 0;
+    this.repairRejectedMs = 0;
     this.arrivalPlannedFrames = 0;
-    this.unplannedFrames = 0;
     this.missedFrames = 0;
     this.missedMs = 0;
     this.missedTotals = emptyMissTotals();
@@ -749,8 +819,6 @@ export class AudioPlayoutTimingStats {
     this.gapCount = 0;
     this.gapMs = 0;
     this.gapMaxMs = 0;
-    this.unrecoverableGapCount = 0;
-    this.unrecoverableGapMs = 0;
     this.lateStartCount = 0;
     this.pushStartCount = 0;
     this.pushStartMaxMs = 0;
@@ -760,8 +828,20 @@ export class AudioPlayoutTimingStats {
   }
 
   /** 鳴り終わった予約を落とす */
-  private prunePending(nowMs: number): void {
-    this.pending = this.pending.filter((pending) => pending.endMs > nowMs);
+  private prunePending(positionMs: number): void {
+    if (positionMs <= this.prunedPositionMs) return;
+    this.prunedPositionMs = positionMs;
+    this.pending = this.pending.filter((pending) => pending.endMs > positionMs);
+  }
+
+  private appendPending(interval: AudioReservationInterval): void {
+    // 受理が描画より遅く届いた差し込みを台帳へ戻さない。
+    if (interval.endMs <= this.prunedPositionMs) return;
+    if (this.pending.length >= MAX_PENDING_RESERVATIONS) {
+      // 出力を観測できない場合だけの保護。古い部分をまとめて捨て、毎回詰め直さない。
+      this.pending.splice(0, MAX_PENDING_RESERVATIONS / 4);
+    }
+    this.pending.push(interval);
   }
 
   /** 鳴らさなかった 1 件を累積と直近の一覧へ加える */

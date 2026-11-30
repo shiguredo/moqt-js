@@ -24,7 +24,6 @@ import type { AuthorizationToken, Location, LocationFilter } from "../message";
 import {
   CATALOG_TRACK_NAME,
   getAudioTracks,
-  getTrackByName,
   getVideoTracks,
   type Catalog,
   type CatalogTrack,
@@ -566,22 +565,20 @@ export class CatalogSubscription {
 
     // Audio トラック情報を取得
     if (this.deps.options.audio) {
-      const audioTrackName = this.deps.options.audio.trackName ?? DEFAULT_AUDIO_TRACK_NAME;
       this.state.audioTrackInfo = this.resolveTrackInfo(
         catalog,
         getAudioTracks(catalog),
-        audioTrackName,
+        this.deps.options.audio.trackName,
         "audio",
       );
     }
 
     // Video トラック情報を取得
     if (this.deps.options.video) {
-      const videoTrackName = this.deps.options.video.trackName ?? DEFAULT_VIDEO_TRACK_NAME;
       this.state.videoTrackInfo = this.resolveTrackInfo(
         catalog,
         getVideoTracks(catalog),
-        videoTrackName,
+        this.deps.options.video.trackName,
         "video",
       );
     }
@@ -745,31 +742,33 @@ export class CatalogSubscription {
   /**
    * 要求メディアのトラック情報を解決する
    *
-   * `candidates` (role 絞り込み結果) が空の場合のみカタログ全体から
-   * 名前一致で探す (role は draft-ietf-moq-msf-02 §5.2.7 の optional
-   * フィールド)。全体検索でも見つからなければ `null` のままにし、
-   * 先頭トラックは採用しない。`candidates` 非空時の名前不一致は
-   * 従来どおり先頭を採用する (後方互換維持)。
+   * 名前を明示した場合は一致するトラックだけを採る。名前を省略した場合は
+   * 既定名で探し、一致しなければ要求した role の先頭を採る。
+   * role は draft-ietf-moq-msf-02 §5.2.7 で省略可能である。要求した role の候補が
+   * 無いときだけ role を省略したトラックを名前で探す。別の role は採らない。
    * 未解決時は onError で通知する (throw せず他方メディアは継続する)。
    *
-   * @param catalog 解決対象のカタログ (candidates が空の場合の全体検索用)
+   * @param catalog 解決対象のカタログ (role を省略したトラックの検索用)
    * @param candidates role 絞り込み結果の候補配列
-   * @param trackName 要求トラック名 (未指定時は呼び出し側で既定名に解決済み)
-   * @param kind エラー文言用のメディア種別
+   * @param trackName 明示されたトラック名 (省略時は undefined)
+   * @param kind 既定名とエラー文言を決めるメディア種別
    * @returns 解決したトラック情報 (未解決時は null)
    */
   private resolveTrackInfo(
     catalog: Catalog,
     candidates: CatalogTrack[],
-    trackName: string,
+    trackName: string | undefined,
     kind: "audio" | "video",
   ): CatalogTrack | null {
-    const found =
-      candidates.find((t) => t.name === trackName) ??
-      (candidates.length === 0 ? getTrackByName(catalog, trackName) : candidates[0]) ??
-      null;
+    const name =
+      trackName ?? (kind === "audio" ? DEFAULT_AUDIO_TRACK_NAME : DEFAULT_VIDEO_TRACK_NAME);
+    const named =
+      candidates.length === 0
+        ? catalog.tracks.find((track) => track.name === name && track.role === undefined)
+        : candidates.find((track) => track.name === name);
+    const found = named ?? (trackName === undefined ? candidates[0] : undefined) ?? null;
     if (found === null) {
-      this.deps.reportError(new Error(`${kind} track '${trackName}' not found in catalog`));
+      this.deps.reportError(new Error(`${kind} track '${name}' not found in catalog`));
     }
     return found;
   }

@@ -548,10 +548,8 @@ test("observe: 受信側が溜めたまま戻らない状態では、直った�
 });
 
 /**
- * 完了条件 (欠陥 4 の再現): 入力の遅れを渡さない (導入前の挙動) と同じ入力では、出力の遅れが
- * 250 ms のまま 5 秒続いた時点で床が 250 ms へ追いつき、それ以降は作り直しを求めなくなる。
- * 20 秒に受信側が直っても、復号器に溜まった音は実時間でしか出てこないため、40 秒間 250 ms の
- * まま固定される (実装を駆動した再現と同じ形)。
+ * 入力の遅れを測れない状態では、長く続く出力遅れを新しい床とする。同じ遅れに対して
+ * リセットを繰り返さない (出力の遅れだけでは経路と復号器を区別できないため)。
  */
 test("observe: 入力の遅れを渡さないと、床が出力の遅れへ追いついて求めなくなる", () => {
   const run = observeStuckDecoder(new AudioReceiveCatchUp(), false);
@@ -586,16 +584,11 @@ test("observe: 経路が恒久的に悪化した状態では作り直しを求�
 
   assert.deepEqual(startTimesMs(steps), [], "入力の遅れも同じだけ上がるため求めないこと");
   assert.equal(catchUp.snapshot().decodeLagMs, HEALTHY_DECODE_LAG_MS);
-  // 入力の遅れを渡さない場合は、同じ入力でも段差として作り直しを求める (導入前の挙動)。
-  // 床が出力の遅れへ追いつくまで、クールダウンごとに繰り返す
-  const legacy = observeSeries(new AudioReceiveCatchUp(), lagsMs);
-  assert.isAbove(startTimesMs(legacy).length, 1, "導入前は段差で作り直しを繰り返すこと");
 });
 
 /**
- * 完了条件: 入力の遅れが測れないとき (TIMESTAMP が無い、Timescale がある) は、出力の遅れを
- * そのまま使う。入力の遅れを導入する前と同じ挙動であり、測れないことを理由に作り直しを
- * 止めない。
+ * 入力の遅れが測れないとき (TIMESTAMP が無い、Timescale がある) も、出力の遅れの急増から
+ * 追いつきを始められる。
  */
 test("observe: 入力の遅れが測れないときは、出力の遅れをそのまま使う", () => {
   const catchUp = new AudioReceiveCatchUp();

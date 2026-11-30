@@ -7,13 +7,14 @@
  */
 
 import { test, assert } from "vite-plus/test";
+import type { AvSyncStats } from "moqt-js";
 import type { AudioPublishCatchUpStats } from "../../../src/audioPublishCatchUp.ts";
 import type { AudioTimestampOffsetStats } from "../../../src/audioTimestampClock.ts";
 import {
   PLAYOUT_BASE_UNSHARED_HOLD_MS,
   PLAYOUT_MAX_COMPENSATED_DIFFERENCE_MS,
 } from "../../../src/playout/timeline.ts";
-import { EMPTY_AV_SYNC, type AvSyncSnapshot } from "../signals/subscriber.ts";
+import { EMPTY_AV_SYNC } from "../signals/subscriber.ts";
 import {
   AUDIO_CONTEXT_NARROWBAND_SAMPLE_RATES,
   AUDIO_CONTEXT_NOT_RUNNING_WARN_MS,
@@ -39,7 +40,7 @@ const PINNED_EXTRA_MS = PLAYOUT_MAX_COMPENSATED_DIFFERENCE_MS - SYNC_PINNED_TOLE
 /** 制御中の同期の推定値を作り、対象の内訳だけを上書きする */
 function avSyncWith(options: {
   sharingBases?: boolean;
-  unsharedReason?: AvSyncSnapshot["delays"]["unsharedReason"];
+  unsharedReason?: AvSyncStats["delays"]["unsharedReason"];
   audioExtraMs?: number;
   videoExtraMs?: number;
   baseDifferenceMs?: number | null;
@@ -48,7 +49,7 @@ function avSyncWith(options: {
   presentationDelayCapMs?: number;
   audioJitterMs?: number;
   videoJitterMs?: number;
-}): AvSyncSnapshot {
+}): AvSyncStats {
   return {
     ...EMPTY_AV_SYNC,
     delays: {

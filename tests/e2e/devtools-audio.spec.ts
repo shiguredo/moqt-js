@@ -211,7 +211,6 @@ test("ダミー音声は MediaStreamTrackProcessor が使えるブラウザで�
 });
 
 // Tracks カードで映像と音声のトラック名を別々に設定でき、Copy URL で往復できる。
-// 旧 URL の trackName は映像トラック名として読み続ける (共有済みの URL を壊さない)
 test("Tracks カードのトラック名が UI から URL へ反映され、生成された URL から復元される", async ({
   page,
 }) => {
@@ -231,7 +230,7 @@ test("Tracks カードのトラック名が UI から URL へ反映され、生�
 
   await expect(page).toHaveURL(/videoTrackName=cam/);
   await expect(page).toHaveURL(/audioTrackName=mic/);
-  // 書き出しは新しいキーだけにする
+  // 音声と映像に共通の trackName は書き出さない
   await expect(page).not.toHaveURL(/[?&]trackName=/);
 
   // 生成された URL を開き直すと設定が復元される (UI → signal → URL → signal の往復)
@@ -239,9 +238,9 @@ test("Tracks カードのトラック名が UI から URL へ反映され、生�
   await expect(page.getByTestId("video-track-name")).toHaveValue("cam");
   await expect(page.getByTestId("audio-track-name")).toHaveValue("mic");
 
-  // 旧 URL の trackName は映像トラック名として復元する
+  // trackName は設定として読まないため、どちらのトラック名も既定のまま
   await page.goto(`${DEVTOOLS_URL}?trackName=legacy`);
-  await expect(page.getByTestId("video-track-name")).toHaveValue("legacy");
+  await expect(page.getByTestId("video-track-name")).toHaveValue("video");
   await expect(page.getByTestId("audio-track-name")).toHaveValue("audio");
 });
 

@@ -13,9 +13,9 @@ import type { Location } from "../message";
  * 完全一致で引くと、この 100 マイクロ秒のずれで引けなくなり、種類を失った音が共有の時間軸へ
  * 記録されなくなる。実測 (CI の runner) では、音声の基準の遅れが 116 ms の
  * まま更新されなくなり、次に一致した観測で 630 ms、836 ms へ飛んで、A/V の基準の共有が解除
- * された。一致する記録が無いときは、許容の中では最も近い記録を引く。ずれて引く (順番で
- * 決め打ちする) と、出力が欠けたときに以降の対応が 1 つずつずれ、位置の判定を誤るため、
- * timestamp の差が許容の中にある記録だけを引く。
+ * された。一致する記録が無いときは、許容の中では最も近い記録を引く。順番で決め打ちすると、
+ * 出力が欠けたときに以降の対応が 1 つずつずれる。完全一致や最も近い記録も、種類や遅れの
+ * 推定には使えるが、許容の中に複数の候補があるときに予約順を決める根拠にはならない。
  *
  * 許容の中でも引けない状態が続くことがある。実測 (実リレー、CPU を 6 倍に遅くした再現、音声
  * 50 個/秒) では、記録と復号の出力の timestamp の格子が 9.7 ms ずれ、その差がそのまま
@@ -176,15 +176,15 @@ export class LastTimestampKind<K extends string> {
  *
  * - `wallClock`: TIMESCALE が無い TIMESTAMP (Unix epoch マイクロ秒)
  * - `mediaTime`: TIMESCALE がある TIMESTAMP
- * - `none`: TIMESTAMP が無い (decoder へは 0 を渡す)
+ * - `none`: TIMESTAMP が無い。音声の復号には 0 を使い、映像の対応を記録するときは照合用の値を割り当てる
  */
 export type PlayoutTimestampKind = "none" | "wallClock" | "mediaTime";
 
 /**
  * 復号へ渡した音声 Object の TIMESTAMP の種類
  *
- * `none` (TIMESTAMP が無い) は覚えない。decoder へは 0 を渡すため、同じ TIMESTAMP の音が
- * すべて重なり、種類も位置も一意に引けないためである。
+ * `none` (TIMESTAMP が無い) の種類や付加情報は覚えない。decoder へは 0 を渡すため、同じ
+ * TIMESTAMP の音がすべて重なり、種類も位置も一意に引けないためである。
  */
 export type AudioDecodeInputKind = Exclude<PlayoutTimestampKind, "none">;
 
@@ -223,94 +223,54 @@ export interface AudioDecodeInputRecord {
 export interface ResolvedAudioDecodeInput {
   /** 復号の出力の timestamp に対応する TIMESTAMP の種類。分からなければ null */
   readonly timestampKind: AudioDecodeInputKind | null;
-  /** 対応する記録。引けなかった (補った、または分からない) ときは null */
+  /** 対応する記録。引けなかったときは null。時刻が競合しているときは位置だけを除く */
   readonly input: AudioDecodeInput | null;
-}
-
-/** 復号へ渡した入力の対応表の設定 (音声と映像で共通) */
-export interface DecodeInputsOptions {
   /**
-   * 覚えておく上限 (件)
-   *
-   * 出力されなかった (decoder のエラーで捨てられたなど) 分が残り続けないよう、超えたら
-   * 古い方から忘れる。
+   * 予約順の判定に時刻も位置も使えない (保留中の候補が競合した)。
+   * false は覚えている候補が競合しなかっただけで、入力時刻は実際の再生順序を保証しない。
    */
-  readonly maxTracked: number;
-  /**
-   * 同じ TIMESTAMP の Object が重なったときに、その TIMESTAMP の分を忘れるか
-   *
-   * true のとき、同じ TIMESTAMP の Object が重なったらどちらの位置か決められないため
-   * その TIMESTAMP の分を忘れる (位置を追いつきの判定に使うとき)。false のときは後から
-   * 来た情報で上書きする (TIMESTAMP の種類しか使わないとき)。
-   */
-  readonly forgetOnDuplicate: boolean;
+  readonly ambiguousTimestamp: boolean;
 }
 
 /** 対応表の既定の上限 (件) */
 export const DEFAULT_MAX_TRACKED_DECODE_INPUTS = 256;
 
-/**
- * 対応表へ入力を記録する (音声と映像で共通の規則)
- *
- * TIMESTAMP を持たない入力は、同じ TIMESTAMP を共有しうるため覚えない (既に覚えていた
- * 分も忘れる)。同じ TIMESTAMP が重なったときは、位置を追いつきの判定に使う設定
- * (`forgetOnDuplicate`) なら忘れ、そうでなければ後から来た情報で上書きする。上限を
- * 超えたら古い方から忘れる。
- *
- * @param inputs - 対応表
- * @param timestampMicros - decoder へ渡した TIMESTAMP (マイクロ秒)
- * @param input - 記録する入力
- * @param options - 上限と重複の扱い
- */
-export function storeDecodeInput<T extends { readonly timestampKind: PlayoutTimestampKind }>(
-  inputs: Map<number, T>,
-  timestampMicros: number,
-  input: T,
-  options: DecodeInputsOptions,
-): void {
-  if (input.timestampKind === "none") {
-    // 種類も位置も一意に引けない。同じ TIMESTAMP の先の記録も忘れる
-    inputs.delete(timestampMicros);
-    return;
-  }
-  if (inputs.has(timestampMicros)) {
-    if (options.forgetOnDuplicate) {
-      // どちらの Object の情報か決められないため忘れる
-      inputs.delete(timestampMicros);
-      return;
-    }
-    // 上書きする。Map は既存のキーの位置を保つため、削除せずに入れ替える (古い記録の
-    // 剪定が挿入順 = timestamp 昇順であることを崩さない)
-  }
-  inputs.set(timestampMicros, input);
-  for (const oldest of inputs.keys()) {
-    if (inputs.size <= options.maxTracked) {
-      break;
-    }
-    inputs.delete(oldest);
-  }
+/** 一度の出力では区別できなかった入力の集合 */
+interface AudioTimestampCollision {
+  /** 出力が残り得る時刻。近傍で競合した場合は消費した側の時刻も含む */
+  readonly timestamps: Set<number>;
+  /** この集合でまだ消費していない入力数 */
+  remainingInputs: number;
 }
 
 /**
  * 復号へ渡した音声 Object の情報を、復号の出力で引けるように覚えておく対応表
  *
  * 復号の出力 (`AudioData.timestamp`) は、入力の timestamp と小数だけずれる
- * (`takeDecodeInputEntry`)。完全一致で引けなくなっても種類を失わないよう、ずれを許容して
- * 最も近い記録を引き、引けないときは直前に分かっている種類で補う (`LastTimestampKind`)。
+ * (`takeDecodeInputEntry`)。種類と遅れには最も近い記録を使い、引けないときは直前に分かっている
+ * 種類で補う (`LastTimestampKind`)。予約順には別に候補を数え、完全一致を含めて複数の入力の
+ * 可能性があれば、時刻だけから実際の再生順を特定できないことを呼び出し側へ伝える。
  *
  * 1 つの再生のまとまりに対して 1 つ作る。購読の停止 (`MediaPlayout.clearAll`) で `clear()`
  * して再利用する (購読を始めるたびに作り直すのではなく、停止時に消す)。
  */
 export class AudioDecodeInputs {
+  // 種類と遅れを引く表。重複の破棄や古い記録の剪定は、予約順の候補とは独立して行う。
   private readonly inputs = new Map<number, AudioDecodeInput>();
+  // null は競合したことのない単独候補。同じ時刻に何件来ても枠は 1 つである。
+  private readonly reservationCandidates = new Map<number, AudioTimestampCollision | null>();
+  // 順序が逆転するたび、その時点での最大時刻を覚える。それを超えた記録は昇順なので、
+  // 許容範囲の末尾で打ち切れる (大量の復号待ちがあっても、通常は全件を確認しない)。
+  private greatestCandidateTimestampMicros = Number.NEGATIVE_INFINITY;
+  private unorderedThroughTimestampMicros = Number.NEGATIVE_INFINITY;
   private readonly lastKind = new LastTimestampKind<AudioDecodeInputKind>();
-  private readonly options: DecodeInputsOptions;
+  private readonly maxTracked: number;
 
-  constructor(options: DecodeInputsOptions) {
-    this.options = options;
+  constructor(maxTracked: number) {
+    this.maxTracked = maxTracked;
   }
 
-  /** 覚えている件数 */
+  /** 種類や遅れを引ける記録の件数 */
   get size(): number {
     return this.inputs.size;
   }
@@ -318,29 +278,120 @@ export class AudioDecodeInputs {
   /**
    * 復号へ渡した Object の情報を覚える
    *
-   * TIMESTAMP を持たない音 (`none`) と、同じ TIMESTAMP が重なった音は、位置も種類も一意に
-   * 引けないため覚えない (`forgetOnDuplicate` が true のとき)。
+   * TIMESTAMP を持たない音 (`none`) は種類や遅れを覚えず、同じ時刻の古い記録も消す。
+   * 同じ時刻に複数の入力が重なったら、種類や付加情報の記録を捨てる。予約順で次の出力に
+   * 位置を誤って付けないよう、decoder に渡した時刻の候補は残す。
    *
    * @param timestampMicros - decoder へ渡した TIMESTAMP (マイクロ秒)
    * @param record - TIMESTAMP の種類と、測れた付加情報
    */
   remember(timestampMicros: number, record: AudioDecodeInputRecord): void {
+    const previous = this.reservationCandidates.get(timestampMicros);
     if (record.timestampKind !== "none") {
       // 直前に分かっている種類として残す。復号の出力で対応が引けなくなったときに使う
       this.lastKind.update(record.timestampKind);
     }
-    // TIMESTAMP を持たない音の削除と重複の扱いは共通の規則に任せる
-    storeDecodeInput(
-      this.inputs,
-      timestampMicros,
-      {
+    if (record.timestampKind === "none" || previous !== undefined) {
+      this.inputs.delete(timestampMicros);
+    } else {
+      this.inputs.set(timestampMicros, {
         timestampKind: record.timestampKind,
         location: record.location ?? null,
         inputLagMs: record.inputLagMs ?? null,
         intentionalDelayMs: record.intentionalDelayMs ?? null,
-      },
-      this.options,
-    );
+      });
+    }
+
+    if (previous === null) {
+      this.reservationCandidates.set(timestampMicros, {
+        timestamps: new Set([timestampMicros]),
+        remainingInputs: 2,
+      });
+    } else if (previous !== undefined) {
+      previous.remainingInputs += 1;
+    } else {
+      this.rememberReservationCandidate(timestampMicros);
+    }
+  }
+
+  /** 競合の情報も含め、覚えておく時刻の数に上限を適用する */
+  private rememberReservationCandidate(timestampMicros: number): void {
+    if (this.reservationCandidates.size === 0) {
+      this.greatestCandidateTimestampMicros = timestampMicros;
+      this.unorderedThroughTimestampMicros = Number.NEGATIVE_INFINITY;
+    } else if (timestampMicros >= this.greatestCandidateTimestampMicros) {
+      this.greatestCandidateTimestampMicros = timestampMicros;
+    } else {
+      this.unorderedThroughTimestampMicros = this.greatestCandidateTimestampMicros;
+    }
+    this.reservationCandidates.set(timestampMicros, null);
+    for (const [oldest, collision] of this.reservationCandidates) {
+      if (this.reservationCandidates.size <= this.maxTracked) {
+        break;
+      }
+      this.reservationCandidates.delete(oldest);
+      // ほかの時刻に候補が残るなら、どの入力が残ったかは依然として分からない。
+      collision?.timestamps.delete(oldest);
+      this.inputs.delete(oldest);
+    }
+  }
+
+  /** 出力 1 件分を消費し、予約順を決められなければ true を返す */
+  private consumeReservationCandidate(
+    outputTimestampMicros: number,
+    toleranceMicros: number,
+  ): boolean {
+    let firstTimestamp: number | undefined;
+    let collision: AudioTimestampCollision | null = null;
+    for (const timestamp of this.reservationCandidates.keys()) {
+      const offset = timestamp - outputTimestampMicros;
+      if (offset > toleranceMicros && timestamp > this.unorderedThroughTimestampMicros) {
+        break;
+      }
+      if (!(Math.abs(offset) <= toleranceMicros)) {
+        continue;
+      }
+      const candidate = this.reservationCandidates.get(timestamp) ?? null;
+      if (firstTimestamp === undefined) {
+        firstTimestamp = timestamp;
+        collision = candidate;
+        continue;
+      }
+      if (collision === null) {
+        collision = { timestamps: new Set([firstTimestamp]), remainingInputs: 1 };
+        this.reservationCandidates.set(firstTimestamp, collision);
+      }
+      if (candidate === null) {
+        collision.remainingInputs += 1;
+        collision.timestamps.add(timestamp);
+        this.reservationCandidates.set(timestamp, collision);
+      } else if (candidate !== collision) {
+        collision.remainingInputs += candidate.remainingInputs;
+        for (const otherTimestamp of candidate.timestamps) {
+          collision.timestamps.add(otherTimestamp);
+          this.reservationCandidates.set(otherTimestamp, collision);
+        }
+      }
+    }
+
+    if (firstTimestamp === undefined) {
+      return false;
+    }
+    if (collision === null) {
+      this.reservationCandidates.delete(firstTimestamp);
+      return false;
+    }
+
+    // 1 件は出力されたが、それがどの入力かは分からない。種類や遅れのために取り出した
+    // 時刻も、後続出力があり得る時刻として全件を消費するまで残す。
+    collision.remainingInputs -= 1;
+    if (collision.remainingInputs === 0) {
+      for (const timestamp of collision.timestamps) {
+        this.reservationCandidates.delete(timestamp);
+        this.inputs.delete(timestamp);
+      }
+    }
+    return true;
   }
 
   /**
@@ -348,19 +399,26 @@ export class AudioDecodeInputs {
    *
    * 完全一致する記録が無ければ、`toleranceMicros` の中で最も近い記録を引く。それも
    * 無ければ、直前に分かっている種類を、保留している記録から離れすぎていないときだけ
-   * 返す (そのとき `input` は null)。
+   * 返す (そのとき `input` は null)。予約順は、許容内に複数の候補があるか別に確認する。
    *
    * @param outputTimestampMicros - 復号の出力の timestamp (マイクロ秒)
    * @param toleranceMicros - 対応とみなす差の上限 (マイクロ秒)
    */
   resolve(outputTimestampMicros: number, toleranceMicros: number): ResolvedAudioDecodeInput {
     const matched = takeDecodeInputEntry(this.inputs, outputTimestampMicros, toleranceMicros);
-    if (matched !== undefined) {
-      return { timestampKind: matched.timestampKind, input: matched };
-    }
+    const timestampKind =
+      matched?.timestampKind ?? this.lastKind.fallbackFor(this.inputs, outputTimestampMicros);
+    const ambiguousTimestamp = this.consumeReservationCandidate(
+      outputTimestampMicros,
+      toleranceMicros,
+    );
     return {
-      timestampKind: this.lastKind.fallbackFor(this.inputs, outputTimestampMicros),
-      input: null,
+      timestampKind,
+      input:
+        matched !== undefined && ambiguousTimestamp
+          ? { ...matched, location: null }
+          : (matched ?? null),
+      ambiguousTimestamp,
     };
   }
 
@@ -372,6 +430,7 @@ export class AudioDecodeInputs {
    */
   clear(): void {
     this.inputs.clear();
+    this.reservationCandidates.clear();
     this.lastKind.reset();
   }
 }

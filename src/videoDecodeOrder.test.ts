@@ -59,6 +59,9 @@ test("Group 内で Object が欠けたら、次のキーフレームまで delta
   assert.deepEqual(decodeOrder.admit(delta(0, 4)), MISSING_REFERENCE);
   // 欠けた Object が後から届いても、その先が復号できないことに変わりはない
   assert.deepEqual(decodeOrder.admit(delta(0, 2)), MISSING_REFERENCE);
+  // 欠落で参照を失っても、すでに復号した同じ Group のキーや delta には戻らない。
+  assert.deepEqual(decodeOrder.admit(key(0)), STALE);
+  assert.deepEqual(decodeOrder.admit(delta(0, 1)), STALE);
   assert.deepEqual(decodeOrder.admit(key(1)), DECODE);
   assert.deepEqual(decodeOrder.admit(delta(1, 1)), DECODE);
 });

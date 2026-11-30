@@ -24,7 +24,7 @@
  */
 
 import type { Location } from "../message";
-import { type DecodeInputsOptions, type PlayoutTimestampKind } from "./decodeInputTimestamps";
+import type { PlayoutTimestampKind } from "./decodeInputTimestamps";
 import type { PlayoutTimeline } from "./timeline";
 import { videoSelectionTargetMs, type AudioOutputMediaPosition } from "./audioOutputSync";
 import { JITTER_BUFFER_MAX_QUEUED_FRAMES, MAX_PRESENTATION_LAG_MS, PlayoutBuffer } from "./buffer";
@@ -43,6 +43,14 @@ export interface VideoDecodeInput {
   readonly location: Location;
 }
 
+/** LOC の時刻が無い映像では undefined を渡し、復号器との照合用の値を割り当てる。 */
+export type VideoDecodeInputArgs =
+  | [
+      timestampMicros: number,
+      input: VideoDecodeInput & { readonly timestampKind: Exclude<PlayoutTimestampKind, "none"> },
+    ]
+  | [timestampMicros: undefined, input: VideoDecodeInput & { readonly timestampKind: "none" }];
+
 /**
  * 復号へ渡した Object の情報を、復号の出力で引けるように覚えておく対応表
  *
@@ -58,8 +66,8 @@ export class VideoDecodeInputs {
   private nextSyntheticTimestamp = Number.MIN_SAFE_INTEGER;
   private readonly maxTracked: number;
 
-  constructor(options: Pick<DecodeInputsOptions, "maxTracked">) {
-    this.maxTracked = options.maxTracked;
+  constructor(maxTracked: number) {
+    this.maxTracked = maxTracked;
   }
 
   /** 保持している入力の件数。同じ timestamp の入力も別々に数える。 */
@@ -68,12 +76,20 @@ export class VideoDecodeInputs {
   }
 
   /** 入力の情報を覚え、WebCodecs に渡す timestamp を返す。 */
-  remember(timestamp: number | undefined, input: VideoDecodeInput): number {
-    const decodeTimestamp = timestamp ?? this.nextSyntheticTimestamp++;
-    if (timestamp !== undefined && input.timestampKind === "none") {
-      this.inputs = this.inputs.filter((entry) => entry.timestamp !== timestamp);
-      return decodeTimestamp;
+  remember(...[timestamp, input]: VideoDecodeInputArgs): number {
+    // JavaScript からも、時刻と種類が矛盾する入力は対応表を変更する前に拒否する。
+    const { timestampKind } = input;
+    const valid =
+      timestampKind === "none"
+        ? timestamp === undefined
+        : (timestampKind === "wallClock" || timestampKind === "mediaTime") &&
+          Number.isFinite(timestamp);
+    if (!valid) {
+      throw new Error(
+        `video decode timestamp must be undefined for none and finite for wallClock or mediaTime, got ${String(timestamp)} for ${timestampKind}`,
+      );
     }
+    const decodeTimestamp = timestamp ?? this.nextSyntheticTimestamp++;
     this.inputs.push({ timestamp: decodeTimestamp, input });
     while (this.inputs.length > this.maxTracked) this.inputs.shift();
     return decodeTimestamp;

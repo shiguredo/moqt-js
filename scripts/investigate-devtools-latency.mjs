@@ -1,7 +1,7 @@
 /** 実 DevTools の出力経路を、実 QUIC と日本語音声で計測する。接続先は保存しない。 */
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { chromium } from "@playwright/test";
@@ -10,6 +10,12 @@ import { measureOutputPath } from "./playout-output-path.mjs";
 import { installTimingTrace, summarizeTimingTrace } from "./devtools-latency-trace.mjs";
 import { fingerprintTree, fingerprintFiles } from "./playout-source-fingerprint.mjs";
 
+if (process.argv[2] === "--help") {
+  console.log(
+    "Usage: PLAYOUT_RELAY_URI=<moqt-uri> vp exec node scripts/investigate-devtools-latency.mjs",
+  );
+  process.exit(0);
+}
 const relayUri = process.env.PLAYOUT_RELAY_URI;
 if (!relayUri) throw new Error("PLAYOUT_RELAY_URI is required");
 const seconds = Number(process.env.PLAYOUT_AV_SECONDS ?? 20);
@@ -21,7 +27,7 @@ if (!["tone", "julius", "kyoko", "eddy", "grandpa"].includes(speechName))
 const browserChannel = process.env.PLAYOUT_BROWSER_CHANNEL ?? "chromium";
 if (!["chromium", "chrome"].includes(browserChannel))
   throw new Error(`Unsupported browser channel: ${browserChannel}`);
-const sourceRoot = resolve(process.env.PLAYOUT_SOURCE_ROOT ?? "src");
+const sourceRoot = resolve("src");
 const stallMs = Number(process.env.PLAYOUT_STARTUP_STALL_MS ?? 0);
 if (!Number.isInteger(stallMs) || stallMs < 0 || stallMs > 500)
   throw new Error("PLAYOUT_STARTUP_STALL_MS must be an integer between 0 and 500");
@@ -39,7 +45,6 @@ const measurementFiles = [
 const hashes = fingerprintFiles(measurementFiles);
 const sourceTree = fingerprintTree(sourceRoot);
 const devtoolsSourceTree = fingerprintTree("devtools/src");
-const inputSourceTree = sourceRoot === resolve("src") ? null : fingerprintTree("src");
 const sourceRevision = execFileSync("git", ["rev-parse", "HEAD"], {
   encoding: "utf8",
   timeout: 5000,
@@ -50,19 +55,6 @@ const speechFile =
     : `investigation-logs/playout-quality-2026-10-28/speech-input/${speechName}.wav`;
 const speechSha256 =
   speechFile === null ? null : createHash("sha256").update(readFileSync(speechFile)).digest("hex");
-let configurationDirectory;
-const serverArguments = ["dev", "devtools", "--host", "127.0.0.1"];
-if (sourceRoot !== resolve("src")) {
-  // 比較用の別ソースを選んだ場合も、購読 UI と配信、時間軸を同じ実装で揃える。
-  mkdirSync("investigation-logs", { recursive: true });
-  configurationDirectory = mkdtempSync(resolve("investigation-logs/devtools-config-"));
-  const configurationPath = `${configurationDirectory}/vite.config.ts`;
-  writeFileSync(
-    configurationPath,
-    `import base from ${JSON.stringify(resolve("devtools/vite.config.ts"))};\nexport default { ...base, resolve: { ...base.resolve, alias: { "moqt-js": ${JSON.stringify(`${sourceRoot}/index.ts`)} } } };\n`,
-  );
-  serverArguments.push("--config", configurationPath);
-}
 const port = await new Promise((accept, reject) => {
   const server = createServer();
   server.on("error", reject);
@@ -71,7 +63,7 @@ const port = await new Promise((accept, reject) => {
     server.close(() => accept(address.port));
   });
 });
-const server = spawn("vp", [...serverArguments, "--port", String(port)], {
+const server = spawn("vp", ["dev", "devtools", "--host", "127.0.0.1", "--port", String(port)], {
   stdio: "ignore",
   detached: true,
 });
@@ -276,7 +268,6 @@ try {
     JSON.stringify(hashes) === JSON.stringify(fingerprintFiles(measurementFiles)) &&
     sourceTree.sha256 === fingerprintTree(sourceRoot).sha256 &&
     devtoolsSourceTree.sha256 === fingerprintTree("devtools/src").sha256 &&
-    (inputSourceTree === null || inputSourceTree.sha256 === fingerprintTree("src").sha256) &&
     (speechFile === null ||
       speechSha256 === createHash("sha256").update(readFileSync(speechFile)).digest("hex"));
   const valid =
@@ -305,10 +296,8 @@ try {
         valid,
         browser: browser.version(),
         browserChannel,
-        variant: process.env.PLAYOUT_VARIANT ?? "current",
         sourceTree,
         devtoolsSourceTree,
-        inputSourceTree,
         sourcesUnchanged,
         stallMs,
         runtime: process.version,
@@ -351,16 +340,12 @@ try {
   try {
     await browser?.close();
   } finally {
-    try {
-      if (server.pid) {
-        try {
-          process.kill(-server.pid, "SIGTERM");
-        } catch {
-          /* 既に終了している。 */
-        }
+    if (server.pid) {
+      try {
+        process.kill(-server.pid, "SIGTERM");
+      } catch {
+        /* 既に終了している。 */
       }
-    } finally {
-      if (configurationDirectory !== undefined) rmSync(configurationDirectory, { recursive: true });
     }
   }
 }

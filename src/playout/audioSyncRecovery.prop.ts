@@ -82,6 +82,7 @@ test("44.1 kHz でも通信停滞後に音声と映像が通常の遅延へ戻�
           startMs,
           20 + (compressed.lengthChangeSamples * 1_000) / sampleRate,
           decision.basis,
+          { startMs, outputPositionMs: atMs },
         );
         if (targetMs !== null)
           timeline.recordPresentation(

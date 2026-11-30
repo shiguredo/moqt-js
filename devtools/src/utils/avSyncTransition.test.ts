@@ -6,17 +6,18 @@
  */
 
 import { test, assert } from "vite-plus/test";
-import { EMPTY_AV_SYNC, type AvSyncSnapshot } from "../signals/subscriber";
+import type { AvSyncStats } from "moqt-js";
+import { EMPTY_AV_SYNC } from "../signals/subscriber";
 import { detectAvSyncTransition, type AvSyncState } from "./avSyncTransition";
 
 /** 内訳を上書きした snapshot を作る (既定値は未観測のまま) */
 function snapshotWith(options: {
   sharingBases: boolean;
-  unsharedReason: AvSyncSnapshot["delays"]["unsharedReason"];
+  unsharedReason: AvSyncStats["delays"]["unsharedReason"];
   skewMs?: number | null;
   baseDifferenceMs?: number | null;
   baseDriftMsPerSecond?: number | null;
-}): AvSyncSnapshot {
+}): AvSyncStats {
   return {
     ...EMPTY_AV_SYNC,
     skewMs: options.skewMs ?? null,

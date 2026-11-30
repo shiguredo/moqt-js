@@ -4,14 +4,13 @@
  * devtools の購読 (マイク + カメラ、`audioDelivery: subgroup`、jitter buffer 有効) の実測では、
  * 送る側の音声の LOC TIMESTAMP がセッションの途中で 40 ms から 623 ms へ段差でずれた。到着は
  * 乱れていないため、ずれているのは TIMESTAMP であり、音の内容が遅れているわけではない。
- * それでも受信側では次の 4 つが起きていた。
+ * それでも受信側では次の問題が起きていた。
  *
  * - 到着から鳴り始めるまでが 316 ms (p50)、最大 598 ms になった。時間軸の基準が共有されなく
  *   なると到着基準で並べるが、その再生の遅れに、TIMESTAMP のずれを揺らぎとして学習した値
  *   (316〜500 ms) をそのまま使っていたためである
  * - 予定より 507 ms 遅く届いた音が `lateness` として捨てられ、語尾が切れた。予定 (TIMESTAMP
  *   から決まる時刻) の方が 500 ms 過去にずれているだけであり、音は遅れていない
- * - 予定を決められない音が `unplannedFrames` に数えられ、予定に対する余裕を読めなかった
  * - 段差を揺らぎとして学習した音声の遅延 (目標が 700 ms) へ映像を合わせて、映像の
  *   `syncExtraDelayMs` が 600.5 になり、`displayWait` が 496 ms になった。時計のずれの
  *   証拠 (差が動き続けていること) を見る前だったため、合わせる量の上限
@@ -40,7 +39,7 @@
  * - 音声の表示時刻 (鳴り始める時刻) と映像の表示時刻のずれが ±50 ms 以内になる。基準を
  *   共有できないときも、映像を音声の到着基準の時刻へ合わせる
  * - 鳴り遅れで音を捨てない (`missedFrames` が 0 のまま)
- * - 到着基準で鳴らす音も計画に載せ、`unplannedFrames` が 0 になる
+ * - 時刻目標を使えない場合も、到着基準の計画で鳴らす
  * - 音声の並べ直し (`playoutRebases`) が 2 回以下に収まる。並べ直すのは音が本当に途切れた
  *   ときだけ
  * - 映像は音声の膨らんだ遅延に合わせない。`videoSyncExtraDelayMs` が上限 (100 ms) まで、
@@ -144,7 +143,6 @@ interface ScenarioResult {
   readonly startDelayP95: number;
   readonly startDelayMax: number;
   readonly arrivalPlannedFrames: number;
-  readonly unplannedFrames: number;
   readonly missedFrames: number;
   readonly playedFrames: number;
   /** 基準を共有できていた音の数 (正常時の並べ方かを確かめる) */
@@ -285,7 +283,7 @@ function runScenario(stepAtMs: number | null, options: ScenarioOptions): Scenari
     if (decision.kind === "drop") {
       stats.recordMiss({
         atMs: arrivalMs,
-        reason: decision.reason,
+        reason: "backlog",
         durationMs: AUDIO_FRAME_MS,
         targetMs,
         arrivalMs,
@@ -307,7 +305,10 @@ function runScenario(stepAtMs: number | null, options: ScenarioOptions): Scenari
     // 実際の再生と同じ順で結果を返す (詰めた分だけ長さが縮む)
     const playedSeconds = AUDIO_FRAME_MS / 1000 - decision.compressSeconds + decision.expandSeconds;
     playout.commit(decision, { startAt: decision.startAt, playedSeconds });
-    stats.recordPlay(arrivalMs, targetMs, startMs, playedSeconds * 1000, decision.basis);
+    stats.recordPlay(arrivalMs, targetMs, startMs, playedSeconds * 1000, decision.basis, {
+      startMs: decision.startAt * 1000,
+      outputPositionMs: (clock.toAudioSeconds(arrivalMs) ?? contextNowSeconds) * 1000,
+    });
   }
 
   const snapshot = stats.snapshot(SCENARIO_MS);
@@ -343,7 +344,6 @@ function runScenario(stepAtMs: number | null, options: ScenarioOptions): Scenari
     startDelayP95: snapshot.startDelayMs.p95,
     startDelayMax: snapshot.startDelayMs.max,
     arrivalPlannedFrames: snapshot.arrivalPlannedFrames,
-    unplannedFrames: snapshot.unplannedFrames,
     missedFrames: snapshot.missedFrames,
     playedFrames: snapshot.playedFrames,
     sharedBaseFrames,
@@ -403,7 +403,6 @@ test("TIMESTAMP が段差でずれても、到着基準の小さな目標で鳴�
 
   // 予定を時間軸から決められない音も、到着基準の計画で鳴らす
   assert.isAbove(result.arrivalPlannedFrames, 0, "到着基準の計画で鳴らすこと");
-  assert.equal(result.unplannedFrames, 0, "計画に載っていない音が無いこと");
   assert.equal(result.playedFrames, SCENARIO_MS / AUDIO_FRAME_MS, "すべての音を鳴らすこと");
 
   // 並べ直し (媒体時刻を跳ばすこと) は、音が本当に途切れたときだけである。段差の直後は
@@ -501,7 +500,6 @@ test("TIMESTAMP が正しいときは、目標の時刻に従って鳴らし、�
     );
     assert.isAtLeast(result.startDelayP50, AUDIO_PLAYOUT_DELAY_FLOOR_MS, "下限を下回らないこと");
     assert.equal(result.missedFrames, 0);
-    assert.equal(result.unplannedFrames, 0);
     assert.equal(result.playoutRebases, 0, "並べ直さないこと");
     assert.equal(result.sharedBaseFrames, result.playedFrames, "基準を共有したままであること");
     // 基準を共有する場合は、音声 40 ms と映像 13.4 ms の差をそのまま補償する。

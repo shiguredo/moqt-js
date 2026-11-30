@@ -1,9 +1,5 @@
 /** 予約は実投入の確定後だけ進める。欠落の判断と補間は出力側が所有する。 */
-import {
-  AUDIO_PLAYOUT_DELAY_FLOOR_MS,
-  AUDIO_PLAYOUT_ARRIVAL_DELAY_MS,
-  audioArrivalPlayoutDelayMs,
-} from "./timeline";
+import { AUDIO_PLAYOUT_DELAY_FLOOR_MS, audioArrivalPlayoutDelayMs } from "./timeline";
 /** 波形を継続的に加工しないための、時間伸縮の不感帯。 */
 export const AUDIO_PLAYOUT_STRETCH_MIN_SECONDS = 0.02;
 export const AUDIO_PLAYOUT_DELAY_SECONDS = AUDIO_PLAYOUT_DELAY_FLOOR_MS / 1000;
@@ -14,7 +10,6 @@ export const AUDIO_PLAYOUT_BACKLOG_SECONDS =
 export const AUDIO_PLAYOUT_MIN_LEAD_SECONDS = 0.01;
 export const AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS = 0.003;
 export const AUDIO_PLAYOUT_MAX_LATENESS_SECONDS = 0.5;
-export const AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS = AUDIO_PLAYOUT_ARRIVAL_DELAY_MS / 1000;
 export function arrivalPlayoutDelaySeconds(
   learnedDelaySeconds: number,
   minimumDelayMs = AUDIO_PLAYOUT_DELAY_FLOOR_MS,
@@ -22,16 +17,7 @@ export function arrivalPlayoutDelaySeconds(
   return audioArrivalPlayoutDelayMs(learnedDelaySeconds * 1000, minimumDelayMs) / 1000;
 }
 /** 連続予約の丸め誤差を吸収する範囲。過去の音にはスナップしない。 */
-export const AUDIO_PLAYOUT_MIN_CONCEAL_SECONDS = 0.0005;
-export const AUDIO_PLAYOUT_MAX_CONCEAL_SECONDS = 0.1;
-export const AUDIO_PLAYOUT_CONCEAL_END_GAIN = 0.5;
-export function concealmentEndGain(gapSeconds: number): number {
-  return (
-    1 -
-    (1 - AUDIO_PLAYOUT_CONCEAL_END_GAIN) *
-      Math.min(1, Math.max(0, gapSeconds / AUDIO_PLAYOUT_MAX_CONCEAL_SECONDS))
-  );
-}
+const AUDIO_PLAYOUT_SNAP_SECONDS = 0.0005;
 /** 出力時計の観測ノイズを均す時定数。定常の小さなずれも残さない。 */
 export const AUDIO_CLOCK_SMOOTHING_MS = 100;
 export const AUDIO_CLOCK_MAX_CHANGE_MS = 80;
@@ -39,9 +25,7 @@ export const AUDIO_CLOCK_STALL_MS = 250;
 const EPSILON_SECONDS = 1e-9;
 
 interface AudioPlayoutOptions {
-  backlogSeconds?: number;
   minLeadSeconds?: number;
-  stretchMinSeconds?: number;
 }
 /** 到着・目標は同じ AudioContext の秒。到着は出力時計から換算する。 */
 export interface AudioPlayoutTarget {
@@ -64,7 +48,7 @@ export type AudioPlayoutDecision =
       expandSeconds: number;
       totalGapSeconds: number;
     }
-  | { kind: "drop"; reason: "backlog" };
+  | { kind: "drop" };
 export interface AudioPlayoutCommit {
   readonly startAt: number;
   readonly playedSeconds: number;
@@ -75,7 +59,7 @@ interface PlayoutAnchor {
 }
 interface PendingPlayout {
   decision: Extract<AudioPlayoutDecision, { kind: "play" }>;
-  timestampMicroseconds: number;
+  timestampMicroseconds: number | null;
   durationSeconds: number;
   targetSeconds: number;
   rebased: boolean;
@@ -97,14 +81,10 @@ export class AudioPlayoutScheduler {
   private concealedSeconds = 0;
   private concealCount = 0;
   private latenessSeconds = 0;
-  private readonly backlogSeconds: number;
   private readonly minLeadSeconds: number;
-  private readonly stretchMinSeconds: number;
 
   constructor(options: AudioPlayoutOptions = {}) {
-    this.backlogSeconds = options.backlogSeconds ?? AUDIO_PLAYOUT_BACKLOG_SECONDS;
     this.minLeadSeconds = options.minLeadSeconds ?? AUDIO_PLAYOUT_MIN_LEAD_SECONDS;
-    this.stretchMinSeconds = options.stretchMinSeconds ?? AUDIO_PLAYOUT_STRETCH_MIN_SECONDS;
   }
   get rebases(): number {
     return this.rebaseCount;
@@ -130,7 +110,7 @@ export class AudioPlayoutScheduler {
 
   schedule(
     nowSeconds: number,
-    timestampMicroseconds: number,
+    timestampMicroseconds: number | null,
     durationSeconds: number,
     target: AudioPlayoutTarget,
   ): AudioPlayoutDecision {
@@ -139,13 +119,15 @@ export class AudioPlayoutScheduler {
     const earliest = Math.max(nowSeconds + this.minLeadSeconds, previousEnd ?? -Infinity);
     const arrivalTarget = target.arrivalSeconds + target.arrivalDelaySeconds;
     let basis: AudioPlayoutBasis =
-      target.enforceTarget && target.targetStartSeconds !== null ? "timestamp" : "arrival";
+      timestampMicroseconds !== null && target.enforceTarget && target.targetStartSeconds !== null
+        ? "timestamp"
+        : "arrival";
     let desired: number;
     let rebased = false;
     let limit =
       (basis === "timestamp"
         ? Math.max(target.delaySeconds, target.presentationDelaySeconds)
-        : target.arrivalDelaySeconds) + this.backlogSeconds;
+        : target.arrivalDelaySeconds) + AUDIO_PLAYOUT_BACKLOG_SECONDS;
     if (basis === "timestamp") {
       desired = target.targetStartSeconds ?? arrivalTarget;
       // 共有時刻が大きく外れ、出力も途切れていた場合だけ到着の基準を取り直す。
@@ -155,17 +137,17 @@ export class AudioPlayoutScheduler {
       ) {
         desired = arrivalTarget;
         basis = "arrival";
-        limit = target.arrivalDelaySeconds + this.backlogSeconds;
+        limit = target.arrivalDelaySeconds + AUDIO_PLAYOUT_BACKLOG_SECONDS;
         rebased = true;
       }
     } else {
+      // 時刻の候補を区別できなかった音は、いまの出力の末尾へつなぐ。
       desired =
-        this.anchor === null
-          ? arrivalTarget
-          : timestampMicroseconds > this.anchor.timestampMicroseconds
-            ? this.anchor.time +
-              (timestampMicroseconds - this.anchor.timestampMicroseconds) / 1000000
-            : (previousEnd ?? arrivalTarget);
+        this.anchor !== null &&
+        timestampMicroseconds !== null &&
+        timestampMicroseconds > this.anchor.timestampMicroseconds
+          ? this.anchor.time + (timestampMicroseconds - this.anchor.timestampMicroseconds) / 1000000
+          : (previousEnd ?? arrivalTarget);
       // 媒体時刻の飛びは新しい到着位置へ置く。確定するまでは基準を変更しない。
       if (desired > nowSeconds + limit) {
         desired = arrivalTarget;
@@ -177,19 +159,19 @@ export class AudioPlayoutScheduler {
     if (
       previousEnd !== null &&
       previousEnd >= nowSeconds &&
-      startAt - previousEnd <= AUDIO_PLAYOUT_MIN_CONCEAL_SECONDS + EPSILON_SECONDS
+      startAt - previousEnd <= AUDIO_PLAYOUT_SNAP_SECONDS + EPSILON_SECONDS
     )
       startAt = previousEnd;
     // 音質判定で圧縮を断る場合も、未加工の終端が上限を越えない。
     if (startAt + durationSeconds - nowSeconds > limit + EPSILON_SECONDS) {
       this.dropCount++;
-      return { kind: "drop", reason: "backlog" };
+      return { kind: "drop" };
     }
     const totalGapSeconds = previousEnd === null ? 0 : Math.max(0, startAt - previousEnd);
     const targetSeconds = basis === "timestamp" ? desired : arrivalTarget;
     const errorSeconds = startAt - targetSeconds;
     const slack = Math.max(0, (previousEnd ?? -Infinity) - nowSeconds - this.minLeadSeconds);
-    const deadband = target.stretchMinSeconds ?? this.stretchMinSeconds;
+    const deadband = target.stretchMinSeconds ?? AUDIO_PLAYOUT_STRETCH_MIN_SECONDS;
     const compressSeconds =
       errorSeconds + EPSILON_SECONDS >= deadband &&
       slack > EPSILON_SECONDS &&
@@ -237,10 +219,13 @@ export class AudioPlayoutScheduler {
     this.lastEnd = actual.startAt + actual.playedSeconds;
     // 現在の媒体先頭に、加工後の長さの差を加えた一点を持つ。次の媒体位置からの
     // 差分だけで、圧縮・伸長・投入時の押し直しと本当の媒体欠落を同時に表せる。
-    this.anchor = {
-      time: this.lastEnd - pending.durationSeconds,
-      timestampMicroseconds: pending.timestampMicroseconds,
-    };
+    this.anchor =
+      pending.timestampMicroseconds === null
+        ? null
+        : {
+            time: this.lastEnd - pending.durationSeconds,
+            timestampMicroseconds: pending.timestampMicroseconds,
+          };
     this.compressedSeconds += Math.max(0, pending.durationSeconds - actual.playedSeconds);
     this.expandedSeconds += Math.max(0, actual.playedSeconds - pending.durationSeconds);
     this.latenessSeconds = Math.max(0, actual.startAt - pending.targetSeconds);
@@ -252,6 +237,11 @@ export class AudioPlayoutScheduler {
     if (!Number.isFinite(seconds) || seconds < 0 || !Number.isInteger(count) || count < 0) return;
     this.concealedSeconds += seconds;
     this.concealCount += count;
+  }
+
+  /** 未確定の区間へ戻せなかった音は、通常の予約を進めず破棄だけを数える。 */
+  recordMediaDrop(): void {
+    this.dropCount++;
   }
   reset(): void {
     this.anchor = null;
@@ -305,6 +295,40 @@ export class AudioClockBridge {
   private lastAudioProgressMs: number | null = null;
   private rebasePending = false;
   private firstMappedRenderSeconds = 0;
+  private outputUsable = false;
+
+  /** レンダラーが読んだ時計から、旧観測の失効と新しい先行量を判断する。 */
+  observeOutputTimestamp(
+    timestamp: AudioTimestamp,
+    currentTimeSeconds: number,
+    nowMs: number,
+  ): { invalidate: boolean; recordLead: boolean } {
+    const contextTime = timestamp.contextTime ?? 0;
+    const performanceTime = timestamp.performanceTime ?? 0;
+    // Chromium は再開時に contextTime だけ非ゼロの組を返すことがある。その組は出力時計ではない。
+    const hasMapping =
+      Number.isFinite(contextTime) &&
+      contextTime >= 0 &&
+      Number.isFinite(performanceTime) &&
+      performanceTime > 0;
+    if (!hasMapping && currentTimeSeconds === 0 && this.offsetMs === null)
+      return { invalidate: false, recordLead: false };
+    const wasUsable = this.outputUsable;
+    const wasOutputClock = this.offsetMs !== null && !this.fallback;
+    // 代用ではその読み取り時点の 2 時計をそのまま対応付ける。
+    if (!hasMapping && this.fallback) this.reset();
+    const change = this.update(
+      hasMapping ? { contextTime, performanceTime } : null,
+      currentTimeSeconds,
+      nowMs,
+    );
+    const usable = this.hasFreshOutputClock(nowMs);
+    const invalidate =
+      wasUsable !== usable || (change === "rebased" && (wasOutputClock || hasMapping));
+    if (invalidate) this.firstMappedRenderSeconds = currentTimeSeconds;
+    this.outputUsable = usable;
+    return { invalidate, recordLead: usable && change !== "unchanged" };
+  }
 
   /**
    * 対応を取り直す (予約のたびに呼ぶ)
@@ -401,6 +425,7 @@ export class AudioClockBridge {
   reset(): void {
     this.offsetMs = null;
     this.fallback = false;
+    this.outputUsable = false;
     this.lastObservationMs = null;
     // 作り直した Context の進み方を前の Context と比較しない。
     this.lastCurrentTimeSeconds = null;
@@ -436,10 +461,5 @@ export class AudioClockBridge {
   /** `getOutputTimestamp()` を使えず、`currentTime` で代用しているか */
   get usingFallback(): boolean {
     return this.fallback;
-  }
-
-  /** 今の対応 (ミリ秒)。まだ取り直していなければ null */
-  get currentOffsetMs(): number | null {
-    return this.offsetMs;
   }
 }

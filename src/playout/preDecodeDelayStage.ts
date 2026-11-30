@@ -115,11 +115,6 @@ export class PreDecodeDelayStage<T> {
     return this.queue.size;
   }
 
-  /** 保持しているバイト数 */
-  get bufferedBytes(): number {
-    return this.queue.bufferedBytes;
-  }
-
   /**
    * Object を積み、次の期限のタイマーを張る
    *

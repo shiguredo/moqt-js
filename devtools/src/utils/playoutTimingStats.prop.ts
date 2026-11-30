@@ -15,11 +15,11 @@
 
 import { test, assert } from "vite-plus/test";
 import * as fc from "fast-check";
+import type { TimingSummary } from "../../../src/playout/timingSummary.ts";
 import {
   MAX_RECENT_STALLS,
   PLAYOUT_TIMING_WINDOW_MS,
   PlayoutTimingStats,
-  type TimingSummary,
 } from "./playoutTimingStats";
 import { STALL_CAUSES } from "./stallAnalysis";
 

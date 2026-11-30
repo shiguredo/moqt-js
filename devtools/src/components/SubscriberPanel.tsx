@@ -746,12 +746,6 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 testId: "subscriber-audio-playback-arrival-planned-frames",
               },
               {
-                // 到着基準の計画も持たないまま鳴らした音。通常は 0
-                label: "unplannedFrames",
-                value: stats.audio.playoutTiming.unplannedFrames,
-                testId: "subscriber-audio-playback-unplanned-frames",
-              },
-              {
                 // 時間圧縮と補間を使えないサンプルレート (8 / 16 / 32 / 48 kHz と 44.1 kHz 以外。
                 // 24 / 22.05 / 88.2 / 96 kHz など) で鳴らした音。0 なら使えている。増えていると、
                 // 遅れが目標へ戻らない原因がこれであると分かる
@@ -806,17 +800,21 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 testId: "subscriber-audio-playback-gap-max-ms",
               },
               {
-                // 予約できる最も早い時刻 (今 + 余裕) より前だった穴。事後には埋められない
-                label: "unrecoverableGapCount",
-                value: stats.audio.playoutTiming.unrecoverableGapCount,
-                tone: "warn",
-                testId: "subscriber-audio-playback-unrecoverable-gap-count",
+                label: "repairScheduledFrames",
+                value: stats.audio.playoutTiming.repairScheduledFrames,
+                testId: "subscriber-audio-playback-repair-scheduled",
               },
               {
-                label: "unrecoverableGapMs",
-                value: Math.round(stats.audio.playoutTiming.unrecoverableGapMs),
+                label: "repairRejectedFrames",
+                value: stats.audio.playoutTiming.repairRejectedFrames,
                 tone: "warn",
-                testId: "subscriber-audio-playback-unrecoverable-gap-ms",
+                testId: "subscriber-audio-playback-repair-rejected",
+              },
+              {
+                label: "repairRejectedMs",
+                value: Math.round(stats.audio.playoutTiming.repairRejectedMs),
+                tone: "warn",
+                testId: "subscriber-audio-playback-repair-rejected-ms",
               },
               {
                 // 予約した時刻を currentTime が追い越した回数。0 より大きいことは、

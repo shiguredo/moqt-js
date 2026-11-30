@@ -3,6 +3,7 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
+import type { AudioWaveformSession } from "./playoutWaveformProbe";
 
 test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] } });
 
@@ -27,7 +28,10 @@ test("明示した 500 ms の A/V 目標は実 AudioContext の時計へ換算�
       );
       const timestamp = Math.round((performance.timeOrigin + performance.now()) * 1000);
       const frame = new VideoFrame(video.canvas, { timestamp });
-      playout.trackVideoDecodeInput(timestamp, { timestampKind: "wallClock" });
+      playout.trackVideoDecodeInput(timestamp, {
+        timestampKind: "wallClock",
+        location: { group: 0n, object: 0n },
+      });
       playout.pushVideo(frame);
       const data = harness.createAudioData(timestamp, { fill: 0.2 });
       playout.trackAudioDecodeInput(timestamp, { timestampKind: "wallClock" });
@@ -89,20 +93,7 @@ for (const missingMediaMicros of [8, 20000]) {
         tap.connect(mute).connect(context.destination);
         const session = new AudioPlayoutSession({
           timing: new AudioPlayoutTimingStats(10000, performance.timeOrigin),
-        }) as unknown as {
-          playout: import("../../src/playout/audioPlayout").AudioPlayoutScheduler;
-          prepareOutput(output: {
-            context: BaseAudioContext;
-            destination: AudioNode;
-          }): Promise<void>;
-          copyChannels(data: AudioData): Float32Array[];
-          playSound(
-            output: { context: AudioContext; destination: AudioNode },
-            decision: import("../../src/playout/audioPlayout").AudioPlayoutDecision,
-            data: AudioData,
-            channels: Float32Array[],
-          ): unknown;
-        };
+        }) as AudioWaveformSession;
         await session.prepareOutput({ context, destination: tap });
         try {
           const now = context.currentTime;
@@ -131,12 +122,17 @@ for (const missingMediaMicros of [8, 20000]) {
               timestamp,
               data: new Float32Array(960).fill(index === 0 ? 0.3 : -0.3),
             });
-            session.playSound(
+            const played = session.playSound(
               { context, destination: tap },
               decision,
               data,
               session.copyChannels(data),
+              timestamp,
             );
+            session.playout.commit(decision, {
+              startAt: played.startAtSeconds,
+              playedSeconds: played.playedSeconds,
+            });
             data.close();
           }
           await context.resume();
@@ -557,18 +553,7 @@ test("圧縮した音の直後に欠落しても補間の材料が不足しな�
       new URL("./playout/audioPlayoutTimingStats.ts", moduleUrl).href
     );
     const timing = new AudioPlayoutTimingStats(10000, performance.timeOrigin);
-    const session = new AudioPlayoutSession({ timing }) as unknown as {
-      playout: import("../../src/playout/audioPlayout").AudioPlayoutScheduler;
-      prepareOutput(output: { context: BaseAudioContext; destination: AudioNode }): Promise<void>;
-      drainReserved(): Promise<unknown>;
-      copyChannels(data: AudioData): Float32Array[];
-      playSound(
-        output: { context: AudioContext; destination: AudioNode },
-        decision: import("../../src/playout/audioPlayout").AudioPlayoutDecision,
-        data: AudioData,
-        channels: Float32Array[],
-      ): { startAtSeconds: number; playedSeconds: number };
-    };
+    const session = new AudioPlayoutSession({ timing }) as AudioWaveformSession;
     await session.prepareOutput(output);
     try {
       await output.context.suspend();
@@ -593,7 +578,13 @@ test("圧縮した音の直後に欠落しても補間の材料が不足しな�
           presentationDelaySeconds: 0.05,
         });
         if (decision.kind !== "play") throw new Error("play の判定を期待した");
-        const played = session.playSound(output, decision, data, session.copyChannels(data));
+        const played = session.playSound(
+          output,
+          decision,
+          data,
+          session.copyChannels(data),
+          data.timestamp,
+        );
         session.playout.commit(decision, {
           startAt: played.startAtSeconds,
           playedSeconds: played.playedSeconds,

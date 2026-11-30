@@ -86,8 +86,8 @@ test("createMediaPlayout: 範囲外の数値オプションはエラーになる
     /maxQueuedFrames must be an integer >= 1/,
   );
   assert.throws(
-    () => createMediaPlayout({ audio: {}, decodeInputs: { maxTracked: 0 } }),
-    /decodeInputs.maxTracked must be an integer >= 1/,
+    () => createMediaPlayout({ audio: {}, maxTrackedDecodeInputs: 0 }),
+    /maxTrackedDecodeInputs must be an integer >= 1, got 0/,
   );
   assert.throws(
     () => createMediaPlayout({ audio: {}, intentionalDelayMs: -1 }),
@@ -172,12 +172,12 @@ test("drainAudio: 待ちの条件と flush の件数をセッションへ渡す"
   assert.strictEqual(result.pendingMsAtStart, 0);
 });
 
-test("decodeInputs: 上限と重複の扱いを音声と映像の対応表へ渡す", () => {
+test("maxTrackedDecodeInputs: 音声と映像の対応表にそれぞれ上限を適用する", () => {
   // 上限は両方へ適用する。音声の重複破棄と、映像の FIFO は区別する。
   const playout = createMediaPlayout({
     audio: {},
     video: { output: createVideoOutput() },
-    decodeInputs: { maxTracked: 2, forgetOnDuplicate: true },
+    maxTrackedDecodeInputs: 2,
   });
   const internals = playoutInternalsOf(playout);
   for (let index = 0; index < 3; index++) {
@@ -192,7 +192,7 @@ test("decodeInputs: 上限と重複の扱いを音声と映像の対応表へ渡
   // 上限 2 件を超えた分は古い方から忘れる
   assert.strictEqual(internals.audioInputs.size, 2);
   assert.strictEqual(internals.videoInputs.size, 2);
-  // 音声は位置を特定できない重複を忘れ、映像は同じ timestamp の複数出力へ対応させる。
+  // 音声は位置を特定できない重複の付加情報を忘れ、映像は同じ timestamp の複数出力へ対応させる。
   playout.trackAudioDecodeInput(1_000_002, { timestampKind: "mediaTime" });
   assert.strictEqual(internals.audioInputs.size, 1);
   playout.trackVideoDecodeInput(2_000_002, {
@@ -283,7 +283,7 @@ test("getStats: 渡した計器へ記録した内容を同じ窓で返す", () =
   const timing = new AudioPlayoutTimingStats(10_000, performance.timeOrigin);
   const playout = createMediaPlayout({ audio: { timing } });
   // 呼び出し側が計器へ記録した内容 (鳴った音) を、統計の同じ窓から読める
-  timing.recordPlay(0, 50, 50, 20, "timestamp");
+  timing.recordPlay(0, 50, 50, 20, "timestamp", { startMs: 50, outputPositionMs: 0 });
   const stats = playout.getStats();
   assert.strictEqual(stats.audio?.timing.playedFrames, 1);
   // 再生の累積は共有実装の予約から読む。まだ 1 件も鳴らしていない
@@ -319,7 +319,7 @@ test("clearAll: 時間軸・復号入力の対応表・映像待ちを捨て、�
   } as unknown as VideoFrame;
   const session = playoutVideoSessionOf(playout);
   session.playout.enqueue(frame, null);
-  timing.recordPlay(0, 50, 50, 20, "timestamp");
+  timing.recordPlay(0, 50, 50, 20, "timestamp", { startMs: 50, outputPositionMs: 0 });
   // 時間軸の世代を進めておく (observe の有無を世代で観測できる)
   internals.timeline.observe("audio", 10_000, 1_000_000);
   const generation = internals.timeline.generation;
@@ -362,6 +362,20 @@ test("resetPlayout: 映像の対応表と時間軸・追いつきの観測を取
   assert.isNull(playout.getStats().audio?.catchUp.lagMs);
 });
 
+test("復号器の世代を変えたら、破棄された音の時刻を新しい出力の候補にしない", () => {
+  const playout = createMediaPlayout({ audio: {} });
+  const inputs = playoutInternalsOf(playout).audioInputs;
+  const location = { group: 2n, object: 0n };
+  playout.trackAudioDecodeInput(100_000, { timestampKind: "mediaTime" });
+  playout.trackAudioDecodeInput(100_000, { timestampKind: "mediaTime" });
+
+  playout.clearAudioDecodeInputs();
+  playout.trackAudioDecodeInput(100_000, { timestampKind: "mediaTime", location });
+  const resolved = inputs.resolve(100_000, 1000);
+  assert.isFalse(resolved.ambiguousTimestamp);
+  assert.deepEqual(resolved.input?.location, location);
+});
+
 test("resetAudioPlayback: 音声の予約の基準と追いつきの観測を取り直す", () => {
   const playout = createMediaPlayout({ audio: {} });
   const internals = playoutInternalsOf(playout);
@@ -375,13 +389,13 @@ test("resetAudioPlayback: 音声の予約の基準と追いつきの観測を取
 
   const clock = playoutAudioClockOf(playout);
   clock.update({ contextTime: 10, performanceTime: 1_000 }, 10, 1_000);
-  assert.strictEqual(clock.currentOffsetMs, 9_000);
+  assert.strictEqual(clock.toPerformanceMs(10), 1_000);
 
   playout.resetAudioPlayback();
 
   assert.isNull(playout.getStats().audio?.catchUp.lagMs);
   // 予約の基準 (時計の対応) も取り直す
-  assert.isNull(clock.currentOffsetMs);
+  assert.isNull(clock.toPerformanceMs(0));
   assert.isFalse(clock.usingFallback);
 });
 
@@ -434,11 +448,11 @@ test("setAudioOutput(null): 閉じた AudioContext の時計の対応を捨て�
   });
   const clock = playoutAudioClockOf(playout);
   clock.update({ contextTime: 10, performanceTime: 1_000 }, 10, 1_000);
-  assert.strictEqual(clock.currentOffsetMs, 9_000);
+  assert.strictEqual(clock.toPerformanceMs(10), 1_000);
 
   playout.setAudioOutput(null);
 
-  assert.isNull(clock.currentOffsetMs);
+  assert.isNull(clock.toPerformanceMs(0));
   assert.isFalse(clock.usingFallback);
   assert.isNull(clock.toAudioSeconds(5_000));
 });

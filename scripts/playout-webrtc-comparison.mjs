@@ -1,8 +1,8 @@
 /** 同一 Opus パケットを実 WebRTC と SDK で再生し、同じ出力時計で収録する。 */
 import { loadSpeech } from "./playout-audio-input.mjs";
 import { AudioDecoderWrapper } from "../src/codec/AudioDecoder.ts";
+import { createMediaPlayout } from "../src/playout/mediaPlayout.ts";
 import { watchProcessorErrors } from "./playout-measurement-guards.mjs";
-import { compareCompression } from "./playout-compression-quality.mjs";
 import {
   encodedOpusReplayPackets,
   matchReceivedOpusPackets,
@@ -131,37 +131,20 @@ async function createCapture(context, branches, blocks, urls) {
   return { tap, captureErrors };
 }
 
-/** 実際の予約を変更せず、途絶時のフェードを予約し直せたか記録する。 */
-function watchEnvelopes(playout, context, envelopes) {
+/** 現行の PCM キューへ投入した開始位置と長さを、時計を変更せずに記録する。 */
+function watchReservations(playout, context, reservations) {
   const session = playout.audio.session;
-  if (typeof session.connectWithEnvelope === "function") {
-    const connect = session.connectWithEnvelope.bind(session);
-    session.connectWithEnvelope = (output, source, start, duration, rate) => {
-      const previous = session.lastScheduledEnvelope;
-      envelopes.push({
-        start,
-        duration,
-        now: context.currentTime,
-        previousEnd: previous?.endSeconds,
-        tailStart: previous?.tailStartSeconds,
-      });
-      return connect(output, source, start, duration, rate);
-    };
-  } else {
-    // PCM キューと固定した旧版のバッファ予約を、同じ実出力の観測形式へそろえる。
-    const method = typeof session.enqueueSamples === "function" ? "enqueueSamples" : "startBuffer";
-    const reserve = session[method].bind(session);
-    const framesIndex = method === "enqueueSamples" ? 2 : 3;
-    let previousEnd;
-    session[method] = (...arguments_) => {
-      const now = context.currentTime;
-      const result = reserve(...arguments_);
-      const duration = arguments_[framesIndex] / arguments_[framesIndex + 1];
-      envelopes.push({ start: result.startAtSeconds, duration, now, previousEnd });
-      previousEnd = result.startAtSeconds + duration;
-      return result;
-    };
-  }
+  const enqueue = session.enqueueSamples.bind(session);
+  session.enqueueSamples = (output, channels, frames, sampleRate, ...parameters) => {
+    const observedAtSeconds = context.currentTime;
+    const startAtSeconds = enqueue(output, channels, frames, sampleRate, ...parameters);
+    reservations.push({
+      observedAtSeconds,
+      startAtSeconds,
+      endSeconds: startAtSeconds + frames / sampleRate,
+    });
+    return startAtSeconds;
+  };
 }
 
 /** 時計を差し替えず、実際に予約へ渡った時刻と目標を記録する。 */
@@ -173,12 +156,6 @@ function watchSchedules(playout, events) {
     events.push({ now, timestamp, duration, target: { ...target }, decision: { ...decision } });
     return decision;
   };
-}
-
-/** 音声の準備と計器の登録を、最初の入力より前に完了する。 */
-async function prepareObservedPlayout(playout, schedules) {
-  await playout.prepareAudio?.();
-  watchSchedules(playout, schedules);
 }
 
 /** 統計の約 1 秒の更新制限を考慮し、初期化中の古い報告で区間を切らない。 */
@@ -220,90 +197,6 @@ function contextPlaybackStats(before, after) {
   };
 }
 
-/** 実クラスに同じ時計と PCM を渡し、呼び出し時刻の差とアルゴリズムの差を分離する。 */
-async function replaySharedClock(events, frames, moduleUrl, comparisonModuleUrl) {
-  if (comparisonModuleUrl === undefined) return null;
-  const modules = await Promise.all(
-    [moduleUrl, comparisonModuleUrl].map(async (url) => {
-      const [schedulerModule, stretchModule] = await Promise.all([
-        import(new URL("./audioPlayout.ts", url).href),
-        import(new URL("./audioTimeStretch.ts", url).href),
-      ]);
-      return {
-        scheduler: new schedulerModule.AudioPlayoutScheduler(),
-        compress: stretchModule.compressSamples,
-        expand: stretchModule.preemptivelyExpandSamples,
-        previous: [],
-        previousEnd: null,
-        expandedSamples: 0,
-      };
-    }),
-  );
-  let maximumStartDifferenceSeconds = 0;
-  let maximumLengthDifferenceSamples = 0;
-  for (let index = 0; index < events.length; index++) {
-    const event = events[index],
-      frame = frames[index];
-    if (event.timestamp !== frame.timestamp) throw new Error("Clock replay timestamp mismatch");
-    const results = modules.map((module) => {
-      const { scheduler, compress, expand } = module;
-      const decision = scheduler.schedule(event.now, event.timestamp, event.duration, event.target);
-      if (decision.kind !== "play") throw new Error("Unexpected clock replay drop");
-      const samples = Float32Array.from(frame.samples);
-      const result =
-        decision.compressSeconds > 0
-          ? compress(
-              [samples],
-              frame.sampleRate,
-              Math.round(decision.compressSeconds * frame.sampleRate),
-            )
-          : { channels: [samples], lengthChangeSamples: 0 };
-
-      const expanded =
-        (decision.expandSeconds ?? 0) > 0 && typeof expand === "function"
-          ? expand(
-              result.channels,
-              frame.sampleRate,
-              Math.floor(decision.expandSeconds * frame.sampleRate),
-              module.previousEnd !== null && Math.abs(frame.timestamp - module.previousEnd) <= 1
-                ? module.previous
-                : [],
-            )
-          : result;
-      const added = Math.max(0, expanded.lengthChangeSamples);
-
-      module.expandedSamples += added;
-      module.previous = [samples];
-      module.previousEnd = frame.timestamp + (samples.length / frame.sampleRate) * 1000000;
-      const change = (expanded.channels[0]?.length ?? samples.length) - samples.length;
-      const playedSeconds = (samples.length + change) / frame.sampleRate;
-      // 保存済みの旧実装との比較に限り、旧確定手順を呼ぶ。
-      if (typeof scheduler.commit === "function") {
-        scheduler.commit(decision, { startAt: decision.startAt, playedSeconds });
-      } else {
-        scheduler.confirmStretch(-result.lengthChangeSamples / frame.sampleRate);
-        scheduler.confirmExpansion?.(added / frame.sampleRate);
-        scheduler.confirmPlayoutEnd(decision.startAt + playedSeconds);
-      }
-      return { start: decision.startAt, change };
-    });
-    maximumStartDifferenceSeconds = Math.max(
-      maximumStartDifferenceSeconds,
-      Math.abs(results[0].start - results[1].start),
-    );
-    maximumLengthDifferenceSamples = Math.max(
-      maximumLengthDifferenceSamples,
-      Math.abs(results[0].change - results[1].change),
-    );
-  }
-  return {
-    frames: events.length,
-    maximumStartDifferenceSeconds,
-    maximumLengthDifferenceSamples,
-    expandedSamples: modules.map((module) => module.expandedSamples),
-  };
-}
-
 /** リモート受信が実際に音を取り出したことを、PCM と受信統計の両方で検証する。 */
 async function inboundAudioStats(peer) {
   const inbound = [];
@@ -324,14 +217,6 @@ async function inboundAudioStats(peer) {
       });
   });
   return inbound;
-}
-
-/** 実再生を止めてから DSP を比較し、解析の負荷を到着時刻へ混ぜない。 */
-async function compressionQuality(frames, scheduled, comparisonModuleUrl, moduleUrl) {
-  if (comparisonModuleUrl === undefined) return null;
-  const original = await import(new URL("./audioTimeStretch.ts", comparisonModuleUrl).href);
-  const candidate = await import(new URL("./audioTimeStretch.ts", moduleUrl).href);
-  return compareCompression(frames, scheduled, original.compressSamples, candidate.compressSamples);
 }
 
 /** マイク処理を通さず、同じ原音を WebRTC 送信と照合用の入力へ接続する。 */
@@ -422,24 +307,13 @@ async function withEncodedReplay(result) {
   }
 }
 
-function expansionStats(playout, comparison) {
-  return {
-    current: (playout.audio.session.playout.expanded ?? 0) * 1000,
-    comparison: (comparison?.audio.session.playout.expanded ?? 0) * 1000,
-  };
-}
-
-export async function measure(caseName, { moduleUrl, comparisonModuleUrl, seconds = 6 } = {}) {
+export async function measure(caseName, { seconds = 6 } = {}) {
   const [, name, pattern, rateString] = caseName.split("|");
   if (!["clean", "recurring60", "jitter30", "step60"].includes(pattern))
     throw new Error(`Unknown packet pattern: ${pattern}`);
   const contextRate = Number(rateString);
   if (![44100, 48000].includes(contextRate))
     throw new Error(`Unsupported context rate: ${rateString}`);
-  const { createMediaPlayout } = await import(moduleUrl);
-  const comparisonModule =
-    comparisonModuleUrl === undefined ? null : await import(comparisonModuleUrl);
-
   if (typeof RTCRtpScriptTransform !== "function")
     throw new Error("RTCRtpScriptTransform is unavailable");
   const input = await loadSpeech(name, seconds);
@@ -454,12 +328,10 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
   const packets = [];
   const sentPackets = [];
   const emptyReceipts = [];
-  const { envelopes, schedules, comparisonSchedules, outputPlayback } = {
-    envelopes: [],
-    schedules: [],
-    comparisonSchedules: [],
-    outputPlayback: { before: null, after: null },
-  };
+  const reservations = [];
+  const schedules = [];
+  const outputPlayback = { before: null, after: null };
+  const branchNames = ["input", "webrtc", "current", "decoded"];
   const decodedFrames = [];
   const peer1 = new RTCPeerConnection();
   const peer2 = new RTCPeerConnection();
@@ -467,7 +339,6 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
   let receiverWorker;
   let decoder;
   let playout;
-  let comparison;
   let firstTimestamp = null;
   let plainEnd = null;
   let referenceUnderruns = 0;
@@ -477,12 +348,7 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
   const sources = [];
   let inputStream;
   try {
-    const { tap, captureErrors } = await createCapture(
-      context,
-      comparisonModule === null ? 4 : 5,
-      blocks,
-      urls,
-    );
+    const { tap, captureErrors } = await createCapture(context, branchNames.length, blocks, urls);
     const { inputDestination, inputTrack, buffer, source } = prepareInput(context, input, tap);
     inputStream = inputDestination.stream;
     sources.push(source);
@@ -490,31 +356,25 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
     output.connect(tap, 0, 2);
     await context.resume();
     playout = createMediaPlayout({ audio: { context, destination: output } });
-    await prepareObservedPlayout(playout, schedules);
-    const comparisonAudio = [];
-    if (comparisonModule !== null) {
-      const destination = context.createGain();
-      destination.connect(tap, 0, 4);
-      comparison = comparisonModule.createMediaPlayout({ audio: { context, destination } });
-      await prepareObservedPlayout(comparison, comparisonSchedules);
-    }
-    const push = (target, data, records) => {
-      const before = target.audio.session.playout.compressed;
+    await playout.prepareAudio();
+    watchSchedules(playout, schedules);
+    watchReservations(playout, context, reservations);
+    const push = (data) => {
+      const before = playout.audio.session.playout.compressed;
       const at = performance.now();
-      target.trackAudioDecodeInput(data.timestamp, { timestampKind: "mediaTime" });
-      const result = target.pushAudio(data);
+      playout.trackAudioDecodeInput(data.timestamp, { timestampKind: "mediaTime" });
+      const result = playout.pushAudio(data);
       const handlingMs = performance.now() - at;
       if (result.status === "error") errors.push(result.error.message);
-      records.push({
+      audio.push({
         timestamp: data.timestamp,
-        compressedDeltaMs: (target.audio.session.playout.compressed - before) * 1000,
+        compressedDeltaMs: (playout.audio.session.playout.compressed - before) * 1000,
         status: result.status,
         atMs: at,
         handlingMs,
-        timing: target.getStats().audio.timing,
+        timing: playout.getStats().audio.timing,
       });
     };
-    watchEnvelopes(playout, context, envelopes);
     decoder = new AudioDecoderWrapper(true, {
       error: (e) => errors.push(e.message),
       output: ({ data }) => {
@@ -531,7 +391,6 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
         plainEnd += samples.length / 48000;
         plain.stop(plainEnd);
         plain.onended = () => plain.disconnect();
-        // 呼び出し順による負荷の偏りを避ける。入力 PCM と到着イベントは両者で共有する。
         try {
           decodedFrames.push({
             timestamp: data.timestamp,
@@ -539,11 +398,7 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
             channels: data.numberOfChannels,
             samples: Array.from(samples),
           });
-          if (comparison !== undefined && decodedFrames.length % 2 === 0)
-            push(comparison, data, comparisonAudio);
-          push(playout, data, audio);
-          if (comparison !== undefined && decodedFrames.length % 2 !== 0)
-            push(comparison, data, comparisonAudio);
+          push(data);
         } finally {
           data.close();
         }
@@ -684,7 +539,7 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
     stopDecoding(peer1, peer2, encoderWorker, decoder, receiverWorker);
     const { channels, peaks, missing, captureGaps, inputMaximumError } = await collectCapture(
       blocks,
-      comparisonModule === null ? 4 : 5,
+      branchNames.length,
       context.sampleRate,
       buffer,
       startSeconds,
@@ -693,27 +548,13 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
       (stats) =>
         stats.jitterBufferEmittedCount > 48000 * (seconds - 1) && stats.totalAudioEnergy > 0,
     );
-    const branchNames = [
-      "input",
-      "webrtc",
-      "current",
-      "decoded",
-      ...(comparisonModule === null ? [] : ["comparison"]),
-    ];
     return await withEncodedReplay({
       name,
       pattern,
       seconds,
-      envelopes,
+      reservations,
       schedules,
-      comparisonSchedules,
-      commonClockReplay: await replaySharedClock(
-        schedules,
-        decodedFrames,
-        moduleUrl,
-        comparisonModuleUrl,
-      ),
-      preemptiveExpansionMs: expansionStats(playout, comparison),
+      preemptiveExpansionMs: playout.audio.session.playout.expanded * 1000,
       decodedFrames,
       peaks,
       contextPlayback: contextPlaybackStats(outputPlayback.before, outputPlayback.after),
@@ -729,7 +570,11 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
         packets.length > seconds * 40 &&
         referenceUnderruns === 0 &&
         audio.every((record) => record.status === "played") &&
-        comparisonAudio.every((record) => record.status === "played"),
+        reservations.length === audio.length &&
+        reservations.every(
+          ({ startAtSeconds, endSeconds }) =>
+            Number.isFinite(startAtSeconds) && endSeconds > startAtSeconds,
+        ),
       errors,
       captureErrors,
       missing,
@@ -755,14 +600,6 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
       packets,
       audio,
       playout: playout.getStats().audio,
-      comparisonAudio,
-      comparisonPlayout: comparison?.getStats().audio,
-      compressionQuality: await compressionQuality(
-        decodedFrames,
-        audio,
-        comparisonModuleUrl,
-        moduleUrl,
-      ),
       branchNames,
       recordings: channels.map((samples, index) => ({
         name: `${caseName}-${branchNames[index]}`,
@@ -780,7 +617,6 @@ export async function measure(caseName, { moduleUrl, comparisonModuleUrl, second
     for (const track of inputStream?.getTracks() ?? []) track.stop();
     stopDecoding(peer1, peer2, encoderWorker, decoder, receiverWorker);
     playout?.clearAll();
-    comparison?.clearAll();
     for (const source of sources)
       try {
         source.stop();

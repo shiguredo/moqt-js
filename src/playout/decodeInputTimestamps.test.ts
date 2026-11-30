@@ -197,8 +197,8 @@ test("LastTimestampKind: 別の時間軸の値には使わない", () => {
  */
 
 /** 追跡の上限を小さくした表を作る (上限の追い出しを短い手順で確かめる) */
-function createInputs(maxTracked = 256, forgetOnDuplicate = false): AudioDecodeInputs {
-  return new AudioDecodeInputs({ maxTracked, forgetOnDuplicate });
+function createInputs(maxTracked = 256): AudioDecodeInputs {
+  return new AudioDecodeInputs(maxTracked);
 }
 
 test("AudioDecodeInputs: 復号の出力の timestamp で記録と付加情報を引く", () => {
@@ -214,6 +214,7 @@ test("AudioDecodeInputs: 復号の出力の timestamp で記録と付加情報�
   // 完全一致する記録は、種類・位置・入力の遅れ・実際の保持時間をすべて返す
   const resolved = inputs.resolve(FIRST_INPUT_MICROS, 1_000);
   assert.strictEqual(resolved.timestampKind, "wallClock");
+  assert.isFalse(resolved.ambiguousTimestamp);
   assert.isNotNull(resolved.input);
   assert.deepEqual(resolved.input?.location, location);
   assert.strictEqual(resolved.input?.inputLagMs, 12.5);
@@ -237,6 +238,7 @@ test("AudioDecodeInputs: 実測した timestamp のずれは許容の中で引�
   const resolved = inputs.resolve(FIRST_INPUT_MICROS + 100, 1_000);
   assert.isNotNull(resolved.input);
   assert.strictEqual(resolved.timestampKind, "wallClock");
+  assert.isFalse(resolved.ambiguousTimestamp);
 
   // 許容より離れた出力は引かない。古い記録は捨て、種類も当てにできない (記録が残らない)
   inputs.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock" });
@@ -291,33 +293,115 @@ test("AudioDecodeInputs: TIMESTAMP が無い音は覚えず、直前の種類も
   assert.strictEqual(inputs.size, 0);
 });
 
-test("AudioDecodeInputs: 同じ TIMESTAMP が重なったときの扱いを選べる", () => {
-  const location = { group: 1n, object: 2n };
-  // 位置を使わないときは、後から来た種類で上書きする
-  const overwrite = createInputs(256, false);
-  overwrite.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock", location });
-  overwrite.remember(FIRST_INPUT_MICROS, { timestampKind: "mediaTime", location });
-  const overwritten = overwrite.resolve(FIRST_INPUT_MICROS, 1_000);
-  assert.strictEqual(overwritten.timestampKind, "mediaTime");
+test("AudioDecodeInputs: 同じ時刻の記録は後から来た種類や付加情報で上書きしない", () => {
+  const inputs = createInputs();
+  inputs.remember(FIRST_INPUT_MICROS, {
+    timestampKind: "wallClock",
+    location: { group: 1n, object: 2n },
+    inputLagMs: 40,
+  });
+  inputs.remember(FIRST_INPUT_MICROS, {
+    timestampKind: "mediaTime",
+    location: { group: 1n, object: 3n },
+    intentionalDelayMs: 20,
+  });
 
-  // 位置を使うときは、どちらの Object か決められないため忘れる
-  const forget = createInputs(256, true);
-  forget.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock", location });
-  forget.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock", location });
-  const forgotten = forget.resolve(FIRST_INPUT_MICROS, 1_000);
-  assert.isNull(forgotten.input);
-  // 記録が残らないため、どの時間軸の値かも言えない (種類 "none" として扱われる)
-  assert.isNull(forgotten.timestampKind);
+  // どちらの Object の出力か分からないため、種類も付加情報も返さない。
+  // 近くに種類を補うための別の記録も残っていない。
+  const resolved = inputs.resolve(FIRST_INPUT_MICROS, 1_000);
+  assert.isNull(resolved.input);
+  assert.isNull(resolved.timestampKind);
+  assert.isTrue(resolved.ambiguousTimestamp);
+});
+
+test("AudioDecodeInputs: 同じ時刻の 3 件目を新しい位置として登録し直さない", () => {
+  const inputs = createInputs();
+  for (const object of [1n, 2n, 3n]) {
+    inputs.remember(FIRST_INPUT_MICROS, {
+      timestampKind: "wallClock",
+      location: { group: 1n, object },
+    });
+  }
+  const nextTimestamp = FIRST_INPUT_MICROS + FRAME_MICROS;
+  const nextLocation = { group: 1n, object: 4n };
+  inputs.remember(nextTimestamp, { timestampKind: "wallClock", location: nextLocation });
+
+  // 後続フレームが保留中でも、同じ時刻の 3 件はどの位置の出力か区別できない。
+  // 先の 2 件を削除して 3 件目だけ登録すると、古い出力を誤って位置 3 に結び付けてしまう。
+  for (let output = 0; output < 3; output++) {
+    const resolved = inputs.resolve(FIRST_INPUT_MICROS, 1_000);
+    assert.isNull(resolved.input);
+    assert.isTrue(resolved.ambiguousTimestamp);
+    assert.strictEqual(resolved.timestampKind, "wallClock");
+  }
+  const next = inputs.resolve(nextTimestamp, 1_000);
+  assert.isFalse(next.ambiguousTimestamp);
+  assert.deepEqual(next.input?.location, nextLocation);
+});
+
+test("AudioDecodeInputs: 完全一致があっても許容内に別候補があれば位置を決めない", () => {
+  const inputs = createInputs();
+  const newerTimestamp = FIRST_INPUT_MICROS;
+  const olderTimestamp = newerTimestamp + 400;
+  const laterTimestamp = newerTimestamp + FRAME_MICROS;
+  const laterLocation = { group: 1n, object: 4n };
+  // 先に保留した時刻が許容より新しくても、記録順が逆転しているのでここで探索を終えない。
+  inputs.remember(laterTimestamp, { timestampKind: "wallClock", location: laterLocation });
+  inputs.remember(olderTimestamp, {
+    timestampKind: "wallClock",
+    location: { group: 1n, object: 1n },
+    inputLagMs: 40,
+    intentionalDelayMs: 20,
+  });
+  inputs.remember(newerTimestamp, {
+    timestampKind: "wallClock",
+    location: { group: 1n, object: 3n },
+  });
+
+  // 位置 3 の出力が +400 マイクロ秒ずれれば、位置 1 と完全一致する。
+  // 完全一致を種類と遅れの推定に使っても、予約順に位置 1 を使ってはいけない。
+  const exact = inputs.resolve(olderTimestamp, 1_000);
+  assert.isNull(exact.input?.location);
+  assert.isTrue(exact.ambiguousTimestamp);
+  assert.strictEqual(exact.timestampKind, "wallClock");
+  assert.strictEqual(exact.input?.inputLagMs, 40);
+  assert.strictEqual(exact.input?.intentionalDelayMs, 20);
+
+  // 別の入力が来ても、消費したはずの位置 1 の出力が来る可能性は残る。
+  // この出力は位置 1 と位置 2 の範囲に入り、保留に残った位置 3 の範囲には入らない。
+  inputs.remember(olderTimestamp + 1_600, {
+    timestampKind: "wallClock",
+    location: { group: 1n, object: 2n },
+  });
+  const delayed = inputs.resolve(olderTimestamp + 800, 1_000);
+  assert.isTrue(delayed.ambiguousTimestamp);
+  assert.isNull(delayed.input?.location);
+
+  // さらに位置 3 の時刻で引いても、それまでの出力を位置 3 と区別できていない。
+  const remaining = inputs.resolve(newerTimestamp, 1_000);
+  assert.isTrue(remaining.ambiguousTimestamp);
+  assert.isNull(remaining.input?.location ?? null);
+
+  // 競合しなかった記録は、記録順が逆転していても引ける。
+  const later = inputs.resolve(laterTimestamp, 1_000);
+  assert.isFalse(later.ambiguousTimestamp);
+  assert.deepEqual(later.input?.location, laterLocation);
 });
 
 test("AudioDecodeInputs: 上限を超えたら古い方から忘れる", () => {
   const inputs = createInputs(2);
   for (let index = 0; index < 3; index++) {
     inputs.remember(FIRST_INPUT_MICROS + index * 20_000, { timestampKind: "wallClock" });
+    if (index === 0) {
+      // 位置や種類に使う記録を削除した後も残る、予約順の候補自体にも上限を適用する。
+      inputs.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock" });
+    }
   }
-  // 最も古い記録だけが追い出され、後ろ 2 件は引ける
+  // 最も古い競合の候補は追い出され、後ろ 2 件は引ける
   assert.strictEqual(inputs.size, 2);
-  assert.isNull(inputs.resolve(FIRST_INPUT_MICROS, 1_000).input);
+  const oldest = inputs.resolve(FIRST_INPUT_MICROS, 1_000);
+  assert.isNull(oldest.input);
+  assert.isFalse(oldest.ambiguousTimestamp);
   assert.isNotNull(inputs.resolve(FIRST_INPUT_MICROS + 20_000, 1_000).input);
   assert.isNotNull(inputs.resolve(FIRST_INPUT_MICROS + 40_000, 1_000).input);
 });
@@ -325,10 +409,17 @@ test("AudioDecodeInputs: 上限を超えたら古い方から忘れる", () => {
 test("AudioDecodeInputs: clear ですべて忘れる", () => {
   const inputs = createInputs();
   inputs.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock" });
+  inputs.remember(FIRST_INPUT_MICROS, { timestampKind: "wallClock" });
   inputs.clear();
   assert.strictEqual(inputs.size, 0);
   // 直前に分かっている種類も忘れる。購読をやり直した後に前の種類を当てない
   assert.isNull(inputs.resolve(FIRST_INPUT_MICROS, 1_000).timestampKind);
+  // 切り替え後は、同じ時刻を持つ音でも前の競合に巻き込まれない
+  const location = { group: 1n, object: 1n };
+  inputs.remember(FIRST_INPUT_MICROS, { timestampKind: "mediaTime", location });
+  const resolved = inputs.resolve(FIRST_INPUT_MICROS, 1_000);
+  assert.isFalse(resolved.ambiguousTimestamp);
+  assert.deepEqual(resolved.input?.location, location);
 });
 
 test("AudioDecodeInputs: 測れない付加情報は null として覚える", () => {

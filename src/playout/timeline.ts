@@ -17,6 +17,7 @@
  * - A/V 同期: 基準を共有できるときは先行側を同じ表示時刻へ揃える。
  *   合わせる量は「基準の遅れ + 表示の遅れ」の差であり、直近の経路の遅れではない。
  *   基準を共有できない場合だけ、音声の到着予算へ許容幅を残して映像を合わせる。
+ *   いずれも両方に新しい復号出力の時刻が必要であり、停止した相手に向けた補償は徐々に戻す。
  *   ただし基準の差を補償する量は
  *   `PLAYOUT_MAX_COMPENSATED_DIFFERENCE_MS` までにする。既知のバッファの差と出力の残差は
  *   別に補償する。時計のずれの証拠を見たかどうかに
@@ -150,9 +151,7 @@ export const AUDIO_PLAYOUT_DELAY_FLOOR_MS = 50;
 /**
  * 音声を到着基準で並べるときの再生の遅れの上限 (ミリ秒)
  *
- * `src/playout/audioPlayout.ts` の `AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS` と同じ値である。定義は
- * 時間軸側に置く。時間軸も同じ値を使うため (基準を共有できないとき、映像を音声の
- * 到着基準の時刻へ合わせる)、片方だけを変えると A/V のずれが残る
+ * 音声の予約と、基準を共有できないときに映像を音声の到着基準へ合わせる処理で同じ上限を使う。
  */
 export const AUDIO_PLAYOUT_ARRIVAL_DELAY_MS = 100;
 
@@ -367,6 +366,12 @@ export function syncCompensationLimitMs(
 // フレーム間隔を求めるために保持する TIMESTAMP の差の数
 const FRAME_INTERVAL_SAMPLES = 32;
 
+// 一時的に 1〜2 枚欠けても同期を外さない。通常は最大の表示予算まで待ち、低 fps のときは
+// 数周期を許す。周期がまだ分からない 1 枚目も上限まで許し、低 fps の最初の間隔を測れるようにする。
+const SYNC_OBSERVATION_MIN_LIFETIME_MS = 500;
+const SYNC_OBSERVATION_MAX_LIFETIME_MS = 5_000;
+const SYNC_OBSERVATION_LIFETIME_FRAMES = 3;
+
 // 実績を同期の推定に使う期間 (ミリ秒)
 const SKEW_SAMPLE_WINDOW_MS = 1_000;
 
@@ -384,7 +389,7 @@ export type PlayoutStream = "audio" | "video";
 export type PlayoutUnsharedReason =
   // 共有している (どちらも TIMESTAMP を使えている)
   | "none"
-  // 基準がまだ足りない (どちらかを観測していない、表示の遅れがまだ決まっていない)
+  // 現在の基準が足りない (未観測、失効または復帰直後、表示の遅れが未確定)
   | "unobserved"
   // 基準の差が表示の遅れの上限を超えている (上限では合わせられない)
   | "difference"
@@ -495,9 +500,18 @@ interface StreamState {
   delayMs: number | null;
   lastArrivalMs: number | null;
   lastTimestampMs: number | null;
+  syncObservation: SyncObservation | null;
   frameIntervals: number[];
   catchingUp: boolean;
   catchUpCheckpoint: { atMs: number; baseMs: number; rechecked: boolean } | null;
+}
+
+/** 他のトラックと合わせる根拠に使える、進行した媒体時刻の観測 */
+interface SyncObservation {
+  readonly atMs: number;
+  readonly expiresAtMs: number;
+  readonly timestampMs: number;
+  readonly recovering: boolean;
 }
 
 /** 昇順に並べた値の nearest-rank 法の百分位 */
@@ -562,6 +576,10 @@ export class PlayoutTimeline {
   private audioArrivalDelayObservation: { delayMs: number; atMs: number } | null = null;
   private audioOutputLeadMs: number | null = null;
   private readonly audioOutputLeads = new TimedValues();
+  // 復号の出力と、現在の時計を採った音声の観測だけで進める。過去や未来の提示実績では動かさない。
+  private syncInputClockMs: number | null = null;
+  // 同期相手を失って補償を戻し始める時刻。観測が疎でも、同期中の時間を減衰に使わない。
+  private syncDecayNotBeforeMs: number | null = null;
   // 同期の制御が各トラックへ足した遅延 (ミリ秒)。0 以上
   private syncExtraMs: Record<PlayoutStream, number> = { audio: 0, video: 0 };
   // 直前に同期の制御を行った時刻 (ミリ秒)。まだ行っていなければ null
@@ -630,21 +648,33 @@ export class PlayoutTimeline {
    * @param timestampMicros - 復号の出力の TIMESTAMP (Unix epoch マイクロ秒)
    */
   observe(stream: PlayoutStream, wallClockMs: number, timestampMicros: number): void {
-    const current = this.streams[stream];
+    if (!Number.isFinite(wallClockMs) || !Number.isFinite(timestampMicros)) return;
+    // 復帰したフレームで観測を更新する前に、直前の期限が既に過ぎていないか確認する。
+    this.advanceSyncInputClock(wallClockMs);
     const timestampMs = timestampMicros / 1_000;
     const offsetMs = wallClockMs - timestampMs;
-    if (
-      current.baseMs !== null &&
-      Math.abs(offsetMs - current.baseMs) >= PLAYOUT_DISCONTINUITY_MS
-    ) {
+    if (this.hasTimestampDiscontinuity(stream, wallClockMs, timestampMicros)) {
       // 共有の時間軸ごと取り直す。両方のトラックが同じだけ動くため同期は保たれる
       this.reset();
     }
     // 出力時計が代用へ切り替わると先行量の新しい観測は届かない。
     // フレーム到着で時刻が進む場合も、古い観測を窓から外して予算へ反映する。
     this.refreshAudioOutputLead(wallClockMs);
-    // reset で作り直されているため、取り直した後の状態を使う
+    // 真の時計補正を処理した後で、古い復号出力を学習から外す。同じ時刻の到着を
+    // 窓へ入れ続けると、正常な最小値が期限切れになり、復帰を時計補正と取り違える。
     const state = this.streams[stream];
+    const previous = state.syncObservation;
+    if (
+      previous !== null &&
+      (timestampMs <= previous.timestampMs ||
+        wallClockMs < previous.atMs ||
+        ((this.syncInputClockMs ?? wallClockMs) >= previous.expiresAtMs &&
+          wallClockMs < previous.expiresAtMs))
+    ) {
+      this.updateSyncDelays();
+      this.updateLimitedMs();
+      return;
+    }
 
     // 最初のフレームと、まとまって届いたフレームは再生遅延の目標に使わない
     let learns = false;
@@ -665,6 +695,8 @@ export class PlayoutTimeline {
     }
     state.lastTimestampMs = timestampMs;
     state.lastArrivalMs = wallClockMs;
+    const frameIntervalMs = this.frameIntervalMs(state);
+    this.recordSyncObservation(state, wallClockMs, timestampMs, frameIntervalMs);
 
     const minAtMs = wallClockMs - PLAYOUT_WINDOW_MS;
     state.offsets.push(wallClockMs, offsetMs);
@@ -691,7 +723,7 @@ export class PlayoutTimeline {
       .map((offset) => Math.max(0, offset - baseMs))
       .filter((jitter) => jitter <= MAX_PLAYOUT_DELAY_MS)
       .sort((left, right) => left - right);
-    const jitterMs = percentile(jitters, playoutDelayPercentile(this.frameIntervalMs(state)));
+    const jitterMs = percentile(jitters, playoutDelayPercentile(frameIntervalMs));
     if (stream === "audio") {
       this.audioJitterMs = jitters.length === 0 ? null : jitterMs;
       if (this.audioJitterMs === null) this.audioLearningSinceMs = null;
@@ -703,20 +735,49 @@ export class PlayoutTimeline {
       // 上限超過しか残らない空の分布は、正常な 0 ms の観測ではない。
       state.delayMs = Math.min(
         jitters.length === 0 ? (state.delayMs ?? 0) : jitterMs,
-        this.delayCapMs(this.frameIntervalMs(state)),
+        this.delayCapMs(frameIntervalMs),
       );
     }
 
-    this.updateSyncDelays(wallClockMs);
+    this.updateSyncDelays();
     this.updateLimitedMs();
+  }
+
+  /** 復号出力の観測を追加せず、現在の基準から時刻が飛んだかを判定する。 */
+  hasTimestampDiscontinuity(
+    stream: PlayoutStream,
+    wallClockMs: number,
+    timestampMicros: number,
+  ): boolean {
+    const state = this.streams[stream];
+    const timestampMs = timestampMicros / 1_000;
+    const previous = state.syncObservation;
+    if (previous !== null && wallClockMs < previous.atMs) return false;
+    // 同じ媒体位置が期限を過ぎて届き続けても、到着と媒体時刻の差が開くだけで時計は変わっていない。
+    // 逆向きの再基準化には時刻ラベル自体の段差を求める。
+    if (previous !== null && timestampMs <= previous.timestampMs) {
+      const backwardsMs = previous.timestampMs - timestampMs;
+      // 1 周期後の 2 秒補正なら、ラベルの差は実際の補正量より 1 周期短い。
+      // 長い無着時間の全体を媒体の進行とはみなさない。
+      const stepMs = Math.min(
+        Math.max(0, wallClockMs - previous.atMs),
+        this.frameIntervalMs(state) ?? 0,
+      );
+      if (backwardsMs === 0 || backwardsMs + stepMs < PLAYOUT_DISCONTINUITY_MS) return false;
+    }
+    return (
+      state.baseMs !== null &&
+      Math.abs(wallClockMs - timestampMs - state.baseMs) >= PLAYOUT_DISCONTINUITY_MS
+    );
   }
 
   /** 実出力の時計から、今予約できる最早時刻までの先行量を記録する。 */
   observeAudioOutputLead(leadMs: number, wallClockMs: number): void {
     if (!Number.isFinite(leadMs) || !Number.isFinite(wallClockMs)) return;
+    this.advanceSyncInputClock(wallClockMs);
     this.audioOutputLeads.push(wallClockMs, Math.max(0, leadMs));
     this.refreshAudioOutputLead(wallClockMs);
-    this.updateSyncDelays(wallClockMs);
+    this.updateSyncDelays();
   }
 
   /** 時刻が進む入口で先行量の窓と派生値を同時に更新し、空の窓は未観測へ戻す。 */
@@ -730,6 +791,7 @@ export class PlayoutTimeline {
   /** 到着基準で予約した実出力の深さ。目標の予算と混同せず、映像の同期先へ使う。 */
   observeAudioArrivalDelay(delayMs: number | null, wallClockMs: number): void {
     if (!Number.isFinite(wallClockMs) || (delayMs !== null && !Number.isFinite(delayMs))) return;
+    this.advanceSyncInputClock(wallClockMs);
     this.refreshAudioOutputLead(wallClockMs);
     this.audioArrivalDelayObservation =
       delayMs === null
@@ -738,7 +800,7 @@ export class PlayoutTimeline {
             delayMs: Math.max(0, Math.min(MAX_PLAYOUT_DELAY_MS, delayMs)),
             atMs: wallClockMs,
           };
-    this.updateSyncDelays(wallClockMs);
+    this.updateSyncDelays();
   }
 
   /** 到着の分布が揃うまでは既存の不感帯を保ち、静かな経路だけ細かく回復する。 */
@@ -785,7 +847,8 @@ export class PlayoutTimeline {
     // 基準の遅延は 2 つのトラックの表示の遅れの下限になる。片方だけがこの下限に当たる
     // ことがあるため、差が開いていればその場で合わせ直す (次の観測を待つと、その間だけ
     // 表示時刻の差が開いたままになる)。過去の補償を保持せず、現在の必要量を計算する
-    const naturalMs = this.syncNaturalPresentationMs();
+    const naturalMs =
+      this.updateUnsharedStream() === null ? this.syncNaturalPresentationMs() : null;
     if (naturalMs !== null) {
       this.alignSyncExtras(naturalMs);
     }
@@ -916,10 +979,9 @@ export class PlayoutTimeline {
       this.videoPresentation = record;
       this.latestVideoPresentationIsTimed = true;
     }
-    // 描画した音声も機器への出力待ちを含むため、制御には直近の到着時刻を使う。
-    const observedWallClockMs =
-      stream === "audio" ? this.streams.audio.lastArrivalMs : this.timeOriginMs + record.atMs;
-    if (observedWallClockMs !== null) this.updateSyncDelays(observedWallClockMs);
+    // 過去に描画した音声の通知や、次の tick に映る映像の推定時刻は、現在の観測時計ではない。
+    // 実績は同期の目標に反映するが、鮮度や減衰予算の時計を進めない。
+    this.updateSyncDelays();
   }
 
   /**
@@ -988,7 +1050,7 @@ export class PlayoutTimeline {
   /**
    * 2 つのトラックで基準を共有しているか
    *
-   * 共有できないのは、どちらかをまだ観測していないときと、基準の差が
+   * 共有できないのは、どちらかに新しい観測がないときと、基準の差が
    * 「遅い側を待つ」ことで合わせられないときである (差が表示の遅れの上限を超えている、
    * または差が動き続けている = TIMESTAMP が壁時計からずれている)。理由は
    * `delayBreakdown` の `unsharedReason` に出る
@@ -1007,17 +1069,18 @@ export class PlayoutTimeline {
     // 動きの判定に使っている水準と、そこからの隔たり。水準がまだ無ければ隔たりも無い
     const settledMs = this.settledBaseDifferenceMs;
     const valueMs = this.baseDifferenceValueMs;
+    const reason = this.unsharedReason();
     return {
       audio: this.trackBreakdownOf("audio"),
       video: this.trackBreakdownOf("video"),
       audioPlayoutCorrectionMs: this.audioPlayoutCorrectionMs,
-      baseDifferenceMs: this.currentBaseDifferenceMs(),
+      baseDifferenceMs: this.syncObservationsFresh() ? this.currentBaseDifferenceMs() : null,
       baseDifferenceRecentMs: this.baseDifferenceValueMs,
       baseDifferenceSettledMs: settledMs,
       baseDifferenceDeviationMs:
         settledMs === null || valueMs === null ? null : Math.abs(valueMs - settledMs),
-      sharingBases: this.sharingBases,
-      unsharedReason: this.unsharedReason(),
+      sharingBases: reason === "none",
+      unsharedReason: reason,
       baseDriftMsPerSecond: this.baseDriftMsPerSecond(),
       baseDriftLimitMs: PLAYOUT_BASE_DRIFT_MS,
       baseUnsharedReturnMs: this.baseUnsharedReturnMs(),
@@ -1029,7 +1092,7 @@ export class PlayoutTimeline {
   /**
    * 基準を共有できていない理由
    *
-   * 未観測 (どちらかの基準か表示の遅れがまだ無い) を先に見る。差と動きの判定は基準が
+   * 未観測 (どちらかに新しい基準が無い、または表示の遅れがまだ無い) を先に見る。差と動きの判定は基準が
    * そろってから意味を持つ (差が 0 であるとも、動きが無いとも言えない)。動きは差より
    * 先に見る。動き続けている差は経路の遅れではなく時計のずれであり、合わせることを
    * やめる原因そのものであるため、差の大きさより先に知りたい
@@ -1038,6 +1101,7 @@ export class PlayoutTimeline {
     const audio = this.streams.audio;
     const video = this.streams.video;
     if (
+      !this.syncObservationsFresh() ||
       audio.baseMs === null ||
       video.baseMs === null ||
       audio.delayMs === null ||
@@ -1096,8 +1160,9 @@ export class PlayoutTimeline {
    */
   private recordBaseDifference(nowMs: number): void {
     if (
-      this.lastBaseDifferenceAtMs !== null &&
-      nowMs - this.lastBaseDifferenceAtMs < BASE_DIFFERENCE_SAMPLE_INTERVAL_MS
+      !this.syncObservationsFresh() ||
+      (this.lastBaseDifferenceAtMs !== null &&
+        nowMs - this.lastBaseDifferenceAtMs < BASE_DIFFERENCE_SAMPLE_INTERVAL_MS)
     ) {
       return;
     }
@@ -1336,7 +1401,15 @@ export class PlayoutTimeline {
     this.syncExtraMs = { audio: 0, video: 0 };
     this.lastSyncMs = null;
     this.lastOwnFloorMs = null;
+    this.syncDecayNotBeforeMs = null;
     // 基準の差の履歴も消す (片方の基準が無い状態の差に意味は無い)
+    this.clearBaseDifferenceObservations();
+    // 学習を消すとキューの上限 (フレーム間隔) も変わるため、切り下げた分を取り直す
+    this.updateLimitedMs();
+  }
+
+  /** 相手が再び来ても、途切れる前後の差を連続したドリフトの証拠にしない。 */
+  private clearBaseDifferenceObservations(): void {
     this.baseDifferences.clear();
     this.lastBaseDifferenceAtMs = null;
     this.baseDifferenceValueMs = null;
@@ -1350,8 +1423,6 @@ export class PlayoutTimeline {
     // 解除を早める判断のうち、差の記録を数える分はやり直す。保持そのものは残す
     // (基準を取り直しても、解除の原因が去ったかどうかの判断は続ける)
     this.unsharedReturnedSinceMs = null;
-    // 学習を消すとキューの上限 (フレーム間隔) も変わるため、切り下げた分を取り直す
-    this.updateLimitedMs();
   }
 
   /** 基準と学習をすべて消す。次の観測で作り直す (TIMESTAMP の飛び、購読のやり直し) */
@@ -1380,10 +1451,82 @@ export class PlayoutTimeline {
       delayMs: null,
       lastArrivalMs: null,
       lastTimestampMs: null,
+      syncObservation: null,
       frameIntervals: [],
       catchingUp: true,
       catchUpCheckpoint: null,
     };
+  }
+
+  /** 単調な観測時計で同期相手の停止を検出する。各トラックの表示時刻や予約は破棄しない。 */
+  private advanceSyncInputClock(wallClockMs: number): void {
+    if (this.syncInputClockMs !== null && wallClockMs < this.syncInputClockMs) return;
+    const audio = this.streams.audio.syncObservation;
+    const video = this.streams.video.syncObservation;
+    if (this.syncDecayNotBeforeMs === null && audio !== null && video !== null) {
+      const expiresAtMs = Math.min(audio.expiresAtMs, video.expiresAtMs);
+      if (wallClockMs >= expiresAtMs) {
+        // 映像の基準を棄却して既に両方の補償を戻していた場合、その減衰予算は失わない。
+        this.syncDecayNotBeforeMs =
+          this.driftedStream() === "video" ? (this.syncInputClockMs ?? expiresAtMs) : expiresAtMs;
+        this.clearBaseDifferenceObservations();
+      }
+    }
+    this.syncInputClockMs = wallClockMs;
+  }
+
+  /** 復帰後は、媒体時刻が進み、出力間隔が媒体の間隔に見合うことを再確認する。 */
+  private recordSyncObservation(
+    state: StreamState,
+    wallClockMs: number,
+    timestampMs: number,
+    frameIntervalMs: number | null,
+  ): void {
+    const previous = state.syncObservation;
+    const nowMs = this.syncInputClockMs ?? wallClockMs;
+    let recovering = false;
+    if (previous !== null) {
+      if (nowMs >= previous.expiresAtMs) {
+        recovering = true;
+      } else if (previous.recovering) {
+        const arrivalIntervalMs = wallClockMs - previous.atMs;
+        const timestampIntervalMs = timestampMs - previous.timestampMs;
+        recovering =
+          arrivalIntervalMs < timestampIntervalMs / 2 ||
+          arrivalIntervalMs > timestampIntervalMs * 2;
+      }
+    }
+    const lifetimeMs =
+      frameIntervalMs === null
+        ? SYNC_OBSERVATION_MAX_LIFETIME_MS
+        : Math.max(
+            SYNC_OBSERVATION_MIN_LIFETIME_MS,
+            Math.min(
+              SYNC_OBSERVATION_MAX_LIFETIME_MS,
+              frameIntervalMs * SYNC_OBSERVATION_LIFETIME_FRAMES,
+            ),
+          );
+    state.syncObservation = {
+      atMs: wallClockMs,
+      expiresAtMs: wallClockMs + lifetimeMs,
+      timestampMs,
+      recovering,
+    };
+  }
+
+  private syncObservationsFresh(): boolean {
+    const nowMs = this.syncInputClockMs;
+    const audio = this.streams.audio.syncObservation;
+    const video = this.streams.video.syncObservation;
+    return (
+      nowMs !== null &&
+      audio !== null &&
+      video !== null &&
+      !audio.recovering &&
+      !video.recovering &&
+      nowMs < audio.expiresAtMs &&
+      nowMs < video.expiresAtMs
+    );
   }
 
   /**
@@ -1402,10 +1545,9 @@ export class PlayoutTimeline {
    *   壁時計からずれているトラックがあると、ずれが単調に増えて、もう片方の表示が未来へ
    *   伸びてしまうためである
    */
-  private updateSyncDelays(observedMs: number): void {
-    // 到着と描画の通知は異なる時刻を渡す。古い到着時刻で制御の基準を戻すと、次の
-    // 観測が同じ時間区間の減衰予算を再び消費するため、一度進めた時刻より前へ戻さない。
-    const nowMs = Math.max(observedMs, this.lastSyncMs ?? observedMs);
+  private updateSyncDelays(): void {
+    const nowMs = this.syncInputClockMs;
+    if (nowMs === null) return;
     // 音声が止まった後に、最後の予約の残差だけを映像へ掛け続けない
     if (
       this.audioPlayoutCorrectionAtMs !== null &&
@@ -1414,13 +1556,24 @@ export class PlayoutTimeline {
       this.audioPlayoutCorrectionMs = 0;
       this.audioPlayoutCorrectionAtMs = null;
     }
-    if (this.driftedStream() === "audio") {
+    if (!this.syncObservationsFresh()) {
+      // 補償の計算だけを停止する。壁時計基準も、音声の到着基準へ合わせる経路も新しく足さない。
+      const decayNotBeforeMs = this.syncDecayNotBeforeMs;
+      if (decayNotBeforeMs !== null) {
+        this.lastSyncMs = Math.max(this.lastSyncMs ?? decayNotBeforeMs, decayNotBeforeMs);
+      }
+      this.decaySyncExtras(nowMs, () => 0);
+      return;
+    }
+    this.syncDecayNotBeforeMs = null;
+    const unsharedStream = this.updateUnsharedStream();
+    if (unsharedStream === "audio") {
       // 音声の TIMESTAMP が信用できず、到着基準で鳴っている。基準は共有できないが、
       // 音声の並べ方は分かっているため、映像だけをその時刻へ合わせる
       this.updateSyncDelaysToArrivalAudio(nowMs);
       return;
     }
-    const naturalMs = this.syncNaturalPresentationMs();
+    const naturalMs = unsharedStream === null ? this.syncNaturalPresentationMs() : null;
     if (naturalMs === null) {
       // 2 つのトラックの基準を共有できない (基準がずれている、またはまだ観測していない)。
       // 合わせる相手がいないため、足した分を自分の基準だけの表示時刻へ戻す。戻さないと、
@@ -1624,16 +1777,27 @@ export class PlayoutTimeline {
    * 大きい側 (遅れて届いている側) が、TIMESTAMP が壁時計からずれている側である
    */
   private driftedStream(): PlayoutStream | null {
+    return this.currentUnsharedStream() ?? this.heldUnsharedStream();
+  }
+
+  /** 読み出しだけでは、時計や共有解除の保持を進めない。 */
+  private currentUnsharedStream(): PlayoutStream | null {
+    if (!this.syncObservationsFresh()) return null;
     const difference = this.currentBaseDifferenceMs();
     if (difference === null) {
       return null;
     }
-    const stream: PlayoutStream = difference > 0 ? "audio" : "video";
     if (Math.abs(difference) > this.baseDifferenceLimitMs() || this.baseDifferenceDrifted()) {
-      this.holdUnsharedStream(stream);
-      return stream;
+      return difference > 0 ? "audio" : "video";
     }
-    return this.heldUnsharedStream();
+    return null;
+  }
+
+  private updateUnsharedStream(): PlayoutStream | null {
+    const stream = this.currentUnsharedStream();
+    if (stream === null) return this.heldUnsharedStream();
+    this.holdUnsharedStream(stream);
+    return stream;
   }
 
   /**
@@ -1654,7 +1818,7 @@ export class PlayoutTimeline {
       this.previousUnsharedAtMs = this.lastUnsharedAtMs;
       this.unsharedReturnedSinceMs = null;
     }
-    this.lastUnsharedAtMs = this.lastBaseDifferenceAtMs;
+    this.lastUnsharedAtMs = this.syncInputClockMs;
     this.lastUnsharedStream = stream;
   }
 
@@ -1748,8 +1912,8 @@ export class PlayoutTimeline {
     if (
       this.lastUnsharedStream === null ||
       this.lastUnsharedAtMs === null ||
-      this.lastBaseDifferenceAtMs === null ||
-      this.lastBaseDifferenceAtMs - this.lastUnsharedAtMs >= PLAYOUT_BASE_UNSHARED_HOLD_MS
+      this.syncInputClockMs === null ||
+      this.syncInputClockMs - this.lastUnsharedAtMs >= PLAYOUT_BASE_UNSHARED_HOLD_MS
     ) {
       return null;
     }
@@ -1782,9 +1946,10 @@ export class PlayoutTimeline {
    *
    * 基準の遅れと、同期が足した分を除いた表示の遅れ (自分の jitter buffer の遅延と
    * `targetLatency` の大きい方) の和である。2 つのトラックのこの値の差が、同期で
-   * 合わせる対象になる。どちらかが未観測、または基準がずれているときは null
+   * 合わせる対象になる。呼び出し側が基準の信頼性を確かめる。どちらかの有効な観測が無ければ null
    */
   private syncNaturalPresentationMs(): Record<PlayoutStream, number> | null {
+    if (!this.syncObservationsFresh()) return null;
     const audio = this.streams.audio;
     const video = this.streams.video;
     const audioDelayMs = this.naturalDelayMsOf("audio");
@@ -1793,10 +1958,6 @@ export class PlayoutTimeline {
       return null;
     }
     if (audio.baseMs === null || video.baseMs === null) {
-      return null;
-    }
-    if (this.driftedStream() !== null) {
-      // TIMESTAMP が壁時計からずれているトラックがある。同期の制御は行わない
       return null;
     }
     const capMs = this.presentationDelayCapMs();

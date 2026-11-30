@@ -3,6 +3,7 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
+import type { AudioWaveformSession } from "./playoutWaveformProbe";
 
 test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] } });
 
@@ -21,7 +22,7 @@ test("短フレームの解析履歴は媒体の不連続・形式変更・reset
       const output = { context, destination: context.destination };
       const session = new AudioPlayoutSession({
         timing: new AudioPlayoutTimingStats(10000, performance.timeOrigin),
-      });
+      }) as AudioWaveformSession;
       await session.prepareOutput(output);
       for (let sequence = 0; sequence < 2; sequence++) {
         if (sequence === 1 && boundary === "reset") {
@@ -56,11 +57,12 @@ test("短フレームの解析履歴は媒体の不連続・形式変更・reset
               basis: "arrival",
               startAt: 0.1 + sequence * 0.03,
               compressSeconds: sequence === 1 ? 0.005 : 0,
-
+              expandSeconds: 0,
               totalGapSeconds: 0,
             },
             data,
             channels,
+            data.timestamp,
           );
           if (sequence === 1) results.push(result.playedSeconds);
         } finally {
@@ -94,7 +96,7 @@ for (const operation of ["compress", "expand"] as const) {
         const context = new OfflineAudioContext(1, 24000, 48000);
         const session = new AudioPlayoutSession({
           timing: new AudioPlayoutTimingStats(10000, performance.timeOrigin),
-        });
+        }) as AudioWaveformSession;
         const output = { context, destination: context.destination };
         await session.prepareOutput(output);
         let startAt = 0.1;
@@ -121,11 +123,11 @@ for (const operation of ["compress", "expand"] as const) {
                 basis: "arrival",
                 compressSeconds: sequence >= 6 && operation === "compress" ? 0.005 : 0,
                 expandSeconds: sequence >= 6 && operation === "expand" ? 0.01 : 0,
-
                 totalGapSeconds: 0,
               },
               data,
               [samples],
+              data.timestamp,
             );
             durations.push(played.playedSeconds);
             startAt = played.startAtSeconds + played.playedSeconds;

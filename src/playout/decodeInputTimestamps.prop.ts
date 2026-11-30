@@ -1,5 +1,5 @@
 /**
- * takeDecodeInputEntry / LastTimestampKind の Property-Based Tests
+ * 復号した音声の入力照合の Property-Based Tests
  *
  * 復号へ渡した timestamp の記録から、復号の出力の timestamp で対応を引く処理が満たすべき
  * 性質を、任意の記録と問い合わせの列で確かめる。この処理は「復号の出力の timestamp は投入した
@@ -23,8 +23,9 @@
  */
 
 import { test, assert } from "vite-plus/test";
-import * as fc from "fast-check";
+import { fc, test as propertyTest } from "@fast-check/vitest";
 import {
+  AudioDecodeInputs,
   DECODE_INPUT_KIND_FALLBACK_MAX_DISTANCE_MICROS,
   LastTimestampKind,
   takeDecodeInputEntry,
@@ -181,4 +182,37 @@ test("LastTimestampKind: 記録が近くにあるときだけ覚えている種�
     ),
     { numRuns: 200 },
   );
+});
+
+const toleranceMicros = 1_000;
+propertyTest.prop(
+  [
+    fc.array(fc.integer({ min: -toleranceMicros, max: toleranceMicros }), {
+      minLength: 2,
+      maxLength: 20,
+    }),
+  ],
+  { numRuns: 200 },
+)("AudioDecodeInputs: 同じ時刻の候補数が尽きるまで予約順を確定できない", (offsets) => {
+  const inputs = new AudioDecodeInputs(32);
+  for (const index of offsets.keys()) {
+    inputs.remember(FIRST_TIMESTAMP_MICROS, {
+      timestampKind: "mediaTime",
+      location: { group: 1n, object: BigInt(index) },
+    });
+  }
+
+  // ずれ方に関わらず、どの入力が出力されたか決められないため付加情報を返さない。
+  for (const offset of offsets) {
+    const resolved = inputs.resolve(FIRST_TIMESTAMP_MICROS + offset, toleranceMicros);
+    assert.isTrue(resolved.ambiguousTimestamp);
+    assert.isNull(resolved.input);
+  }
+
+  // すべて出力済みなら、その後に来た同じ時刻の入力とはもう競合しない。
+  const location = { group: 2n, object: 0n };
+  inputs.remember(FIRST_TIMESTAMP_MICROS, { timestampKind: "mediaTime", location });
+  const resolved = inputs.resolve(FIRST_TIMESTAMP_MICROS, toleranceMicros);
+  assert.isFalse(resolved.ambiguousTimestamp);
+  assert.deepEqual(resolved.input?.location, location);
 });

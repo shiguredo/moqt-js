@@ -1,7 +1,9 @@
 /** 到着前の見込みではなく、出力した補間と停止を実クラスで検証する。 */
 import { test, assert } from "vite-plus/test";
 import { AUDIO_EXPANSION_SECONDS } from "./audioExpansion";
-import { AudioRenderConcealer } from "./audioRenderConcealer";
+import { AudioOutputSync } from "./audioOutputSync";
+import { AudioRenderConcealer, enqueueAudioRenderBlock } from "./audioRenderConcealer";
+import { AudioRenderQueue } from "./audioRenderQueue";
 
 function tone(length: number, offset = 0): Float32Array {
   return Float32Array.from(
@@ -21,6 +23,85 @@ test("正常区間では補間を作らず、各サンプルをそのまま出�
   assert.deepEqual(output.subarray(96, 1824), input.subarray(96, 1824));
   assert.equal(renderer.concealedFrames, 0);
   assert.equal(renderer.concealments, 0, "正常到着では補間の解析や生成へ入らないこと");
+});
+
+test("間に合った修復を空き区間で実音として描画し、単独の提示実績にはしない", () => {
+  const sampleRate = 48000;
+  const queue = new AudioRenderQueue(sampleRate);
+  const renderer = new AudioRenderConcealer(sampleRate, { trackPositions: true });
+  const positions = new AudioOutputSync(sampleRate);
+  const block = (start: number) => ({
+    start,
+    sampleRate,
+    channels: [tone(960, start)],
+    presentation: {
+      epoch: 7,
+      timestampMicroseconds: 1000000 + (start * 1000000) / sampleRate,
+      targetPerformanceMs: 50 + (start * 1000) / sampleRate,
+      unmodified: true,
+    },
+  });
+  enqueueAudioRenderBlock(queue, renderer, block(0));
+  enqueueAudioRenderBlock(queue, renderer, block(1920));
+  renderer.control({ type: "stop", frame: 2880 });
+  const presented: number[] = [];
+  const render = (start: number, length: number): Float32Array => {
+    const pcm = new Float32Array(length);
+    const output = new Float32Array(length);
+    queue.process([pcm], start, (record) => {
+      presented.push(record.start);
+    });
+    renderer.process([pcm], [output], start);
+    positions.record(renderer.takePositions(), 7);
+    return output;
+  };
+  render(0, 960);
+  assert.isNull(positions.positionAt(1200, 7), "予約前後を描画実績として扱わないこと");
+  assert.isTrue(enqueueAudioRenderBlock(queue, renderer, block(960), 960));
+  assert.isFalse(enqueueAudioRenderBlock(queue, renderer, block(960), 960), "重複を鳴らさないこと");
+  assert.isNull(positions.positionAt(1200, 7), "差し込んだだけでは媒体位置を通知しないこと");
+  const output = render(960, 2016);
+  // 初回と終了のフェードを除けば、差し込み前の予約も含めてもともとの連続した波形になる。
+  assert.deepEqual(output.subarray(0, 1824), tone(1824, 960));
+  assert.isTrue(
+    output.subarray(1920).every((sample) => sample === 0),
+    "停止位置を延ばさないこと",
+  );
+  assert.equal(renderer.concealedFrames, 0, "差し込んだ PCM を補間と扱わないこと");
+  assert.deepEqual(positions.positionAt(1200, 7), { kind: "real", timestampMicroseconds: 1025000 });
+  assert.deepEqual(presented, [0, 1920], "単独の提示実績は通常予約だけに残すこと");
+});
+
+test("一部が描画済みか停止後になる修復は PCM と区間の両方で全体を拒否する", () => {
+  const sampleRate = 48000;
+  const queue = new AudioRenderQueue(sampleRate);
+  const renderer = new AudioRenderConcealer(sampleRate);
+  const block = (start: number, length: number, value: number) => ({
+    start,
+    sampleRate,
+    channels: [new Float32Array(length).fill(value)],
+  });
+  enqueueAudioRenderBlock(queue, renderer, block(0, 960, 0.25));
+  enqueueAudioRenderBlock(queue, renderer, block(1920, 960, -0.25));
+  const consumed = new Float32Array(1000);
+  queue.process([consumed], 0);
+  renderer.process([consumed], [new Float32Array(1000)], 0);
+  // 空いている部分まで飛ばして PCM が鳴ると、既に確定した補間の区間を意図しない位置で切る。
+  assert.isFalse(enqueueAudioRenderBlock(queue, renderer, block(960, 480, 0.75), 1000));
+  renderer.control({ type: "stop", frame: 1600 });
+  assert.isFalse(enqueueAudioRenderBlock(queue, renderer, block(1500, 200, 0.75), 1000));
+  const pcm = new Float32Array(920);
+  queue.process([pcm], 1000);
+  assert.isTrue(
+    pcm.every((sample) => sample === 0),
+    "拒否した PCM を片側にも生かさないこと",
+  );
+  const output = new Float32Array(920);
+  renderer.process([pcm], [output], 1000);
+  assert.isTrue(
+    output.subarray(600).every((sample) => sample === 0),
+    "拒否で停止を延ばさないこと",
+  );
 });
 
 test("出力した欠落だけを数え、停止を繰り返しても予測音を再開しない", () => {

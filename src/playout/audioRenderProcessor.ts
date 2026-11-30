@@ -1,11 +1,15 @@
 import {
   AudioRenderConcealer,
-  audioRenderRangeOf,
+  enqueueAudioRenderBlock,
   type AudioRenderControl,
   type AudioRenderOptions,
 } from "./audioRenderConcealer";
-import { AudioRenderQueue, type AudioRenderBlock } from "./audioRenderQueue";
-import type { AudioRenderedPresentation } from "./audioOutputRenderer";
+import {
+  AudioRenderQueue,
+  type AudioRenderBlock,
+  type AudioRenderBlockMessage,
+} from "./audioRenderQueue";
+import type { AudioRenderRepairResult, AudioRenderedPresentation } from "./audioOutputRenderer";
 
 // AudioWorklet 専用のグローバルだけを宣言し、メインスレッドの DOM 型へ追加しない。
 declare const sampleRate: number;
@@ -114,8 +118,8 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
     );
     this.port.onmessage = (
       event: MessageEvent<
-        | AudioRenderControl
-        | { type: "block"; block: AudioRenderBlock }
+        | Exclude<AudioRenderControl, { type: "range" }>
+        | AudioRenderBlockMessage
         | { type: "dispose"; frame: number }
         | { type: "synchronize" }
       >,
@@ -125,17 +129,31 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
         event.ports[0]?.postMessage(null);
         event.ports[0]?.close();
       } else if (event.data.type === "block") {
-        const block = event.data.block;
-        this.queue.enqueue(block);
-        this.concealer.control(audioRenderRangeOf(block, sampleRate));
+        const { block, repairId } = event.data;
+        // 既に出力したサンプルには、報告された時計が後ろにあっても書き戻さない。
+        const firstWritableFrame =
+          repairId === undefined ? undefined : Math.max(currentFrame, this.nextFrame);
+        const accepted = enqueueAudioRenderBlock(
+          this.queue,
+          this.concealer,
+          block,
+          firstWritableFrame,
+        );
+        // 同じ port が予約を投入順に処理する。完了の通知は差し込み 1 件につき 1 回だけ送る。
+        if (repairId !== undefined)
+          this.port.postMessage({
+            type: "repairResult",
+            repairId,
+            accepted,
+          } satisfies AudioRenderRepairResult);
       } else if (event.data.type === "dispose") {
         this.disposeFrame = event.data.frame;
         this.concealer.control({ type: "stop", frame: event.data.frame });
-      } else {
-        if (event.data.type === "reset") {
-          this.queue.clear();
-          this.presentation = null;
-        }
+      } else if (event.data.type === "reset") {
+        this.queue.clear();
+        this.presentation = null;
+        this.concealer.control(event.data);
+      } else if (event.data.type === "stop") {
         this.concealer.control(event.data);
       }
     };

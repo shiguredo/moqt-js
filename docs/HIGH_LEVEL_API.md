@@ -691,14 +691,14 @@ interface MediaSubscriberOptions {
     // 待ち時間の下限 (0〜100 ms、既定 50 ms)
     minDelayMs?: number;
     output?: { context: AudioContext; destination: AudioNode }; // 省略時は MediaStream
-    trackName?: string; // default: "audio"
+    trackName?: string; // 省略時の検索名は "audio"
     codec?: "opus" | "aac"; // 省略時は Catalog から自動取得
   };
   video?: {
     output?: VideoPlayoutOutput; // 省略時は MediaStream
     syncToAudioOutput?: boolean; // 両方を直接出力する場合のみ有効 (既定 false)
     initialFill?: boolean; // default: false
-    trackName?: string; // default: "video"
+    trackName?: string; // 省略時の検索名は "video"
     codec?: "h264" | "h265" | "vp8" | "vp9" | "av1"; // 省略時は Catalog から自動取得
   };
   resumeOnRepublish?: boolean; // default: false
@@ -732,6 +732,12 @@ interface MediaSubscriberOptions {
   rendezvousTimeout?: number;
 }
 ```
+
+`audio.trackName` / `video.trackName` を指定した場合は、Catalog で名前が一致するトラックだけを
+購読する。省略した場合は `"audio"` / `"video"` を優先し、該当する名前が無ければ要求した
+`role` の先頭を購読する。要求した `role` の候補が無い場合は、`role` を省略したトラックを
+名前で探す。別の `role` のトラックは選ばない。トラックを解決できない場合は `onError` で
+通知し、解決できたもう一方のメディアは購読する。
 
 `video.initialFill` を有効にすると、先に Catalog を FETCH し、購読時点までの現行 Group を
 リレーのキャッシュから FILL で補完する。後続のライブ Object は Next Object で受け取る。
@@ -1047,7 +1053,7 @@ interface AudioReceiverStats {
   // 目標を使わない並べ方で、基準を取り直した回数
   // (鳴らす時刻を過ぎて届いた音、timestamp が大きく飛んだ音)
   playoutRebases: number;
-  // 並べすぎの音と、目標から離れすぎて到着も途切れていた音として捨てた数
+  // 再生が詰まった音と、逆順で既存の空きに入れられなかった音を主スレッドで捨てた数
   playoutDrops: number;
   // 欠落した区間や、時間軸の目標の遅延が増えたときに補間した回数
   playoutConcealments: number;
@@ -1121,6 +1127,10 @@ interface AudioPlayoutTimingSnapshot {
   // 鳴らすと決めた音の数と長さの合計 (累積。arrivalPlannedFrames を内数に含み、長さは詰めた後)
   playedFrames: number;
   playedMs: number;
+  // 既存の空きへの差し込み予約数と、Worklet で拒否された数と媒体長 (ms、累積)
+  repairScheduledFrames: number;
+  repairRejectedFrames: number;
+  repairRejectedMs: number;
   // 時間軸の再生予定時刻を使えず、到着基準の計画で鳴らした音の数 (累積)。壁時計の
   // TIMESTAMP を持たない、jitter buffer が無効、トラックの基準が共有されていない
   // (TIMESTAMP が壁時計からずれている) ときのほか、予定を決められても使わなかった音
@@ -1128,16 +1138,12 @@ interface AudioPlayoutTimingSnapshot {
   // 到着基準の予算は、揃える相手がいて時間軸を使うとき 50〜100 ms、それ以外は 50 ms。
   // 出力機器の先行量や既存の予約が大きいと、実際の startDelayMs は予算を超える
   arrivalPlannedFrames: number;
-  // 到着基準の計画も持たないまま鳴らした音の数 (累積)。呼び出し側が計画を渡していない
-  // 取りこぼしであり、通常は 0
-  unplannedFrames: number;
   // 鳴らさなかった音の数と長さの合計 (累積)。理由ごとの和に一致する
   missedFrames: number;
   missedMs: number;
-  // 理由ごとの数と長さ (累積)。backlog (並べすぎて捨てた)、catchUp (relay の cache から
-  // 追いつく途中で鳴らさなかった)、error (鳴らす準備に失敗した)、stopped (予約したまま
-  // 再生を止めて切り捨てられた)。鳴り遅れでは捨てない (遅れたまま鳴らすか、音が途切れて
-  // いたときだけ到着基準へ並べ直す)
+  // 理由ごとの数と長さ (累積)。backlog (並べすぎ)、staleMedia (差し込めない逆順の音)、
+  // catchUp (relay の cache から追いつく途中)、error (鳴らす準備の失敗)、
+  // stopped (停止時に切った予約)。Worklet での差し込み拒否は repairRejectedFrames に数える
   missedByReason: Readonly<Record<AudioMissReason, AudioMissTotal>>;
   // 直近に鳴らさなかった音 (古い順、最大 30 件)
   recentMisses: readonly AudioMissEvent[];
@@ -1156,9 +1162,6 @@ interface AudioPlayoutTimingSnapshot {
   gapCount: number;
   gapMs: number;
   gapMaxMs: number;
-  // 現行の出力側補間では gapCount / gapMs と同じ。旧予約計測との互換のため保持する
-  unrecoverableGapCount: number;
-  unrecoverableGapMs: number;
   // 予約した開始時刻を AudioContext.currentTime が追い越した回数と最大 (ms) (累積)
   lateStartCount: number;
   lateStartMaxMs: number;
@@ -1166,7 +1169,7 @@ interface AudioPlayoutTimingSnapshot {
   pushStartCount: number;
   pushStartMaxMs: number;
   // バッファ境界の段差が AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD を超えた回数と最大
-  // (現行出力ではレート変換後の実 PCM、サンプル振幅単位、累積)
+  // (レート変換後の実 PCM、サンプル振幅単位、累積)
   boundaryStepCount: number;
   boundaryStepMax: number;
   // 直近の停止の drain の結果。停止していなければ null。形は再生の入口が返す
@@ -1294,8 +1297,8 @@ jitter buffer の遅れは、音声と映像の直近 2 秒の到着から求め
 - 音声の予算は `AvSyncStats.delays.audioDelay` に出る。実際に適用した音声の予算は
   `MediaPlayout.getStats().audio.delay.targetMs` で読む
 
-2 つの表示時刻の差が 5 ms を超えたときは、先行する側を「後行側 - 5 ms」へ合わせる。
-基準を共有できる間は、現在の到着の分布と音声の予約から補償を毎回引き直す。過去の共有の
+基準を共有できる間は、現在の到着の分布と音声の予約から先行側の待ちを引き直し、2 つの
+表示時刻を同じ時刻へ合わせる。過去の共有の
 表示時刻を下限として保持しない。窓が回復すると待ちも戻り、既存の音声キューは波形の時間
 圧縮で追従する。A/V の目標時刻を使う予約では、圧縮の不感帯を最初の 2 秒は 20 ms に保ち、
 その後は経路の揺らぎに応じて 5〜20 ms にする。到着基準の予約の不感帯は 20 ms のままである。
@@ -1305,6 +1308,7 @@ jitter buffer の遅れは、音声と映像の直近 2 秒の到着から求め
 基準の差は「遅い側を待つ」ことでしか合わせられないため、2 つのトラックの基準を共有しない
 場合がある。理由は `AvSyncStats.delays.unsharedReason` に出る。
 
+- `unobserved`: 同期に使える観測がまだ無い、どちらかの観測が失効した、または復帰を確認している
 - `difference`: 基準の差が表示の遅れの上限 (500 ms、またはキューが吸収できる長さ) を
   超えている。上限で切られる分は合わせられない
 - `drift`: 基準の差が、動いていない水準から 50 ms を超えて離れたまま 6 秒続いている。これは
@@ -1325,12 +1329,12 @@ jitter buffer の遅れは、音声と映像の直近 2 秒の到着から求め
   離れていないこと) が `PLAYOUT_BASE_UNSHARED_RELEASE_MS` 続いたら、往復の恐れが無いため
   保持を待たずに戻す。どこまで続いたかは `AvSyncStats.delays.baseUnsharedReturnMs` に出る
 
-基準を共有できない側が音声のときは、同期の制御を止めず、映像だけを音声の到着基準の時刻へ
-合わせる。音声の TIMESTAMP が信用できなくても、音声の並べ方は分かっているためである。
+両トラックの観測が新鮮で、基準を共有できない側が音声のときは、映像だけを音声の到着基準の
+時刻へ合わせる。片方が止まった場合は同期補償を徐々に戻す。
 
 - 音声は「到着 + 到着基準の再生の遅れ」で鳴る。揃える相手 (映像) がいるときは
-  `AUDIO_PLAYOUT_ARRIVAL_DELAY_MS` = 100 ms を上限とし、下限は 50 ms にする。この値へ映像の
-  到着からの遅れ (jitter buffer の遅延) を合わせる
+  `AUDIO_PLAYOUT_ARRIVAL_DELAY_MS` = 100 ms を上限とし、既定の下限は 50 ms にする。映像は
+  新鮮な音声の実予約深さを優先し、無ければ audio の到着基準の予算を使う
 - 音声だけを購読しているときは、到着基準の予算を 50 ms にする。壁時計の観測が無い音声や
   `jitterBuffer: false` でも同じ予算を使う
 - 足すのは映像だけである。音声を遅らせると到着から鳴るまでの時間がその分だけ増える。
@@ -1388,10 +1392,6 @@ AudioContext の出力位置を含む推定値であり、下流の audio 要素
 通知する。最初の音より前の無音は含まず、DTX、終端後や配信の途絶は区別せず含む。
 発話中の音切れを検出した値ではなく、収録した波形の活動中の無音とも範囲が異なる。
 継続中の未補間区間も、通知のたびに長さと最大を更新する。
-
-`unrecoverableGapCount` / `unrecoverableGapMs` は旧予約計測との互換のため保持する。
-現行の出力側補間では `gapCount` / `gapMs` と同じ値である。
-旧予約計測では先行予約できなかった区間だけを数えたため、過去の結果とは意味を分けて読む。
 再生予算は到着の揺らぎと出力時計から別に求める。
 
 `lateStartCount` / `lateStartMaxMs` は、予約した開始を PCM の投入直前の currentTime が
@@ -1400,9 +1400,8 @@ AudioContext の出力位置を含む推定値であり、下流の audio 要素
 
 `boundaryStepCount` / `boundaryStepMax` は、出力の切り替え位置の段差が 0.05
 (`AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD`) を超えた回数と最大である。
-現行出力ではレート変換後の実 PCM を測る。フェード全体や発話の音質を評価する値ではなく、
+レート変換後の実 PCM を測る。フェード全体や発話の音質を評価する値ではなく、
 正常な音声でもしきい値を超えることがある。クリックの有無は収録波形でも確認する。
-旧予約経路の比較計測では、予約サンプルから求めた推定値である。
 これらは計器の累積であり、購読をやり直しても消えない。
 
 音声の再生に使う `AudioContext` は、復号フレームのサンプルレートに合わせて作る
@@ -1426,7 +1425,6 @@ configure の sampleRate に関係なく常に 48 kHz を返すため、Opus で
 揃える相手がいて時間軸を使うときは予算を 100 ms 以下 (`AUDIO_PLAYOUT_ARRIVAL_DELAY_MS`) にし、
 それ以外は 50 ms にする。出力の先行量や既存の予約が大きいと、実際の待ちはこの値を超える。
 TIMESTAMP が壁時計からずれていても、到着基準の予算をそのずれの分だけ広げない。
-`unplannedFrames` は、到着基準の計画も持たないまま鳴らした音であり、通常は 0 になる。
 
 この遅れは「実際に鳴るまで」の時間である。`AudioContext` の時計 (`currentTime`) は、既に
 出力のバッファへ積まれた分だけ実際に鳴る位置より先に進む。到着基準の目標を `currentTime`
@@ -1456,11 +1454,10 @@ TIMESTAMP が壁時計からずれていても、到着基準の予算をその�
 映像との同期には、時計の対応付けが有効な間は目標値ではなく音声の実際の予約深さを渡す。
 音声の回復中に、映像だけを回復後の深さへ先行させないためである。
 
-`missedFrames` / `missedMs` は、鳴らすと決めたのに鳴らなかった音の数と長さである。
-`playoutDrops` が件数だけを数えるのに対し、こちらは理由 (`missedByReason`) と長さ、
-直近の一覧 (`recentMisses`) を持つ。鳴り遅れでは捨てないため、鳴らなかった理由は
-「並べすぎ (backlog)」「追いつきの途中 (catchUp)」「鳴らす準備の失敗 (error)」
-「再生の停止 (stopped)」の 4 つである。
+`missedFrames` / `missedMs` は、主スレッドで鳴らせないと判断した音の数と長さである。
+理由 (`missedByReason`) と直近の一覧 (`recentMisses`) を持つ。このうち `backlog` と
+`staleMedia` の件数は `playoutDrops` にも含まれる。差し込み送信後に Worklet が拒否した音は
+別の計器 (`repairRejectedFrames` / `repairRejectedMs`) に数える。
 
 `framesReceived` / `bytesReceived` は復号器へ渡す判定まで進んだ Object を数える
 (`bytesReceived` は payload と properties の長さの合計)。映像は統計の加算が復号順の判定より
@@ -1479,9 +1476,9 @@ relay の cache から届いた分として復号へ渡さず捨てた数であ�
 復号する。Object は順不同で届きうる (draft-ietf-moq-transport-23 Section 2.3.1) ため、
 次の Group のキーフレームを復号した後に届いた前の Group の Object は復号せず
 `staleFramesDropped` に数える。Group 内で Object ID が欠けた場合は、Prior Object ID Gap
-(Section 10.9) が非存在を示す分を除き欠落として扱い、次のキーフレームまでの Object を
-`missingReferenceFramesDropped` に数える。1 Group を複数の Subgroup に分ける publisher の
-Object ID の飛びも欠落として扱う。
+(Section 10.9) が非存在を示す分を除き欠落として扱う。Object 単位のライブ配送では、参照の
+逆着を短い期限内で回収する。復号に必要な参照を回収できなかった Object は
+`missingReferenceFramesDropped` に数える。待ちの対象と上限は [再生制御](PLAYOUT.md) を参照すること。
 
 ---
 

@@ -25,11 +25,6 @@ import { STALL_CAUSES, StallAnalyzer, type ObjectPosition, type StallCause } fro
 import { TimedValues } from "../../../src/playout/timedValues.ts";
 import { summarizeTimings, type TimingSummary } from "../../../src/playout/timingSummary.ts";
 
-// 分布の要約 (p50 / p95 / max) は、音声の再生の観測 (src/playout/audioPlayoutTimingStats.ts) と
-// 同じ求め方を使うためライブラリ側に置く。映像側の利用側は従来どおりこのモジュールから
-// 読めるように再エクスポートする
-export { summarizeTimings, type TimingSummary };
-
 /** 分布を求める直近の窓 (ミリ秒) */
 export const PLAYOUT_TIMING_WINDOW_MS = 10_000;
 
@@ -321,16 +316,27 @@ export class PlayoutTimingStats {
   /**
    * 映像の Object の到着を記録する
    *
-   * @param nowMs - 到着した時刻 (`performance.now()`)
+   * @param receivedAtMs - 到着した時刻 (`performance.now()`)
    * @param timestampMicros - Object の LOC TIMESTAMP (マイクロ秒)
    * @param wallClockNowMs - 到着した時刻の壁時計 (`performance.timeOrigin + performance.now()`)。
    *   TIMESTAMP が壁時計でない (Timescale がある) ときは null を渡し、遅延を求めない
+   * @param recordedAtMs - 窓への登録時刻。再配信から受信順と異なる順序で解放された場合に指定する
    */
-  recordArrival(nowMs: number, timestampMicros: number, wallClockNowMs: number | null): void {
-    this.breakdown.recordReceived(timestampMicros, nowMs, wallClockNowMs !== null);
-    this.lateness.push(nowMs, nowMs - timestampMicros / 1_000);
+  recordArrival(
+    receivedAtMs: number,
+    timestampMicros: number,
+    wallClockNowMs: number | null,
+    recordedAtMs = receivedAtMs,
+  ): void {
+    this.breakdown.recordReceived(
+      timestampMicros,
+      receivedAtMs,
+      wallClockNowMs !== null,
+      recordedAtMs,
+    );
+    this.lateness.push(recordedAtMs, receivedAtMs - timestampMicros / 1_000);
     if (wallClockNowMs !== null) {
-      this.latency.push(nowMs, wallClockNowMs - timestampMicros / 1_000);
+      this.latency.push(recordedAtMs, wallClockNowMs - timestampMicros / 1_000);
     }
   }
 
@@ -340,15 +346,22 @@ export class PlayoutTimingStats {
    * @param subgroupId - Object が届いた Subgroup の ID。stream で届かない Object
    *   (Datagram) は undefined
    * @param timestampMicros - Object の TIMESTAMP (マイクロ秒)。無ければ null
-   * @param nowMs - 受け取った時刻 (`performance.now()`)
+   * @param receivedAtMs - 受け取った時刻 (`performance.now()`)
+   * @param recordedAtMs - 窓への登録時刻
    */
   recordObjectReceived(
     position: ObjectPosition,
     subgroupId: bigint | undefined,
     timestampMicros: number | null,
-    nowMs: number,
+    receivedAtMs: number,
+    recordedAtMs = receivedAtMs,
   ): void {
-    this.stalls.recordReceived(position, subgroupId, timestampMicros, nowMs);
+    this.stalls.recordReceived(position, subgroupId, timestampMicros, receivedAtMs, recordedAtMs);
+  }
+
+  /** 先着分は受信位置だけを記録する。解放されるまでは表示経路の遅延に混ぜない。 */
+  recordLeadingObjectReceived(position: ObjectPosition): void {
+    this.stalls.recordLeadingObjectReceived(position);
   }
 
   /** 映像の Object が Group の切り替えの保留から出たことを記録する */

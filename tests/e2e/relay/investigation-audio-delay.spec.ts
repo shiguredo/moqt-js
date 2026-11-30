@@ -163,7 +163,6 @@ interface SubscriberStats {
       missedFrames: number;
       gapCount: number;
       gapMs: number;
-      unrecoverableGapMs: number;
       startDelayMs: {
         p50: number | null;
         p95: number | null;
@@ -735,7 +734,6 @@ test("調査: A/V 同期と音声の遅延の内訳を 1 秒ごとに採る", as
         missedFrames: audio.playoutTiming.missedFrames,
         gapCount: audio.playoutTiming.gapCount,
         gapMs: audio.playoutTiming.gapMs,
-        unrecoverableGapMs: audio.playoutTiming.unrecoverableGapMs,
         rebases: audio.playoutRebases,
         videoSkipped: stats.catchUpFramesSkipped,
         // 受信側の追いつき (音を飛ばす条件を測る)

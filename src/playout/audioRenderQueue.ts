@@ -17,9 +17,17 @@ export interface AudioRenderBlock {
   readonly presentation?: AudioRenderPresentation;
 }
 
+export interface AudioRenderBlockMessage {
+  readonly type: "block";
+  readonly block: AudioRenderBlock;
+  /** 差し込みの場合だけ持つ予約 ID。Worklet は同じ ID で受理・拒否を通知する。 */
+  readonly repairId?: number;
+}
+
 interface QueuedBlock extends AudioRenderBlock {
   readonly end: number;
   readonly kernel: AudioResampleKernel | null;
+  readonly repair: boolean;
 }
 
 /** 欠落や形式変更を越えてフィルターの材料を読み取らない。 */
@@ -39,6 +47,19 @@ function frameTolerance(frame: number): number {
 /** 指定時刻以降の最初の出力サンプル。整数位置の丸め誤差を 1 サンプルの穴にしない。 */
 export function audioRenderFrameAtOrAfter(frame: number): number {
   return Math.ceil(frame - frameTolerance(frame));
+}
+
+/** PCM の端数を含む終端。区間の登録と PCM の走査で同じ座標を使う。 */
+export function audioRenderBlockEnd(block: AudioRenderBlock, outputRate: number): number {
+  return block.start + ((block.channels[0]?.length ?? 0) * outputRate) / block.sampleRate;
+}
+
+/** PCM の重なりと、丸め後の描画サンプルの重なりをともに認めない。 */
+function rangesOverlap(previousEnd: number, nextStart: number): boolean {
+  return (
+    previousEnd - nextStart > frameTolerance(previousEnd) ||
+    audioRenderFrameAtOrAfter(previousEnd) > audioRenderFrameAtOrAfter(nextStart)
+  );
 }
 
 /**
@@ -79,15 +100,48 @@ export class AudioRenderQueue {
   constructor(private readonly outputRate: number) {}
 
   enqueue(block: AudioRenderBlock): void {
-    const length = block.channels[0]?.length ?? 0;
-    if (length === 0) return;
+    if ((block.channels[0]?.length ?? 0) === 0) return;
+    this.blocks.push(this.queuedBlock(block, audioRenderBlockEnd(block, this.outputRate), false));
+  }
+
+  /** 通常の予約を動かさず、次の予約より前の未描画の空きに PCM を全体で差し込む。 */
+  insertRepair(block: AudioRenderBlock, firstWritableFrame: number): boolean {
+    const end = audioRenderBlockEnd(block, this.outputRate);
+    const firstFrame = audioRenderFrameAtOrAfter(block.start);
+    const endFrame = audioRenderFrameAtOrAfter(end);
+    if (
+      !Number.isFinite(firstFrame) ||
+      !Number.isFinite(endFrame) ||
+      firstFrame < firstWritableFrame ||
+      firstFrame >= endFrame
+    )
+      return false;
+
+    // 消費済みの PCM は、リサンプラーの履歴として残っていても並べ替えない。
+    let index = this.blocks.length;
+    while (index > this.head && (this.blocks[index - 1]?.start ?? -Infinity) > block.start) index--;
+    const previous = this.blocks[index - 1];
+    const next = this.blocks[index];
+    if (
+      next === undefined ||
+      rangesOverlap(end, next.start) ||
+      (previous !== undefined && rangesOverlap(previous.end, block.start))
+    )
+      return false;
+
+    this.blocks.splice(index, 0, this.queuedBlock(block, end, true));
+    return true;
+  }
+
+  private queuedBlock(block: AudioRenderBlock, end: number, repair: boolean): QueuedBlock {
     const ratio = this.outputRate / block.sampleRate;
     if (ratio < 1 && this.kernel?.ratio !== ratio) this.kernel = new AudioResampleKernel(ratio);
-    this.blocks.push({
+    return {
       ...block,
-      end: block.start + (length * this.outputRate) / block.sampleRate,
+      end,
       kernel: ratio < 1 ? this.kernel : null,
-    });
+      repair,
+    };
   }
 
   clear(): void {
@@ -117,7 +171,12 @@ export class AudioRenderQueue {
         this.presentedBlock = block;
         // 全体を描けた媒体先頭だけを通知する。遅れて途中から描いた音に、欠けた先頭の
         // 時刻を割り当てない。圧縮後の内部位置を線形に近似して同期精度を偽らない。
-        if (block.presentation !== undefined && frame - block.start < 1 + frameTolerance(frame))
+        // 逆順で届いた修復の先頭は、到着順に学習する単独の提示実績へ戻さない。
+        if (
+          !block.repair &&
+          block.presentation !== undefined &&
+          frame - block.start < 1 + frameTolerance(frame)
+        )
           onPresentation?.(block);
       }
       const position = Math.max(0, ((frame - block.start) * block.sampleRate) / this.outputRate);

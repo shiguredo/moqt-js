@@ -765,7 +765,8 @@ test("enqueue: TIMESTAMP が大きく戻ったら基準を取り直す", () => {
   observeFrame(timeline, FRAME_MS, 0);
   buffer.enqueue(0, timestampOf(0));
   buffer.enqueue(1, timestampOf(FRAME_MS));
-  const nowMs = 2 * FRAME_MS;
+  // 復号出力の時計は、直前の observeFrame と同じ performance.now() の原点から進める。
+  const nowMs = LOCAL_ORIGIN_MS + 2 * FRAME_MS;
   // 1 時間前の TIMESTAMP のフレームが、フレーム 2 の時刻に復号の出力へ出る (基準を取り直す)
   timeline.observe("video", epochOf(nowMs), timestampOf(2 * FRAME_MS - 3_600_000));
   buffer.enqueue(2, timestampOf(2 * FRAME_MS - 3_600_000));
@@ -806,7 +807,7 @@ test("enqueue: TIMESTAMP が大きく進んだら基準を取り直す", () => {
   const buffer = new PlayoutBuffer<number>(JITTER_BUFFER_MAX_QUEUED_FRAMES, timeline);
   observeFrame(timeline, 0, 0);
   buffer.enqueue(0, timestampOf(0));
-  const nowMs = FRAME_MS;
+  const nowMs = LOCAL_ORIGIN_MS + FRAME_MS;
   timeline.observe("video", epochOf(nowMs), timestampOf(FRAME_MS + 3_600_000));
   buffer.enqueue(1, timestampOf(FRAME_MS + 3_600_000));
   // 取り直した後の表示時刻は nowMs 以降になる (飛びの前の値ではない)
