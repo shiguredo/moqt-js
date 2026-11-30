@@ -123,6 +123,11 @@ export class SubscriberPreDecodeDelay<TVideo, TAudio> {
     return this.audioStage.flush();
   }
 
+  /** Stop を待つ間に映像を復号へ渡さない。音声の保留は drain 用に残す。 */
+  clearVideo(): void {
+    this.videoStage?.stop();
+  }
+
   /** 購読の停止時に、段とタイマーを破棄する */
   stop(): void {
     this.started = false;

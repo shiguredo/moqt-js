@@ -119,6 +119,20 @@ test("SubscriberPreDecodeDelay: stop で段とタイマーを破棄する", () =
   assert.deepEqual(audioDue, [], "停止後に通知しないこと");
 });
 
+test("映像の段だけを取り消しても、音声の保留は停止時に復号へ渡せる", () => {
+  const { delay, clock, videoDue, audioDue } = makeDelay();
+  delay.start(100);
+  delay.pushVideo(makeItem(0));
+  delay.pushAudio(makeItem(1));
+
+  delay.clearVideo();
+  assert.equal(delay.videoSize, 0);
+  assert.equal(delay.flushAudio(), 1);
+  clock.advance(100);
+  assert.deepEqual(videoDue, []);
+  assert.deepEqual(audioDue, [[makeItem(1)]]);
+});
+
 // 購読中に 0 から増やすと段を作り、その時点から受信する Object を保持して通知する。
 test("SubscriberPreDecodeDelay: 0 から増やすと段を作る", () => {
   const { delay, clock, videoDue } = makeDelay();

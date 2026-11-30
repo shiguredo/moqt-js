@@ -17,12 +17,9 @@ import type { MediaReceiverStats } from "./codec/types";
 
 import { type Catalog, type CatalogTrack } from "./msf";
 
-import {
-  AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS,
-  AUDIO_PLAYOUT_DELAY_SECONDS,
-} from "./playout/audioPlayout";
+import { AUDIO_PLAYOUT_DELAY_SECONDS } from "./playout/audioPlayout";
 
-import { MAX_PLAYOUT_DELAY_MS } from "./playout/timeline";
+import { AUDIO_PLAYOUT_ARRIVAL_DELAY_MS, MAX_PLAYOUT_DELAY_MS } from "./playout/timeline";
 
 import {
   createTestSubscriber,
@@ -613,7 +610,7 @@ test("getStats: 詰めと遅れの統計をミリ秒で返す", () => {
     arrivalSeconds: 10,
     enforceTarget: true,
     delaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
-    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS,
+    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_MS / 1_000,
     presentationDelaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
   });
   assert.equal(first.kind, "play");
@@ -630,7 +627,7 @@ test("getStats: 詰めと遅れの統計をミリ秒で返す", () => {
     arrivalSeconds: 10,
     enforceTarget: true,
     delaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
-    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS,
+    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_MS / 1_000,
     presentationDelaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
   });
   assert.equal(decision.kind, "play");
@@ -657,7 +654,7 @@ test("getStats: 詰めと遅れの統計をミリ秒で返す", () => {
     arrivalSeconds: 100,
     enforceTarget: false,
     delaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
-    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS,
+    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_MS / 1_000,
     presentationDelaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
   };
   const resumed = playoutAudioSchedulerOf(control.playout).schedule(100, 0, 0.02, arrival);
@@ -675,7 +672,7 @@ test("getStats: 詰めと遅れの統計をミリ秒で返す", () => {
     arrivalSeconds: 300,
     enforceTarget: true,
     delaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
-    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS,
+    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_MS / 1_000,
     presentationDelaySeconds: AUDIO_PLAYOUT_DELAY_SECONDS,
   });
   const updated = (control as unknown as { getStats(): MediaReceiverStats }).getStats().audio;

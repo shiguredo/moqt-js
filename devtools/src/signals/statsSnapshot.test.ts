@@ -1,6 +1,11 @@
 import { test, assert } from "vite-plus/test";
 import { EMPTY_AUDIO_PLAYOUT_TIMING, EMPTY_AUDIO_RECEIVE_CATCH_UP } from "moqt-js";
-import { createSubscriberInstance, EMPTY_AV_SYNC, EMPTY_AUDIO_DELAY } from "./subscriber";
+import {
+  createSubscriberInstance,
+  EMPTY_AV_SYNC,
+  EMPTY_AUDIO_DELAY,
+  publishAudioPlayoutCumulative,
+} from "./subscriber";
 import { EMPTY_PLAYOUT_TIMING } from "../utils/playoutTimingStats";
 import { EMPTY_PUBLISH_TIMING } from "../utils/publishTimingStats";
 import { EMPTY_HOST_DELAY } from "../utils/hostDelayTracker.ts";
@@ -58,6 +63,47 @@ test("buildSubscriberStats: 受信した音声の鳴らし方の数を返す", (
   const stats = buildSubscriberStats(instance);
   assert.equal(stats.audio.playoutRebases, 2);
   assert.equal(stats.audio.playoutDrops, 3);
+});
+
+test("buildSubscriberStats: 再生を切り替えても加工量の累積を丸めずに返す", () => {
+  const instance = createSubscriberInstance("stats-audio-cumulative");
+  instance.audioPlaybackEnabled.value = true;
+  publishAudioPlayoutCumulative(instance, {
+    compressedMs: 3.25,
+    concealedMs: 7.5,
+    concealments: 2,
+  });
+  assert.include(buildSubscriberStats(instance).audio, {
+    playoutCompressedMs: 3.25,
+    playoutConcealedMs: 7.5,
+    playoutConcealments: 2,
+  });
+
+  // 出力が無い間も最後に受け取った累積を保持し、再生を再開したら SDK が返す累積を写す。
+  instance.audioPlaybackEnabled.value = false;
+  publishAudioPlayoutCumulative(instance, null);
+  assert.include(buildSubscriberStats(instance).audio, {
+    playoutCompressedMs: 3.25,
+    playoutConcealedMs: 7.5,
+    playoutConcealments: 2,
+  });
+
+  instance.audioPlaybackEnabled.value = true;
+  publishAudioPlayoutCumulative(instance, {
+    compressedMs: 9.5,
+    concealedMs: 11.25,
+    concealments: 3,
+  });
+  const stats = buildSubscriberStats(instance);
+  assert.include(stats.audio, {
+    playoutCompressedMs: 9.5,
+    playoutConcealedMs: 11.25,
+    playoutConcealments: 3,
+  });
+  // 画面で整数に整形しても、JSON には元の精度の値が残る。
+  const json = JSON.stringify(stats);
+  assert.include(json, '"playoutCompressedMs":9.5');
+  assert.include(json, '"playoutConcealedMs":11.25');
 });
 
 test("buildSubscriberStats: Group の順序と欠落で捨てた映像フレーム数を返す", () => {
@@ -238,19 +284,16 @@ test("buildSubscriberStats: 音声の再生の観測値を返す", () => {
     playedFrames: 100,
     playedMs: 2_000,
     arrivalPlannedFrames: 5,
-    unplannedFrames: 3,
     missedFrames: 2,
     missedMs: 40,
     missedByReason: {
       ...EMPTY_AUDIO_PLAYOUT_TIMING.missedByReason,
-      lateness: { count: 2, ms: 40 },
+      staleMedia: { count: 2, ms: 40 },
     },
     // 補間で埋まらなかった無音の穴、予約の追い越し、バッファ境界の段差
     gapCount: 3,
     gapMs: 48,
     gapMaxMs: 22,
-    unrecoverableGapCount: 1,
-    unrecoverableGapMs: 20,
     lateStartCount: 1,
     lateStartMaxMs: 2,
     boundaryStepCount: 2,
@@ -273,12 +316,10 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
   const instance = createSubscriberInstance("audio-playout-instruments");
   const playoutTiming = {
     ...EMPTY_AUDIO_PLAYOUT_TIMING,
-    // 補間で埋まらなかった穴と、予約できなかった穴
+    // 実出力の補間で埋まらなかった区間
     gapCount: 3,
     gapMs: 48.4,
     gapMaxMs: 21.9,
-    unrecoverableGapCount: 2,
-    unrecoverableGapMs: 30.2,
     // 予約の追い越しと押し直し
     lateStartCount: 1,
     lateStartMaxMs: 2.5,
@@ -329,8 +370,6 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
         gapCount: number;
         gapMs: number;
         gapMaxMs: number;
-        unrecoverableGapCount: number;
-        unrecoverableGapMs: number;
         lateStartCount: number;
         lateStartMaxMs: number;
         pushStartCount: number;

@@ -60,7 +60,10 @@ test("映像との同期から音声だけへ移っても予約順序と出力�
         counterpartPresent = index === 0;
         const timestamp = epoch + index * 20000;
         if (index === 0) {
-          playout.trackVideoDecodeInput(timestamp, { timestampKind: "wallClock" });
+          playout.trackVideoDecodeInput(timestamp, {
+            timestampKind: "wallClock",
+            location: { group: 0n, object: 0n },
+          });
           playout.pushVideo(new VideoFrame(video.canvas, { timestamp }));
         }
         const data = harness.createAudioData(timestamp, { fill: 0.3 });

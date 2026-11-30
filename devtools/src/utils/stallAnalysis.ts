@@ -101,6 +101,7 @@ interface FrameRecord {
   readonly timestampMicros: number;
   readonly position: ObjectPosition;
   readonly receivedAtMs: number;
+  readonly recordedAtMs: number;
   releasedAtMs: number | null;
   decodedAtMs: number | null;
   // jitter buffer の表示時刻 (表示したとき、提示しなかったとき)。無ければ null
@@ -179,15 +180,17 @@ export class StallAnalyzer {
    *   (Datagram) は undefined とし、開いている stream として記録しない
    * @param timestampMicros - Object の TIMESTAMP (マイクロ秒)。無ければ null とし、
    *   受信の欠けだけを数える (止まりの判定には使えない)
-   * @param nowMs - 受け取った時刻 (`performance.now()`)
+   * @param receivedAtMs - 受け取った時刻 (`performance.now()`)
+   * @param recordedAtMs - 窓への登録時刻。受信時刻は止まりの原因判定に使う
    */
   recordReceived(
     position: ObjectPosition,
     subgroupId: bigint | undefined,
     timestampMicros: number | null,
-    nowMs: number,
+    receivedAtMs: number,
+    recordedAtMs = receivedAtMs,
   ): void {
-    this.pruneFrames(nowMs - this.windowMs);
+    this.pruneFrames(recordedAtMs - this.windowMs);
     const group = this.countReceived(position);
     if (group !== undefined && subgroupId !== undefined) {
       // 終わりが通知されるまで開いている stream として扱う
@@ -200,12 +203,18 @@ export class StallAnalyzer {
     this.frames.set(timestampMicros, {
       timestampMicros,
       position,
-      receivedAtMs: nowMs,
+      receivedAtMs,
+      recordedAtMs,
       releasedAtMs: null,
       decodedAtMs: null,
       presentationMs: null,
       fate: "held",
     });
+  }
+
+  /** 既知の受信区間について、復号へ渡らない先着 Object も未着と区別する。 */
+  recordLeadingObjectReceived(position: ObjectPosition): void {
+    this.countReceived(position);
   }
 
   /** Group の切り替えの保留から出たことを記録する */
@@ -527,10 +536,10 @@ export class StallAnalyzer {
     }
   }
 
-  /** minAtMs より前に受け取ったフレームの記録を捨てる */
+  /** minAtMs より前に登録したフレームの記録を捨てる */
   private pruneFrames(minAtMs: number): void {
     for (const [timestampMicros, frame] of this.frames) {
-      if (frame.receivedAtMs >= minAtMs) {
+      if (frame.recordedAtMs >= minAtMs) {
         break;
       }
       this.frames.delete(timestampMicros);

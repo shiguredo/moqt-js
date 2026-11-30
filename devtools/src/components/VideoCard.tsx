@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { closeVideoLightbox, lightboxVideoKey, openVideoLightbox } from "../signals/layout";
-import type { TimingSummary } from "../utils/playoutTimingStats";
+import type { TimingSummary } from "../../../src/playout/timingSummary.ts";
 import {
   METER_FIELD_CLASS,
   METER_HEADER_CLASS,

@@ -165,7 +165,10 @@ test("stop: 全参照を解放し unsubscribe と close を 1 回ずつ呼ぶ", 
   // 計器の累積と受信側の追いつきの観測に値を入れ、時間軸・復号へ渡した入力の対応表・
   // 映像の表示待ちにも値を残す。音声の予約は未来に残し、drain が上限まで待つようにする
   const nowMs = performance.now();
-  playoutAudioTimingOf(control.playout).recordPlay(nowMs, null, nowMs + 500, 200, "arrival");
+  playoutAudioTimingOf(control.playout).recordPlay(nowMs, null, nowMs + 500, 200, "arrival", {
+    startMs: 500,
+    outputPositionMs: 0,
+  });
   playoutAudioOf(control.playout).catchUp.observe({
     nowMs: 1_000,
     lagMs: 150,
@@ -259,7 +262,7 @@ test("stop: 全参照を解放し unsubscribe と close を 1 回ずつ呼ぶ", 
   assert.isNull(control.lastAppliedAudioConfig);
   // AudioContext の時計の対応も初期値に戻ること
   // (対応を残す影響は AudioClockBridge.reset の JSDoc を参照)
-  assert.isNull(playoutAudioClockOf(control.playout).currentOffsetMs);
+  assert.isNull(playoutAudioClockOf(control.playout).toPerformanceMs(0));
   assert.isFalse(playoutAudioClockOf(control.playout).usingFallback);
   // 復号順の判定も初期化されること (前世代で復号した Object を引き継ぐと、再 start で
   // 同じ位置のキーフレームを stale として捨てる)
@@ -317,7 +320,10 @@ test("close: stop と同じ解放を行い以後の start を拒否する", asyn
   fillStopRuntimeState(control);
   // 予約済みの音声を未来に残し、close の drain が短い上限で打ち切ることを見る
   const nowMs = performance.now();
-  playoutAudioTimingOf(control.playout).recordPlay(nowMs, null, nowMs + 500, 200, "arrival");
+  playoutAudioTimingOf(control.playout).recordPlay(nowMs, null, nowMs + 500, 200, "arrival", {
+    startMs: 500,
+    outputPositionMs: 0,
+  });
 
   await subscriber.close();
 

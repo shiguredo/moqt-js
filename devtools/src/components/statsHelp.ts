@@ -413,11 +413,6 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
         "Sounds played by arrival because their playout time could not be used (no wall-clock TIMESTAMP, the jitter buffer is off, or the track clock is not shared with the video). They are planned to start a small fixed delay after the arrival, so startDelay stays small. With slackMs / latenessMs showing -, the timeline is not deciding the playout time.",
     },
     {
-      term: "unplannedFrames",
-      description:
-        "Sounds played without any plan (neither the playout time nor the arrival plan). Normally 0; a value above 0 means the caller did not pass a plan.",
-    },
-    {
       term: "stretchUnavailableFrames",
       description:
         "Sounds played at a sample rate unsupported by time stretch and concealment, such as 24, 22.05, 88.2 or 96 kHz. The analysis supports 8, 16, 32 and 48 kHz filters plus conversion of the analysis signal for 44.1 kHz; the original audio keeps its sample rate. Unsupported audio is played without compression or concealment. 0 means the rate is supported, but processing still depends on waveform correlation.",
@@ -435,12 +430,7 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
     {
       term: "gapCount / gapMs / gapMaxMs",
       description:
-        "Holes left between two sounds that the concealment could not fill (cumulative): the number, the total ms and the longest ms. A hole is the part before the earliest time a buffer can be reserved (an underrun or a lead shortfall), a concealment that failed, or the part beyond the concealment limit (100 ms). gapMs is the unfilled length. Generated gap-filling samples count as concealment; output gain fades do not add concealed duration. A difference that is only the rounding of the generated concealment length (within half a sample) is not counted as a hole. It is cumulative since subscribing started while a recorded waveform covers only the capture window, so the two do not match. A long interruption also appears as one large hole. The click is decided by the step, not by the silence length; read boundaryStepCount together with these.",
-    },
-    {
-      term: "unrecoverableGapCount / unrecoverableGapMs",
-      description:
-        "The part of the gaps before the earliest time a buffer can be reserved (now + the lead): already in the past, or still in the future but inside the lead (count and ms, cumulative). That part cannot be concealed. Arrival jitter and measured output lead determine the next budget; past gaps do not raise a separate delay ceiling.",
+        "Intervals the AudioWorklet rendered without real or concealed samples: the count, total duration and longest duration, in ms. The metrics exclude silence before the first sound. They include DTX, outages and silence after a stream ends, so they do not measure speech interruptions alone. An ongoing gap can increase its duration and maximum without increasing the count.",
     },
     {
       term: "lateStartCount / lateStartMaxMs",
@@ -454,12 +444,12 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
     },
     {
       term: "boundaryStepCount / boundaryStepMax",
-      description: `Scheduled buffer boundaries whose estimated step is above ${AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD} (3 times the normal step of a 440 Hz tone, 0.0174; an absolute value, so normal audio can exceed it). Counts every boundary, including the step where the output cuts to a gap and back and the step of a media-time jump (loss or decoder rebuild). An uncancelled output tail fade is reflected as zero at the end. The counter does not model the entire gain envelope or browser resampling and does not replace waveform measurement.`,
+      description: `Count of output boundaries where the rendered PCM step exceeds ${AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD}, and the maximum step in sample amplitude. Measured after resampling. Normal audio can exceed this threshold; use a waveform recording to check for audible clicks.`,
     },
     {
       term: "drainPlayedMs / drainCutMs / drainWaitedMs / drainRequestedMs",
       description:
-        "Result of the last stop (drain), in ms: the reserved sounds played before closing the AudioContext, the part cut at the wait limit, the time actually waited, and the wait limit that was asked for. - before the first stop. drainCutMs matches the increase of missedByReason.stopped; drainPlayedMs includes the sounds that were already reserved at the stop.",
+        "Result of the last drain, in ms: reserved sound played while waiting, sound remaining at the wait limit, time waited, and the requested wait limit. A repair without a confirmed acceptance is not counted as played or cut. drainCutMs matches the increase of missedByReason.stopped. - before the first stop.",
     },
     {
       term: "targetMs / jitterMs / outputLeadMs",
@@ -577,8 +567,8 @@ export const AUDIO_PLAYOUT_MISSED_HELP: SectionHelp = {
   ],
   notes: [
     "While playback is off (playbackEnabled false) no sound is expected, so nothing is counted.",
-    "backlog is the sound that could not make its playout time (the queue ran ahead). Being late never drops a sound; catchUp and stopped are sounds that were dropped on purpose or by stopping.",
-    "backlog equals the playoutDrops counter above; this one also carries the length in ms and the reason.",
+    "A late sound can still play, but an older sound that no longer fits a gap is counted as staleMedia.",
+    "playoutDrops counts backlog and staleMedia. The Worklet reports any rejected repair separately, under repairRejectedFrames and repairRejectedMs.",
   ],
 };
 

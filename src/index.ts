@@ -377,7 +377,6 @@ export type {
   MediaPlayoutOptions,
   MediaPlayoutAudioOptions,
   MediaPlayoutVideoOptions,
-  MediaPlayoutDecodeInputOptions,
   MediaPlayoutAudioDecodeInput,
   MediaPlayoutVideoDecodeInput,
   PlayoutTimestampKind,

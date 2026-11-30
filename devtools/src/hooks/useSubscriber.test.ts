@@ -15,6 +15,7 @@ import {
 import {
   buildVideoChunkPlan,
   buildVideoDecoderConfig,
+  SubscriberVideoDecodeQueue,
   checkAborted,
   createAttemptGuard,
   closeSubscriberResources,
@@ -38,12 +39,14 @@ import {
   refreshTrackEndStatus,
   resolveTrackEndState,
   subscribedStatusMessage,
-  type ReceivedVideoObject,
 } from "./useSubscriber";
 import { AudioDecoderWrapper } from "../../../src/codec/AudioDecoder";
+import type { ReceivedVideoObject } from "../../../src/mediaSubscriber/videoInitialFill";
+import { SubscriberPreDecodeDelay } from "./subscriberPreDecodeDelay";
 import { buildObjectSendPlan } from "./usePublisher";
 import { EMPTY_PLAYOUT_TIMING, PlayoutTimingStats } from "../utils/playoutTimingStats";
 import { GroupSwitchGate } from "../../../src/groupSwitchGate";
+import { GROUP_OBJECT_MAX_WAIT_MS } from "../../../src/groupObjectOrderer";
 import { CatchUpGate } from "../../../src/catchUpGate";
 import { createSubscriberInstance, subscriberInstances } from "../signals/subscriber";
 import { releaseSubscriberResources } from "../utils/subscriberResourceRelease";
@@ -1894,6 +1897,199 @@ test("createTracksSubscriptionCallbacks: catalog の映像購読が終了した�
   assert.equal(resumed, 1);
   assert.equal(instance.publishedObjectsReceived.value, 2);
 });
+
+test("再配信の復号前キューは、旧映像を破棄して構成中に期限を迎えた新しい映像だけを解放する", async () => {
+  const chain = { current: Promise.resolve() };
+  const queue = new SubscriberVideoDecodeQueue(chain);
+  const decoded: Array<[bigint, bigint]> = [];
+  const decode = ({ object }: ReceivedVideoObject): void => {
+    decoded.push([object.groupId, object.objectId]);
+  };
+  const delay = new SubscriberPreDecodeDelay<ReceivedVideoObject, number>({
+    bytesOfVideo: ({ object }) => object.payload.byteLength,
+    bytesOfAudio: () => 1,
+    onVideoDue: (objects) => queue.append(objects, decode),
+    onAudioDue: () => {},
+    onOverflow: () => assert.fail("復号前遅延キューの上限には達していない"),
+  });
+  const received = (groupId: bigint, objectId: bigint, byteLength = 1): ReceivedVideoObject => ({
+    object: { groupId, objectId, status: 0, payload: new Uint8Array(byteLength) },
+    receivedAtMs: 0,
+  });
+
+  delay.start(10_000);
+  try {
+    // 旧購読の Object が、既に期限を過ぎた復号チェーンと、まだ期限前の段の両方にある。
+    queue.append([received(2n, 0n)], decode);
+    const previous = chain.current;
+    delay.pushVideo(received(2n, 1n));
+    delay.pushAudio(1);
+
+    // 同じセッションの再配信なので、音声と AbortSignal は止めない。
+    queue.beginConfiguration();
+    delay.clearVideo();
+    assert.equal(delay.videoSize, 0);
+    assert.equal(delay.audioSize, 1);
+    for (const objectId of [0n, 1n, 2n]) delay.pushVideo(received(3n, objectId));
+    // 段の実際の flush で期限済みの新しいキーと差分を復号チェーンへ渡す。
+    delay.setDelayMs(0);
+    // 異常に大きな後続や構成待ちが長引いた場合でも、最初のキーの参照列を残し容量を制限する。
+    queue.append([received(3n, 3n, 4 * 1024 * 1024)], decode);
+    queue.append(
+      Array.from({ length: 40 }, (_, index) => received(3n, BigInt(index + 3))),
+      decode,
+    );
+    await previous;
+    await chain.current;
+    assert.isEmpty(decoded, "旧 Object も未構成の新 Object も復号しないこと");
+
+    // 期限を迎えた Object を遅延段へ積み直さず、構成完了後に元の復号順で渡す。
+    queue.append(queue.finishConfiguration(), decode);
+    await chain.current;
+    assert.deepEqual(
+      decoded,
+      Array.from({ length: 32 }, (_, index) => [3n, BigInt(index)]),
+    );
+
+    // 構成中のまま停止した世代は、完了通知が遅れても保留分を解放しない。
+    queue.beginConfiguration();
+    queue.append([received(4n, 0n)], decode);
+    queue.reset();
+    assert.isEmpty(queue.finishConfiguration());
+  } finally {
+    delay.stop();
+    queue.reset();
+  }
+});
+
+test("再配信の VIDEO_CONFIG がカタログの初期データに優先する", () => {
+  const track = makeCatalogTrack({ codec: "vp8", initRef: "video-config" });
+  const catalog = createCatalog([track], {
+    initDataList: [{ id: "video-config", type: "inline", data: "AQI=" }],
+  });
+  const replacement = new SubscriberImpl(["live"], track.name, 3n, 2n, () => {});
+  replacement.setTrackProperties([{ id: LOC.LOCPropertyId.VIDEO_CONFIG, data: Uint8Array.of(3) }]);
+  // Track Property が無い通常の購読は引き続きカタログの設定を使う。
+  assert.deepEqual(buildVideoDecoderConfig(track, catalog).description, Uint8Array.of(1, 2).buffer);
+  assert.deepEqual(
+    buildVideoDecoderConfig(track, catalog, replacement.trackProperties).description,
+    Uint8Array.of(3),
+  );
+});
+
+test("Object 単位の再配信ではキーフレームより先に届いた差分も引き継ぐ", async () => {
+  const instance = createSubscriberInstance("tracks-object-handoff");
+  const forwarded: bigint[] = [];
+  const receiptTimes: Array<number | undefined> = [];
+  const timestamps: number[] = [];
+  const primary = new SubscriberImpl(["live"], "video", 1n, 1n, () => {});
+  primary.setTrackProperties([{ id: LOC.LOCPropertyId.TIMESCALE, value: 10n }]);
+  instance.subscriber.value = primary;
+  instance.publishedVideoHandler = (object, receivedAtMs) => {
+    forwarded.push(object.objectId);
+    receiptTimes.push(receivedAtMs);
+    timestamps.push(
+      buildVideoChunkPlan(instance.subscriber.value?.trackProperties, object).timestamp,
+    );
+  };
+  const catalog = createCatalog([makeCatalogTrack({ packagingMetadata: "streamMapping=object" })]);
+  const callbacks = createTracksSubscriptionCallbacks(
+    instance,
+    new AbortController().signal,
+    ["live"],
+    subscribedTrackNamesForTracksSubscription(resolveCatalogMediaTracks(catalog), catalog),
+  );
+  const published = await callbacks.onPublish?.([], "video");
+  assert.exists(published);
+  const replacement = new SubscriberImpl(["live"], "video", 3n, 2n, published.object);
+  replacement.setTrackProperties([{ id: LOC.LOCPropertyId.TIMESCALE, value: 1000n }]);
+  callbacks.onPublishEstablished?.([], "video", replacement, published);
+
+  // 先着した差分は旧購読が終わるまで公開せず、独立キーの後ろへ渡す。
+  for (const objectId of [1n, 0n]) {
+    replacement.handleObject({
+      ...makeVideoObject(objectId, LOC.encodeVideoProperties({ timestamp: 1000n + objectId })),
+      groupId: 3n,
+    });
+  }
+  assert.isEmpty(forwarded);
+  handleTrackEnd(
+    instance,
+    "video",
+    { statusCode: PublishDoneStatusCode.TRACK_ENDED, streamCount: 1n, reasonPhrase: "" },
+    { video: new CatchUpGate(), audio: new CatchUpGate() },
+    () => true,
+  );
+  assert.deepEqual(forwarded, [0n, 1n]);
+  assert.deepEqual(
+    timestamps,
+    [1_000_000, 1_001_000],
+    "最初の Object から新しい TIMESCALE を使うこと",
+  );
+  const [keyAtMs = Infinity, deltaAtMs = Infinity] = receiptTimes;
+  assert.isTrue(Number.isFinite(keyAtMs) && deltaAtMs <= keyAtMs, "逆着した元の受信時刻を渡すこと");
+});
+
+test.for([false, true])(
+  "採用された再配信のローカル破棄を受信の欠けに数えない (旧受信: %s)",
+  async (primaryDelivered) => {
+    const instance = createSubscriberInstance("tracks-republish-received");
+    const stats = new PlayoutTimingStats();
+    const abort = new AbortController();
+    const primary = new SubscriberImpl(["live"], "video", 1n, 1n, () => {});
+    instance.subscriber.value = primary;
+    const accept = (object: MoqtObject) => {
+      recordVideoReceived(stats, { object, receivedAtMs: performance.now() }, 0, undefined);
+    };
+    if (primaryDelivered) {
+      const first = { ...makeVideoObject(0n), groupId: 2n };
+      primary.handleObject(first);
+      accept(first);
+    }
+    const forwarded: bigint[] = [];
+    instance.publishedVideoHandler = (object) => {
+      forwarded.push(object.objectId);
+      accept(object);
+    };
+    const callbacks = createTracksSubscriptionCallbacks(
+      instance,
+      abort.signal,
+      ["live"],
+      [{ name: "video", kind: "video", objectMapping: true }],
+      { playoutTiming: stats },
+    );
+    try {
+      const published = await callbacks.onPublish?.([], "video");
+      assert.exists(published);
+      const replacement = new SubscriberImpl(["live"], "video", 3n, 2n, published.object);
+      callbacks.onPublishEstablished?.([], "video", replacement, published);
+      const send = (objectId: bigint) => {
+        replacement.handleObject({ ...makeVideoObject(objectId), groupId: 3n });
+      };
+      send(1n);
+      // 採用する前の候補は、未着の計測範囲を広げない。
+      assert.equal(stats.snapshot(performance.now()).missingObjects, 0);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, GROUP_OBJECT_MAX_WAIT_MS + 5);
+      });
+      handleTrackEnd(
+        instance,
+        "video",
+        { statusCode: PublishDoneStatusCode.TRACK_ENDED, streamCount: 1n, reasonPhrase: "" },
+        { video: new CatchUpGate(), audio: new CatchUpGate() },
+        () => true,
+      );
+      send(0n);
+      // 差分 1 はローカルのキー待ちで失ったが、差分 3 はそもそも届いていない。
+      send(2n);
+      send(4n);
+      assert.deepEqual(forwarded, [0n, 2n, 4n]);
+      assert.equal(stats.snapshot(performance.now()).missingObjects, 1);
+    } finally {
+      abort.abort();
+    }
+  },
+);
 
 test("createTracksSubscriptionCallbacks: catalog の映像購読が生きている間は PUBLISH の Object を捨てる", async () => {
   const instance = createSubscriberInstance("tracks-playback-2");

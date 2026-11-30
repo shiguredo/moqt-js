@@ -14,7 +14,7 @@ test("同じ timestamp の実 VP9 出力を落とさず、参照フレームを�
       const { VideoDecodeInputs } = await import(
         new URL("./playout/videoPlayoutSession.ts", generationUrl).href
       );
-      const inputs = new VideoDecodeInputs({ maxTracked: 256 });
+      const inputs = new VideoDecodeInputs(256);
       let missingInputs = 0;
       const records = new Map();
       const errors: string[] = [];

@@ -39,6 +39,7 @@ import {
   AudioPlayoutSession,
   type AudioPlayoutContext,
   type AudioPlayoutOutput,
+  type AudioPlayoutResult,
 } from "./audioPlayoutSession";
 import type { AudioReceiveCatchUpStats } from "./audioReceiveCatchUp";
 import { JITTER_BUFFER_MAX_QUEUED_FRAMES } from "./buffer";
@@ -59,6 +60,7 @@ import {
   VideoDecodeInputs,
   VideoPlayoutSession,
   type VideoDecodeInput,
+  type VideoDecodeInputArgs,
   type VideoPlayoutOutput,
   type VideoPlayoutSessionOptions,
   type VideoPlayoutTiming,
@@ -170,31 +172,6 @@ export interface MediaPlayoutVideoOptions {
   readonly admit?: (input: MediaPlayoutVideoDecodeInput | null) => boolean;
 }
 
-/**
- * 復号へ渡した入力の対応表の設定
- *
- * 音声と映像の両方に同じ設定を使う。
- */
-export interface MediaPlayoutDecodeInputOptions {
-  /**
-   * 覚えておく上限 (件)。既定は 256
-   *
-   * 出力されなかった (decoder のエラーで捨てられたなど) 分が残り続けないよう、超えたら
-   * 古い方から忘れる。relay の cache からまとめて復号する購読では、復号へ渡してから出力が
-   * 届くまでの件数が増えるため、大きい値を指定する (moqt-devtools は 8192)。
-   */
-  readonly maxTracked?: number;
-  /**
-   * 音声の同じ TIMESTAMP の入力が重なったときに、その分を忘れるか。既定は false
-   *
-   * true のとき、位置 (Object の位置) を選別に使う呼び出し側向けである。同じ TIMESTAMP の
-   * Object が重なったらどちらの位置か決められないため忘れる。false のときは後から来た
-   * 種類で上書きする (種類しか使わないとき)。moqt-devtools は true を渡す。
-   * 映像はこの設定によらず、同じ timestamp の複数フレームを入力順で対応させる。
-   */
-  readonly forgetOnDuplicate?: boolean;
-}
-
 export type { MediaPlayoutDrainOptions, MediaPlayoutDrainStats } from "./audioPlayoutTimingStats";
 export type { PlayoutTimestampKind } from "./decodeInputTimestamps";
 
@@ -239,40 +216,19 @@ export interface MediaPlayoutOptions {
    * その設定値を渡す。記録から引けた音は、記録した実際の保持時間を使う。
    */
   readonly intentionalDelayMs?: number;
-  /** 復号へ渡した入力の対応表の設定 */
-  readonly decodeInputs?: MediaPlayoutDecodeInputOptions;
+  /**
+   * 復号へ渡した入力を覚えておく上限 (音声と映像それぞれの対応表に適用)。既定は 256。
+   *
+   * 1 以上の整数を指定する。出力されなかった記録が残り続けないよう、上限を超えたら
+   * 古い方から忘れる。relay の cache をまとめて復号する場合は、大きい値を指定する
+   * (moqt-devtools は 8192)。
+   */
+  readonly maxTrackedDecodeInputs?: number;
 }
 
-/** 音声の再生の結果 */
-export type MediaPlayoutAudioResult =
-  | {
-      /** 鳴らすと決めて予約した */
-      readonly status: "played";
-      /** この音の予約で基準を取り直したか */
-      readonly rebased: boolean;
-      /** 受信側の追いつきを始めたか (呼び出し側が復号器を作り直す) */
-      readonly catchUpStarted: boolean;
-      /** 使った TIMESTAMP の種類 (記録から引けなければ直前に分かっている種類) */
-      readonly timestampKind: PlayoutTimestampKind;
-    }
-  | {
-      /** 予約上限を超えるか、古い媒体を差し込めずに捨てた */
-      readonly status: "dropped";
-      readonly rebased: boolean;
-      readonly catchUpStarted: boolean;
-      /** 捨てた理由 */
-      readonly reason: "backlog" | "staleMedia";
-      readonly timestampKind: PlayoutTimestampKind;
-    }
-  | {
-      /** 鳴らす準備の途中で失敗した。選別の失敗は計器に記録しない */
-      readonly status: "error";
-      readonly rebased: boolean;
-      readonly catchUpStarted: boolean;
-      /** 失敗の内容。呼び出し側が onError やログへ流す */
-      readonly error: Error;
-      readonly timestampKind: PlayoutTimestampKind;
-    }
+/** 音声の再生の結果。入力の選別や出力準備の失敗も `status: "error"` になる。 */
+export type MediaPlayoutAudioResult = (
+  | AudioPlayoutResult
   | {
       /**
        * `MediaPlayoutAudioOptions.admit` が false を返したため鳴らさなかった
@@ -281,13 +237,15 @@ export type MediaPlayoutAudioResult =
        * 決める (moqt-devtools は追いつきの間の音として数える)。
        */
       readonly status: "notAdmitted";
-      readonly timestampKind: PlayoutTimestampKind;
     }
   | {
       /** 鳴らす先が無いか、音声を構成していないため何もしなかった */
       readonly status: "skipped";
-      readonly timestampKind: PlayoutTimestampKind;
-    };
+    }
+) & {
+  /** 復号出力から判定した TIMESTAMP の種類。判定できなければ "none"。 */
+  readonly timestampKind: PlayoutTimestampKind;
+};
 
 /** 映像の表示の結果 */
 export type MediaPlayoutVideoResult =
@@ -459,9 +417,8 @@ export class MediaPlayout {
         `audio.minDelayMs must be <= ${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS}, got ${minDelayMs}`,
       );
     }
-    const decodeInputOptions = options.decodeInputs ?? {};
-    if (decodeInputOptions.maxTracked !== undefined) {
-      validateIntegerOption("decodeInputs.maxTracked", decodeInputOptions.maxTracked, 1);
+    if (options.maxTrackedDecodeInputs !== undefined) {
+      validateIntegerOption("maxTrackedDecodeInputs", options.maxTrackedDecodeInputs, 1);
     }
 
     this.useTimeline = options.jitterBuffer ?? true;
@@ -481,10 +438,9 @@ export class MediaPlayout {
     // 解決した値を渡す)
     this.timeline.setTargetLatencyMs(options.targetLatencyMs ?? null);
 
-    const maxTracked = decodeInputOptions.maxTracked ?? DEFAULT_MAX_TRACKED_DECODE_INPUTS;
-    const forgetOnDuplicate = decodeInputOptions.forgetOnDuplicate ?? false;
-    this.audioInputs = new AudioDecodeInputs({ maxTracked, forgetOnDuplicate });
-    this.videoInputs = new VideoDecodeInputs({ maxTracked });
+    const maxTracked = options.maxTrackedDecodeInputs ?? DEFAULT_MAX_TRACKED_DECODE_INPUTS;
+    this.audioInputs = new AudioDecodeInputs(maxTracked);
+    this.videoInputs = new VideoDecodeInputs(maxTracked);
 
     if (audioOptions !== null) {
       const context = audioOptions.context;
@@ -555,8 +511,8 @@ export class MediaPlayout {
    * 復号へ渡した音声 Object の情報を記録する
    *
    * `AudioDecoder.decode()` へ渡す直前に呼ぶ。復号の出力 (`AudioData`) には TIMESTAMP の
-   * 種類が無いため、この記録を `pushAudio` が引く。`timestampKind` が `"none"` の音は、
-   * 同じ TIMESTAMP に残った古い記録を消す (種類も位置も一意に引けないため)。
+   * 種類が無いため、この記録を `pushAudio` が引く。`timestampKind` が `"none"` の音と、
+   * 同じ時刻に複数の入力が重なった音は、種類や位置を一意に引けないため付加情報を捨てる。
    * 音声を構成していないときは何もしない。
    *
    * @param timestampMicros - decoder へ渡した TIMESTAMP (マイクロ秒)
@@ -569,6 +525,11 @@ export class MediaPlayout {
     this.audioInputs.remember(timestampMicros, input);
   }
 
+  /** 復号器を初期化して未出力の音を捨てたとき、古い対応だけを消す。予約や計器は維持する。 */
+  clearAudioDecodeInputs(): void {
+    this.audioInputs.clear();
+  }
+
   /**
    * 復号へ渡した映像 Object の情報を記録する
    *
@@ -576,18 +537,14 @@ export class MediaPlayout {
    * 分からないため、この記録を `pushVideo` が引く。位置は選別
    * (`MediaPlayoutVideoOptions.admit`) にだけ使う。映像を構成していないときは何もしない。
    *
-   * @param timestampMicros - LOC の TIMESTAMP (マイクロ秒)。無い場合は undefined
-   * @param input - TIMESTAMP の種類と Object の位置
+   * @param args - LOC の TIMESTAMP (マイクロ秒) と入力情報。時刻無しは undefined と種類 `"none"` を渡す
    * @returns decoder へ渡す timestamp。LOC の時刻が無い場合は対応付けのためだけの値
    */
-  trackVideoDecodeInput(
-    timestampMicros: number | undefined,
-    input: MediaPlayoutVideoDecodeInput,
-  ): number {
+  trackVideoDecodeInput(...args: VideoDecodeInputArgs): number {
     if (this.video === null) {
-      return timestampMicros ?? 0;
+      return args[0] ?? 0;
     }
-    return this.videoInputs.remember(timestampMicros, input);
+    return this.videoInputs.remember(...args);
   }
 
   /**
@@ -643,7 +600,7 @@ export class MediaPlayout {
         : DECODER_OUTPUT_TIMESTAMP_TOLERANCE_MICROS;
     const resolved = readable
       ? this.audioInputs.resolve(inputTimestamp, toleranceMicros)
-      : { timestampKind: null, input: null };
+      : { timestampKind: null, input: null, ambiguousTimestamp: false };
     const timestampKind: PlayoutTimestampKind = resolved.timestampKind ?? "none";
     const matched = resolved.input;
 
@@ -689,6 +646,7 @@ export class MediaPlayout {
       data,
       timestampKind,
       location: matched?.location ?? null,
+      ambiguousTimestamp: resolved.ambiguousTimestamp,
       // 入力の遅れは、記録から引けた音だけ使う。種類を直前の値で補った出力では、どの音の
       // 遅れか決められない
       inputLagMs: matched?.inputLagMs ?? null,
@@ -826,13 +784,14 @@ export class MediaPlayout {
    * 再生の状態を取り直す
    *
    * 時間軸の基準と学習を取り直し、映像の表示待ちと復号へ渡した映像入力の対応表を捨て、
-   * 音声の追いつきの観測を消す。復号前の遅延の段の設定を変えたときや、購読を始めるときに
-   * 呼ぶ。音声の予約の基準と計器の累積は消さない (`resetAudioPlayback` と
+   * 音声の追いつきの観測と差し込みの時刻基準を消す。復号前の遅延の段の設定を変えたときや、
+   * 購読を始めるときに呼ぶ。音声の PCM 予約と既知の受信位置、計器の累積は消さない (`resetAudioPlayback` と
    * `MediaPlayoutAudioStats` を参照)。
    */
   resetPlayout(): void {
     this.timeline.reset();
     this.clearVideoQueue();
+    this.audio?.session.resetTimestampOrder();
     this.audio?.session.catchUp.reset();
   }
 
@@ -841,10 +800,11 @@ export class MediaPlayout {
    *
    * 音声の再生を止めたときに呼ぶ。残すと共有の再生遅延に音声の下限
    * (`AUDIO_PLAYOUT_DELAY_FLOOR_MS`) が残り、映像の表示が音声を一度も再生していない購読より
-   * 遅れたまま固定される。世代は進めない (積んでいる映像フレームを到着順に落とさない)。
+   * 遅れたまま固定される。音声の時刻基準だけを捨て、映像の世代は進めない。
    */
   resetAudioTimeline(): void {
     this.timeline.resetStream("audio");
+    this.audio?.session.resetTimestampOrder();
   }
 
   /**
@@ -868,7 +828,8 @@ export class MediaPlayout {
    */
   clearAll(): void {
     this.timeline.reset();
-    this.audioInputs.clear();
+    this.clearAudioDecodeInputs();
+    this.audio?.session.resetMediaOrder();
     this.videoInputs.clear();
     this.video?.session.clear();
   }

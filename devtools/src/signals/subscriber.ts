@@ -7,6 +7,7 @@ import type {
   Catalog,
   EventTimelineEntry,
   AvSyncStats,
+  MediaPlayoutAudioStats,
   TracksSubscription,
   SubscribeCallbacks,
   MoqtObject,
@@ -33,19 +34,6 @@ import { takeInitialSubscriberCandidateSelection } from "./candidateSelection.ts
 // 後始末の順序は停止経路と削除経路で 1 か所に置く
 import { releaseSubscriberResources } from "../utils/subscriberResourceRelease";
 
-/**
- * 音声と映像の同期の推定値 (表示とテスト用 API へ出す snapshot)
- *
- * 値の意味はライブラリの `AvSyncStats` (src/codec/types.ts) と同じである。片方しか
- * 購読していない、jitter buffer が無効、またはまだ表示時刻を決められていないときは
- * 既定値 (`EMPTY_AV_SYNC`) のままにする。
- *
- * `delays` は遅延の内訳 (トラックごとの基準の遅れ・jitter buffer の遅延・同期の制御が
- * 足した分・表示の遅れと、2 つのトラックで基準を共有できているか) であり、音声と映像の
- * 遅れがどこで生じているかを分けて見るためにある。
- */
-export type AvSyncSnapshot = AvSyncStats;
-
 /** 音声の到着と出力時計がまだ観測されていないときの再生予算。 */
 export const EMPTY_AUDIO_DELAY: AudioPlayoutDelayStats = {
   jitterMs: null,
@@ -54,7 +42,7 @@ export const EMPTY_AUDIO_DELAY: AudioPlayoutDelayStats = {
 };
 
 /** 同期の推定が無いときの値 (未購読、jitter buffer が無効、音声だけの購読) */
-export const EMPTY_AV_SYNC: AvSyncSnapshot = {
+export const EMPTY_AV_SYNC: AvSyncStats = {
   skewMs: null,
   audioOutputPosition: null,
   audioOutputSkew: null,
@@ -178,7 +166,7 @@ export interface SubscriberInstance {
   // catalog 経由の SUBSCRIBE が終了した後に publisher が再開すると、PUBLISH で
   // 確立した購読だけが Object を運ぶため、既存のデコーダーと再生の経路へ流す
   publishedVideoSubgroupEnd: ((end: SubgroupStreamEnd) => void) | null;
-  publishedVideoHandler: ((object: MoqtObject) => void) | null;
+  publishedVideoHandler: ((object: MoqtObject, receivedAtMs?: number) => void) | null;
   publishedAudioHandler: ((object: MoqtObject, datagram: boolean) => void) | null;
   publishedAudioResume: (() => void) | null;
   // publisher の再開で Group が巻き戻るため、復号の順序をリセットする
@@ -222,7 +210,7 @@ export interface SubscriberInstance {
   // 音声と映像の同期の推定値 (同期ずれ・表示の遅れ・目標遅延・切り下げた分・時計の代用)。
   // 映像の購読を始めたときから useSubscriber が一定間隔で更新する。片方しか購読して
   // いない、または jitter buffer が無効なときは既定値のまま
-  avSync: Signal<AvSyncSnapshot>;
+  avSync: Signal<AvSyncStats>;
   // A/V 同期と再生の判断が前提から外れていないかの警告 (`utils/preconditionWarnings.ts` の
   // 判定を `signals/preconditionWatch.ts` が 1 秒ごとに更新する)。外れていなければ空。
   // 同期の推定 (avSync) を入力にするため、購読を止めたら空に戻す
@@ -309,8 +297,7 @@ export interface SubscriberInstance {
   audioPlayoutDrops: Signal<number>;
   // 目標へ戻すために詰めた (時間圧縮した) 音の合計 (ミリ秒) と、欠落した区間を補間した
   // 音の合計 (ミリ秒) と回数。どちらも音を加工する操作であり、続けて起きると音が粗くなる
-  // (ノイズの切り分けに使う。src/playout/audioPlayout.ts)。計数は購読の間の累積であり、
-  // 表示は再生を始めた時点からの差にする (useSubscriber が 500 ms ごとに写す)
+  // (ノイズの切り分けに使う)。再生の入口が持つ購読の累積を丸めずに写す
   audioPlayoutCompressedMs: Signal<number>;
   audioPlayoutConcealedMs: Signal<number>;
   audioPlayoutConcealments: Signal<number>;
@@ -400,7 +387,7 @@ export function createSubscriberInstance(id: string): SubscriberInstance {
     missingReferenceFramesDropped: signal(0),
     decodeErrors: signal(0),
     playoutTiming: signal<PlayoutTimingSnapshot>(EMPTY_PLAYOUT_TIMING),
-    avSync: signal<AvSyncSnapshot>(EMPTY_AV_SYNC),
+    avSync: signal<AvSyncStats>(EMPTY_AV_SYNC),
     preconditionWarnings: signal<readonly PreconditionWarning[]>([]),
     decoderState: signal("unconfigured"),
     largestLocation: signal<{ group: bigint; object: bigint } | null>(null),
@@ -445,6 +432,17 @@ export function createSubscriberInstance(id: string): SubscriberInstance {
     eventObjectsReceived: signal(0),
     eventMessages: signal<EventTimelineEntry[]>([]),
   };
+}
+
+/** 音声の時間圧縮と補間を、再生の開始・停止とは独立した購読の累積として反映する。 */
+export function publishAudioPlayoutCumulative(
+  instance: SubscriberInstance,
+  audio: Pick<MediaPlayoutAudioStats, "compressedMs" | "concealedMs" | "concealments"> | null,
+): void {
+  if (audio === null) return;
+  instance.audioPlayoutCompressedMs.value = audio.compressedMs;
+  instance.audioPlayoutConcealedMs.value = audio.concealedMs;
+  instance.audioPlayoutConcealments.value = audio.concealments;
 }
 
 /**

@@ -1,4 +1,6 @@
 /** 実 QUIC Datagram、Worker 復号、実音声と canvas で A/V を測る。 */
+import { createMediaPublisher } from "../src/createMediaPublisher.ts";
+import { createMediaSubscriber } from "../src/createMediaSubscriber.ts";
 import { loadSpeech } from "./playout-audio-input.mjs";
 
 import { hasAvCoverage, watchProcessorErrors } from "./playout-measurement-guards.mjs";
@@ -128,20 +130,12 @@ async function captureOutput(subscriber, capture) {
   // 同じ Context の出力先だけを公開 API で差し替え、時計と媒体の観測は保つ。
   // 測定の開始前に接続し、その後の最初の 1 秒も分布から除く。
   subscriber.playout.setAudioOutput({ context: output.context, destination: tap });
+  await subscriber.playout.prepareAudio();
   return { tap, captureErrors };
 }
 
-export async function measure(
-  caseName,
-  { moduleUrl, variant, seconds, relayUrl, certificateHash },
-) {
+export async function measure(caseName, { seconds, relayUrl, certificateHash }) {
   if (!relayUrl) throw new Error("PLAYOUT_RELAY_URI is required for A/V relay measurement");
-  const { createMediaPublisher } = await import(
-    new URL("../createMediaPublisher.ts", moduleUrl).href
-  );
-  const { createMediaSubscriber } = await import(
-    new URL("../createMediaSubscriber.ts", moduleUrl).href
-  );
   const [, name, pattern, copies] = caseName.split("|");
   // 開発用の証明書を使う実リレーだけ、明示された公開ハッシュを渡す。
   const certificateOptions = certificateHash
@@ -355,9 +349,7 @@ export async function measure(
     await Promise.allSettled([subscriber.close(), publisher.close()]);
     return {
       caseName,
-      variant,
       seconds,
-      moduleUrl,
       timeOriginMs: performance.timeOrigin,
       timingTrace: { arrivals: decodedArrivals },
       packets,
@@ -391,9 +383,7 @@ export async function measure(
       activeErrors,
       shutdownErrors: errors.slice(activeErrors.length),
       states,
-      recordings: [
-        { name: `${caseName}-${variant}`, sampleRate: RATE, samples: Array.from(samples) },
-      ],
+      recordings: [{ name: caseName, sampleRate: RATE, samples: Array.from(samples) }],
     };
   } finally {
     clearInterval(paintTimer);

@@ -15,9 +15,10 @@ export interface AudioRenderedPresentation extends Omit<AudioRenderPresentation,
   readonly contextTimeSeconds: number;
 }
 
-export interface AudioRenderRepairRejected {
-  readonly type: "repairRejected";
-  readonly durationMs: number;
+export interface AudioRenderRepairResult {
+  readonly type: "repairResult";
+  readonly repairId: number;
+  readonly accepted: boolean;
 }
 
 /** 自動再生や停止との競合で resume が失敗しても、通知の失敗を未処理の rejection にしない。 */
@@ -100,7 +101,7 @@ export class AudioOutputRenderer {
     private readonly onPosition: (
       spans: readonly AudioRenderedPositionSpan[],
     ) => void = ignorePosition,
-    private readonly onRepairRejected?: (durationMs: number) => void,
+    private readonly onRepairResult?: (result: AudioRenderRepairResult) => void,
   ) {
     this.context = output.destination.context;
     if (preparations.get(this.context)?.ready === true) {
@@ -155,7 +156,7 @@ export class AudioOutputRenderer {
             spans?: readonly AudioRenderedPositionSpan[];
           }
         | { type: "position"; spans: readonly AudioRenderedPositionSpan[] }
-        | AudioRenderRepairRejected
+        | AudioRenderRepairResult
         | { type: "finished" }
       >,
     ) => {
@@ -172,8 +173,8 @@ export class AudioOutputRenderer {
         this.onPosition(event.data.spans);
         return;
       }
-      if (event.data.type === "repairRejected") {
-        this.onRepairRejected?.(event.data.durationMs);
+      if (event.data.type === "repairResult") {
+        this.onRepairResult?.(event.data);
         return;
       }
       const statistics = event.data;
@@ -245,11 +246,11 @@ export class AudioOutputRenderer {
     sampleRate: number,
     draining: boolean,
     presentation?: AudioRenderPresentation,
-    repair = false,
+    repairId?: number,
   ): void {
     this.assertReady();
     // 修復は通常予約の間に同じ形式の音を入れる。停止時刻や出力幅は変更しない。
-    if (!repair) {
+    if (repairId === undefined) {
       // 後続のモノラル予約で、まだ鳴っているステレオを先にダウンミックスしない。
       if (this.node !== null && this.node.channelCount < channels.length)
         this.node.channelCount = channels.length;
@@ -273,7 +274,7 @@ export class AudioOutputRenderer {
           channels: samples,
           ...(presentation === undefined ? {} : { presentation }),
         },
-        ...(repair ? { repair: true } : {}),
+        ...(repairId === undefined ? {} : { repairId }),
       } satisfies AudioRenderBlockMessage,
       samples.map((channel) => channel.buffer),
     );

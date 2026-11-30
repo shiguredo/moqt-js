@@ -36,9 +36,6 @@ const STALL_CAUSE_LABELS: Readonly<Record<string, string>> = {
   unknown: "不明",
 };
 
-/** 原因ごとの止まり (回数と時間) */
-export type DelayStallCauseTotal = StallCauseTotal;
-
 /** レポートに必要な統計 (devtools の SubscriberStats から構造的に渡せる) */
 export interface DelayStallStatsInput {
   /** 復号した映像フレーム数 (累積) */
@@ -58,7 +55,7 @@ export interface DelayStallStatsInput {
     /** 止まりとみなした表示間隔の合計 (ミリ秒、累積) */
     readonly displayStallMs: number;
     /** 原因ごとの止まりの回数と時間 (累積) */
-    readonly stallCauses: Readonly<Record<StallCause, DelayStallCauseTotal>>;
+    readonly stallCauses: Readonly<Record<StallCause, StallCauseTotal>>;
     /** 表示時刻を過ぎて捨てたフレーム数 (累積) */
     readonly lateFramesDropped: number;
     /** Group / Object の飛びで届かなかった数 (累積) */
@@ -93,8 +90,6 @@ export interface DelayStallStatsInput {
       readonly missedMs: number;
       /** 補間で埋まらなかった無音の穴 (ミリ秒、累積) */
       readonly gapMs: number;
-      /** 補間で埋まらなかった無音の穴のうち、回復できなかったもの (ミリ秒、累積) */
-      readonly unrecoverableGapMs: number;
     };
     readonly playoutCatchUp: {
       readonly catchUpStarts: number;
@@ -140,7 +135,7 @@ export interface DelayStallSample {
     readonly missingGroups: number;
     readonly subgroupStreamResets: number;
     /** 原因ごとの止まり (0 回の原因は含めない) */
-    readonly stallCauses: Readonly<Record<string, DelayStallCauseTotal>>;
+    readonly stallCauses: Readonly<Record<string, StallCauseTotal>>;
     /** 直近の止まりの最大時間 (ミリ秒) */
     readonly maxRecentStallMs: number | null;
     /** 表示間隔 (ミリ秒) の分布 */
@@ -167,7 +162,6 @@ export interface DelayStallSample {
     readonly missedFrames: number;
     readonly missedMs: number;
     readonly gapMs: number;
-    readonly unrecoverableGapMs: number;
     readonly catchUpStarts: number;
     readonly skippedMs: number;
     readonly rebases: number;
@@ -255,7 +249,6 @@ export interface DelayStallReport {
     readonly missedFrames: number;
     readonly missedMs: number;
     readonly gapMs: number;
-    readonly unrecoverableGapMs: number;
     readonly catchUpStarts: number;
     readonly skippedMs: number;
     readonly rebases: number;
@@ -279,7 +272,7 @@ export interface DelayStallReport {
  */
 export function readDelayStallSample(stats: DelayStallStatsInput, tMs: number): DelayStallSample {
   const timing = stats.playoutTiming;
-  const stallCauses: Record<string, DelayStallCauseTotal> = {};
+  const stallCauses: Record<string, StallCauseTotal> = {};
   for (const [cause, total] of Object.entries(timing.stallCauses)) {
     if (total.count > 0 || total.ms > 0) {
       stallCauses[cause] = { count: total.count, ms: total.ms };
@@ -333,7 +326,6 @@ export function readDelayStallSample(stats: DelayStallStatsInput, tMs: number): 
             missedFrames: stats.audio.playoutTiming.missedFrames,
             missedMs: stats.audio.playoutTiming.missedMs,
             gapMs: stats.audio.playoutTiming.gapMs,
-            unrecoverableGapMs: stats.audio.playoutTiming.unrecoverableGapMs,
             catchUpStarts: stats.audio.playoutCatchUp.catchUpStarts,
             skippedMs: stats.audio.playoutCatchUp.skippedMs,
             rebases: stats.audio.playoutRebases,
@@ -419,8 +411,6 @@ export function summarizeDelayStall(samples: readonly DelayStallSample[]): Delay
           missedFrames: last.audio.missedFrames - (first.audio?.missedFrames ?? 0),
           missedMs: last.audio.missedMs - (first.audio?.missedMs ?? 0),
           gapMs: last.audio.gapMs - (first.audio?.gapMs ?? 0),
-          unrecoverableGapMs:
-            last.audio.unrecoverableGapMs - (first.audio?.unrecoverableGapMs ?? 0),
           catchUpStarts: last.audio.catchUpStarts - (first.audio?.catchUpStarts ?? 0),
           skippedMs: last.audio.skippedMs - (first.audio?.skippedMs ?? 0),
           rebases: last.audio.rebases - (first.audio?.rebases ?? 0),
@@ -520,7 +510,6 @@ function formatDelayStallReportLines(report: DelayStallReport, observedMs: numbe
       `音声の欠落: 鳴らさなかった ${report.audio.missedFrames} 件 ` +
         `${formatMs(report.audio.missedMs)} ms` +
         `、補間で埋まらない無音 ${formatMs(report.audio.gapMs)} ms` +
-        `、回復できない無音 ${formatMs(report.audio.unrecoverableGapMs)} ms` +
         `、追いつき ${report.audio.catchUpStarts} 回 ${formatMs(report.audio.skippedMs)} ms` +
         `、基準の取り直し ${report.audio.rebases} 回`,
     );

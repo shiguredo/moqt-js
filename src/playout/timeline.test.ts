@@ -1234,17 +1234,10 @@ test("observe: 一過性の基準のずれでは共有をやめない", () => {
   assert.isTrue(timeline.sharingBases, "観測の後も音声と映像の基準を共有していること");
 });
 
-// 解除を早める: 一過性の動きが去って差が元の水準へ戻ったら、保持の満了 (30 秒) を待たずに
-// 共有を戻す。CI の実リレー (4 vCPU の runner、run 38023970857) では、購読の直後に relay の
-// cache から届いた分をまとめて復号している間だけ、音声の基準が映像より 1 秒近く開いた。
-// 復号が実時間に追いつくと差は 5 ms 前後へ戻ったが、この一過性の動きで解除した後に 30 秒の
-// 保持がそのまま効き、25 秒の観測がすべて解除のままになった。
-//
-// この動きは 1 回の記録で段差として現れる (窓の最小値が、遅れていないフレームから遅れた
-// フレームへ入れ替わる) ため、時計のずれと見分けられず解除する。解除した後にきちんと
-// 戻れることが、このテストで固定する性質である。動きを見る短い窓が滑らかに動く乱れ
-// (のこぎり波) は、下のテストのとおり解除しない
-test("observe: 一過性の動きが去って差が戻ったら、保持を待たずに共有を戻す", () => {
+// cache 由来の音声が古い媒体位置から再開した場合、巻き戻る前の位置を更新するまで鮮度を戻さない。
+// CI の relay (run 38023970857) では、購読直後のまとめた復号が済むと音声と映像の基準差は
+// 5 ms 前後へ戻った。追いついた後に、古い差を根拠とした保持で共有を妨げない。
+test("observe: 古い音声位置からの追いつきは共有を失効させ、再観測から共有を戻す", () => {
   const timeline = createTimeline();
   // 5 秒目に音声の基準が 900 ms 開き (cache から届いた分をまとめて復号している状態)、
   // 3 秒かけて実時間に追いつく。音声の TIMESTAMP を古い側へずらすと、受信側の
@@ -1271,18 +1264,19 @@ test("observe: 一過性の動きが去って差が戻ったら、保持を待�
     samples.push({ atMs: wallMs, reason: timeline.delayBreakdown.unsharedReason });
   }
 
-  // 動いている間は解除する (差が閾値を超えている、または離れた幅が続いている) ため、
-  // 一過性の動きでも解除のきっかけで保持に入る
+  // 進行が止まった期間は、壁時計のずれによる保持ではなく観測の失効になる。
   assert.isTrue(
-    samples.some((sample) => sample.reason === "hold"),
-    "一過性の動きで解除の保持に入ること",
+    samples.some((sample) => sample.reason === "unobserved"),
+    "古い媒体位置を復号し続けても同期が失効すること",
   );
+  assert.isFalse(samples.some((sample) => sample.reason === "hold"));
   // 追いついた後は共有を戻す。戻さないと、30 秒の保持が満了するまで音声が共有の時間軸で
   // 並ばない (実リレーの観測は 25 秒であり、すべて解除のままになる)
   assert.isTrue(timeline.sharingBases, "一過性の動きが去った後は共有を戻すこと");
-  const releasedAtMs = samples.find(
-    (sample) => sample.atMs > excursionStartMs && sample.reason === "none",
-  )?.atMs;
+  const expiredIndex = samples.findIndex((sample) => sample.reason === "unobserved");
+  const releasedAtMs = samples
+    .slice(expiredIndex + 1)
+    .find((sample) => sample.reason === "none")?.atMs;
   assert.isNotNull(releasedAtMs, "観測の間に共有が戻ること");
   assert.isAtMost(
     releasedAtMs ?? Number.POSITIVE_INFINITY,

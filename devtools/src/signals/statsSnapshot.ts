@@ -1,4 +1,4 @@
-import type { SessionStatistics } from "moqt-js";
+import type { AvSyncStats, SessionStatistics } from "moqt-js";
 import type { PanelHttpVersion } from "../utils/httpVersion";
 import type { PlayoutTimingSnapshot } from "../utils/playoutTimingStats";
 import type { PublishTimingSnapshot } from "../utils/publishTimingStats";
@@ -49,7 +49,7 @@ import {
   pubStatusMessage,
   publishTimingStats,
 } from "./publisher";
-import { type AvSyncSnapshot, type SubscriberInstance } from "./subscriber";
+import type { SubscriberInstance } from "./subscriber";
 import { url } from "./connectionSettings";
 
 /**
@@ -294,15 +294,15 @@ export interface SubscriberAudioStats {
   /** 遅れが上限を超えて捨てた音の数 */
   playoutDrops: number;
   /**
-   * 目標へ戻すために詰めた (時間圧縮した) 音の合計 (ミリ秒)
+   * 目標へ戻すために詰めた (時間圧縮した) 音の合計 (購読の累積、ミリ秒)
    *
    * 詰める操作は波形の周期を 1 つ削って繋ぐ (NetEq の accelerate と同じ)。続けて起きると
    * 音が粗くなるため、量を読めるようにする
    */
   playoutCompressedMs: number;
-  /** 欠落した区間を、直前の音の末尾を繰り返して補間した合計 (ミリ秒) */
+  /** 欠落した区間を補間した合計 (購読の累積、ミリ秒) */
   playoutConcealedMs: number;
-  /** 補間した回数 */
+  /** 補間した回数 (購読の累積) */
   playoutConcealments: number;
   /** 音声の到着の揺らぎ、出力の先行量、実際に適用する待ちの深さ。 */
   audioDelay: AudioPlayoutDelayStats;
@@ -431,7 +431,7 @@ export interface SubscriberStats {
    * 音声と映像の同期の推定値 (同期ずれ・表示の遅れ・目標遅延・切り下げた分・時計の代用)。
    * 未購読、jitter buffer が無効、音声だけの購読では既定値
    */
-  avSync: AvSyncSnapshot;
+  avSync: AvSyncStats;
   /**
    * A/V 同期と再生の判断が前提から外れている状態 (外れていなければ空)
    *

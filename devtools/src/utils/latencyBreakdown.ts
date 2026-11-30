@@ -38,6 +38,7 @@ export type LatencySegment = (typeof LATENCY_SEGMENTS)[number];
 /** 描くまでのフレームの時刻 (`performance.now()`、ミリ秒) */
 interface FrameTimes {
   readonly receivedAtMs: number;
+  readonly recordedAtMs: number;
   readonly wallClock: boolean;
   releasedAtMs: number | null;
   decodeStartMs: number | null;
@@ -50,7 +51,7 @@ interface FrameTimes {
 export class LatencyBreakdown {
   private readonly windowMs: number;
   private readonly timeOriginMs: number;
-  // TIMESTAMP (マイクロ秒) ごとの時刻。受け取った順に並ぶ
+  // TIMESTAMP (マイクロ秒) ごとの時刻。計器に登録した順に並ぶ。
   private frames = new Map<number, FrameTimes>();
   private readonly values: Record<LatencySegment, TimedValues>;
 
@@ -74,13 +75,19 @@ export class LatencyBreakdown {
    *
    * @param wallClock - TIMESTAMP が壁時計か。壁時計でなければ到着と表示の遅延を求めない
    */
-  recordReceived(timestampMicros: number, nowMs: number, wallClock: boolean): void {
-    this.pruneFrames(nowMs);
+  recordReceived(
+    timestampMicros: number,
+    receivedAtMs: number,
+    wallClock: boolean,
+    recordedAtMs = receivedAtMs,
+  ): void {
+    this.pruneFrames(recordedAtMs);
     if (this.frames.has(timestampMicros)) {
       return;
     }
     this.frames.set(timestampMicros, {
-      receivedAtMs: nowMs,
+      receivedAtMs,
+      recordedAtMs,
       wallClock,
       releasedAtMs: null,
       decodeStartMs: null,
@@ -166,15 +173,15 @@ export class LatencyBreakdown {
   }
 
   /**
-   * 窓より前に受け取ったフレームの時刻を捨てる
+   * 窓より前に登録したフレームの時刻を捨てる
    *
    * 描かなかったフレーム (捨てた、復号しなかった) の時刻が残り続けないようにする。
-   * Map は受け取った順に並ぶため、先頭から窓の中に入るまで捨てる
+   * Map は登録順に並ぶため、先頭から窓の中に入るまで捨てる
    */
   private pruneFrames(nowMs: number): void {
     const minAtMs = nowMs - this.windowMs;
     for (const [timestampMicros, frame] of this.frames) {
-      if (frame.receivedAtMs >= minAtMs) {
+      if (frame.recordedAtMs >= minAtMs) {
         break;
       }
       this.frames.delete(timestampMicros);

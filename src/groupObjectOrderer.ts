@@ -4,8 +4,8 @@ import { ObjectStatus } from "./message";
 
 /** ライブの順序逆転に使う受信側の上限。復号や実提示の期限を保証する値ではない。 */
 export const GROUP_OBJECT_MAX_WAIT_MS = 20;
-const GROUP_OBJECT_MAX_PENDING = 32;
-const GROUP_OBJECT_MAX_PENDING_BYTES = 4 * 1024 * 1024;
+export const GROUP_OBJECT_MAX_PENDING = 32;
+export const GROUP_OBJECT_MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 type DecodeMetadata = Pick<VideoObjectPosition, "isKeyFrame" | "priorObjectIdGap">;
 
@@ -20,7 +20,7 @@ interface PendingObject {
   readonly bytes: number;
 }
 
-export interface GroupObjectDrop {
+interface GroupObjectDrop {
   readonly received: ReceivedVideoObject;
   readonly isKeyFrame: boolean;
   readonly reason: VideoObjectDropReason;
@@ -123,7 +123,7 @@ export class GroupObjectOrderer {
       this.drain(result);
       return result;
     }
-    // 初回補完などから渡された Object は受信から既に時間が経っていることがある。
+    // 初回補完や再配信切替で保留された Object も、残った欠けの期限は元の受信から数える。
     const deadlineMs = received.receivedAtMs + this.maxWaitMs;
     const bytes = object.payload.byteLength + (object.properties?.byteLength ?? 0);
     if (
@@ -190,10 +190,8 @@ export class GroupObjectOrderer {
 
   private drain(result: GroupObjectOrderResult): void {
     if (this.pending.size === 0) return;
-    const ordered = [...this.pending.keys()].sort((left, right) => (left < right ? -1 : 1));
-    for (const objectId of ordered) {
-      const entry = this.pending.get(objectId);
-      if (entry === undefined) continue;
+    const ordered = [...this.pending.entries()].sort(([left], [right]) => (left < right ? -1 : 1));
+    for (const [objectId, entry] of ordered) {
       if (this.lastReleasedId !== null && objectId <= this.lastReleasedId) {
         // 後続の独立キーから進んだ場合、前にあった delta はもう使用できない。
         result.dropped.push({

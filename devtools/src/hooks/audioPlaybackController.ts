@@ -100,12 +100,6 @@ interface AudioPlaybackControllerDeps {
    * 表すため、状態を消す。
    */
   onAudioContextClosed(): void;
-  /**
-   * 再生を始めた時点の累積の計器の基準を取り直し、signal へ写す
-   *
-   * 入口の統計 (`getStats()`) を 1 回だけ読んで基準と表示に共用する。
-   */
-  restartAudioPlayoutCumulative(): void;
 }
 
 /** 音声の再生のライフサイクル */
@@ -466,16 +460,13 @@ export function createAudioPlaybackController(
         isCurrent: audioPlayback === started,
         isStopping: deps.audioStopRef.current.isStopping,
         commit: () => {
-          // 鳴らす先を再生の入口へ付け、有効にする直前に音声の再生の状態を取り直す。
+          // 準備済みの鳴らす先を再生の入口へ付ける。
           // ここから先は同じタスクで有効にするため、付け直した出力で鳴らす前に
           // audioPlaybackEnabled が false のままの音は現れない
           deps.mediaPlayoutRef.current?.setAudioOutput({
             context: started.context,
             destination: started.destination,
           });
-          // 開始の経路は再生が無効なときだけ通るため、AudioContext は必ず作り直している。
-          // 予約の基準と累積の表示の起点を取り直す
-          deps.restartAudioPlayoutCumulative();
           enabled.value = true;
           deps.playAudioEnabled.value = true;
         },

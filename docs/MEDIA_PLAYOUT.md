@@ -202,8 +202,9 @@ interface MediaPlayoutOptions {
   // 復号の出力で入力が引けなかったときに使う、意図した復号前の遅延 (ミリ秒)。既定は 0。
   // 復号前の遅延の段を使う呼び出し側は、その設定値を渡す。有限数で 0 以上
   intentionalDelayMs?: number;
-  // 復号へ渡した入力の対応表の設定
-  decodeInputs?: MediaPlayoutDecodeInputOptions;
+  // 復号へ渡した入力を覚えておく上限 (音声と映像それぞれの対応表に適用)。
+  // 既定は 256。1 以上の整数。超えたら古い方から忘れる
+  maxTrackedDecodeInputs?: number;
 }
 
 interface MediaPlayoutAudioOptions {
@@ -238,19 +239,10 @@ interface MediaPlayoutVideoOptions {
   // 閉じて status: "skipped" を返す (表示しない扱いにする)
   admit?: (input: MediaPlayoutVideoDecodeInput | null) => boolean;
 }
-
-interface MediaPlayoutDecodeInputOptions {
-  // 覚えておく上限 (件)。既定は 256。1 以上の整数。超えたら古い方から忘れる
-  maxTracked?: number;
-  // 音声の同じ TIMESTAMP の入力が重なったときに、その分を忘れるか。既定は false
-  // true は Object の位置を選別や順序の確認に使うとき (どちらの位置か決められないため)。
-  // false は後から来た種類で上書きする (種類しか使わないとき)。映像は常に FIFO で対応する
-  forgetOnDuplicate?: boolean;
-}
 ```
 
 数値のオプションは入口で検証し、違反は throw する。`maxQueuedFrames` と
-`decodeInputs.maxTracked` は 1 以上の整数、`targetLatencyMs` / `intentionalDelayMs` は
+`maxTrackedDecodeInputs` は 1 以上の整数、`targetLatencyMs` / `intentionalDelayMs` は
 有限数で 0 以上である。範囲外の値でハングや無音を起こさないよう、構成する前に弾く。
 `drainAudio` の `maxWaitMs` も呼び出し時に検証し、範囲外なら非同期の reject になる
 (`drainAudio` は Promise を返す)。
@@ -266,7 +258,7 @@ track が同じ値を持つことは MUST だが、音声と映像で同じ値�
 (ライブラリは catalog から解決した 1 値を渡す)。catalog の `targetLatency` が負や非有限の
 ときは、宣言が無いものとして null を渡す (ライブラリはそう解決する)。
 
-`decodeInputs.maxTracked` の既定 256 は、音声の通常の購読では足りる。relay の cache から
+`maxTrackedDecodeInputs` の既定 256 は、音声の通常の購読では足りる。relay の cache から
 まとめて復号する購読では、復号へ渡してから復号の出力が届くまでの件数が数百以上に増える
 ため不足し得る。moqt-devtools は 8192 を渡す。
 
@@ -293,8 +285,7 @@ track が同じ値を持つことは MUST だが、音声と映像で同じ値�
 `src/index.ts` から公開している再生の型と値は次のとおりである。
 
 - 入口: `createMediaPlayout` (値) と `MediaPlayout` (型のみ)
-- オプション: `MediaPlayoutOptions`、`MediaPlayoutAudioOptions`、`MediaPlayoutVideoOptions`、
-  `MediaPlayoutDecodeInputOptions`
+- オプション: `MediaPlayoutOptions`、`MediaPlayoutAudioOptions`、`MediaPlayoutVideoOptions`
 - 復号へ渡した入力: `MediaPlayoutAudioDecodeInput` / `MediaPlayoutVideoDecodeInput`、
   `PlayoutTimestampKind`
 - 復号の出力を渡した結果: `MediaPlayoutAudioResult` / `MediaPlayoutVideoResult`
@@ -347,6 +338,9 @@ interface AudioPlayoutOutput {
 引数の型 (`AudioPlayoutBasis` / `AudioPlayoutMiss`) も import できる。
 `record*` は入口が計器へ記録するために呼ぶ API である。アプリケーションが独自に再生を
 組み立てて同じ計器へ記録する場合にも使える (計器へ記録する実装が呼ぶ)。
+`recordPlay` と `recordRepairScheduled` には、予定と到着の時刻とは別に、予約開始位置
+(`startMs`) と実出力位置 (`outputPositionMs`) を同じ `AudioContext` のミリ秒で渡す。
+`recordStopped` には記録時刻と実出力位置の両方を渡す。経過時間だけでは未再生分を減らさない。
 自分の実行周期で画面へ出すときは、次のように作って渡し、`snapshot(performance.now())` を
 直接読む。
 
@@ -428,12 +422,12 @@ moqt-devtools は「受信から表示までの時間」の統計へ記録する
 // TIMESTAMP の種類。音声と映像で共通 (draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.1.2)
 // - "wallClock": TIMESCALE が無い TIMESTAMP (Unix epoch マイクロ秒)
 // - "mediaTime": TIMESCALE がある TIMESTAMP (メディア時刻)
-// - "none": TIMESTAMP が無い (decoder へは 0 を渡す)
+// - "none": TIMESTAMP が無い。音声の復号には 0 を使い、映像の対応には照合用の時刻を割り当てる
 type PlayoutTimestampKind = "none" | "wallClock" | "mediaTime";
 
 // 復号へ渡した音声 Object の情報。内部の記録型の別名であり、形は次のとおりである
 interface MediaPlayoutAudioDecodeInput {
-  // "none" の音は記録しない (同じ TIMESTAMP の古い記録は消す)
+  // "none" や時刻が重なった音は、種類や付加情報を覚えない (同じ時刻の古い記録も消す)
   timestampKind: PlayoutTimestampKind;
   // LOC の Object の位置 (Group ID と Object ID)。配送順序の確認と admit に使う。省略できる
   location?: Location | null;
@@ -446,7 +440,7 @@ interface MediaPlayoutAudioDecodeInput {
 
 // 復号へ渡した映像 Object の情報。内部の記録型の別名であり、形は次のとおりである
 interface MediaPlayoutVideoDecodeInput {
-  // "none" の映像は記録しない
+  // TIMESTAMP が無い映像も、照合用の時刻から種類と位置を引ける
   timestampKind: PlayoutTimestampKind;
   // LOC の Object の位置 (Group ID と Object ID)。選別 (admit) にだけ使う
   location: Location;
@@ -498,16 +492,23 @@ function onDecodedFrame(playout: MediaPlayout, audioData: AudioData, videoFrame:
 }
 ```
 
-TIMESTAMP が無い音や映像 (`timestampKind: "none"`) は記録しない (同じ TIMESTAMP の古い記録は
-消す)。復号へ渡した TIMESTAMP と復号の出力の TIMESTAMP は小数だけずれる。引けないときの
-扱いは音声と映像で違う。
+TIMESTAMP が無い映像を記録するときは `trackVideoDecodeInput(undefined, { timestampKind: "none", location })`
+の戻り値を `EncodedVideoChunk` の `timestamp` に渡す。この値は位置の照合にだけ使い、提示時刻には使わない。
+TIMESTAMP がある場合は、数値の時刻と `"wallClock"` または `"mediaTime"` の種類を渡す。
+
+復号へ渡した TIMESTAMP と復号の出力の TIMESTAMP の照合規則は、音声と映像で異なる。
 
 - 音声は、完全一致で引けないときも、音 1 つの長さの半分までの許容の中で最も近い記録を
   引く (実測では 100 マイクロ秒程度ずれる)。それでも引けないときは、直前に分かっている
   種類で補う (10 秒以内に記録が残っているとき)。種類は TIMESTAMP に TIMESCALE があるかで
   決まり、ストリームの途中で変わらないためである。補った音は位置と遅れを使わない
   (どの Object の値か決められないため)
-- 映像は完全一致でしか引かない。引けないフレームは `timestampKind: "none"` として扱う
+  許容範囲が複数の入力に重なるときは、最も近い記録でも順序の根拠にしない。
+  その音は既存の隙間に差し込まず、位置を特定できない到着基準の入力として扱う。
+  送信時計が大きく後退し、位置を渡していない場合は、古い Object の遅着と区別できない。
+  時計の切り替わりが別途分かっている場合は `resetAudioTimeline()` で時刻基準を取り直す。
+- 映像は完全一致でしか引かず、同じ時刻の入力が重なったときは入力順で引く。
+  引けないフレームは `timestampKind: "none"` として扱う
   (位置も分からないため、選別には null を渡す)
 
 照合の詳細と根拠は `docs/AV_SYNC_DECISIONS.md` の「8. 復号の出力と投入の対応づけ」を参照
@@ -622,7 +623,7 @@ interface MediaPlayoutStats {
 - `audioOutputSkew`: 最後に提示した映像の推定提示時刻で照合した、音声と映像の媒体時刻の差。`skewMs` は映像が遅いと正になり、`audioKind` はその照合に使った音声の根拠を示す
 
 `audioOutputSkew.audioKind` は `audioOutputPosition.kind` と異なる場合がある。観測できないときは
-各項目を `null` にする。従来の `avSync.skewMs` は別々に採った直近の出力実績の差であり、
+各項目を `null` にする。`avSync.skewMs` は別々に採った直近の出力実績の差であり、
 短い欠落中は前の実音の値が残る場合がある。どちらも、スピーカーの音や画面の発光を測定した値ではない。
 
 `jitterMs` と `outputLeadMs` は観測が無ければ null であり、`targetMs` は実際に適用した
@@ -646,39 +647,20 @@ CSP でスクリプトの実行を制限する場合は、AudioWorklet のモジ
 補間量と未補間区間は、値が変わったときに出力スレッドから非同期に通知されるため、
 投入直後の統計値を再生済みの実績と同一視しない。`createMediaSubscriber` は媒体の購読前に準備を行う。
 
-## 旧音声遅延制御からの移行
+## 音声の再生予算の読み方
 
-2026-10-29 の変更で、`AudioDelayEstimator` と `AudioDelayFeedback` を削除した。
-過去の穴や圧縮量で上限を 160 ms へ広げる制御は行わず、到着の揺らぎと実出力時計の
-先行量から予算を決める。統計を読むアプリケーションは、名前と値の意味を合わせて変更する。
-
-| 旧 API / フィールド                                          | 現行での扱い                                                                           |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| `MediaPlayout.getStats().audio.delayFeedback`                | `audio.delay` へ変更                                                                   |
-| `AvSyncStats.delays.audioDelayFeedback`                      | `delays.audioDelay` へ変更                                                             |
-| `AudioDelayFeedbackSnapshot`                                 | `AudioPlayoutDelayStats` へ変更                                                        |
-| `appliedMs`                                                  | `MediaPlayout` の `audio.delay.targetMs` で、実際に適用する自動予算を読む              |
-| 旧 `targetMs`                                                | 閉ループの内部目標は削除。新 `targetMs` は適用する自動予算であり、意味が異なる         |
-| `jitterTargetMs`                                             | 新 `jitterMs` は到着の揺らぎそのもの。旧ヒストグラムの目標や下限を含む値とは一致しない |
-| `reason` / `lastChangeMs` / `adjustments`                    | 制御の理由と回数は削除。到着の `jitterMs` と出力の `outputLeadMs` を読む               |
-| `ceilingMs` / `appliedCeilingMs`                             | 上限拡大の計器は削除。catalog の明示下限は `avSync.targetLatencyMs` で別に読む         |
-| `compressionMsPerSecond`                                     | 削除。加工量は `audio.compressedMs` の累積で読む                                       |
-| `AudioDelayFeedbackObservation` / `AudioDelayFeedbackReason` | 型を削除                                                                               |
-| `AudioPlayoutTimingStats.audioDelayFeedback()`               | メソッドを削除。表示用の `snapshot()` は維持                                           |
-
-表の `audio.delay` は `MediaPlayout` の統計である。`MediaSubscriber` の `getStats()` へ同名の
-フィールドは追加していない。`MediaSubscriber` は `audio.playoutTiming` と `avSync.delays`、
-devtools の表示用スナップショットは `audio.audioDelay` を使う。
+`MediaPlayout` の統計では `audio.delay` を読む。`MediaSubscriber` の統計では
+`audio.playoutTiming` と `avSync.delays` を読み、moqt-devtools の表示用スナップショットでは
+`audio.audioDelay` を読む。
 
 `avSync.delays.audioDelay` は時間軸が推定した予算であり、`MediaPlayout` の `audio.delay` は
 その音声に適用した予算を持つ。音声だけの購読では後者の `targetMs` は `audio.minDelayMs` (既定 50 ms) になる。
 両者とも `targetMs` に catalog の明示下限や同期の補償は含めず、実際の待ちは `audio.timing` と
 遅延の内訳を併せて読む。
 
-`outputLeadMs` は有効な出力時計で得た観測値である。時計を代用している間も以前の観測値が
-残る場合があるため、A/V の推定があるときは `avSync.audioClockFallback` も確認する。
-予算の観測を消すには `resetAudioTimeline()` または `resetPlayout()` を使う。出力先の差し替えや
-`resetAudioPlayback()` だけでは時間軸の観測は消えない。時間軸を初期化した後は、再び
+`outputLeadMs` は有効な出力時計で得た観測値である。時計の切り替わりと出力の初期化では、
+以前の時計で得た観測を捨てる。復号の到着から学習した予算も消すには
+`resetAudioTimeline()` または `resetPlayout()` を使う。時間軸を初期化した後は、再び
 有効な時計を観測するまで `outputLeadMs` は null になる。
 
 ## ライフサイクル
@@ -702,7 +684,8 @@ devtools の表示用スナップショットは `audio.audioDelay` を使う。
   共有の再生遅延に音声の下限が残り、映像の表示が音声を一度も再生していない購読より遅れた
   まま固定される
 - `resetPlayout()` — 時間軸の基準と学習を取り直し、映像の表示待ちと復号へ渡した映像入力の
-  対応表を捨てる。音声の追いつきの観測も消す。音声の予約の基準と計器の累積は消さない
+  対応表を捨てる。音声の追いつきの観測と差し込みに使う時刻基準も消す。既知の音声 Object
+  の位置、PCM の予約、計器の累積は消さない
   (`preDecodeDelayMs` の設定を変えたときや、購読を始めるとき)
 - `clearAll()` — 時間軸の基準と学習、復号へ渡した入力の対応表、映像の表示待ちを捨てる
   (購読の停止)。計器の累積と追いつきの観測は残す (追いつきの観測は次の
@@ -710,11 +693,15 @@ devtools の表示用スナップショットは `audio.audioDelay` を使う。
 - `recordAudioStopped()` — 予約済みで鳴り終わっていない音を「切った量」として計器へ残す
   (出力を閉じる直前)
 - `drainAudio(options)` — 予約済みの音が鳴り終わるまで待つ (停止時)。待ち時間の上限 (既定は
-  `AUDIO_PLAYOUT_DRAIN_MAX_MS` = 300 ms) で鳴り終わらなかった分は「切った量」として計器へ残る
+  `AUDIO_PLAYOUT_DRAIN_MAX_MS` = 300 ms) で鳴り終わらなかった分は「切った量」として計器へ残る。
+  差し込みは、期限までに主スレッドへ受理が届いた区間だけを数える。未応答の分は、
+  鳴らせた量にも切った量にも含めない
 - `clearVideoQueue()` — 表示待ちの映像を捨て、予約した表示を取り消し、復号へ渡した映像入力
   の対応表も消す
 - `clearVideoDecodeInputs()` — decoder の復旧・再構成後、未出力の映像入力の対応だけを消す。
   復号済みの表示待ちと時間軸は維持する。次の入力を渡す前に呼ぶ
+- `clearAudioDecodeInputs()` — decoder が捨てた未出力の音声入力の対応だけを消す。予約済みの
+  PCM と時間軸は維持する。復号器を作り直した場合に、次の入力を渡す前に呼ぶ
 - `setTargetLatencyMs(value)` — 表示の遅れの目標を変える (catalog の `targetLatency` が
   更新されたとき)。0 以上の有限数だけを受け付け、範囲外は throw する。null で目標を
   使わない。catalog の負の値はライブラリが null に正規化してから渡す
@@ -723,8 +710,11 @@ devtools の表示用スナップショットは `audio.audioDelay` を使う。
 - `getStats()` — 統計情報を読む
 
 `drainAudio` は、flush した Object の復号の出力を待つ条件 (`isFlushSettled` など) と、flush
-した件数 (`flushedObjects`) も受け取れる。待っても鳴り終わらなかった分は、計器に「切った
-量」として残る。既定の上限は `AUDIO_PLAYOUT_DRAIN_MAX_MS` = 300 ms (通常の停止) であり、
+した件数 (`flushedObjects`) も受け取れる。予約の消化は `getOutputTimestamp()` の出力位置で
+判定する。位置を取得できない間は最後に取得した位置から進めない。長時間観測できない場合も
+停止台帳と Worklet の未応答はそれぞれ最大 2,048 件とし、古い分を集計から外す。待ち時間の上限だけは
+`performance.now()` で測る。上限で残った予約は「切った量」として記録するが、`drainAudio`
+だけでは `AudioContext` を閉じない。既定の上限は `AUDIO_PLAYOUT_DRAIN_MAX_MS` = 300 ms (通常の停止) であり、
 終端の停止 (`close()`) では呼び出し側が `AUDIO_PLAYOUT_DRAIN_CLOSE_MAX_MS` = 150 ms を
 `maxWaitMs` に渡す。`maxWaitMs` は呼び出し時に検証し、範囲外なら非同期の reject になる
 (`drainAudio` は Promise を返す)。

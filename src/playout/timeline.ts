@@ -151,9 +151,7 @@ export const AUDIO_PLAYOUT_DELAY_FLOOR_MS = 50;
 /**
  * 音声を到着基準で並べるときの再生の遅れの上限 (ミリ秒)
  *
- * `src/playout/audioPlayout.ts` の `AUDIO_PLAYOUT_ARRIVAL_DELAY_SECONDS` と同じ値である。定義は
- * 時間軸側に置く。時間軸も同じ値を使うため (基準を共有できないとき、映像を音声の
- * 到着基準の時刻へ合わせる)、片方だけを変えると A/V のずれが残る
+ * 音声の予約と、基準を共有できないときに映像を音声の到着基準へ合わせる処理で同じ上限を使う。
  */
 export const AUDIO_PLAYOUT_ARRIVAL_DELAY_MS = 100;
 
@@ -653,21 +651,30 @@ export class PlayoutTimeline {
     if (!Number.isFinite(wallClockMs) || !Number.isFinite(timestampMicros)) return;
     // 復帰したフレームで観測を更新する前に、直前の期限が既に過ぎていないか確認する。
     this.advanceSyncInputClock(wallClockMs);
-    const current = this.streams[stream];
     const timestampMs = timestampMicros / 1_000;
     const offsetMs = wallClockMs - timestampMs;
-    if (
-      current.baseMs !== null &&
-      Math.abs(offsetMs - current.baseMs) >= PLAYOUT_DISCONTINUITY_MS
-    ) {
+    if (this.hasTimestampDiscontinuity(stream, wallClockMs, timestampMicros)) {
       // 共有の時間軸ごと取り直す。両方のトラックが同じだけ動くため同期は保たれる
       this.reset();
     }
     // 出力時計が代用へ切り替わると先行量の新しい観測は届かない。
     // フレーム到着で時刻が進む場合も、古い観測を窓から外して予算へ反映する。
     this.refreshAudioOutputLead(wallClockMs);
-    // reset で作り直されているため、取り直した後の状態を使う
+    // 真の時計補正を処理した後で、古い復号出力を学習から外す。同じ時刻の到着を
+    // 窓へ入れ続けると、正常な最小値が期限切れになり、復帰を時計補正と取り違える。
     const state = this.streams[stream];
+    const previous = state.syncObservation;
+    if (
+      previous !== null &&
+      (timestampMs <= previous.timestampMs ||
+        wallClockMs < previous.atMs ||
+        ((this.syncInputClockMs ?? wallClockMs) >= previous.expiresAtMs &&
+          wallClockMs < previous.expiresAtMs))
+    ) {
+      this.updateSyncDelays();
+      this.updateLimitedMs();
+      return;
+    }
 
     // 最初のフレームと、まとまって届いたフレームは再生遅延の目標に使わない
     let learns = false;
@@ -734,6 +741,34 @@ export class PlayoutTimeline {
 
     this.updateSyncDelays();
     this.updateLimitedMs();
+  }
+
+  /** 復号出力の観測を追加せず、現在の基準から時刻が飛んだかを判定する。 */
+  hasTimestampDiscontinuity(
+    stream: PlayoutStream,
+    wallClockMs: number,
+    timestampMicros: number,
+  ): boolean {
+    const state = this.streams[stream];
+    const timestampMs = timestampMicros / 1_000;
+    const previous = state.syncObservation;
+    if (previous !== null && wallClockMs < previous.atMs) return false;
+    // 同じ媒体位置が期限を過ぎて届き続けても、到着と媒体時刻の差が開くだけで時計は変わっていない。
+    // 逆向きの再基準化には時刻ラベル自体の段差を求める。
+    if (previous !== null && timestampMs <= previous.timestampMs) {
+      const backwardsMs = previous.timestampMs - timestampMs;
+      // 1 周期後の 2 秒補正なら、ラベルの差は実際の補正量より 1 周期短い。
+      // 長い無着時間の全体を媒体の進行とはみなさない。
+      const stepMs = Math.min(
+        Math.max(0, wallClockMs - previous.atMs),
+        this.frameIntervalMs(state) ?? 0,
+      );
+      if (backwardsMs === 0 || backwardsMs + stepMs < PLAYOUT_DISCONTINUITY_MS) return false;
+    }
+    return (
+      state.baseMs !== null &&
+      Math.abs(wallClockMs - timestampMs - state.baseMs) >= PLAYOUT_DISCONTINUITY_MS
+    );
   }
 
   /** 実出力の時計から、今予約できる最早時刻までの先行量を記録する。 */
@@ -1451,13 +1486,9 @@ export class PlayoutTimeline {
     const nowMs = this.syncInputClockMs ?? wallClockMs;
     let recovering = false;
     if (previous !== null) {
-      if (wallClockMs < previous.atMs) return;
       if (nowMs >= previous.expiresAtMs) {
-        // 古い観測が後から届いても、経過してしまった期限を後付けで延長しない。
-        if (wallClockMs < previous.expiresAtMs || timestampMs <= previous.timestampMs) return;
         recovering = true;
       } else if (previous.recovering) {
-        if (timestampMs <= previous.timestampMs) return;
         const arrivalIntervalMs = wallClockMs - previous.atMs;
         const timestampIntervalMs = timestampMs - previous.timestampMs;
         recovering =

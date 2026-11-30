@@ -31,11 +31,11 @@ export interface ReceivedVideoObject {
 const MAX_HELD_BYTES = 16 * 1024 * 1024;
 const MAX_HELD_OBJECTS = 2048;
 
-function locationOf({ object }: { readonly object: MoqtObject }): Location {
+function locationOf({ object }: ReceivedVideoObject): Location {
   return { group: object.groupId, object: object.objectId };
 }
 
-function sortByLocation<T extends { readonly object: MoqtObject }>(items: T[]): T[] {
+function sortByLocation(items: ReceivedVideoObject[]): ReceivedVideoObject[] {
   if (items.length > 1)
     items.sort((left, right) => compareLocations(locationOf(left), locationOf(right)));
   return items;
@@ -46,13 +46,13 @@ function sortByLocation<T extends { readonly object: MoqtObject }>(items: T[]): 
  * fill は閉じた範囲を Object ID 順に運ぶ。ライブは別ストリームのため先着しうる。
  * この仕様は将来の版で変わり得る。
  */
-export class VideoInitialFill<T extends { readonly object: MoqtObject } = ReceivedVideoObject> {
+export class VideoInitialFill {
   private boundary: Location | null | undefined;
   private phase: "filling" | "waiting-for-key" | "live" = "filling";
   private endedBeforeResponse = false;
   private cancelRequested = false;
   private lastReleased: Location | null = null;
-  private readonly held = new Map<string, T>();
+  private readonly held = new Map<string, ReceivedVideoObject>();
   private heldBytes = 0;
   private readonly deferLiveOrder: boolean;
 
@@ -74,7 +74,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
   }
 
   /** SUBSCRIBE_OK までは Track Properties も境界も確定していない。 */
-  start(boundary: Location | null): T[] {
+  start(boundary: Location | null): ReceivedVideoObject[] {
     this.boundary = boundary;
     if (boundary === null) this.phase = "live";
     const held = this.takeHeld();
@@ -85,7 +85,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
     return ready;
   }
 
-  push(item: T): T[] {
+  push(item: ReceivedVideoObject): ReceivedVideoObject[] {
     const object = item.object;
     if (object.payload.byteLength === 0) return [];
     if (this.boundary === undefined) {
@@ -146,7 +146,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
   }
 
   /** FIN では Largest Object が状態だけの場合もある。復号順の検査は後段で行う。 */
-  finish(): T[] {
+  finish(): ReceivedVideoObject[] {
     if (!this.pending) return [];
     if (this.boundary === undefined) {
       this.endedBeforeResponse = true;
@@ -169,7 +169,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
     this.takeHeld();
   }
 
-  private hold(item: T): void {
+  private hold(item: ReceivedVideoObject): void {
     const { object } = item;
     const key = `${object.groupId}:${object.objectId}`;
     if (this.held.has(key)) return;
@@ -182,14 +182,14 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
     this.heldBytes += bytes;
   }
 
-  private takeHeld(): T[] {
+  private takeHeld(): ReceivedVideoObject[] {
     const items = [...this.held.values()];
     this.held.clear();
     this.heldBytes = 0;
     return items;
   }
 
-  private release(items: T[]): T[] {
+  private release(items: ReceivedVideoObject[]): ReceivedVideoObject[] {
     return sortByLocation(items).filter((item) => {
       const location = locationOf(item);
       if (this.lastReleased !== null && compareLocations(location, this.lastReleased) <= 0) {
@@ -200,7 +200,7 @@ export class VideoInitialFill<T extends { readonly object: MoqtObject } = Receiv
     });
   }
 
-  private releaseLive(items: T[]): T[] {
+  private releaseLive(items: ReceivedVideoObject[]): ReceivedVideoObject[] {
     // 同じタイミングで手元に揃った分だけ並べる。未着のライブをここで待つことはしない。
     return this.deferLiveOrder ? sortByLocation(items) : this.release(items);
   }

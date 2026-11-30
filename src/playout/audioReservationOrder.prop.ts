@@ -67,7 +67,7 @@ test("到着基準の予約で先着した後続を動かさず、描画で媒�
         }),
       );
       scheduler.commit(decision, { startAt: decision.startAt, playedSeconds: durationSeconds });
-      order.commitAppend(media, decision.startAt, durationSeconds);
+      order.commitAppend(media, decision.startAt, durationSeconds, decision.basis);
     }
   }
   const firstFrame = 52_800;
@@ -98,10 +98,15 @@ test("既存の空き区間は任意の順で回収でき、元の予約と媒�
           channelCount: 1,
           epoch: 1,
         });
-        order.commitAppend(entry(0), firstStart, duration);
+        order.commitAppend(entry(0), firstStart, duration, "arrival");
         // 末尾が先着しても待たせない。開始時刻から元の一定間隔を保つこと。
         const lastIndex = Math.max(...arrivalOrder) + 1;
-        order.commitAppend(entry(lastIndex), firstStart + lastIndex * duration, duration);
+        order.commitAppend(
+          entry(lastIndex),
+          firstStart + lastIndex * duration,
+          duration,
+          "arrival",
+        );
         for (const index of arrivalOrder) {
           const repair = order.plan(entry(index), firstStart);
           assert.equal(repair.kind, "repair");

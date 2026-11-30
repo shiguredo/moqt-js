@@ -16,8 +16,8 @@
  * 渡す (`performance.now()`)。
  */
 
-import { summarizeTimings, type TimingSummary } from "./playoutTimingStats";
 import { TimedValues } from "../../../src/playout/timedValues.ts";
+import { summarizeTimings, type TimingSummary } from "../../../src/playout/timingSummary.ts";
 
 /** 分布を求める直近の窓 (ミリ秒) */
 export const PUBLISH_TIMING_WINDOW_MS = 10_000;

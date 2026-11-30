@@ -38,10 +38,10 @@ import type {
   SubscribeCallbacks,
   TracksSubscription,
 } from "./session";
-import type { Subscriber } from "./subscriber";
+import { SubscriberImpl, type Subscriber } from "./subscriber";
 import type { MoqtObject } from "./dataStream";
 import type { Location, LocationFilter } from "./message";
-import { isPublishDoneErrorStatus } from "./message";
+import { isPublishDoneErrorStatus, ObjectStatus } from "./message";
 import { MSFPropertyId, decodeObjectPropertiesTolerant, type Property } from "./properties";
 import * as LOC from "./loc";
 import {
@@ -150,6 +150,11 @@ export const DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS: PendingObjectQueueOptions = {
   maxBytes: 1 << 20,
 };
 
+/** 映像の切替待ちや再構成には、初期購読の無制限指定を引き継がない。 */
+function boundedVideoQueueLimit(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
 /**
  * 保留キューの可変な状態
  *
@@ -174,6 +179,20 @@ interface PendingAudioObject {
   readonly delivery: AudioDelivery;
   /** Object の到着時刻 (Unix epoch ミリ秒)。復号前の遅延を挟んでも入力の遅れを測れるようにする */
   readonly arrivalWallClockMs: number;
+}
+
+type PendingVideoSourceEvent =
+  | ({ readonly kind: "object" } & ReceivedVideoObject)
+  | {
+      readonly kind: "subgroup-end";
+      readonly end: SubgroupStreamEnd;
+      readonly receivedAtMs: number;
+    };
+
+interface PendingVideoSource {
+  readonly id: symbol;
+  readonly events: PendingVideoSourceEvent[];
+  bytes: number;
 }
 
 /**
@@ -637,6 +656,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private readonly callbacks: MediaSubscriberCallbacks;
   // 保留キューの上限。options.pendingObjectQueue の未指定フィールドは既定値で補完する
   private readonly pendingObjectQueueOptions: PendingObjectQueueOptions;
+  private readonly boundedVideoQueueOptions: PendingObjectQueueOptions;
 
   // 接続関連
   private session: Session | null = null;
@@ -766,11 +786,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   // 復旧と再構成が交錯しても、古い完了で入力を再開しない。
   private videoDecoderGeneration = 0;
   private videoDecoderReconfiguring = false;
+  // Object の設定で再構成を始めた場合だけ、期限を迎えた後続を保留する。
+  private videoConfigObject: MoqtObject | null = null;
   private failedVideoConfig: {
     codec: string;
     width: number;
     height: number;
-    description: Uint8Array;
+    description: Uint8Array | undefined;
   } | null = null;
   // 直前に VideoDecoder へ渡した description。
   // draft-ietf-moq-loc-05 §2.3.2.1: config が変化したらデコーダを再構成する。
@@ -838,11 +860,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private readonly videoGroupGate = new GroupSwitchGate<ReceivedVideoObject>();
   // 配送方式ごとに使う一方の順序待ちを発火させるタイマー。
   private videoGroupGateTimer: ReturnType<typeof setTimeout> | null = null;
-  // 直近に受信した映像 Object の位置。track 切替の切替点計算に使う (§6.3.2)
+  // 同じ購読で受信した映像 Object の最大位置。track 切替の切替点計算に使う (§6.3.2)
   private lastVideoLocation: { groupId: bigint; objectId: bigint } | null = null;
   // 切替中は旧 SUBSCRIBE がまだ生きている。順序器へ入れる購読を 1 つに限定する。
-  private videoSourceGeneration = 0;
-  private activeVideoSourceGeneration = 0;
+  private pendingVideoSource: PendingVideoSource | null = null;
+  private activeVideoSource: symbol | null = null;
   // draft-02 §4.1.1: streamMapping=object のときだけ Group 内の Object を Object ID 順に
   // 並べ直す。group モード (既定) では null のまま並べ替えを挟まない
   private videoObjectOrderer: GroupObjectOrderer | null = null;
@@ -858,6 +880,16 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.pendingObjectQueueOptions = {
       ...DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS,
       ...options.pendingObjectQueue,
+    };
+    this.boundedVideoQueueOptions = {
+      maxObjects: boundedVideoQueueLimit(
+        this.pendingObjectQueueOptions.maxObjects,
+        DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS.maxObjects,
+      ),
+      maxBytes: boundedVideoQueueLimit(
+        this.pendingObjectQueueOptions.maxBytes,
+        DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS.maxBytes,
+      ),
     };
     this.preDecodeDelayMs = resolvePreDecodeDelayMs(options.preDecodeDelayMs);
     this.rendezvousTimeout = resolveRendezvousTimeout(options.rendezvousTimeout);
@@ -952,8 +984,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       catalogStateDescriptors,
     ) as CatalogSubscriptionState;
     this.playout = createMediaPlayout({
-      // 同じ TIMESTAMP の入力が重なる場合は、復号の出力に曖昧な Object の位置を割り当てない。
-      decodeInputs: { forgetOnDuplicate: true },
       // 音声は購読していないときも構成する。AudioContext と出力は createOutputStream が
       // 作ったときに setAudioOutput で付ける (構成する理由と計器の引き継ぎは playout
       // フィールドの JSDoc を参照)
@@ -991,7 +1021,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       // 復号の出力で入力が引けなかった音に使う、復号前の遅延の設定値。記録から引けた音は、
       // 復号へ渡すまで実際に保持した時間を使う
       intentionalDelayMs: this.preDecodeDelayMs,
-      // decodeInputs (復号へ渡した入力の対応表) は入口の既定を使う
     });
     // catalog 購読フェーズへ、購読と解決に必要なものだけを明示的に渡す
     this.catalogSubscription = new CatalogSubscription({
@@ -1061,15 +1090,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     return new PreDecodeDelayStage<MoqtObject>({
       delayMs: this.preDecodeDelayMs,
       bytesOf: moqtObjectBufferedBytes,
-      onDue: (objects) => {
-        for (const obj of objects) {
-          if (this.closed) {
-            this.videoPreDecodeStage?.stop();
-            return;
-          }
-          this.decodeVideoObject(obj);
-        }
-      },
+      onDue: (objects) => this.decodeVideoBatch(objects, this.activeVideoSource),
       onOverflow: (overflow) => this.notifyPreDecodeOverflow("video", overflow),
       onDelayShortenChanged: (reset) => this.synchronizePreDecodeDelayShorten(reset),
       onDueError: (error) => this.notifyPreDecodeDueError(error),
@@ -1454,12 +1475,19 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       videoSubscriber.largestReceivedLocation,
       videoSubscriber.largestLocation,
     );
+    const source = this.activeVideoSource;
     await videoSubscriber.update({
       newGroupRequest,
     });
 
-    // デコーダーをキーフレーム待ち状態にリセット
-    this.videoDecoder?.resetKeyframeWait();
+    // 応答待ちの間に切り替わった場合、新しい購読はこの要求とは無関係である。
+    if (
+      this.activeDisposals === 0 &&
+      source === this.activeVideoSource &&
+      videoSubscriber === this.trackSubscriptions.videoSubscriber
+    ) {
+      this.videoDecoder?.resetKeyframeWait();
+    }
   }
 
   /**
@@ -1675,9 +1703,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 音声の cache の境界も消す。次の購読は SUBSCRIBE_OK の LARGEST_OBJECT で設定し直す
     // (停止の直後に届く Object を、前の購読の境界で捨てない)
     this.audioCatchUpGate.reset();
-    this.videoCatchUpGate.reset();
-    this.clearInitialVideoFill();
-    this.clearVideoOrdering();
+    // 解除の最初の await より前に、映像の入力、非同期構成、表示待ちをすべて無効にする。
+    // 音声のように末尾を drain しないため、要求後に映像を復号・表示する必要はない。
+    this.pendingVideoSource = null;
+    this.activeVideoSource = null;
+    this.videoDecoderConfigured = false;
+    this.clearVideoSourceState();
     for (const { handoff } of this.republishRoutes.values()) handoff.reset();
     this.republishRoutes.clear();
     const republishSubscriptions = [...this.republishSubscriptions.values()];
@@ -1726,11 +1757,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     for (const subscription of republishSubscriptions) {
       if (subscription !== null) await guard(() => subscription.unsubscribe());
     }
-
-    // 映像の復号前の段は flush しない (音声の末尾だけを鳴らし切る対象にする)。
-    // drain の間 (最大 300 ms) にタイマーが期限を迎えて映像を復号しないよう、ここで止める。
-    // 停止の要求後は映像も再生しない
-    this.videoPreDecodeStage?.stop();
 
     // 停止時の drain: 復号前の段に残った音声を flush して復号へ流し、予約済みの音が
     // 鳴り終わるまで待つ。待ち時間の上限は解放を始めた経路が決める (stop は 300 ms、
@@ -1815,18 +1841,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
     // 実行時状態を初期値に戻す (統計 (audioStats / videoStats) は引き継ぐ)
 
-    // 保留分と上限超過の通知済みフラグを破棄し、以後は保留せずハンドラの configured
-    // ガードで decode しない
+    // 映像の保留は最初の await より前に破棄済み。音声の保留と上限超過の通知だけを戻す。
     this.audioInitialConfigPending = false;
-    this.videoInitialConfigPending = false;
-    this.resetPendingObjectQueues();
+    this.pendingAudioObjects = [];
+    this.pendingAudioQueueState.bytes = 0;
+    this.pendingAudioQueueState.overflowNotified = false;
     // 復号前の遅延の段も破棄する。タイマーが残っていると、閉じた購読で復号が走る
     this.audioPreDecodeStage?.stop();
-    this.videoPreDecodeStage?.stop();
-    this.videoObjectOrderer = null;
-    // 復号順の判定も初期化する (setupDecoders の成功パスでも初期化するが、
-    // 前世代で最後に許可した Object を持ち越さないようここでも戻す)
-    this.videoDecodeOrder.reset();
     // 再生の入口の状態をすべて捨てる (時間軸の基準と学習、復号へ渡した入力の対応表、
     // 映像の表示待ちと予約した選択)。計器の累積と受信側の追いつきの観測は、停止直後の
     // 統計として読めるよう残す (MediaPlayout.clearAll の JSDoc を参照。追いつきは次の
@@ -1834,7 +1855,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // (playoutLatenessMs) が読むため残す
     this.playout.clearAll();
     this.audioWallClockSeen = false;
-    this.videoWallClockSeen = false;
     // Catalog の受信状態を初期値に戻す。受信待ちの打ち切りは abortReceive が行う
     this.receivedCatalog = null;
     this.audioTrackInfo = null;
@@ -1844,10 +1864,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.catalogReceiveFailed = false;
     // デコーダの設定状態を初期値に戻す (閉じた後に decode しない)
     this.audioDecoderConfigured = false;
-    this.videoDecoderConfigured = false;
-    this.lastAppliedVideoConfig = null;
-    this.failedVideoConfig = null;
-    this.videoDecoderReconfiguring = false;
     this.lastAppliedAudioConfig = null;
     // 出力の参照を切り離す (次の start で新しい MediaStream を作る)
     this.outputStream = null;
@@ -2194,10 +2210,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
     // 映像デコーダー
     if (this.videoTrackInfo) {
-      this.videoDecoder = new VideoDecoderWrapper(useWorker, {
-        output: (data) => this.handleVideoDecodedData(data),
-        error: (error) => this.handleVideoDecoderError(error),
-      });
+      this.videoDecoder = this.createVideoDecoder();
 
       // Catalog または options から codec を取得
       let videoCodec: VideoCodecType;
@@ -2222,6 +2235,22 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       this.videoDecodeOrder.reset();
       this.videoDecoderConfigured = true;
     }
+  }
+
+  private createVideoDecoder(): VideoDecoderWrapper {
+    const decoder = new VideoDecoderWrapper(this.options.useWorker ?? true, {
+      output: (data) => {
+        if (this.videoDecoder !== decoder) {
+          data.frame.close();
+          return;
+        }
+        this.handleVideoDecodedData(data);
+      },
+      error: (error) => {
+        if (this.videoDecoder === decoder) void this.handleVideoDecoderError(error);
+      },
+    });
+    return decoder;
   }
 
   /**
@@ -2273,7 +2302,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       {
         object: source.object,
         subgroupEnd: source.subgroupEnd,
-        end: lifecycle.end,
+        end: (done) => {
+          if (source.isCurrent()) lifecycle.end(done);
+        },
         error: (error) => {
           if (source.isCurrent()) this.callbacks.onError?.(error);
         },
@@ -2285,18 +2316,35 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         filter: { startGroup: point.startGroupId, startObject: 0n },
         assertNotDisposed: () => this.assertStartNotDisposed(sessionGeneration),
       },
-    );
-    if (!source.activate()) {
+    ).catch((error: unknown) => {
+      source.discard();
+      throw error;
+    });
+    // draft-ietf-moq-transport-23 §9.7 / §9.9: SUBSCRIBE_OK に続く PUBLISH_DONE で、上位の
+    // await より先に終了処理が始まり得る。Datagram の drain 中は state が active のまま。
+    // この仕様は将来の版で変わり得る。まだ生きている旧購読を、この候補のために切らない。
+    if (
+      subscriber.state !== "active" ||
+      (subscriber instanceof SubscriberImpl && subscriber.isDrainingPublishDone)
+    ) {
+      source.discard();
+      if (subscriber.state === "active") await subscriber.unsubscribe();
+      throw new Error(
+        `cannot switch video track to '${target.name}': subscription ended before adoption`,
+      );
+    }
+    const previous = this.trackSubscriptions.videoSubscriber;
+    if (!source.activate(subscriber)) {
       if (subscriber.state === "active") await subscriber.unsubscribe();
       throw new Error("video track switch superseded or stopped");
     }
-    const previous = this.trackSubscriptions.videoSubscriber;
-    this.trackSubscriptions.adopt("video", subscriber);
     lifecycle.ready(subscriber);
-    // 切替先の購読が確立した後に旧購読を解除する (解除の失敗は切替の失敗として伝える)
-    if (previous !== null && previous !== subscriber) {
-      await previous.unsubscribe();
-    }
+    // 切替先の Track Properties が揃うまで、先着した Object は復号しない。
+    // 旧購読の解除はデコーダの構成を待たずに始める (解除の失敗は切替の失敗として伝える)。
+    await Promise.all([
+      source.isCurrent() ? this.applyInitialVideoConfig() : undefined,
+      previous !== null && previous !== subscriber ? previous.unsubscribe() : undefined,
+    ]);
   }
 
   /**
@@ -2372,10 +2420,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     const video = kind === "video";
     const handoff = new PublishedTrackHandoff({
       requireNewGroup: video,
+      bufferLeadingDeltas: video && this.videoObjectOrderer !== null,
       canStart: video ? isIndependentVideoObject : () => true,
       onResume: (subscriber) => this.resumePublishedTrack(kind, subscriber),
-      onObject: (object, delivery) => {
-        if (video) this.receiveVideoObject(object);
+      onObject: (object, delivery, receivedAtMs?: number) => {
+        if (video) this.receiveVideoObject(object, receivedAtMs);
         else this.receiveAudioObject(object, delivery);
       },
       ...(video ? { onSubgroupEnd: (end) => this.receiveVideoSubgroupEnd(end) } : {}),
@@ -2450,14 +2499,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       });
       return;
     }
-    this.clearInitialVideoFill();
-    this.videoCatchUpGate.reset();
-    this.videoPreDecodeStage?.stop();
-    this.clearVideoOrdering();
-    this.videoDecodeOrder.reset();
-    this.videoDecoder?.resetKeyframeWait();
-    this.playout.clearVideoQueue();
-    this.videoInitialConfigPending = true;
+    const track = this.videoTrackInfo;
+    if (track === null) return;
+    this.beginVideoSource(Symbol(track.name), track, true);
     void this.applyInitialVideoConfig().catch((error: unknown) => {
       this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
     });
@@ -2474,7 +2518,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     if (fill === null) return;
     this.videoCatchUpGate.setBoundary(subscriber.largestLocation);
     this.releaseInitialVideoFill(fill.start(subscriber.largestLocation));
-    if (fill.pending) {
+    if (this.videoInitialFill === fill && fill.pending) {
       this.videoInitialFillTimer = setTimeout(() => {
         if (this.videoInitialFill !== fill) return;
         fill.abandon();
@@ -2483,11 +2527,15 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
   }
 
-  private releaseInitialVideoFill(objects: readonly ReceivedVideoObject[]): void {
+  private releaseInitialVideoFill(
+    objects: readonly ReceivedVideoObject[],
+    nowMs = performance.now(),
+  ): void {
     if (this.closed || this.activeDisposals > 0) return;
+    const source = this.activeVideoSource;
     const orderer = this.videoObjectOrderer;
-    const nowMs = performance.now();
     for (const received of objects) {
+      if (source !== this.activeVideoSource) return;
       const { object } = received;
       if (orderer === null) {
         this.handleVideoObject(object);
@@ -2505,6 +2553,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         this.releaseVideoOrderResult(orderer.push(received, metadata, nowMs));
       }
     }
+    if (source !== this.activeVideoSource) return;
     this.scheduleVideoOrdering();
     const fill = this.videoInitialFill;
     if (fill === null || fill.pending) return;
@@ -2513,12 +2562,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     if (fill.takeCancelRequest()) this.trackSubscriptions.videoSubscriber?.cancelInitialFill?.();
   }
 
-  private receiveVideoObjects(objects: readonly ReceivedVideoObject[]): void {
+  private receiveVideoObjects(objects: readonly ReceivedVideoObject[], nowMs?: number): void {
     const fill = this.videoInitialFill;
     this.releaseInitialVideoFill(
       fill === null
         ? objects.filter(({ object }) => !object.fillDelivered)
         : objects.flatMap((received) => fill.push(received)),
+      nowMs,
     );
   }
 
@@ -2610,7 +2660,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 映像サブスクライバー
     if (this.videoTrackInfo) {
       const track = this.videoTrackInfo;
-      const source = this.prepareVideoSource(track, startGeneration);
+      // 初回は setupDecoders が用意したデコーダを使う。
+      const source = this.prepareVideoSource(track, startGeneration, false);
       this.assertStartNotDisposed(startGeneration);
       source.activate();
       const trackName = track.name;
@@ -2630,11 +2681,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
           })
         : null;
       this.videoInitialFill = fill;
-      // 購読要求より前に保留を有効化し、購読確立前後に届く Object を落とさない
-      // (初期 configure は購読確立直後に適用する)。上限超過の通知はキューごとに
-      // 購読期間あたり 1 回だけにするため、前の購読期間の通知済みフラグをここで解除する
-      this.videoInitialConfigPending = true;
-      this.pendingVideoQueueState.overflowNotified = false;
 
       // 解放が先行していれば、購読要求も出さない (解放で session は切り離し済み。
       // トークンの解決は await を挟むため、その間の解放も assertNotDisposed で検査する)
@@ -2729,22 +2775,23 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * 行う (解放は await を挟むため、購読の確立が close() の後に解決すると閉じた後にここへ来る)。
    */
   private async applyInitialVideoConfig(): Promise<void> {
+    const source = this.activeVideoSource;
     try {
-      // 閉じた後は configure を発行しない (閉じた後に復号器を作り直さない)。解放は await を
-      // 挟むため、購読の確立が close() の後に解決すると閉じた後にここへ来る。
-      // 保留分の解放は finally が行う (復号はハンドラの閉状態の判定が捨てる)
-      if (this.closed) {
-        return;
-      }
+      if (this.closed || this.activeDisposals > 0) return;
       const config = LOC.resolveVideoProperties(
         this.trackSubscriptions.videoSubscriber?.trackProperties,
         undefined,
       ).config;
-      if (config !== undefined && !this.isSameAppliedVideoConfig(config)) {
-        await this.reconfigureVideoDecoder(new Uint8Array(config));
+      // トラック切替や再配信では、VIDEO_CONFIG が無くても新しいトラックのデコーダを構成する。
+      if (
+        !this.videoDecoderConfigured ||
+        (config !== undefined && !this.isSameAppliedVideoConfig(config))
+      ) {
+        await this.reconfigureVideoDecoder(config?.slice());
       }
     } finally {
-      this.releasePendingVideoObjects();
+      // 旧構成の完了で、新しい購読の初期保留を解かない。
+      if (source === this.activeVideoSource) this.releasePendingVideoObjects();
     }
   }
 
@@ -2757,8 +2804,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * 上限を超えた Object は保持せず破棄し、受信統計にも数えない (保留中の Object を
    * 数えていないのと同じ扱いにする)。超過は onError で通知するが、Object ごとに
    * 通知すると呼び出し側のログとエラー処理を圧迫するため、キューごとに購読期間あたり
-   * 1 回だけ通知する。通知済みフラグの解除は resetPendingObjectQueues
-   * (disposeAllResources の破棄経路) と購読の開始が行う。
+   * 1 回だけ通知する。通知済みフラグは購読の開始と、各トラックの保留を破棄する際に戻す。
    *
    * @param kind どちらの media のキューか (通知の文言に使う)
    * @param obj 保留するか破棄するかを判定する Object
@@ -2785,7 +2831,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 件数はどちらのキューも配列の長さで見る (音声のキューだけが到着経路を持つ)
     const queued = isAudio ? this.pendingAudioObjects.length : this.pendingVideoObjects.length;
     const state = isAudio ? this.pendingAudioQueueState : this.pendingVideoQueueState;
-    const limit = this.pendingObjectQueueOptions;
+    const limit =
+      !isAudio && this.videoConfigObject !== null
+        ? this.boundedVideoQueueOptions
+        : this.pendingObjectQueueOptions;
     // バイト数は受信統計の bytesReceived と同じ定義 (payload と properties の長さの合計) で
     // 数える。properties を数えないと、payload 0 バイトで properties が大きい Object が
     // バイト上限に触れずに保持され続ける
@@ -2819,21 +2868,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /**
-   * 保留キューと上限超過の通知済みフラグを破棄する
-   *
-   * 解放 (disposeAllResources) から呼ぶ。購読開始では通知済みフラグだけを解除する
-   * (購読開始の時点でキューは空であり、前の購読期間の Object を持ち越さない)。
-   */
-  private resetPendingObjectQueues(): void {
-    this.pendingAudioObjects = [];
-    this.pendingVideoObjects = [];
-    this.pendingAudioQueueState.bytes = 0;
-    this.pendingVideoQueueState.bytes = 0;
-    this.pendingAudioQueueState.overflowNotified = false;
-    this.pendingVideoQueueState.overflowNotified = false;
-  }
-
-  /**
    * 復号前の遅延の段の上限超過の通知済みフラグを解除する
    *
    * 購読の開始で呼ぶ。解放が途中で失敗して再 start した場合も、新しい購読期間で改めて
@@ -2858,12 +2892,18 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   /** 保留中の Video Object を到着順に処理する */
   private releasePendingVideoObjects(): void {
     this.videoInitialConfigPending = false;
+    const source = this.activeVideoSource;
+    for (const obj of this.takePendingVideoObjects()) {
+      if (source !== this.activeVideoSource) return;
+      this.handleVideoObject(obj);
+    }
+  }
+
+  private takePendingVideoObjects(): MoqtObject[] {
     const pending = this.pendingVideoObjects;
     this.pendingVideoObjects = [];
     this.pendingVideoQueueState.bytes = 0;
-    for (const obj of pending) {
-      this.handleVideoObject(obj);
-    }
+    return pending;
   }
 
   /**
@@ -3321,30 +3361,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /**
-   * Video Config の変化に合わせてデコーダを再構成する
-   *
-   * draft-ietf-moq-loc-05 §2.3.2.1: description が変わったら新しい設定で構成し直す。
-   * codec / 解像度はカタログの値を引き続き使う (config のみ更新する)。
-   *
-   * 閉じた購読 (close() の同期部分で立つ closed) では configure を発行せず、configure の
-   * await の間に閉じた場合は成功した結果を捨てる (lastAppliedVideoConfig の更新と
-   * videoDecoderConfigured = true を行わない)。解放は await を挟むため、閉じた後に
-   * ここへ来る経路がある。
-   *
-   * 閉じた購読では configure の失敗を onError へ流さない (購読の終了に伴う中止は失敗では
-   * ない)。閉状態の判定は catch の先頭で行うため、configure の await の前に閉じた場合だけで
-   * なく、await の途中で閉じた場合も通知しない。
-   *
-   * reject しない契約とする。codec の解決は同期 throw し得るため、同期 throw し得る
-   * 解決処理を try の外に残さず、configure の失敗と同じく失敗を onError へ 1 回流す。
-   * 呼び出し側は `void` で呼ぶため、関数の外へ reject を残すと未処理の rejection になる。
-   * onError が throw した場合も通知の失敗を伝える経路が他に無いため握り潰し、この関数を
-   * reject させない。
+   * draft-ietf-moq-loc-05 §2.3.2.1 の description とカタログの codec / 解像度を適用する。
+   * 仕様の節番号と要件は将来の版で変わり得る。閉じた購読や旧世代の構成結果は反映しない。
+   * codec の解決・configure の失敗は onError に通知し、この関数からは reject しない。
    */
-  private async reconfigureVideoDecoder(description: Uint8Array): Promise<void> {
+  private async reconfigureVideoDecoder(description: Uint8Array | undefined): Promise<void> {
     const decoder = this.videoDecoder;
     const track = this.videoTrackInfo;
-    if (this.closed || decoder === null || track === null) return;
+    if (this.closed || this.activeDisposals > 0 || decoder === null || track === null) return;
     const codec = this.options.video?.codec ?? track.codec;
     if (codec === undefined) return;
     const width = track.width ?? 640;
@@ -3355,8 +3379,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       failed.codec === codec &&
       failed.width === width &&
       failed.height === height &&
-      failed.description.length === description.length &&
-      failed.description.every((value, index) => value === description[index])
+      failed.description?.length === description?.length &&
+      (failed.description === undefined ||
+        failed.description.every((value, index) => value === description?.[index]))
     )
       return;
     const generation = ++this.videoDecoderGeneration;
@@ -3374,13 +3399,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       // 同じ購読の位置は保ち、参照を失った decoder だけ次のキーフレームを待つ。
       this.videoDecodeOrder.requireKeyFrame();
       this.playout.clearVideoDecodeInputs();
-      this.lastAppliedVideoConfig = description;
+      this.lastAppliedVideoConfig = description ?? null;
       this.failedVideoConfig = null;
       this.videoDecoderConfigured = true;
     } catch (error) {
       if (this.closed || generation !== this.videoDecoderGeneration) return;
       // 同じ恒久エラーを Object ごとに繰り返さない。異なる構成では再試行できる。
-      this.failedVideoConfig = { codec, width, height, description: description.slice() };
+      this.failedVideoConfig = { codec, width, height, description: description?.slice() };
       this.videoDecoderConfigured = decoder.state === "configured";
       try {
         this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
@@ -3392,43 +3417,134 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
   }
 
-  /** 切替先が確立するまでは旧購読を使い、活性化後はその購読だけを順序器へ流す。 */
-  private prepareVideoSource(track: CatalogTrack, sessionGeneration: number) {
-    const generation = ++this.videoSourceGeneration;
+  /** 設定付き Object と、同じ構成処理中に期限を迎えた後続を 1 回だけ復号へ渡す。 */
+  private async applyObjectVideoConfig(obj: MoqtObject, description: Uint8Array): Promise<void> {
+    this.videoConfigObject = obj;
+    const source = this.activeVideoSource;
+    await this.reconfigureVideoDecoder(description);
+    if (source !== this.activeVideoSource || this.videoConfigObject !== obj) return;
+
+    this.videoConfigObject = null;
+    const pending = this.takePendingVideoObjects();
+    if (this.videoDecoderConfigured && this.isSameAppliedVideoConfig(description)) {
+      this.decodeVideoObject(obj);
+    } else {
+      // 設定付きの参照を使えなかった。後続 delta を旧構成の参照につなげない。
+      this.videoDecodeOrder.requireKeyFrame();
+    }
+    // ここに来る Object は遅延の段を通過済み。handleVideoObject へ戻すと二重に遅延する。
+    this.decodeVideoBatch(pending, source);
+  }
+
+  /** 切替と停止で、旧購読に属する映像だけを失効させる。 */
+  private clearVideoSourceState(): void {
+    this.videoDecoderGeneration++;
+    this.videoDecoderReconfiguring = false;
+    this.videoConfigObject = null;
+    this.lastAppliedVideoConfig = null;
+    this.failedVideoConfig = null;
+    this.videoDecodeOrder.reset();
+    this.lastVideoLocation = null;
+    this.clearInitialVideoFill();
+    this.videoCatchUpGate.reset();
+    this.clearVideoOrdering();
+    this.videoObjectOrderer = null;
+    this.videoInitialConfigPending = false;
+    this.takePendingVideoObjects();
+    this.pendingVideoQueueState.overflowNotified = false;
+    this.videoPreDecodeStage?.stop();
+    this.playout.clearVideoQueue();
+    this.videoWallClockSeen = false;
+  }
+
+  private beginVideoSource(source: symbol, track: CatalogTrack, replaceDecoder: boolean): void {
+    this.activeVideoSource = source;
+    this.clearVideoSourceState();
+    this.configureVideoOrdering(track);
+    this.videoTrackInfo = track;
+    // SUBSCRIBE_OK または PUBLISH の Track Properties が新しいデコーダを構成するまで保持する。
+    this.videoInitialConfigPending = true;
+    if (replaceDecoder) {
+      const previous = this.videoDecoder;
+      this.videoDecoderConfigured = false;
+      this.videoDecoder = this.createVideoDecoder();
+      // 構成処理の中断と、旧デコーダの遅着出力の無効化は同時に行う。
+      previous?.close();
+    }
+  }
+
+  /** 切替先を採用するまでは旧購読だけを順序器へ流す。先着データは単一の候補に保留する。 */
+  private prepareVideoSource(
+    track: CatalogTrack,
+    sessionGeneration: number,
+    replaceDecoder = true,
+  ) {
+    const source = Symbol(track.name);
+    this.pendingVideoSource = { id: source, events: [], bytes: 0 };
     const hasSession = () =>
       !this.closed && this.activeDisposals === 0 && sessionGeneration === this.sessionGeneration;
-    const isCurrent = () => hasSession() && this.activeVideoSourceGeneration === generation;
-    const activate = (): boolean => {
+    const isCurrent = () => hasSession() && this.activeVideoSource === source;
+    const discard = (): void => {
+      if (this.pendingVideoSource?.id === source) this.pendingVideoSource = null;
+    };
+    const activate = (subscriber?: Subscriber): boolean => {
       if (isCurrent()) return true;
-      if (!hasSession() || generation !== this.videoSourceGeneration) return false;
+      const pending = this.pendingVideoSource;
+      if (!hasSession() || pending?.id !== source) return false;
 
-      // 切替先の購読を確立したときだけ、旧購読の位置・FILL・ライブ保留を手放す。
-      this.configureVideoOrdering(track);
-      this.clearInitialVideoFill();
-      this.videoCatchUpGate.reset();
+      // draft-ietf-moq-msf-02 §6.3.2 の有効な切替先でも Group ID は小さくなり得る。
+      // 購読を活性化した時点で旧購読の位置を捨てる。この仕様は将来の版で変わり得る。
+      discard();
+      if (subscriber !== undefined) this.trackSubscriptions.adopt("video", subscriber);
       this.republishRoutes.get("video")?.handoff.reset();
-      this.videoTrackInfo = track;
-      this.lastVideoLocation = null;
-      this.activeVideoSourceGeneration = generation;
+      this.beginVideoSource(source, track, replaceDecoder);
+      for (const event of pending.events) {
+        if (!isCurrent()) break;
+        // 到着順と元の時計を再現する。既に届いた参照に余分な待ちを足さず、最後まで欠けた
+        // 参照は元の期限で打ち切る (スケジューラーは現在時刻との差分でタイマーを起動する)。
+        if (event.kind === "object") {
+          this.receiveVideoObject(event.object, event.receivedAtMs, event.receivedAtMs);
+        } else {
+          this.receiveVideoSubgroupEnd(event.end, event.receivedAtMs);
+        }
+      }
       return true;
+    };
+    const hold = (event: PendingVideoSourceEvent, bytes: number): void => {
+      const pending = this.pendingVideoSource;
+      const limit = this.boundedVideoQueueOptions;
+      if (
+        !hasSession() ||
+        pending?.id !== source ||
+        pending.events.length >= limit.maxObjects ||
+        pending.bytes + bytes > limit.maxBytes
+      )
+        return;
+      pending.events.push(event);
+      pending.bytes += bytes;
     };
     return {
       activate,
+      discard,
       isCurrent,
       object: (object: MoqtObject): void => {
-        // 切替先には FILL を要求せず、ライブの配送は SUBSCRIBE_OK の後だけ始まる。
-        // 確立を待つ側が復帰する前に受け取った場合は最初の Object を失わずに切り替える。
-        if (activate()) this.receiveVideoObject(object);
+        if (isCurrent()) this.receiveVideoObject(object);
+        else {
+          hold(
+            { kind: "object", object, receivedAtMs: performance.now() },
+            moqtObjectBufferedBytes(object),
+          );
+        }
       },
       subgroupEnd: (end: SubgroupStreamEnd): void => {
         if (isCurrent()) this.receiveVideoSubgroupEnd(end);
+        else hold({ kind: "subgroup-end", end, receivedAtMs: performance.now() }, 0);
       },
     };
   }
 
   /** draft-ietf-moq-msf-02 §4.1.1 の配送方式を、開始する購読ごとに確定する。 */
   private configureVideoOrdering(track: CatalogTrack): void {
-    this.clearVideoOrdering();
     // Object 単位の Subgroup の FIN では、Group の完了を判定できない。通常の Group 保留を
     // 重ねず、Group 内の欠けだけを短く待つ。この仕様の節番号と要件は将来の版で変わり得る。
     this.videoObjectOrderer =
@@ -3436,29 +3552,46 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /** 受信の時刻を保持し、配送方式に応じた一段の順序待ちだけを通す。 */
-  private receiveVideoObject(obj: MoqtObject): void {
+  private receiveVideoObject(
+    obj: MoqtObject,
+    receivedAtMs?: number,
+    nowMs = performance.now(),
+  ): void {
     if (this.closed || this.activeDisposals > 0) return;
-    this.lastVideoLocation = { groupId: obj.groupId, objectId: obj.objectId };
-    const received: ReceivedVideoObject = { object: obj, receivedAtMs: performance.now() };
+    // ライブの遅着や過去位置の FILL を受けても、切替点の基準は同じ購読の範囲で戻さない。
+    const latest = this.lastVideoLocation;
+    if (
+      obj.status === ObjectStatus.NORMAL &&
+      obj.payload.byteLength > 0 &&
+      (latest === null ||
+        obj.groupId > latest.groupId ||
+        (obj.groupId === latest.groupId && obj.objectId > latest.objectId))
+    ) {
+      this.lastVideoLocation = { groupId: obj.groupId, objectId: obj.objectId };
+    }
+    const received: ReceivedVideoObject = { object: obj, receivedAtMs: receivedAtMs ?? nowMs };
     if (obj.fillDelivered || this.videoObjectOrderer !== null) {
       // FILL と Object 単位のライブは Group 間の FIN 待ちに入れない。
-      this.receiveVideoObjects([received]);
+      this.receiveVideoObjects([received], nowMs);
       return;
     }
     this.receiveVideoObjects(
-      this.videoGroupGate.push(received, obj.groupId, obj.subgroupId, received.receivedAtMs),
+      this.videoGroupGate.push(received, obj.groupId, obj.subgroupId, nowMs),
+      nowMs,
     );
   }
 
   /** 映像の Subgroup の stream の終わりで、保留を解いてよくなった Object を処理する */
-  private receiveVideoSubgroupEnd(end: SubgroupStreamEnd): void {
+  private receiveVideoSubgroupEnd(end: SubgroupStreamEnd, nowMs = performance.now()): void {
     if (this.closed || this.activeDisposals > 0 || this.videoObjectOrderer !== null) return;
     this.receiveVideoObjects(
-      this.videoGroupGate.endSubgroup(end.groupId, end.subgroupId, performance.now()),
+      this.videoGroupGate.endSubgroup(end.groupId, end.subgroupId, nowMs),
+      nowMs,
     );
   }
 
   private releaseVideoOrderResult(result: GroupObjectOrderResult): void {
+    const source = this.activeVideoSource;
     for (const { received, isKeyFrame, reason } of result.dropped) {
       this.videoStats.framesReceived++;
       this.videoStats.bytesReceived += moqtObjectBufferedBytes(received.object);
@@ -3466,7 +3599,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       if (reason === "stale") this.videoStats.staleFramesDropped++;
       else this.videoStats.missingReferenceFramesDropped++;
     }
-    for (const { object } of result.ready) this.handleVideoObject(object);
+    for (const { object } of result.ready) {
+      if (source !== this.activeVideoSource) return;
+      this.handleVideoObject(object);
+    }
   }
 
   private cancelVideoOrderingTimer(): void {
@@ -3519,7 +3655,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private handleVideoObject(obj: MoqtObject): void {
     // 閉じた後は統計も decode も進めない。解放は await を挟むため、state の "closed" だけでは
     // 解放の途中 (decoder の参照を切る前) に届いた Object を判定できない
-    if (this.closed) return;
+    if (this.closed || this.activeDisposals > 0) return;
     // 初期 configure (Track Property の VIDEO_CONFIG) の完了まで保留する
     // (上限を超えた Object は holdPendingObject が保持せず破棄する)。映像の経路は
     // Subgroup だけである (Datagram で届く映像は無い)
@@ -3527,7 +3663,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       this.holdPendingObject("video", obj, "subgroup");
       return;
     }
-    if (!this.videoDecoder || this.videoDecoderReconfiguring) return;
+    if (this.videoDecoder === null) return;
+    if (this.videoDecoderReconfiguring && this.videoConfigObject === null) return;
     if (this.videoPreDecodeStage === null) {
       this.decodeVideoObject(obj);
       return;
@@ -3535,27 +3672,32 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.videoPreDecodeStage.push(obj);
   }
 
+  private decodeVideoBatch(objects: readonly MoqtObject[], source: symbol | null): void {
+    for (const object of objects) {
+      if (source !== this.activeVideoSource) return;
+      this.decodeVideoObject(object);
+    }
+  }
+
   /**
    * 映像 Object を復号へ渡す
    *
-   * 復号前の遅延の段からも呼ばれる。遅延の間に閉じられた、または再構成中になった場合は
-   * 復号しない (受信の入口と同じ扱い)。
+   * 復号前の遅延の段からも呼ばれる。Object の設定を適用中なら後続を件数・バイト上限付きで
+   * 保持し、構成後にここへ戻す。停止・復旧中には入力を渡さない。
    *
    * @param obj - 復号する Object
    */
   private decodeVideoObject(obj: MoqtObject): void {
-    // 閉じた後は統計も decode も進めない。解放は await を挟むため、state の "closed" だけでは
-    // 解放の途中 (decoder の参照を切る前) に届いた Object を判定できない
-    if (this.closed) return;
-    if (!this.videoDecoder || this.videoDecoderReconfiguring) return;
+    if (this.closed || this.activeDisposals > 0 || this.videoDecoder === null) return;
+    if (this.videoConfigObject !== null) {
+      this.holdPendingObject("video", obj, "subgroup");
+      return;
+    }
+    if (this.videoDecoderReconfiguring) return;
 
-    // LOC から情報を取得
-    // Track Property（SUBSCRIBE_OK 由来）と Object Property の両方を探索し、Object を優先する
-    const locProperties = LOC.resolveVideoProperties(
-      this.trackSubscriptions.videoSubscriber?.trackProperties,
-      obj.properties,
-    );
-    const timestamp = decoderTimestampOf(locProperties);
+    // Track の VIDEO_CONFIG は購読開始時に適用済み。Object の新しい設定で再構成した後に、
+    // 設定を持たない delta で開始時点の設定へ戻さない。
+    const locProperties = LOC.resolveVideoProperties(undefined, obj.properties);
     // VIDEO_FRAME_MARKING が無い publisher の映像も復号できるようにする
     // (Group 先頭をキーフレームとして扱う)。購読が Group の途中から始まった場合は
     // 次の Group 先頭まで VideoDecoderWrapper がキーフレームを待つ。
@@ -3582,13 +3724,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       locProperties.config !== undefined &&
       !this.isSameAppliedVideoConfig(locProperties.config)
     ) {
-      // 適用済みの更新は configure 成功後に行い、失敗した構成とは区別する。
-      const config = new Uint8Array(locProperties.config);
-      void this.reconfigureVideoDecoder(config).then(() => {
-        // 構成を開始したキーフレームも使う。次のキーまで映像を止めない。
-        if (!this.closed && this.videoDecoderConfigured && this.isSameAppliedVideoConfig(config))
-          this.decodeVideoObject(obj);
-      });
+      void this.applyObjectVideoConfig(obj, locProperties.config.slice()).catch(
+        (error: unknown) => {
+          this.notifyPreDecodeDueError(error);
+        },
+      );
       return;
     }
 
@@ -3621,20 +3761,28 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       return;
     }
 
+    // TIMESCALE は新しい購読の Track Property も参照し、Object Property を優先する。
+    const timescale =
+      locProperties.timescale ??
+      LOC.resolveVideoProperties(
+        this.trackSubscriptions.videoSubscriber?.trackProperties,
+        undefined,
+      ).timescale;
+    const timestamp = decoderTimestampOf({ timestamp: locProperties.timestamp, timescale });
     // 初回補完では LOC の時刻が無い Object も復号出力から位置を特定する。
     const timestampKind =
       locProperties.timestamp === undefined
         ? "none"
-        : locProperties.timescale === undefined
+        : timescale === undefined
           ? "wallClock"
           : "mediaTime";
-    const decodeTimestamp =
-      timestampKind !== "none" || this.options.video?.initialFill
-        ? this.playout.trackVideoDecodeInput(timestampKind === "none" ? undefined : timestamp, {
-            timestampKind,
-            location: { group: obj.groupId, object: obj.objectId },
-          })
-        : timestamp;
+    const location = { group: obj.groupId, object: obj.objectId };
+    let decodeTimestamp = timestamp;
+    if (timestampKind !== "none") {
+      decodeTimestamp = this.playout.trackVideoDecodeInput(timestamp, { timestampKind, location });
+    } else if (this.options.video?.initialFill) {
+      decodeTimestamp = this.playout.trackVideoDecodeInput(undefined, { timestampKind, location });
+    }
     // 復号。LOC は再生長を運ばないため duration は渡さない (復号した VideoFrame の duration は
     // null になり、長さ不明を 0 と偽らない)
     this.videoDecoder.decode(obj.payload, isKeyFrame ? "key" : "delta", decodeTimestamp);
@@ -3707,12 +3855,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /**
-   * 復号器が未処理の投入と未到着の出力を捨てたときに、投入順の対応をリセットする
+   * 復号器が未処理の投入と未到着の出力を捨てたときに、入力時刻と投入順の対応をリセットする。
+   * 再生の時計と予約済みの音には触れない。
    *
    * flush 分の番号が残ったままだと、drain が上限まで待ち続け、実際は再生済みの分を
    * `undecodedFlushedObjects` に計上してしまう。捨てた分は計器へ回す
    */
   private discardPendingAudioDecodes(): void {
+    this.playout.clearAudioDecodeInputs();
     this.audioDecodeSubmitSequences.length = 0;
     if (this.audioDrainFlushedSequences.size > 0) {
       this.audioDrainFlushedDiscarded += this.audioDrainFlushedSequences.size;
@@ -3753,6 +3903,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * 出し先が無いとき (映像を表示しない購読、writer を閉じた後) は入口がフレームを閉じる。
    */
   private handleVideoDecodedData(data: { frame: VideoFrame }): void {
+    if (this.closed || this.activeDisposals > 0) {
+      data.frame.close();
+      return;
+    }
     const result = this.playout.pushVideo(data.frame);
     // 直近のフレームが壁時計の TIMESTAMP を持つか (同期の推定を出せるかの判定に使う)。
     // 表示しなかった (出し先が無い) ときは、最後に表示したフレームの状態を残す
@@ -3788,6 +3942,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * reset() が false を返した場合は未構成のままとし、同じ失敗を繰り返し通知しない。
    */
   private async handleVideoDecoderError(error: Error): Promise<void> {
+    // 再構成中に旧デコーダから届いた通知で、新しい構成処理を上書きしない。
+    if (this.closed || this.activeDisposals > 0 || this.videoDecoderReconfiguring) return;
+    const decoder = this.videoDecoder;
+    const source = this.activeVideoSource;
     // 通知の失敗で復帰 (復号順の初期化と reset()) を止めない。通知の失敗を
     // 伝える経路が他に無いため握り潰す
     try {
@@ -3795,8 +3953,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     } catch {
       // 通知の失敗を伝える経路がこれ以上無い
     }
-    if (this.closed) return;
-    const decoder = this.videoDecoder;
+    if (this.closed || this.activeDisposals > 0 || source !== this.activeVideoSource) return;
     const generation = ++this.videoDecoderGeneration;
     this.videoDecoderConfigured = false;
     this.videoDecoderReconfiguring = true;

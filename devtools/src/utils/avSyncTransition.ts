@@ -9,13 +9,13 @@
  * (数値そのものは devtools/src/hooks/useSubscriber.ts が時間軸から読む)。
  */
 
-import type { AvSyncSnapshot } from "../signals/subscriber";
+import type { AvSyncStats } from "moqt-js";
 import type { LogLevel } from "../signals/debugLog";
 
 /** 直前の状態と比べるための、同期の状態だけを取り出した値 */
 export interface AvSyncState {
   sharing: boolean;
-  reason: AvSyncSnapshot["delays"]["unsharedReason"];
+  reason: AvSyncStats["delays"]["unsharedReason"];
 }
 
 /** ログに残す 1 件 */
@@ -34,7 +34,7 @@ export interface AvSyncTransition {
 }
 
 /** snapshot から状態だけを取り出す */
-export function avSyncStateOf(snapshot: AvSyncSnapshot): AvSyncState {
+export function avSyncStateOf(snapshot: AvSyncStats): AvSyncState {
   return {
     sharing: snapshot.delays.sharingBases,
     reason: snapshot.delays.unsharedReason,
@@ -55,7 +55,7 @@ export function avSyncStateOf(snapshot: AvSyncSnapshot): AvSyncState {
  */
 export function detectAvSyncTransition(
   previous: AvSyncState | null,
-  snapshot: AvSyncSnapshot,
+  snapshot: AvSyncStats,
   subscriberId: string,
 ): AvSyncTransition {
   const state = avSyncStateOf(snapshot);

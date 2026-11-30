@@ -55,6 +55,17 @@ test("recordArrival: 壁時計の TIMESTAMP のときだけ遅延を求める", 
   assert.isNull(mediaTimeOnly.snapshot(600).latencyMs);
 });
 
+test("再配信の逆着は受信時刻で遅延を測り、引き継ぎの記録時刻で窓から消す", () => {
+  const timeOriginMs = 1_790_000_000_000;
+  const stats = new PlayoutTimingStats(20, timeOriginMs);
+  const timestamp = (offsetMs: number) => (timeOriginMs + offsetMs) * 1000;
+  stats.recordArrival(1010, timestamp(1000), timeOriginMs + 1010, 1010);
+  // キーより先着した差分がその後ろに解放される。受信から計器登録までの待ちを到着の遅延にしない。
+  stats.recordArrival(1000, timestamp(980), timeOriginMs + 1000, 1020);
+  assert.equal(stats.snapshot(1035).latencyMs?.p50, 20);
+  assert.isNull(stats.snapshot(1041).latencyMs);
+});
+
 // ============================================================================
 // 復号時間
 // ============================================================================

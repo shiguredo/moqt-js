@@ -1,9 +1,102 @@
 /** 出力側の補間は通常音を変えず、メインスレッドの停止中にも動くことを実 API で検証する。 */
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
+import type { AudioRenderRepairResult } from "../../src/playout/audioOutputRenderer";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
 
 test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] } });
+
+test("空き区間に実 PCM を差し込んでも後続音の位置と停止位置は変わらない", async ({ page }) => {
+  test.setTimeout(10_000);
+  await openPlayoutPage(page);
+  const result = await evaluatePlayout(page, async ({ moduleUrl, harnessUrl }) => {
+    const { AudioOutputRenderer } = await import(
+      new URL("./playout/audioOutputRenderer.ts", moduleUrl).href
+    );
+    const { waitFor } = (await import(harnessUrl)) as typeof import("./playoutBrowserHarness");
+    const sampleRate = 48_000;
+    const blockFrames = 960;
+    const firstStart = 4800;
+    const repairStart = firstStart + blockFrames;
+    const laterStart = repairStart + blockFrames;
+    const stopFrame = laterStart + blockFrames;
+    const repairId = 1;
+    const overlappingRepairId = 2;
+    const context = new OfflineAudioContext(1, stopFrame + blockFrames, sampleRate);
+    const repairResults: AudioRenderRepairResult[] = [];
+    const renderer = new AudioOutputRenderer(
+      { context, destination: context.destination },
+      () => {},
+      undefined,
+      undefined,
+      (result: AudioRenderRepairResult) => {
+        repairResults.push(result);
+      },
+    );
+    // それぞれ異なる振幅を使う。先行音の予測では負の大振幅の PCM と一致せず、
+    // 区間内部のサンプルも変化するので一定レベルだけを見て位置のずれを見逃さない。
+    const pcm = (level: number) =>
+      Float32Array.from({ length: blockFrames }, (_, index) => level + (index % 8) / 128);
+    const first = pcm(0.125);
+    const repair = pcm(-0.5);
+    const later = pcm(0.375);
+    await renderer.prepare();
+    renderer.enqueue(firstStart / sampleRate, [first], sampleRate, false);
+    renderer.enqueue(laterStart / sampleRate, [later], sampleRate, false);
+    renderer.stop(stopFrame / sampleRate);
+    // 停止位置と後続の予約を確定してから修復を送る。同じ port から送った予約と停止は、
+    // 修復の結果より先に処理されるので、返答を受け取ってからオフライン描画を始める。
+    renderer.enqueue(repairStart / sampleRate, [repair], sampleRate, false, undefined, repairId);
+    renderer.enqueue(
+      repairStart / sampleRate,
+      [pcm(0.75)],
+      sampleRate,
+      false,
+      undefined,
+      overlappingRepairId,
+    );
+    await waitFor(
+      () => repairResults.length >= 2,
+      3000,
+      "Worklet からの受理と重複による拒否の受信",
+    );
+    const rendered = await context.startRendering();
+    const output = rendered.getChannelData(0);
+
+    const mismatch = (start: number, expected: Float32Array, from = 0, to = expected.length) => {
+      for (let index = from; index < to; index++) {
+        const frame = start + index;
+        if (output[frame] !== expected[index])
+          return { frame, actual: output[frame], expected: expected[index] };
+      }
+      return null;
+    };
+    // 同じレートの未加工区間では許容誤差なしで比較する。フェードは再生の最初と
+    // 終わりの 2 ms にだけ掛かる。停止フェードの最後まで鳴り、その次から無音になる。
+    const fadeFrames = (sampleRate * 2) / 1000;
+    let lastNonzeroFrame = output.length - 1;
+    while (lastNonzeroFrame >= 0 && output[lastNonzeroFrame] === 0) lastNonzeroFrame--;
+    return {
+      repairResults,
+      repairId,
+      overlappingRepairId,
+      firstMismatch: mismatch(firstStart, first, fadeFrames),
+      repairMismatch: mismatch(repairStart, repair),
+      laterMismatch: mismatch(laterStart, later, 0, blockFrames - fadeFrames),
+      lastNonzeroFrame,
+      stopFrame,
+    };
+  });
+
+  assert.deepEqual(result.repairResults, [
+    { type: "repairResult", repairId: result.repairId, accepted: true },
+    { type: "repairResult", repairId: result.overlappingRepairId, accepted: false },
+  ]);
+  assert.equal(result.firstMismatch, null, "先行する PCM を変更しないこと");
+  assert.equal(result.repairMismatch, null, "空き全体に予測音ではなく修復 PCM を描画すること");
+  assert.equal(result.laterMismatch, null, "後続の PCM を元のサンプル位置で描画すること");
+  assert.equal(result.lastNonzeroFrame, result.stopFrame - 1, "元の終端以降は無音であること");
+});
 
 for (const sampleRate of [44100, 48000]) {
   test(`出力側の補間は通常の PCM を変更せず、停止後の予測音を出さない ${sampleRate} Hz`, async ({

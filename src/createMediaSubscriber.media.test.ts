@@ -7,7 +7,11 @@
  */
 import { test, assert } from "vite-plus/test";
 
-import { MediaSubscriberImpl, createMediaSubscriber } from "./createMediaSubscriber";
+import {
+  MediaSubscriberImpl,
+  createMediaSubscriber,
+  isIndependentVideoObject,
+} from "./createMediaSubscriber";
 
 import { playoutAudioInputMapOf } from "./testSupport/mediaPlayoutInternals";
 
@@ -17,13 +21,25 @@ import { MAX_PRE_DECODE_DELAY_MS } from "./playout/preDecodeDelay";
 
 import { PreDecodeDelayStage } from "./playout/preDecodeDelayStage";
 
+import { VideoDecoderWrapper } from "./codec/VideoDecoder";
+import { VideoInitialFill } from "./mediaSubscriber/videoInitialFill";
+import type { TrackSubscriptions } from "./mediaSubscriber/trackSubscriptions";
+import type { VideoDecodeOrder } from "./videoDecodeOrder";
 import { SubscriberImpl, type Subscriber, type RequestUpdateOptions } from "./subscriber";
+import { SessionImpl } from "./session";
+import { ControlStreamWriter } from "./controlStream";
 
 import type { MediaSubscriberState } from "./codec/types";
 
 import { TrackPropertyId } from "./properties";
 
-import { encodeCatalog, encodeCatalogDelta, type Catalog, type CatalogTrack } from "./msf";
+import {
+  encodeCatalog,
+  encodeCatalogDelta,
+  planTrackSwitch,
+  type Catalog,
+  type CatalogTrack,
+} from "./msf";
 
 import { catalogFetchFilter, DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS } from "./createMediaSubscriber";
 
@@ -33,7 +49,15 @@ import { type MoqtObject } from "./dataStream";
 import { GROUP_SWITCH_HOLD_MS } from "./groupSwitchGate";
 import { GROUP_OBJECT_MAX_WAIT_MS } from "./groupObjectOrderer";
 
-import type { AuthorizationToken, Location } from "./message";
+import {
+  encodePublishDonePayload,
+  encodeSubscribeOkPayload,
+  MessageType,
+  PublishDoneStatusCode,
+  type AuthorizationToken,
+  type Location,
+} from "./message";
+import { createTestWebTransport, waitForCondition } from "./testSupport/bidi";
 
 import {
   useValueToken,
@@ -912,13 +936,21 @@ test("receiveVideoObject: 前の Group の stream が終わらなくても上限
   assert.deepEqual(decoded, [0x10, 0x20]);
 });
 
-function createObjectMappingSubscriber() {
+function createObjectMappingSubscriber(preDecodeDelayMs = 0) {
   const subscriber = new MediaSubscriberImpl("moqt://example.com/live", {
     namespace: ["live"],
-    video: {},
+    video: { initialFill: true },
+    preDecodeDelayMs,
   });
   const control = subscriber as unknown as SubscriberInitialConfigControl & {
+    readonly videoDecodeOrder: VideoDecodeOrder;
+    readonly videoPreDecodeStage: PreDecodeDelayStage<MoqtObject> | null;
+    currentState: MediaSubscriberState;
+    catalogSubscriber: SubscriberImpl | null;
+    videoInitialFill: VideoInitialFill | null;
     configureVideoOrdering(track: CatalogTrack): void;
+    startInitialVideoFill(subscriber: Subscriber): void;
+    releasePendingVideoObjects(): void;
     receiveVideoObject(object: MoqtObject): void;
     receiveVideoSubgroupEnd(end: { groupId: bigint; subgroupId: bigint; reason: "fin" }): void;
   };
@@ -980,10 +1012,11 @@ test("終了要求で Object 単位配送の保留を破棄し、終了後にタ
   assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 0);
 });
 
-test("映像の切替先が届き始めるまでは旧購読を使い、その後は遅着した旧購読に順序器を触らせない", () => {
-  const { control } = createObjectMappingSubscriber();
+test("映像の切替先を採用するまでは旧購読を使い、先着 Object は採用してから渡す", async () => {
+  const { subscriber, control } = createObjectMappingSubscriber();
   const sourceControl = control as typeof control & {
     readonly sessionGeneration: number;
+    readonly lastVideoLocation: { groupId: bigint; objectId: bigint } | null;
     prepareVideoSource(
       track: CatalogTrack,
       sessionGeneration: number,
@@ -992,35 +1025,236 @@ test("映像の切替先が届き始めるまでは旧購読を使い、その�
       object: (object: MoqtObject) => void;
     };
   };
-  const currentTrack = { name: "current", packaging: "loc", isLive: true } as const;
+  const currentTrack = {
+    name: "current",
+    packaging: "loc",
+    isLive: true,
+    keyframeSpacing: 30,
+  } as const;
   const targetTrack = {
     ...currentTrack,
     name: "target",
     packagingMetadata: "streamMapping=object",
+    keyframeSpacing: 60,
   };
   const current = sourceControl.prepareVideoSource(currentTrack, sourceControl.sessionGeneration);
   assert.isTrue(current.activate());
   const oldTransport = new SubscriberImpl(["live"], currentTrack.name, 0n, 0n, current.object);
-  oldTransport.handleObject(makeStreamVideoObject(1n, 0n));
+  // draft-ietf-moq-msf-02 §6.3.2: 同じ切替点でも Group ID は切替先で小さくなりうる。
+  const oldKey = makeStreamVideoObject(4n, 0n);
+  const oldPosition = { ...oldKey, isKeyFrame: true, priorObjectIdGap: 0n };
+  assert.deepEqual(control.videoDecodeOrder.admit(oldPosition), { decode: true });
+  oldTransport.handleObject(oldKey);
+  // 切替元の遅着が、新しい切替点を過去の位置へ巻き戻さない。
+  oldTransport.handleObject(makeStreamVideoObject(3n, 1n));
+  const currentLocation = sourceControl.lastVideoLocation;
+  assert.deepEqual(currentLocation, { groupId: 4n, objectId: 0n });
+  assert.isNotNull(currentLocation);
+  const { startGroupId } = planTrackSwitch(currentTrack, targetTrack, currentLocation);
+  assert.equal(startGroupId, 2n);
   const target = sourceControl.prepareVideoSource(targetTrack, sourceControl.sessionGeneration);
   const newTransport = new SubscriberImpl(["live"], targetTrack.name, 2n, 1n, target.object);
   // 新しい購読の開始通知より前は、まだ旧購読から取り込む。
-  oldTransport.handleObject(makeStreamVideoObject(1n, 1n));
-  // 実物の受信コールバックが、購読確立を待つ上位の Promise より先に来る場合も受け取る。
-  newTransport.handleObject(makeStreamVideoObject(2n, 0n));
-  // 切替先の復号順に無関係な旧購読の Group は、たとえ位置が大きいキーでも無視する。
-  oldTransport.handleObject(makeStreamVideoObject(9n, 0n));
-  assert.isTrue(target.activate());
-  newTransport.handleObject(makeStreamVideoObject(2n, 1n));
+  oldTransport.handleObject(makeStreamVideoObject(4n, 1n));
   assert.deepEqual(
     control.pendingVideoObjects.map(({ groupId, objectId }) => [groupId, objectId]),
     [
-      [1n, 0n],
-      [1n, 1n],
+      [4n, 0n],
+      [3n, 1n],
+      [4n, 1n],
+    ],
+  );
+  // 実物の受信コールバックが、購読確立を待つ上位の Promise より先に来る場合も受け取る。
+  newTransport.handleObject(makeStreamVideoObject(startGroupId, 0n));
+  newTransport.handleObject(makeStreamVideoObject(startGroupId, 1n));
+  newTransport.handleObject(makeStreamVideoObject(startGroupId, 3n));
+  await sleep(GROUP_OBJECT_MAX_WAIT_MS + 30);
+  assert.deepEqual(sourceControl.lastVideoLocation, { groupId: 4n, objectId: 1n });
+  assert.isTrue(control.videoDecodeOrder.isStale({ groupId: startGroupId, objectId: 0n }));
+  assert.isTrue(target.activate());
+  assert.isFalse(control.videoDecodeOrder.isStale({ groupId: startGroupId, objectId: 0n }));
+  // 切替先の復号順に無関係な旧購読の Group は、たとえ位置が大きいキーでも無視する。
+  oldTransport.handleObject(makeStreamVideoObject(9n, 0n));
+  // 採用時点から改めて待つと、既に期限切れの 3 を後着の 2 とともに復号してしまう。
+  newTransport.handleObject(makeStreamVideoObject(startGroupId, 2n));
+  assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 2);
+  // 旧購読で保留中だった Object を捨て、切替前に参照が揃っていた分だけを渡す。
+  assert.deepEqual(
+    control.pendingVideoObjects.map(({ groupId, objectId }) => [groupId, objectId]),
+    [
       [2n, 0n],
       [2n, 1n],
     ],
   );
+  await subscriber.close();
+});
+
+function createMediaRequestSession() {
+  const transport = createTestWebTransport();
+  const session = new SessionImpl(transport.transport, {});
+  const controlWriter = new ControlStreamWriter();
+  session.controlWriter = controlWriter;
+  // 実 SUBSCRIBE の送信を待ってから、相手の応答を同じ双方向ストリームへ投入する。
+  async function answerSubscribe(streamIndex: number, ending?: "fin" | "publish-done") {
+    await waitForCondition(
+      () => transport.bidirectionalStreams[streamIndex]?.written.length === 1,
+      "SUBSCRIBE を送信する",
+    );
+    const stream = transport.bidirectionalStreams[streamIndex];
+    assert.isDefined(stream);
+    const accepted = controlWriter.encode(
+      MessageType.SUBSCRIBE_OK,
+      encodeSubscribeOkPayload({
+        type: MessageType.SUBSCRIBE_OK,
+        trackAlias: BigInt(streamIndex + 1),
+        parameters: [],
+        trackProperties: [],
+      }),
+    );
+    const publishDone =
+      ending === "publish-done"
+        ? controlWriter.encode(
+            MessageType.PUBLISH_DONE,
+            encodePublishDonePayload({
+              type: MessageType.PUBLISH_DONE,
+              statusCode: BigInt(PublishDoneStatusCode.UNAUTHORIZED),
+              streamCount: 0n,
+              reasonPhrase: "target ended",
+            }),
+          )
+        : [];
+    stream.readableController.enqueue(Uint8Array.of(...accepted, ...publishDone));
+    if (ending !== undefined) stream.readableController.close();
+    return stream;
+  }
+  return { transport, session, answerSubscribe };
+}
+
+test.each(["fin", "publish-done"] as const)(
+  "映像の切替先が SUBSCRIBE_OK の直後に終了した場合は元の購読を維持する: %s",
+  async (ending) => {
+    const { subscriber, control } = createObjectMappingSubscriber();
+    const { transport, session, answerSubscribe } = createMediaRequestSession();
+    const sourceControl = control as typeof control & {
+      session: SessionImpl;
+      readonly trackSubscriptions: Pick<TrackSubscriptions, "adopt" | "videoSubscriber">;
+      receivedCatalog: Catalog;
+      videoTrackInfo: CatalogTrack;
+      lastVideoLocation: { groupId: bigint; objectId: bigint };
+    };
+    const current: CatalogTrack = {
+      name: "current",
+      codec: "vp8",
+      packaging: "loc",
+      isLive: true,
+      keyframeSpacing: 15,
+    };
+    const target: CatalogTrack = { ...current, name: "target", keyframeSpacing: 30 };
+    sourceControl.session = session;
+    sourceControl.currentState = "active";
+    sourceControl.receivedCatalog = makeCatalog([current, target]);
+    sourceControl.videoTrackInfo = current;
+    sourceControl.lastVideoLocation = { groupId: 4n, objectId: 0n };
+    const previousDecoder = new VideoDecoderWrapper(false, {
+      output: ({ frame }) => frame.close(),
+      error: (error) => assert.fail(error.message),
+    });
+    sourceControl.videoDecoder = previousDecoder;
+    try {
+      const [previous, previousStream] = await Promise.all([
+        session.subscribe(["live"], current.name, { object: () => {} }),
+        answerSubscribe(0),
+      ]);
+      sourceControl.trackSubscriptions.adopt("video", previous);
+
+      // PUBLISH_DONE は Datagram の遅着待ちになる。state が active のままでも採用してはいけない。
+      const [failure] = await Promise.all([
+        captureThrown(subscriber.switchVideoTrack(target.name)),
+        answerSubscribe(1, ending),
+      ]);
+      assert.instanceOf(failure, Error);
+      assert.match(failure.message, /subscription ended before adoption/);
+      assert.strictEqual(sourceControl.trackSubscriptions.videoSubscriber, previous);
+      assert.strictEqual(sourceControl.videoTrackInfo, current);
+      assert.strictEqual(sourceControl.videoDecoder, previousDecoder);
+      assert.equal(previous.state, "active");
+      assert.isEmpty(previousStream.cancelled, "切替元のストリームに STOP_SENDING を送らないこと");
+    } finally {
+      transport.resolveClosed();
+      await subscriber.close();
+    }
+  },
+);
+
+test("stop は最初の購読解除を待つ前に映像の復号前キューを破棄する", async () => {
+  const { subscriber, control } = createObjectMappingSubscriber(10_000);
+  const { transport, session, answerSubscribe } = createMediaRequestSession();
+  const sessionControl = control as typeof control & { session: SessionImpl };
+  sessionControl.session = session;
+  control.currentState = "active";
+  control.videoInitialConfigPending = false;
+  control.videoDecoder = new VideoDecoderWrapper(false, {
+    output: ({ frame }) => frame.close(),
+    error: (error) => assert.fail(error.message),
+  });
+  const [catalog, stream] = await Promise.all([
+    session.subscribe(["live"], "catalog", { object: () => {} }),
+    answerSubscribe(0),
+  ]);
+  assert.instanceOf(catalog, SubscriberImpl);
+  control.catalogSubscriber = catalog;
+  control.receiveVideoObject(makeStreamVideoObject(1n, 0n));
+  assert.equal(control.videoPreDecodeStage?.size, 1);
+
+  const stopping = subscriber.stop();
+  try {
+    // 実購読に STOP_SENDING を送り、reader.cancel の完了を待つ間も映像は無効であること。
+    assert.equal(subscriber.state, "active");
+    assert.lengthOf(stream.cancelled, 1);
+    assert.equal(control.videoPreDecodeStage?.size, 0);
+    control.receiveVideoObject(makeStreamVideoObject(2n, 0n));
+    assert.equal(control.videoPreDecodeStage?.size, 0);
+  } finally {
+    transport.resolveClosed();
+    await stopping;
+  }
+});
+
+test("初回 FILL に先着したライブ delta は、参照到着後に復号前のキューへ進む", async () => {
+  const { subscriber, control } = createObjectMappingSubscriber(10_000);
+  const transport = new SubscriberImpl(["live"], "video", 0n, 0n, (object) => {
+    control.receiveVideoObject(object);
+  });
+  control.videoDecoder = new VideoDecoderWrapper(false, {
+    output: ({ frame }) => frame.close(),
+    error: (error) => assert.fail(error.message),
+  });
+  // Object 単位の配送では、履歴の位置を後段へ継ぎ、補完の直後はライブの順序器に委ねる。
+  control.videoInitialFill = new VideoInitialFill(isIndependentVideoObject, {
+    deferLiveOrder: true,
+  });
+  transport.setLargestLocation({ group: 1n, object: 1n });
+  control.startInitialVideoFill(transport);
+  try {
+    transport.handleObject(makeStreamVideoObject(1n, 3n));
+    transport.handleFillObject(makeStreamVideoObject(1n, 0n));
+    transport.handleFillObject(makeStreamVideoObject(1n, 1n));
+    assert.deepEqual(
+      control.pendingVideoObjects.map(({ objectId }) => objectId),
+      [0n, 1n],
+    );
+    // 期限内に欠けていた参照を受け取ると、直後に保留されていた Object 3 も続く。
+    transport.handleObject(makeStreamVideoObject(1n, 2n));
+    assert.deepEqual(
+      control.pendingVideoObjects.map(({ objectId }) => objectId),
+      [0n, 1n, 2n, 3n],
+    );
+    control.releasePendingVideoObjects();
+    assert.equal(control.videoPreDecodeStage?.size, 4);
+    assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 0);
+  } finally {
+    await subscriber.close();
+  }
 });
 
 /**
@@ -1940,7 +2174,7 @@ test("requestNewGroup は情報なし時は 0 を送信する", async () => {
 });
 
 /**
- * role なしトラック解決の検証用の制御口
+ * トラック解決の検証用の制御口
  */
 interface SubscriberTrackControl {
   receivedCatalog: Catalog | null;
@@ -2002,17 +2236,63 @@ test("extractTrackInfo: 未解決時は onError が呼ばれ他方メディア�
   assert.match(errors[0].message, /audio track 'missing-audio' not found in catalog/);
 });
 
-test("extractTrackInfo: role ありカタログの名前不一致は先頭を採用する", () => {
-  // 非空時の先頭採用残置 (後方互換) の明示的な pin
-  const { subscriber, errors } = createTestSubscriber({ audio: { trackName: "missing" } });
+test("extractTrackInfo: 明示した名前が無ければ、同じ role の別トラックを採らない", () => {
+  // 音声の既定名に切り替えず、映像は明示した 2 番目のトラックを解決する。
+  const { subscriber, errors } = createTestSubscriber({
+    audio: { trackName: "missing" },
+    video: { trackName: "video-alt" },
+  });
   const control = subscriber as unknown as SubscriberTrackControl;
   control.receivedCatalog = makeCatalog([
     { name: "audio", packaging: "loc", isLive: true, role: "audio" },
+    { name: "video", packaging: "loc", isLive: true, role: "video" },
+    { name: "video-alt", packaging: "loc", isLive: true, role: "video" },
   ]);
 
   control.extractTrackInfo();
 
-  assert.strictEqual(control.audioTrackInfo?.name, "audio");
+  assert.isNull(control.audioTrackInfo);
+  assert.strictEqual(control.videoTrackInfo?.name, "video-alt");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /audio track 'missing' not found in catalog/);
+});
+
+test("extractTrackInfo: 同じ role の候補が無くても別の role の同名トラックを採らない", () => {
+  // 名前を明示した音声と、既定名で探す映像のどちらも、別の role を持つトラックは採れない。
+  const { subscriber, errors } = createTestSubscriber({
+    audio: { trackName: "alternate" },
+    video: {},
+  });
+  const control = subscriber as unknown as SubscriberTrackControl;
+  control.receivedCatalog = makeCatalog([
+    { name: "alternate", packaging: "loc", isLive: true, role: "data" },
+    { name: "video", packaging: "loc", isLive: true, role: "data" },
+  ]);
+
+  control.extractTrackInfo();
+
+  assert.isNull(control.audioTrackInfo);
+  assert.isNull(control.videoTrackInfo);
+  assert.deepEqual(
+    errors.map(({ message }) => message),
+    ["audio track 'alternate' not found in catalog", "video track 'video' not found in catalog"],
+  );
+});
+
+test("extractTrackInfo: 名前を省略したときは既定名を優先し、無ければ同じ role の先頭を採る", () => {
+  const { subscriber, errors } = createTestSubscriber({ audio: {}, video: {} });
+  const control = subscriber as unknown as SubscriberTrackControl;
+  control.receivedCatalog = makeCatalog([
+    { name: "speech", packaging: "loc", isLive: true, role: "audio" },
+    { name: "music", packaging: "loc", isLive: true, role: "audio" },
+    { name: "camera", packaging: "loc", isLive: true, role: "video" },
+    { name: "video", packaging: "loc", isLive: true, role: "video" },
+  ]);
+
+  control.extractTrackInfo();
+
+  assert.strictEqual(control.audioTrackInfo?.name, "speech");
+  assert.strictEqual(control.videoTrackInfo?.name, "video");
   assert.equal(errors.length, 0);
 });
 

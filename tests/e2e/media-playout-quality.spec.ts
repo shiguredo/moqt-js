@@ -27,7 +27,10 @@ test("明示した 500 ms の A/V 目標は実 AudioContext の時計へ換算�
       );
       const timestamp = Math.round((performance.timeOrigin + performance.now()) * 1000);
       const frame = new VideoFrame(video.canvas, { timestamp });
-      playout.trackVideoDecodeInput(timestamp, { timestampKind: "wallClock" });
+      playout.trackVideoDecodeInput(timestamp, {
+        timestampKind: "wallClock",
+        location: { group: 0n, object: 0n },
+      });
       playout.pushVideo(frame);
       const data = harness.createAudioData(timestamp, { fill: 0.2 });
       playout.trackAudioDecodeInput(timestamp, { timestampKind: "wallClock" });

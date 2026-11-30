@@ -14,6 +14,7 @@
  * 出す文言は devtools の UI (英語) と「Copy for LLM」の両方に使うため英語にする。
  */
 
+import type { AvSyncStats } from "moqt-js";
 import {
   AUDIO_PUBLISH_CATCH_UP_PENDING_TIMEOUT_MS,
   type AudioPublishCatchUpStats,
@@ -23,7 +24,6 @@ import {
   PLAYOUT_BASE_UNSHARED_HOLD_MS,
   syncCompensationLimitMs,
 } from "../../../src/playout/timeline.ts";
-import type { AvSyncSnapshot } from "../signals/subscriber";
 
 /** 警告の識別子 (devtools の説明とテストが参照する) */
 export type PreconditionWarningId =
@@ -309,7 +309,7 @@ function formatMs(value: number): string {
  */
 export function detectSubscriberWarnings(
   previous: SubscriberWarningState | null,
-  snapshot: AvSyncSnapshot,
+  snapshot: AvSyncStats,
   nowMs: number,
   audioOutput: SubscriberAudioOutputInput | null = null,
 ): SubscriberWarningUpdate {

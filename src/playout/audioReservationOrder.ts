@@ -1,4 +1,5 @@
 import type { Location } from "../message/types";
+import type { AudioPlayoutBasis } from "./audioPlayout";
 import type { PlayoutTimestampKind } from "./decodeInputTimestamps";
 
 // TIMESTAMP の整数マイクロ秒への丸めを、別の媒体区間への逆行とみなさない。
@@ -18,6 +19,7 @@ export interface OrderedAudioMedia {
 }
 
 interface Gap {
+  readonly basis: AudioPlayoutBasis;
   readonly after: number;
   readonly before: number;
   readonly startAtSeconds: number;
@@ -68,21 +70,30 @@ export class AudioReservationOrder {
   private untimedSinceLatest = false;
   private readonly gaps: Gap[] = [];
 
-  plan(media: OrderedAudioMedia | null, writableFromSeconds: number): AudioReservationPlacement {
+  plan(
+    media: OrderedAudioMedia | null,
+    writableFromSeconds: number,
+    timestampDiscontinuity = false,
+  ): AudioReservationPlacement {
     while ((this.gaps[0]?.endAtSeconds ?? Infinity) <= writableFromSeconds) this.gaps.shift();
     const latest = this.latest;
-    if (media === null || latest === null) return { kind: "append" };
+    if (media === null) return { kind: "append" };
     const locationOrder = compareLocated(media.location, this.latestLocation);
     if (locationOrder === 0) return { kind: "drop" };
-    if (media.kind !== latest.media.kind) return { kind: locationOrder === -1 ? "drop" : "append" };
+    if (latest === null || media.kind !== latest.media.kind) {
+      return { kind: locationOrder === -1 ? "drop" : "append" };
+    }
 
     const start = media.timestampMicroseconds;
     const stop = mediaEnd(media);
     const previousEnd = mediaEnd(latest.media);
     // 壁時計補正で別の Object の時刻ラベルは前後し得る。両方の位置が分かれば位置を優先する。
-    // 直前の出力の位置が不明なら、過去の既知の位置より新しいだけでは追記を許さない。
+    // 直前の出力の位置が不明でも、時間軸の段差と既知の位置の前進が両方あれば再開する。
+    // 時刻だけでは段差と古い Object の遅着を区別できないので、基準を自動では捨てない。
     if (
-      (locationOrder === 1 && latest.media.location !== undefined && !this.untimedSinceLatest) ||
+      (locationOrder === 1 &&
+        (timestampDiscontinuity ||
+          (latest.media.location !== undefined && !this.untimedSinceLatest))) ||
       (locationOrder !== -1 && start > latest.media.timestampMicroseconds && stop > previousEnd)
     )
       return { kind: "append" };
@@ -126,6 +137,7 @@ export class AudioReservationOrder {
     media: OrderedAudioMedia | null,
     startAtSeconds: number,
     playedSeconds: number,
+    basis: AudioPlayoutBasis,
   ): void {
     if (media === null) {
       // 時刻が分からない実音をまたいで、過去の媒体と出力の対応を引き伸ばさない。
@@ -146,6 +158,7 @@ export class AudioReservationOrder {
       const before = media.timestampMicroseconds;
       if (before - after > MEDIA_ROUNDING_MICROSECONDS && startAtSeconds > latest.endAtSeconds)
         this.gaps.push({
+          basis,
           after,
           before,
           startAtSeconds: latest.endAtSeconds,
@@ -195,10 +208,15 @@ export class AudioReservationOrder {
     if (this.gaps.length > MAX_OPEN_GAPS) this.gaps.splice(0, this.gaps.length - MAX_OPEN_GAPS);
   }
 
-  reset(): void {
+  /** 時刻基準だけを使い直す。既知の購読位置は巻き戻さない。 */
+  resetTimestampOrder(): void {
     this.latest = null;
-    this.latestLocation = undefined;
     this.gaps.length = 0;
     this.untimedSinceLatest = false;
+  }
+
+  reset(): void {
+    this.resetTimestampOrder();
+    this.latestLocation = undefined;
   }
 }

@@ -282,7 +282,6 @@ function summarizeSubscriber(stats: DevtoolsSubscriberStats): string {
     `concealments=${audio.playoutConcealments}`,
     `gapCount=${audio.playoutTiming.gapCount}`,
     `gapMs=${audio.playoutTiming.gapMs.toFixed(0)}`,
-    `unrecoverableGapMs=${audio.playoutTiming.unrecoverableGapMs.toFixed(0)}`,
     `boundaryStepCount=${audio.playoutTiming.boundaryStepCount}`,
     `lateStartCount=${audio.playoutTiming.lateStartCount}`,
     `catchUpStarts=${audio.playoutCatchUp.catchUpStarts}`,

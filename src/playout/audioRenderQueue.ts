@@ -20,7 +20,8 @@ export interface AudioRenderBlock {
 export interface AudioRenderBlockMessage {
   readonly type: "block";
   readonly block: AudioRenderBlock;
-  readonly repair?: true;
+  /** 差し込みの場合だけ持つ予約 ID。Worklet は同じ ID で受理・拒否を通知する。 */
+  readonly repairId?: number;
 }
 
 interface QueuedBlock extends AudioRenderBlock {

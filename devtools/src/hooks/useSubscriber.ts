@@ -12,6 +12,7 @@ import {
   type Catalog,
   type MoqtObject,
   type DebugMessage,
+  type AvSyncStats,
   type CatalogTrack,
   type Session,
   type Subscriber,
@@ -81,10 +82,6 @@ import {
   summarizeAudioLevel,
   waveformSampleCount,
 } from "../utils/audioLevel";
-import {
-  subtractAudioPlayoutCumulative,
-  type AudioPlayoutCumulative,
-} from "../utils/audioPlayoutCumulative";
 import { base64ToArrayBuffer } from "../utils/base64";
 import {
   decodeMessageEventTimeline,
@@ -229,7 +226,10 @@ export function createTracksSubscriptionCallbacks(
   signal: AbortSignal,
   namespacePrefix: readonly string[],
   subscribedTracks: readonly SubscribedTrackEntry[],
-  options: { onError?: (error: Error) => void } = {},
+  options: {
+    onError?: (error: Error) => void;
+    playoutTiming?: PlayoutTimingStats | undefined;
+  } = {},
 ): TracksSubscriptionCallbacks {
   // 比較は Full Track Name の区切り文字の曖昧さを避ける比較キーで行う
   // (namespace ["a"] + "b/c" と namespace ["a","b"] + "c" を区別する)
@@ -247,6 +247,9 @@ export function createTracksSubscriptionCallbacks(
   const handoffs = {
     video: new PublishedTrackHandoff({
       requireNewGroup: true,
+      bufferLeadingDeltas: subscribedTracks.some(
+        (entry) => entry.kind === "video" && entry.objectMapping === true,
+      ),
       canStart: isIndependentVideoObject,
       onResume: (subscriber) => {
         instance.subscriber.value = subscriber;
@@ -255,10 +258,17 @@ export function createTracksSubscriptionCallbacks(
         instance.publishedVideoResume?.();
         refreshTrackEndStatus(instance);
       },
-      onObject: (object) => {
+      onObject: (object, _delivery, receivedAtMs) => {
         instance.publishedObjectsReceived.value += 1;
-        instance.publishedVideoHandler?.(object);
+        instance.publishedVideoHandler?.(object, receivedAtMs);
       },
+      ...(options.playoutTiming === undefined
+        ? {}
+        : {
+            onLeadingObjectReceived: (position) => {
+              options.playoutTiming?.recordLeadingObjectReceived(position);
+            },
+          }),
       onSubgroupEnd: (end) => instance.publishedVideoSubgroupEnd?.(end),
       onEnd: (done) => {
         applyTrackEnd(instance, "video", done);
@@ -419,6 +429,7 @@ export async function sendSubscribeTracks(
   signal: AbortSignal,
   namespacePrefix: readonly string[],
   subscribedTracks: readonly SubscribedTrackEntry[],
+  playoutTiming?: PlayoutTimingStats,
 ): Promise<void> {
   if (!shouldSendSubscribeTracks(instance)) {
     return;
@@ -431,6 +442,7 @@ export async function sendSubscribeTracks(
     tracksSubscription = await session.subscribeTracks(
       [...namespacePrefix],
       createTracksSubscriptionCallbacks(instance, signal, namespacePrefix, subscribedTracks, {
+        playoutTiming,
         onError: (error) => {
           loggedError = error;
         },
@@ -483,6 +495,8 @@ export interface SubscribedTrackEntry {
    * "other" は catalog 自身と event timeline である
    */
   readonly kind: "video" | "audio" | "other";
+  /** LOC の Object 単位配送では、再配信も参照より先に差分が到着し得る。 */
+  readonly objectMapping?: true;
 }
 
 export function subscribedTrackNamesForTracksSubscription(
@@ -491,7 +505,11 @@ export function subscribedTrackNamesForTracksSubscription(
 ): SubscribedTrackEntry[] {
   const entries: SubscribedTrackEntry[] = [{ name: CATALOG_TRACK_NAME, kind: "other" }];
   if (tracks.video !== undefined) {
-    entries.push({ name: tracks.video.name, kind: "video" });
+    entries.push({
+      name: tracks.video.name,
+      kind: "video",
+      ...(resolveLocStreamMapping(tracks.video) === "object" ? { objectMapping: true } : {}),
+    });
   }
   if (tracks.audio !== undefined) {
     entries.push({ name: tracks.audio.name, kind: "audio" });
@@ -507,17 +525,16 @@ export function subscribedTrackNamesForTracksSubscription(
  * SUBSCRIBE_TRACKS の PUBLISH から確立した購読を、既存の映像の経路へ流す入口を登録する
  *
  * catalog 経由の SUBSCRIBE が終了した後に publisher が再開すると、PUBLISH で確立した
- * 購読だけが Object を運ぶ。デコーダーと再生の経路は catalog の購読が作ったものを
- * そのまま使い、復帰時は復号の順序と Group の保留をリセットしてキーフレームから
- * 復号し直す。
+ * 購読だけが Object を運ぶ。同じ再生経路を使うが、復帰時に旧映像の保留とデコーダーを
+ * 破棄し、新しい Track Properties でキーフレームから復号し直す。
  *
  * @param instance - 登録先の Subscriber
  * @param handler - 映像の Object を流す関数
- * @param resume - publisher の再開時に復号の順序をリセットする関数
+ * @param resume - publisher の再開時に映像の供給元を切り替える関数
  */
 export function attachPublishedVideoHandlers(
   instance: sub.SubscriberInstance,
-  handler: (object: MoqtObject) => void,
+  handler: NonNullable<sub.SubscriberInstance["publishedVideoHandler"]>,
   resume: () => void,
   subgroupEnd?: (end: SubgroupStreamEnd) => void,
 ): void {
@@ -787,7 +804,7 @@ const MAX_PENDING_FRAMES = 12;
 /**
  * 復号の出力で TIMESTAMP の種類と位置を引くために覚えておく数の上限
  *
- * 再生の入口 (MediaPlayout) の `decodeInputs.maxTracked` に渡す。decoder に渡してから
+ * 再生の入口 (MediaPlayout) の `maxTrackedDecodeInputs` に渡す。decoder に渡してから
  * 出力されるまでの間だけ覚える。出力されなかった (decoder のエラーで捨てられたなど) 分が
  * 残り続けないよう、上限を超えたら古い方から忘れる。
  *
@@ -820,6 +837,7 @@ const PLAYOUT_TIMING_PUBLISH_INTERVAL_MS = 500;
 export function buildVideoDecoderConfig(
   videoTrack: CatalogTrack,
   catalog: Catalog,
+  trackProperties?: ReadonlyArray<Property>,
 ): VideoDecoderConfig {
   if (!videoTrack.codec) {
     throw new Error("video track codec is not specified in catalog");
@@ -832,9 +850,14 @@ export function buildVideoDecoderConfig(
     ...(videoTrack.width !== undefined ? { codedWidth: videoTrack.width } : {}),
     ...(videoTrack.height !== undefined ? { codedHeight: videoTrack.height } : {}),
   };
-  const initData = resolveInitData(catalog, videoTrack);
-  if (initData !== undefined) {
-    decoderConfig.description = base64ToArrayBuffer(initData);
+  // draft-ietf-moq-loc-05 §2.3.2.1 / Table 1: 再配信の Track VIDEO_CONFIG があれば
+  // 古い初期データに優先する。仕様の節番号と要件は将来の版で変わり得る。
+  const description = LOC.resolveVideoProperties(trackProperties, undefined).config;
+  if (description !== undefined) {
+    decoderConfig.description = new Uint8Array(description);
+  } else {
+    const initData = resolveInitData(catalog, videoTrack);
+    if (initData !== undefined) decoderConfig.description = base64ToArrayBuffer(initData);
   }
   return decoderConfig;
 }
@@ -960,15 +983,6 @@ export function buildVideoChunkPlan(
 }
 
 /**
- * 購読の object コールバックで受け取った映像 Object と、受け取った時刻
- *
- * 映像 Object は Group の切り替えの保留 (`GroupSwitchGate`) を通ってから処理するため、
- * 処理する時刻は受け取った時刻より遅れうる。到着の統計は受け取った時刻で求める
- * (`recordVideoArrival`)
- */
-export type { ReceivedVideoObject } from "../../../src/mediaSubscriber/videoInitialFill";
-
-/**
  * 復号前の遅延の段が保持する音声 Object
  *
  * 到着時刻は受信の遅れ (`audio.receiveDelayMs`) と入力の遅れを、復号時ではなく到着時点の
@@ -985,6 +999,62 @@ interface DelayedAudioObject {
 /** Object が占めるバイト数 (受信統計と同じ定義) */
 function objectBufferedBytes(obj: MoqtObject): number {
   return obj.payload.byteLength + (obj.properties?.byteLength ?? 0);
+}
+
+const MAX_VIDEO_CONFIG_OBJECTS = 32;
+const MAX_VIDEO_CONFIG_BYTES = 4 * 1024 * 1024;
+
+/** 復号前の段を出た映像を、同じセッション内でも供給元ごとのチェーンに分ける。 */
+export class SubscriberVideoDecodeQueue {
+  private generation = 0;
+  private configuring: { objects: ReceivedVideoObject[]; bytes: number } | null = null;
+
+  constructor(private readonly chain: { current: Promise<void> }) {}
+
+  reset(): void {
+    this.generation++;
+    this.chain.current = Promise.resolve();
+    this.configuring = null;
+  }
+
+  beginConfiguration(): void {
+    this.reset();
+    this.configuring = { objects: [], bytes: 0 };
+  }
+
+  finishConfiguration(): ReceivedVideoObject[] {
+    const objects = this.configuring?.objects ?? [];
+    this.configuring = null;
+    return objects;
+  }
+
+  append(
+    objects: readonly ReceivedVideoObject[],
+    decode: (received: ReceivedVideoObject) => void,
+  ): void {
+    const pending = this.configuring;
+    if (pending !== null) {
+      // 構成中に期限を迎えたフレームは既に順序が確定している。先頭のキーを残すため、
+      // 上限を超えたフレームを捨てる。構成完了後は遅延の段をもう通さない。
+      for (const received of objects) {
+        if (pending.objects.length >= MAX_VIDEO_CONFIG_OBJECTS) break;
+        const bytes = objectBufferedBytes(received.object);
+        if (pending.bytes + bytes > MAX_VIDEO_CONFIG_BYTES) continue;
+        pending.objects.push(received);
+        pending.bytes += bytes;
+      }
+      return;
+    }
+
+    const generation = this.generation;
+    for (const received of objects) {
+      this.chain.current = this.chain.current
+        .then(() => {
+          if (generation === this.generation) decode(received);
+        })
+        .catch(() => {});
+    }
+  }
 }
 
 /**
@@ -1011,6 +1081,7 @@ export function recordVideoReceived(
   received: ReceivedVideoObject,
   timeOriginMs: number,
   trackProperties: ReadonlyArray<Property> | undefined,
+  recordedAtMs = received.receivedAtMs,
 ): void {
   const obj = received.object;
   let plan: ReturnType<typeof buildVideoChunkPlan> | null = null;
@@ -1027,6 +1098,7 @@ export function recordVideoReceived(
     obj.subgroupId,
     timestampMicros,
     received.receivedAtMs,
+    recordedAtMs,
   );
   if (plan === null || timestampMicros === null) {
     return;
@@ -1035,6 +1107,7 @@ export function recordVideoReceived(
     received.receivedAtMs,
     timestampMicros,
     plan.timestampKind === "wallClock" ? timeOriginMs + received.receivedAtMs : null,
+    recordedAtMs,
   );
 }
 
@@ -1254,6 +1327,7 @@ export function useSubscriber(
 ) {
   // ライブオブジェクトの順次処理用 Promise チェーン (レンダリング間で安定参照)
   const chainRef = useRef<Promise<void>>(Promise.resolve());
+  const videoDecodeQueueRef = useRef(new SubscriberVideoDecodeQueue(chainRef));
   // 音声 object の順次処理用 Promise チェーン (映像とは独立させる)
   const audioChainRef = useRef<Promise<void>>(Promise.resolve());
   // 停止時に音声を鳴らし切る処理 (flush → drain → AudioContext.close)。
@@ -1327,8 +1401,6 @@ export function useSubscriber(
   );
   // flush の間に復号チェーンへ積んだ Object に印を付けるか
   const capturingAudioFlushRef = useRef(false);
-  // 音声の再生を始めた時点の累積の計器 (差の求め方は subtractAudioPlayoutCumulative を参照)
-  const audioPlayoutStatsBaselineRef = useRef<AudioPlayoutCumulative | null>(null);
 
   /** 停止 (drain) の flush 用に、復号前の段の保持分を復号へ流す */
   function flushAudioPreDecode(): number {
@@ -1412,15 +1484,6 @@ export function useSubscriber(
         instance.audioContextBaseLatencyMs.value = null;
         instance.audioContextOutputLatencyMs.value = null;
       },
-      restartAudioPlayoutCumulative: () => {
-        // 入口の統計を 1 回だけ読み、基準と表示に共用する
-        const instance = sub.getSubscriber(subscriberId);
-        const audio = mediaPlayoutRef.current?.getStats().audio ?? null;
-        audioPlayoutStatsBaselineRef.current = readAudioPlayoutCumulative(audio);
-        if (instance !== undefined) {
-          publishAudioPlayoutCumulative(instance, audio);
-        }
-      },
     });
     audioPlaybackControllerRef.current = controller;
     return controller;
@@ -1453,49 +1516,6 @@ export function useSubscriber(
   }
 
   /**
-   * 音声の再生の累積の計器を、入口の統計から取り出す (音声を構成していないときは null)
-   *
-   * @param audio - `getStats()` を 1 回だけ読んだ値 (`getStats().audio`)
-   */
-  function readAudioPlayoutCumulative(
-    audio: MediaPlayoutAudioStats | null,
-  ): AudioPlayoutCumulative | null {
-    if (audio === null) {
-      return null;
-    }
-    return {
-      compressedMs: audio.compressedMs,
-      concealedMs: audio.concealedMs,
-      concealments: audio.concealments,
-    };
-  }
-
-  /**
-   * 音声を加工した量 (時間圧縮と補間) を signal へ写す
-   *
-   * ノイズの切り分けに使う。表示は再生を始めた時点からの差にする
-   * (`subtractAudioPlayoutCumulative`)。復号の出力ごとに読むと音声の出力 1 つごとに入口の
-   * 統計を組み立て直すことになるため、500 ms の反映に合わせる (音を加工した量は、この周期で
-   * 読んでも遅れない)
-   */
-  function publishAudioPlayoutCumulative(
-    instance: sub.SubscriberInstance,
-    audio: MediaPlayoutAudioStats | null,
-  ): void {
-    const cumulative = readAudioPlayoutCumulative(audio);
-    if (cumulative === null) {
-      return;
-    }
-    const difference = subtractAudioPlayoutCumulative(
-      cumulative,
-      audioPlayoutStatsBaselineRef.current,
-    );
-    instance.audioPlayoutCompressedMs.value = difference.compressedMs;
-    instance.audioPlayoutConcealedMs.value = difference.concealedMs;
-    instance.audioPlayoutConcealments.value = difference.concealments;
-  }
-
-  /**
    * 購読を始めるときに、音声と映像の再生の入口を作り直す
    *
    * 時間軸の有効・無効と targetLatency は呼び出し側が決めた値をそのまま渡す。`video: false`
@@ -1517,8 +1537,6 @@ export function useSubscriber(
     // 前の購読の映像の表示 (予約した表示と表示待ち) と、復号へ渡した映像入力の対応表を
     // 捨てる
     mediaPlayoutRef.current?.clearVideoQueue();
-    // 累積の計器は作り直した入口の値 (0) から数える
-    audioPlayoutStatsBaselineRef.current = null;
     const playout = createMediaPlayout({
       jitterBuffer: options.jitterBuffer,
       // jitter buffer が無効のときだけ、到着と復号のゆらぎを吸収するだけの小さな上限を
@@ -1528,12 +1546,8 @@ export function useSubscriber(
       // 復号の出力で入力が引けなかった音に使う、意図した復号前の遅延。購読中に設定が
       // 変わったときは setIntentionalDelayMs で更新する
       intentionalDelayMs: preDecodeDelayRef.current?.delayMs ?? 0,
-      // 音声の同じ TIMESTAMP は位置が一意でないため忘れ、映像は入力順で複数件を保持する。
       // relay の cache から追いつく分を覚えられる上限にする。
-      decodeInputs: {
-        forgetOnDuplicate: true,
-        maxTracked: MAX_TRACKED_DECODE_INPUTS,
-      },
+      maxTrackedDecodeInputs: MAX_TRACKED_DECODE_INPUTS,
       audio: {
         // 計器は signal へ反映する 1 つのインスタンスを渡す (購読を始めるたびに reset する)
         timing: audioPlayoutTimingRef.current,
@@ -1697,11 +1711,13 @@ export function useSubscriber(
     const orderer = videoObjectOrdererRef.current;
     const deadlineMs =
       orderer === null ? videoGroupGateRef.current.holdDeadlineMs : orderer.holdDeadlineMs;
-    if (deadlineMs === null) {
+    const signal = abortControllerRef.current?.signal;
+    if (deadlineMs === null || signal === undefined || signal.aborted) {
       return;
     }
     videoGroupGateTimerRef.current = setTimeout(
       () => {
+        if (signal.aborted) return;
         videoGroupGateTimerRef.current = null;
         const instance = sub.getSubscriber(subscriberId);
         if (instance === undefined || instance.videoTrackEnd.value !== null) {
@@ -1768,9 +1784,11 @@ export function useSubscriber(
 
   /** 映像の復号前の段から復号チェーンへ積む */
   function appendVideoPreDecode(objects: readonly ReceivedVideoObject[]): void {
-    for (const received of objects) {
-      chainRef.current = chainRef.current.then(() => handleObject(received)).catch(() => {});
-    }
+    const signal = abortControllerRef.current?.signal;
+    if (signal === undefined || signal.aborted) return;
+    videoDecodeQueueRef.current.append(objects, (received) => {
+      if (!signal.aborted) handleObject(received);
+    });
   }
 
   /**
@@ -1858,7 +1876,7 @@ export function useSubscriber(
    * 2 つのトラックを別々の時計として扱い始めた (戻った) 時点が、A/V のずれが広がる
    * 原因になる。判定と本文は純関数 (`utils/avSyncTransition.ts`) が持つ。
    */
-  function logAvSyncTransition(snapshot: sub.AvSyncSnapshot): void {
+  function logAvSyncTransition(snapshot: AvSyncStats): void {
     const transition = detectAvSyncTransition(avSyncStateRef.current, snapshot, subscriberId);
     avSyncStateRef.current = transition.state;
     if (transition.log !== null) {
@@ -1951,7 +1969,7 @@ export function useSubscriber(
       instance.audioDelay.value = currentAudioDelay(audio);
       publishAudioPlayoutCatchUp(instance, audio);
       // 音声を加工した量 (時間圧縮と補間) も同じ周期で写す (復号の出力ごとには読まない)
-      publishAudioPlayoutCumulative(instance, audio);
+      sub.publishAudioPlayoutCumulative(instance, audio);
     }, PLAYOUT_TIMING_PUBLISH_INTERVAL_MS);
   }
 
@@ -1975,7 +1993,7 @@ export function useSubscriber(
     instance.audioHostDelay.value = hostDelayTrackerRef.current.snapshot(currentMs);
     instance.audioDelay.value = currentAudioDelay(audio);
     publishAudioPlayoutCatchUp(instance, audio);
-    publishAudioPlayoutCumulative(instance, audio);
+    sub.publishAudioPlayoutCumulative(instance, audio);
   }
 
   /**
@@ -2381,6 +2399,7 @@ export function useSubscriber(
             // configure は未処理の出力を捨てる。復号の通し番号の対応と drain の flush の
             // 待ちをそのままにすると、以後の対応がずれて drain が早く終わる
             audioStopRef.current.discardFlushedOutputs();
+            mediaPlayoutRef.current?.clearAudioDecodeInputs();
             await audioDecoderInstance.configure(audioCodec, sampleRate, channels, description);
             appliedAudioConfig = description;
           } catch (error) {
@@ -2839,6 +2858,7 @@ export function useSubscriber(
       // 復号器の reset は未処理の投入と未到着の出力を捨てる。通し番号の対応と drain の
       // flush の待ちをそのままにすると、以後の対応がずれて drain が早く終わる
       audioStopRef.current.discardFlushedOutputs();
+      mediaPlayoutRef.current?.clearAudioDecodeInputs();
       await audioDecoderInstance.reset();
     } catch (error) {
       console.error(`[${subscriberId}] failed to reset audio decoder for catch-up:`, error);
@@ -2964,7 +2984,7 @@ export function useSubscriber(
     return true;
   };
 
-  const handleObject = async (received: ReceivedVideoObject): Promise<void> => {
+  const handleObject = (received: ReceivedVideoObject): void => {
     const obj = received.object;
     const instance = sub.getSubscriber(subscriberId);
     if (!instance) return;
@@ -3043,16 +3063,15 @@ export function useSubscriber(
         instance.keyFramesDecoded.value += 1;
       }
 
-      playoutTimingRef.current.recordDecodeStart(performance.now(), plan.timestamp);
+      const { timestamp, timestampKind } = plan;
+      const location = { group: obj.groupId, object: obj.objectId };
+      const playout = mediaPlayoutRef.current;
+      playoutTimingRef.current.recordDecodeStart(performance.now(), timestamp);
       // LOC の時刻が無い場合も、復号出力から位置を引ける timestamp を使う。
       const decodeTimestamp =
-        mediaPlayoutRef.current?.trackVideoDecodeInput(
-          plan.timestampKind === "none" ? undefined : plan.timestamp,
-          {
-            timestampKind: plan.timestampKind,
-            location: { group: obj.groupId, object: obj.objectId },
-          },
-        ) ?? plan.timestamp;
+        (timestampKind === "none"
+          ? playout?.trackVideoDecodeInput(undefined, { timestampKind, location })
+          : playout?.trackVideoDecodeInput(timestamp, { timestampKind, location })) ?? timestamp;
       const chunk = new EncodedVideoChunk({
         type: plan.type,
         timestamp: decodeTimestamp,
@@ -3200,6 +3219,123 @@ export function useSubscriber(
       if (isCurrentAttempt()) instance.isSettingUp.value = false;
     }
   };
+
+  function ownsVideoDecoder(
+    instance: sub.SubscriberInstance,
+    signal: AbortSignal,
+    decoder: DecoderWrapper,
+  ): boolean {
+    return (
+      !signal.aborted &&
+      abortControllerRef.current?.signal === signal &&
+      sub.getSubscriber(subscriberId) === instance &&
+      instance.decoder.value === decoder
+    );
+  }
+
+  function createVideoDecoder(
+    instance: sub.SubscriberInstance,
+    signal: AbortSignal,
+    useWorker: boolean,
+  ): DecoderWrapper {
+    const restartAfterError = async (error: Error): Promise<void> => {
+      if (!ownsVideoDecoder(instance, signal, decoder)) return;
+      const restarted = await decoder.reset();
+      // 同じセッションで新しい PUBLISH へ切り替わっても、旧復旧で表示や後始末を上書きしない。
+      if (!ownsVideoDecoder(instance, signal, decoder)) return;
+      // 復旧で破棄された入力を、新しい同一 timestamp の出力と取り違えない。
+      mediaPlayoutRef.current?.clearVideoDecodeInputs();
+      if (restarted) {
+        // 位置は保ったまま、復号器が失った参照を受け直す。
+        videoDecodeOrderRef.current.requireKeyFrame();
+        // draft-ietf-moq-transport-23 §9.19.19: DYNAMIC_GROUPS=1 を広告する Track に限り、
+        // 構成後に REQUEST_UPDATE で新しい Group を要求する。仕様はドラフトで変更され得る。
+        const activeSubscriber = instance.subscriber.value;
+        if (activeSubscriber && supportsDynamicGroups(activeSubscriber.trackProperties)) {
+          await requestNewGroup();
+        }
+        return;
+      }
+      // 予算切れなどで復旧できない場合は受信のたびに復号器を作り直さない。
+      instance.status.value = "error";
+      instance.statusMessage.value = `Failed: decoder restart failed: ${error.message}`;
+      teardownSubscriber();
+    };
+    const decoder = new DecoderWrapper(useWorker, {
+      output: ({ frame }) => {
+        if (!ownsVideoDecoder(instance, signal, decoder)) {
+          frame.close();
+          return;
+        }
+        playoutTimingRef.current.recordDecodeOutput(performance.now(), frame.timestamp);
+        presentFrame(frame);
+      },
+      error: (error) => {
+        if (!ownsVideoDecoder(instance, signal, decoder)) return;
+        console.error(`[${subscriberId}] Decoder error:`, error);
+        instance.decodeErrors.value += 1;
+        // コピーしたログから表示停止と復号失敗を照合できるように、購読中の位置を添える。
+        const location = instance.subscriber.value?.largestReceivedLocation;
+        addLog("error", `[${subscriberId}] video decoder error`, {
+          message: error.message,
+          groupId: location?.group.toString() ?? null,
+          objectId: location?.object.toString() ?? null,
+        });
+        void restartAfterError(error);
+      },
+    });
+    return decoder;
+  }
+
+  /** 採用済みの PUBLISH に映像の所有権を移し、構成中に期限を迎えた映像は待たせる。 */
+  async function resumePublishedVideo(
+    instance: sub.SubscriberInstance,
+    signal: AbortSignal,
+    useWorker: boolean,
+    track: CatalogTrack,
+    catalog: Catalog,
+  ): Promise<void> {
+    // AbortSignal は同じままなので、復号チェーンも明示的に旧世代化する。
+    const previous = instance.decoder.value;
+    const decoder = createVideoDecoder(instance, signal, useWorker);
+    videoDecodeQueueRef.current.beginConfiguration();
+    instance.decoderConfigured.value = false;
+    instance.decoder.value = decoder;
+    try {
+      previous?.close();
+      resetInitialVideoFill();
+      videoDecodeOrderRef.current.reset();
+      resetVideoGroupGate();
+      preDecodeDelayRef.current?.clearVideo();
+      mediaPlayoutRef.current?.clearVideoQueue();
+      videoCatchUpGateRef.current.reset();
+      refreshCatchUpPending(instance);
+      if (!ownsVideoDecoder(instance, signal, decoder)) return;
+
+      // 初回の Catalog 設定は Track VIDEO_CONFIG がない場合のフォールバックとする。
+      // 入力の TIMESCALE も以降は採用済みの購読の Track Properties で解決する。
+      const config = buildVideoDecoderConfig(
+        track,
+        catalog,
+        instance.subscriber.value?.trackProperties,
+      );
+      await decoder.configure(config);
+    } catch (error) {
+      if (!ownsVideoDecoder(instance, signal, decoder)) return;
+      videoDecodeQueueRef.current.reset();
+      decoder.close();
+      instance.decoderState.value = decoder.state;
+      instance.decodeErrors.value += 1;
+      addLog("error", `[${subscriberId}] failed to configure republished video decoder`, {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    if (!ownsVideoDecoder(instance, signal, decoder)) return;
+    instance.decoderConfigured.value = true;
+    instance.decoderState.value = decoder.state;
+    appendVideoPreDecode(videoDecodeQueueRef.current.finishConfiguration());
+  }
 
   const startSubscribing = async (): Promise<void> => {
     const instance = sub.getSubscriber(subscriberId);
@@ -3503,6 +3639,7 @@ export function useSubscriber(
         signal,
         namespaceArray,
         catalogState.subscribedTracks,
+        playoutTimingRef.current,
       );
 
       // event timeline トラックがあれば購読する。映像 / 音声の購読を待たせないよう、
@@ -3522,69 +3659,11 @@ export function useSubscriber(
         return;
       }
       const videoTrackFromCatalog = catalogState.tracks.video;
-      const actualTrackName = videoTrackFromCatalog.name;
 
       instance.statusMessage.value = "Preparing decoder...";
 
-      // デコーダーのエラー後に再初期化する。再初期化できなかった場合は、受信のたびに
-      // Worker と VideoDecoder を作り直し続けないよう購読を止める。error コールバックは
-      // 同期のため、reset() の結果はこの非同期関数の中で await して見る
-      const restartDecoderAfterError = async (error: Error): Promise<void> => {
-        // 停止した購読では再初期化しない。reset() の configure は await の後に Worker と
-        // VideoDecoder を作るため、停止と重なると誰も破棄しないものが残る
-        if (signal.aborted) {
-          return;
-        }
-        const restarted = await decoderInstance.reset();
-        // 停止した購読の結果で表示と後始末を上書きしない (停止後は reset() が打ち切りで
-        // false を返しても、購読は既に teardownSubscriber が終えている)
-        if (signal.aborted) {
-          return;
-        }
-        // 復旧で破棄された入力を、新しい同一 timestamp の出力と取り違えない。
-        mediaPlayoutRef.current?.clearVideoDecodeInputs();
-        if (restarted) {
-          // 復号器を作り直すと参照フレームを失うため、キーフレーム待ちへ戻す。
-          // 位置は保ち、復旧中に遅着した古い Group や Object を再び復号しない。
-          // 定期間隔が長い配信で自然な次の Group を待つと、映像が数秒間止まる。
-          videoDecodeOrderRef.current.requireKeyFrame();
-          // draft-ietf-moq-transport-23 §9.19.19: DYNAMIC_GROUPS=1 を広告する Track に限り、
-          // REQUEST_UPDATE で新しい Group を要求できる。仕様はドラフトであり変更され得る。
-          // 要求は復号器の再構成後に送り、届いたキーフレームを再構成中に捨てないようにする。
-          const activeSubscriber = instance.subscriber.value;
-          if (activeSubscriber && supportsDynamicGroups(activeSubscriber.trackProperties)) {
-            await requestNewGroup();
-          }
-          return;
-        }
-        // 再初期化しなかった理由 (予算切れ / 設定無し / close 済み / 対応確認の失敗 /
-        // 構成の失敗) は reset() が警告に出している。表示は startSubscribing の外側の
-        // catch と同じ形にし、同じ後始末を行う
-        instance.status.value = "error";
-        instance.statusMessage.value = `Failed: decoder restart failed: ${error.message}`;
-        teardownSubscriber();
-      };
-
-      const decoderInstance = new DecoderWrapper(settings.useDedicatedWorker.value, {
-        output: ({ frame }) => {
-          playoutTimingRef.current.recordDecodeOutput(performance.now(), frame.timestamp);
-          presentFrame(frame);
-        },
-        error: (error) => {
-          if (signal.aborted) return;
-          console.error(`[${subscriberId}] Decoder error:`, error);
-          instance.decodeErrors.value += 1;
-          // Console だけでなくコピーするログにも残し、長い表示停止と復号失敗を照合できるようにする。
-          const location = instance.subscriber.value?.largestReceivedLocation;
-          addLog("error", `[${subscriberId}] video decoder error`, {
-            message: error.message,
-            groupId: location?.group.toString() ?? null,
-            objectId: location?.object.toString() ?? null,
-          });
-          // デコーダーをリセットして次のキーフレームを待つ
-          void restartDecoderAfterError(error);
-        },
-      });
+      const useWorker = settings.useDedicatedWorker.value;
+      const decoderInstance = createVideoDecoder(instance, signal, useWorker);
 
       // デコーダを Catalog から取得した videoTrack で設定する。
       // draft-ietf-moq-msf-02 §5.2.14 (initRef) → §5.1.7 (initDataList) 経路で initData
@@ -3606,20 +3685,16 @@ export function useSubscriber(
       instance.decoder.value = decoderInstance;
 
       await decoderInstance.configure(decoderConfig);
-      // 構成した decoder はキーフレームから復号を始める
-      videoDecodeOrderRef.current.reset();
-
       // configure await 中に中断された場合、中断元の teardownSubscriber も
       // instance.decoder 経由で close する。configure が解決してから中断された場合は
       // ここで閉じる。DecoderWrapper.close は同期メソッドで冪等、例外を投げない。
-      if (
-        checkAborted(signal, () => {
-          decoderInstance.close();
-        })
-      ) {
+      if (!ownsVideoDecoder(instance, signal, decoderInstance)) {
+        decoderInstance.close();
         return;
       }
 
+      // 構成した decoder はキーフレームから復号を始める
+      videoDecodeOrderRef.current.reset();
       instance.decoderConfigured.value = true;
       instance.decoderState.value = decoderInstance.state;
       instance.codec.value = codecDisplay;
@@ -3649,10 +3724,14 @@ export function useSubscriber(
       // 映像の Object を既存の映像パイプラインへ流す。SUBSCRIBE_TRACKS の PUBLISH から
       // 確立した購読も、catalog 経由の SUBSCRIBE が終了した後に publisher が再開したら
       // ここへ流して表示を戻す (instance.publishedVideoHandler)。
-      const enqueueVideoObject = (obj: MoqtObject): void => {
-        if (!isCurrentAttempt()) return;
+      const enqueueVideoObject = (obj: MoqtObject, receivedAtMs?: number): void => {
+        if (signal.aborted || !isCurrentAttempt()) return;
+        const recordedAtMs = performance.now();
         // 受け取った時刻で到着を記録し、時刻を Object と一緒に保留へ渡す
-        const received: ReceivedVideoObject = { object: obj, receivedAtMs: performance.now() };
+        const received: ReceivedVideoObject = {
+          object: obj,
+          receivedAtMs: receivedAtMs ?? recordedAtMs,
+        };
         // TIMESTAMP の種類は Track の TIMESCALE でも変わるため、Track Properties も渡す
         // (SUBSCRIBE_OK の到着前に届いた Object では Object の Properties だけで判定する)
         recordVideoReceived(
@@ -3660,6 +3739,7 @@ export function useSubscriber(
           received,
           performance.timeOrigin,
           instance.subscriber.value?.trackProperties,
+          recordedAtMs,
         );
         // fill の終端には subgroupEnd が来ないため、ライブの Group 保留に登録しない。
         if (obj.fillDelivered) {
@@ -3685,7 +3765,7 @@ export function useSubscriber(
 
       // Subgroup の stream の終わりで、保留していた次の Group の Object を渡す
       const handleVideoSubgroupEnd = (end: SubgroupStreamEnd): void => {
-        if (!isCurrentAttempt()) return;
+        if (signal.aborted || !isCurrentAttempt()) return;
         // stream の終わり方を記録する。RESET_STREAM は relay が Group の途中で配信を
         // やめたことを示すため、ログにも残す (ログの時刻で relay のログと突き合わせる)
         playoutTimingRef.current.recordSubgroupEnd(
@@ -3711,11 +3791,14 @@ export function useSubscriber(
       const subscriberInstance = await subscribeTrack(
         session,
         namespaceArray,
-        actualTrackName,
+        videoTrackFromCatalog.name,
         {
-          object: enqueueVideoObject,
+          object: (object) => {
+            if (ownsVideoDecoder(instance, signal, decoderInstance)) enqueueVideoObject(object);
+          },
           fillEnd: () => {
             if (
+              signal.aborted ||
               !isCurrentAttempt() ||
               videoInitialFill === null ||
               videoInitialFillRef.current !== videoInitialFill
@@ -3726,6 +3809,7 @@ export function useSubscriber(
           },
           fillError: (error) => {
             if (
+              signal.aborted ||
               !isCurrentAttempt() ||
               videoInitialFill === null ||
               videoInitialFillRef.current !== videoInitialFill
@@ -3735,8 +3819,15 @@ export function useSubscriber(
             videoInitialFill.abandon();
             updateInitialVideoFill();
           },
-          subgroupEnd: handleVideoSubgroupEnd,
+          subgroupEnd: (end) => {
+            if (ownsVideoDecoder(instance, signal, decoderInstance)) handleVideoSubgroupEnd(end);
+          },
           end: (publishDone) => {
+            // 再配信が採用された後では、元の SUBSCRIBE の終端で新しい購読を終了にしない。
+            if (!ownsVideoDecoder(instance, signal, decoderInstance)) {
+              logPublishDoneEnd(instance.id, "video stream ended", publishDone);
+              return;
+            }
             if (isCurrentAttempt() && videoInitialFillRef.current === videoInitialFill) {
               resetInitialVideoFill();
               resetVideoGroupGate();
@@ -3751,6 +3842,7 @@ export function useSubscriber(
             );
           },
           error: (error) => {
+            if (!ownsVideoDecoder(instance, signal, decoderInstance)) return;
             console.error(`[${subscriberId}] Subscriber error:`, error);
             trackCallbacks.error(error);
           },
@@ -3804,12 +3896,14 @@ export function useSubscriber(
         instance,
         enqueueVideoObject,
         () => {
-          resetInitialVideoFill();
-          videoDecodeOrderRef.current.reset();
-          resetVideoGroupGate();
-          decoderInstance.resetKeyframeWait();
-          videoCatchUpGateRef.current.reset();
-          refreshCatchUpPending(instance);
+          // 再配信の最初の Object が同期的に届くため、待ちを有効にしてから構成を始める。
+          void resumePublishedVideo(
+            instance,
+            signal,
+            useWorker,
+            videoTrackFromCatalog,
+            catalogValue,
+          );
         },
         handleVideoSubgroupEnd,
       );
@@ -3873,6 +3967,12 @@ export function useSubscriber(
     // 進行中の startSubscribing を unsubscribe() 完了を待たずに中断する。
     // controller の null 化は teardownSubscriber 側で行う。
     abortControllerRef.current?.abort();
+    // 映像は鳴らし切る対象ではない。購読解除や音声 drain を待つ前に、保留の期限と表示予約を消す。
+    videoDecodeQueueRef.current.reset();
+    resetInitialVideoFill();
+    resetVideoGroupGate();
+    preDecodeDelayRef.current?.clearVideo();
+    mediaPlayoutRef.current?.clearVideoQueue();
     instance.status.value = "disconnected";
     instance.statusMessage.value = "Disconnecting...";
 
@@ -3903,6 +4003,7 @@ export function useSubscriber(
     const stoppingPlayout = mediaPlayoutRef.current;
     // 表示待ちのフレームと復号へ渡した映像入力の対応表はすぐに捨てる。teardown 後に古い
     // フレームを描画しない
+    videoDecodeQueueRef.current.reset();
     stoppingPlayout?.clearVideoQueue();
     // 受信から表示までの時間の統計の記録を止める
     stopPlayoutTiming();

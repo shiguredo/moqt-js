@@ -109,7 +109,7 @@ test("購読者の実 Context を準備し、時計を初期化して累積の�
     };
     try {
       await control.createOutputStream();
-      const offset = playout.audio.session.clock.currentOffsetMs;
+      const mappedMs = playout.audio.session.clock.toPerformanceMs(0);
       const data = new AudioData({
         format: "f32",
         sampleRate: 48000,
@@ -124,7 +124,7 @@ test("購読者の実 Context を準備し、時計を初期化して累積の�
       return {
         before,
         after: scheduler.compressed,
-        offset,
+        mappedMs,
         status,
         sampleRate: control.audioOutput.context.sampleRate,
         tracks: control.audioOutput.destination.stream.getAudioTracks().length,
@@ -135,7 +135,7 @@ test("購読者の実 Context を準備し、時計を初期化して累積の�
   });
   assert.ok(result.before > 0, "初期化前に圧縮の実績を持つこと");
   assert.equal(result.after, result.before, "Context を作り直しても実績を消さないこと");
-  assert.equal(result.offset, null, "旧 Context の時計を残さないこと");
+  assert.equal(result.mappedMs, null, "旧 Context の時計を残さないこと");
   assert.equal(result.status, "played", "準備した実音声出力へ投入できること");
   assert.equal(result.sampleRate, 48000, "Opus の実際の復号レートで出力すること");
   assert.equal(result.tracks, 1, "実 MediaStream に音声トラックを持つこと");

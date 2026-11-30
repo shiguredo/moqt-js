@@ -10,7 +10,6 @@ export function createAudioControllerHarness() {
   const instance = createSubscriberInstance("audio-controller");
   const mediaPlayoutRef = { current: null as MediaPlayout | null };
   const states: (AudioContextState | null)[] = [];
-  const baselines: unknown[] = [];
   const stage = new PreDecodeDelayStage<AudioData>({
     delayMs: 0,
     bytesOf: (data) => data.numberOfFrames * data.numberOfChannels * 4,
@@ -32,14 +31,12 @@ export function createAudioControllerHarness() {
     getAudioContextSampleRate: () => 48000,
     onAudioContextStateChange: (state) => states.push(state),
     onAudioContextClosed: () => states.push(null),
-    restartAudioPlayoutCumulative: () => baselines.push(mediaPlayoutRef.current?.getStats()),
   });
   return {
     controller,
     instance,
     mediaPlayoutRef,
     states,
-    baselines,
     createPlayout: () => createMediaPlayout({ audio: {} }),
     select: (deviceId: string) => {
       selectedAudioOutputDeviceId.value = deviceId;

@@ -241,6 +241,46 @@ test("失効済みの映像を古い観測や描画通知で同期に戻さな�
   assert.isTrue(timeline.sharingBases);
 });
 
+test("媒体時刻が同じか戻った出力では、同期相手の期限を延長しない", () => {
+  const timeline = timelineOf();
+  const observe = (stream: PlayoutStream, atMs: number, mediaMs: number): void => {
+    timeline.observe(stream, TIME_ORIGIN_MS + atMs, (TIME_ORIGIN_MS + mediaMs) * 1000);
+  };
+  for (let atMs = 0; atMs <= 1000; atMs += 20) {
+    observe("audio", atMs, atMs);
+    observe("video", atMs, atMs);
+  }
+
+  // 音声の Object が届いても、媒体時刻が進まなければ共有の根拠は最後の 1000 ms の観測である。
+  for (let atMs = 1020; atMs < 1500; atMs += 20) {
+    observe("audio", atMs, atMs % 40 === 0 ? 1000 : 999);
+    observe("video", atMs, atMs);
+  }
+  assert.isTrue(timeline.sharingBases);
+  observe("audio", 1500, 1000);
+  observe("video", 1500, 1500);
+  assert.isFalse(timeline.sharingBases);
+  assert.equal(timeline.delayBreakdown.unsharedReason, "unobserved");
+  const epoch = timeline.audioPresentationEpoch;
+  // 時刻の推定窓 (10 秒) を超えても、進行しないデータで正常な基準を置き換えない。
+  for (let atMs = 1520; atMs <= 14_000; atMs += 20) {
+    observe("audio", atMs, atMs % 40 === 0 ? 1000 : 999);
+    observe("video", atMs, atMs);
+  }
+  assert.equal(
+    timeline.audioPresentationEpoch,
+    epoch,
+    "同じ位置に留まっても時計の段差としないこと",
+  );
+  assert.equal(timeline.delayBreakdown.unsharedReason, "unobserved");
+  observe("audio", 14_020, 14_020);
+  observe("video", 14_020, 14_020);
+  assert.equal(timeline.audioPresentationEpoch, epoch, "復帰を時計補正と取り違えないこと");
+  assert.isFalse(timeline.sharingBases, "1 回の進行で復帰を確定しないこと");
+  observe("audio", 14_040, 14_040);
+  assert.isTrue(timeline.sharingBases);
+});
+
 for (const stream of ["audio", "video", "arrival"] as const) {
   test(`出力時計の観測が止まっても ${stream} の到着で先行量の 1 秒窓を更新する`, () => {
     const timeline = timelineOf();

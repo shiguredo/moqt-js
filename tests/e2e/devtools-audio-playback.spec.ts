@@ -23,10 +23,9 @@ const AUDIO_PLAYBACK_ITEMS = {
   playedFrames: "subscriber-audio-playback-played-frames",
   playedMs: "subscriber-audio-playback-played-ms",
   arrivalPlannedFrames: "subscriber-audio-playback-arrival-planned-frames",
-  unplannedFrames: "subscriber-audio-playback-unplanned-frames",
-  // 鳴らさなかった量 (理由ごとの件数とミリ秒、および合計)。鳴り遅れでは捨てないため、
-  // 理由は backlog / catchUp / error / stopped の 4 つである
+  // 鳴らさなかった量 (理由ごとの件数とミリ秒、および合計)。
   missedBacklogCount: "subscriber-audio-playback-missed-backlog-count",
+  missedStaleMediaCount: "subscriber-audio-playback-missed-staleMedia-count",
   missedCatchUpCount: "subscriber-audio-playback-missed-catchUp-count",
   missedErrorCount: "subscriber-audio-playback-missed-error-count",
   missedStoppedCount: "subscriber-audio-playback-missed-stopped-count",
@@ -40,12 +39,10 @@ const AUDIO_PLAYBACK_ITEMS = {
   // 受信の到着の遅れ。配信側の sendLagMs と対で読む
   receiveDelayMs: "subscriber-audio-receive-delay",
   maxReceiveDelayMs: "subscriber-audio-max-receive-delay",
-  // 補間で埋まらなかった穴と、予約できなかった穴
+  // 実出力の補間で埋まらなかった区間
   gapCount: "subscriber-audio-playback-gap-count",
   gapMs: "subscriber-audio-playback-gap-ms",
   gapMaxMs: "subscriber-audio-playback-gap-max-ms",
-  unrecoverableGapCount: "subscriber-audio-playback-unrecoverable-gap-count",
-  unrecoverableGapMs: "subscriber-audio-playback-unrecoverable-gap-ms",
   // 予約の追い越しと押し直し
   lateStartCount: "subscriber-audio-playback-late-start-count",
   lateStartMaxMs: "subscriber-audio-playback-late-start-max",
@@ -126,9 +123,9 @@ test("subscriber の画面に音声の再生の観測を既定値で出す", asy
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.playedFrames)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.playedMs)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.arrivalPlannedFrames)).toHaveText("0");
-  await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.unplannedFrames)).toHaveText("0");
   // 鳴らさなかった量は、理由ごとと合計の両方を出す (audio → video の順に並ぶ)
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.missedBacklogCount)).toHaveText("0");
+  await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.missedStaleMediaCount)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.missedCatchUpCount)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.missedErrorCount)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.missedStoppedCount)).toHaveText("0");
@@ -143,12 +140,10 @@ test("subscriber の画面に音声の再生の観測を既定値で出す", asy
   // 到着の遅れはまだ観測していない
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.receiveDelayMs)).toHaveText("-");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.maxReceiveDelayMs)).toHaveText("-");
-  // 穴・予約不能の穴・予約の追い越しと押し直し・境界の段差は 0 から始まる
+  // 未補間区間、予約の追い越しと押し直し、境界の段差は 0 から始まる。
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.gapCount)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.gapMs)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.gapMaxMs)).toHaveText("0");
-  await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.unrecoverableGapCount)).toHaveText("0");
-  await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.unrecoverableGapMs)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.lateStartCount)).toHaveText("0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.lateStartMaxMs)).toHaveText("0.0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.pushStartCount)).toHaveText("0");

@@ -383,7 +383,7 @@ test("estimateRefreshMs: コールバックが飛んでも通常の間隔を拾�
 });
 
 test("VideoDecodeInputs: TIMESTAMP の種類と位置を覚え、引くと忘れる", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 8 });
+  const inputs = new VideoDecodeInputs(8);
   inputs.remember(1_000, {
     timestampKind: "wallClock",
     location: { group: 3n, object: 7n },
@@ -399,19 +399,32 @@ test("VideoDecodeInputs: TIMESTAMP の種類と位置を覚え、引くと忘れ
   assert.equal(inputs.size, 0);
 });
 
-test("VideoDecodeInputs: TIMESTAMP を持たない Object は覚えず、覚えていた分も忘れる", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 8 });
-  // TIMESTAMP を持たない Object は decoder へ 0 を渡すため、0 で引けると誤って対応づける
-  inputs.remember(0, { timestampKind: "none", location: { group: 0n, object: 0n } });
-  assert.isUndefined(inputs.take(0));
+test("VideoDecodeInputs: 時刻と種類が食い違う入力を拒否し、保持済みの位置を消さない", () => {
+  const inputs = new VideoDecodeInputs(8);
+  const timed = { timestampKind: "mediaTime", location: { group: 1n, object: 1n } } as const;
+  const untimed = { timestampKind: "none", location: { group: 1n, object: 2n } } as const;
+  inputs.remember(0, timed);
 
-  inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 1n, object: 1n } });
-  inputs.remember(1_000, { timestampKind: "none", location: { group: 1n, object: 2n } });
-  assert.isUndefined(inputs.take(1_000));
+  // 0 は有効なメディア時刻である。不正な入力を時刻無しとして受け付け、0 の位置を消さない。
+  assert.throws(() => {
+    // @ts-expect-error 型検査を通さない呼び出しでも拒否することを確認する
+    inputs.remember(0, untimed);
+  }, /got 0 for none/);
+  assert.throws(() => {
+    // @ts-expect-error 時刻の種類だけでは実時刻として扱えない
+    inputs.remember(undefined, timed);
+  }, /got undefined for mediaTime/);
+  assert.throws(() => {
+    // @ts-expect-error JavaScript で null を渡しても合成時刻へ変換しない
+    inputs.remember(null, timed);
+  }, /got null for mediaTime/);
+  assert.throws(() => inputs.remember(Number.NaN, timed), /got NaN for mediaTime/);
+  assert.equal(inputs.size, 1);
+  assert.deepEqual(inputs.take(0), timed);
 });
 
 test("VideoDecodeInputs: 同じ TIMESTAMP の出力も入力順に位置を引く", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 8 });
+  const inputs = new VideoDecodeInputs(8);
   inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 1n, object: 1n } });
   inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 2n, object: 1n } });
 
@@ -421,7 +434,7 @@ test("VideoDecodeInputs: 同じ TIMESTAMP の出力も入力順に位置を引�
 });
 
 test("VideoDecodeInputs: 同じ TIMESTAMP の異なる種類を上書きしない", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 8 });
+  const inputs = new VideoDecodeInputs(8);
   inputs.remember(1_000, { timestampKind: "mediaTime", location: { group: 1n, object: 1n } });
   inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 2n, object: 1n } });
 
@@ -430,7 +443,7 @@ test("VideoDecodeInputs: 同じ TIMESTAMP の異なる種類を上書きしな�
 });
 
 test("VideoDecodeInputs: 上限を超えたら古い方から忘れる", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 2 });
+  const inputs = new VideoDecodeInputs(2);
   inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 1n, object: 1n } });
   inputs.remember(2_000, { timestampKind: "wallClock", location: { group: 1n, object: 2n } });
   inputs.remember(3_000, { timestampKind: "wallClock", location: { group: 1n, object: 3n } });
@@ -443,7 +456,7 @@ test("VideoDecodeInputs: 上限を超えたら古い方から忘れる", () => {
 });
 
 test("VideoDecodeInputs: clear() ですべて忘れる", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 8 });
+  const inputs = new VideoDecodeInputs(8);
   inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 1n, object: 1n } });
   inputs.clear();
   assert.equal(inputs.size, 0);
@@ -981,7 +994,7 @@ test("handleDecodedFrame: 66.7 ms を超える間隔が空いたら表示周期�
 });
 
 test("VideoDecodeInputs: TIMESTAMP がない映像も、出力が前後して位置を取り違えない", () => {
-  const inputs = new VideoDecodeInputs({ maxTracked: 8 });
+  const inputs = new VideoDecodeInputs(8);
   const history = { timestampKind: "none", location: { group: 2n, object: 4n } } as const;
   const live = { timestampKind: "none", location: { group: 2n, object: 5n } } as const;
   const historyTimestamp = inputs.remember(undefined, history);
