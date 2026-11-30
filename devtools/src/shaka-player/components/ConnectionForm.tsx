@@ -40,7 +40,7 @@ export function ConnectionForm({
       </div>
       <div class="p-5">
         <p class="text-sm text-slate-600">
-          Load an MSF catalog from a MoQT relay with shaka-player.
+          Load an MSF catalog from a MOQT relay with shaka-player.
         </p>
 
         <label class="mt-4 block text-sm font-medium text-slate-700" for="relay-url">
