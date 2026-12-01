@@ -1,8 +1,8 @@
 /**
  * 復号した映像フレームの表示の組み立て (時間軸への記録・表示の選択・計器への記録)
  *
- * 復号へ渡した Object の情報 (TIMESTAMP の種類と位置) の対応表は `VideoDecodeInputs` として
- * 提供し、入口 (`MediaPlayout`) が保持する。復号の出力を受け取ると、共有の時間軸
+ * 復号へ渡した Object の情報 (TIMESTAMP の種類・位置・キーフレーム・受信時刻) の対応表は
+ * `VideoDecodeInputs` として提供し、入口 (`MediaPlayout`) が保持する。復号の出力を受け取ると、共有の時間軸
  * (`src/playout/timeline.ts`) への記録から `PlayoutBuffer` への積み込み、表示周期ごとの
  * 選択、表示の実績の記録、捨てたフレームの計器への記録までを行う。表示時刻は時間軸が
  * 決める (音声と同じ式。`src/playout/buffer.ts`)。
@@ -32,15 +32,33 @@ import { JITTER_BUFFER_MAX_QUEUED_FRAMES, MAX_PRESENTATION_LAG_MS, PlayoutBuffer
 /**
  * 復号へ渡した映像 Object の情報
  *
- * 復号の出力 (`VideoFrame`) では Object の位置が分からないため、decoder へ渡すときの
- * TIMESTAMP で引けるように覚える。TIMESTAMP の種類は表示時刻を決められるかの判定に、
- * 位置は relay の cache から追いつく途中かどうか (devtools の `CatchUpGate`) の判定に使う。
+ * 復号の出力 (`VideoFrame`) では Object の位置、キーフレームか、受信した時刻が分からないため、
+ * decoder へ渡すときの TIMESTAMP で引けるように覚える。TIMESTAMP の種類は表示時刻を
+ * 決められるかの判定に、位置は relay の cache から追いつく途中かどうか (devtools の
+ * `CatchUpGate`) の判定に使う。位置・キーフレーム・受信時刻は、表示するときに
+ * `VideoPlayoutOutput.present` の per-Object メタデータとしても渡す。
  */
 export interface VideoDecodeInput {
   /** TIMESTAMP の種類 */
   readonly timestampKind: PlayoutTimestampKind;
   /** Object の位置 (Group ID と Object ID) */
   readonly location: Location;
+  /**
+   * キーフレームか
+   *
+   * 分からないときは省略する。高レベル購読は `isVideoKeyFrameObject` の判定結果を渡す。
+   * Frame Marking (draft-ietf-moq-loc-05 §2.3.2.2) が無い場合は Group の先頭を
+   * キーフレームとして扱う (Object ID 0 の定義は draft-ietf-moq-msf-02 §6.2、GOP を同じ
+   * Group に置く MUST は同 §4.1、Group ID を IDR 境界で進める例は
+   * draft-ietf-moq-loc-05 §4.2)。仕様はドラフトであり将来変更され得る。
+   */
+  readonly keyframe?: boolean;
+  /**
+   * Object を受信した時刻 (`performance.now()` のミリ秒)
+   *
+   * 分からないときは省略する。高レベル購読は受信のコールバックで記録した値を渡す。
+   */
+  readonly arrivalMs?: number;
 }
 
 /** LOC の時刻が無い映像では undefined を渡し、復号器との照合用の値を割り当てる。 */
@@ -115,8 +133,14 @@ export class VideoDecodeInputs {
 /**
  * 捨てたフレームの記録先 (計器)
  *
- * ライブラリは映像の計器を持たないため省略できる。devtools は「受信から表示までの時間」の
- * 統計 (`devtools/src/utils/playoutTimingStats.ts`) へ記録する。
+ * 低レベルの入口は映像の計器を持たないため、計器が要る呼び出し側が注入する。高レベル購読は
+ * 自分の累積値を数える計器を渡し、devtools は「受信から表示までの時間」の統計
+ * (`devtools/src/utils/playoutTimingStats.ts`) へ記録する。
+ *
+ * `recordQueueDrop` / `recordLateDrop` の `timestamp` は、復号の出力の
+ * `VideoFrame.timestamp` である。TIMESTAMP を持たないフレームは `MediaPlayout.pushVideo` が
+ * `0` に戻すため 0 になり、受信時刻や表示時刻ではない。この `timestamp` からは TIMESTAMP を
+ * 持たないフレームの Object の位置を特定できない。
  */
 export interface VideoPlayoutTiming {
   /**
@@ -124,6 +148,8 @@ export interface VideoPlayoutTiming {
    *
    * この関数は throw しないこと。throw してもフレームは閉じ、表示周期は続ける
    * (計器の失敗で表示が止まらないようにする)。
+   *
+   * @param timestamp - 復号の出力の `VideoFrame.timestamp`。TIMESTAMP を持たないフレームは 0
    */
   recordQueueDrop(timestamp: number): void;
   /**
@@ -133,9 +159,25 @@ export interface VideoPlayoutTiming {
    *
    * この関数は throw しないこと。throw してもフレームは閉じ、表示周期は続ける。
    *
-   * @param presentationMs - このフレームの表示時刻。決められないときは選択の目標時刻
+   * @param presentationMs - このフレームの表示時刻。決められないときは同期補正前の
+   *   選択の目標時刻
    */
   recordLateDrop(timestamp: number, presentationMs: number): void;
+}
+
+/**
+ * 表示するフレームの per-Object メタデータ
+ *
+ * `VideoDecodeInput` の表示用の値である。再生の入口が復号へ渡した入力を `VideoFrame` と
+ * 対応づけ、`present` へ渡す。`keyframe` と `arrivalMs` は記録から引けなかったとき null である。
+ */
+export interface VideoPlayoutPresentation {
+  /** Object の位置 (Group ID と Object ID) */
+  readonly location: Location;
+  /** キーフレームか。分からないときは null */
+  readonly keyframe: boolean | null;
+  /** Object を受信した時刻 (`performance.now()` のミリ秒)。分からないときは null */
+  readonly arrivalMs: number | null;
 }
 
 /**
@@ -159,17 +201,24 @@ export interface VideoPlayoutOutput {
    * フレームを表示する
    *
    * 所有権は true / false にかかわらず出し先へ移る。閉じる責任も出し先が負う
-   * (false を返して閉じない実装はフレームを漏らす)。false は「同期の実績に記録しない」
-   * という意味だけを持つ。
+   * (false を返して閉じない実装はフレームを漏らす)。false は「表示できなかった」という
+   * 意味を持ち、同期の実績にも記録しない。
    *
    * この関数は throw しないこと。throw した場合はフレームを閉じ、表示の実績に記録しない
    * (表示周期の中で呼ばれるため、呼び出し側へ status を返す経路は無い)。
    *
    * @param presentationMs - 時間軸が決めた表示時刻 (`performance.now()` のミリ秒)。表示時刻を
    *   決めずに届いた順に表示するフレームは null
-   * @returns 実際に表示したか。false のときは同期の実績として記録しない
+   * @param presentation - 復号へ渡した入力のメタデータ。入力の記録自体が引けないときは
+   *   省略し、記録の項目が欠けたときはその項目が null になる
+   * @returns 実際に表示したか。false のときは表示できなかったものとして扱い、
+   *   同期の実績に記録しない
    */
-  present(frame: VideoFrame, presentationMs: number | null): boolean;
+  present(
+    frame: VideoFrame,
+    presentationMs: number | null,
+    presentation?: VideoPlayoutPresentation,
+  ): boolean;
   /**
    * 今フレームを出せるか
    *
@@ -202,6 +251,13 @@ export interface VideoPlayoutRequest {
    * false のときは共有の時間軸へ記録せず、届いた順に表示する
    */
   readonly useTimeline: boolean;
+  /**
+   * 復号へ渡した入力の情報
+   *
+   * 表示するときに `VideoPlayoutOutput.present` の 3 番目の引数として渡す。記録から
+   * 引けなかったとき、または呼び出し側が記録していないときは省略する。
+   */
+  readonly input?: VideoDecodeInput;
 }
 
 /**
@@ -300,6 +356,8 @@ export class VideoPlayoutSession {
   private readonly timeline: PlayoutTimeline;
   private readonly output: VideoPlayoutOutput;
   private readonly timing: VideoPlayoutTiming | null;
+  // 表示待ちのフレームと、復号へ渡した入力の対応。表示・破棄のときに消す
+  private readonly inputsByFrame = new Map<VideoFrame, VideoDecodeInput>();
   private readonly audioOutputPositionAt: VideoPlayoutSessionOptions["audioOutputPositionAt"];
   // 表示の周期の予約 (ブラウザ依存は注入する)
   private readonly requestFrame: (callback: (timestampMs: number) => void) => number;
@@ -371,6 +429,13 @@ export class VideoPlayoutSession {
       );
     }
 
+    // 復号の出力は Object の情報を持たない。表示するときに present へ渡せるよう、
+    // フレームの実体と入力の情報を対応づけておく
+    const input = request.input;
+    if (input !== undefined) {
+      this.inputsByFrame.set(frame, input);
+    }
+
     const overflow = this.playout.enqueue(frame, wallClockTimestamp);
     for (const dropped of overflow) {
       // あふれて捨てたフレームは表示されないため計器へ残す (timestamp は閉じる前に読む)。
@@ -380,6 +445,7 @@ export class VideoPlayoutSession {
       } catch {
         // 記録の失敗でフレームを閉じ損ねない
       }
+      this.inputsByFrame.delete(dropped);
       dropped.close();
     }
 
@@ -392,8 +458,9 @@ export class VideoPlayoutSession {
    * 予約を取り消し、表示待ちのフレームを捨てる
    *
    * 購読の停止と、時間軸・キューを作り直す直前に呼ぶ。捨てたフレームは計器へ記録しない
-   * (購読の停止で表示されなかった分は、停止の統計が別に数える)。復号へ渡した入力の
-   * 対応表は呼び出し側 (`MediaPlayout`) が持つため、ここでは消さない。
+   * (購読の停止で表示されなかった分は、停止の統計が別に数える)。ここが持つ、表示待ちの
+   * フレームと入力の対応も消す。復号へ渡した入力の対応表そのものは呼び出し側
+   * (`MediaPlayout`) が持つ。
    */
   clear(): void {
     if (this.frameRequest !== null) {
@@ -403,6 +470,7 @@ export class VideoPlayoutSession {
     for (const frame of this.playout.clear()) {
       frame.close();
     }
+    this.inputsByFrame.clear();
     this.lastTickMs = null;
     this.lastActivityMs = null;
     this.tickIntervalsMs.length = 0;
@@ -455,6 +523,7 @@ export class VideoPlayoutSession {
       } catch {
         // 記録の失敗でフレームを閉じ損ねない
       }
+      this.inputsByFrame.delete(dropped);
       dropped.close();
     }
     const draw = selection.draw;
@@ -464,11 +533,22 @@ export class VideoPlayoutSession {
     this.lastActivityMs = timestampMs;
     // 表示すると出し先へ所有権が移る (devtools は閉じる) ため、記録に使う値は先に読む
     const timestamp = draw.timestamp;
+    // 復号の出力に対応づけた入力の情報も、表示へ渡す前に取り出す
+    const input = this.inputsByFrame.get(draw) ?? null;
+    this.inputsByFrame.delete(draw);
+    const presentation: VideoPlayoutPresentation | undefined =
+      input === null
+        ? undefined
+        : {
+            location: input.location,
+            keyframe: input.keyframe ?? null,
+            arrivalMs: input.arrivalMs ?? null,
+          };
     // 出し先は throw しない契約である。それでも表示が止まらないよう、throw したときは
     // フレームを閉じて表示の実績に記録せずに次のフレームへ進む
     let presented: boolean;
     try {
-      presented = this.output.present(draw, selection.drawPresentationMs);
+      presented = this.output.present(draw, selection.drawPresentationMs, presentation);
     } catch {
       draw.close();
       presented = false;

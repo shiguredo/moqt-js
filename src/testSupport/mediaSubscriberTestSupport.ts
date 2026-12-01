@@ -11,6 +11,7 @@ import { playoutInternalsOf } from "./mediaPlayoutInternals";
 import { type SubscriberAudioOutput } from "./mediaSubscriberInternals";
 import { PreDecodeDelayStage } from "../playout/preDecodeDelayStage";
 import type { MediaPlayout } from "../playout/mediaPlayout";
+import type { PublishedTrackHandoff } from "../mediaSubscriber/publishedTrackHandoff";
 import type { FetchOptions, PublishDoneInfo, Session, SubscribeOptions } from "../session";
 import type { Subscriber } from "../subscriber";
 import type {
@@ -19,7 +20,7 @@ import type {
   MediaSubscriberCallbacks,
   MediaSubscriberOptions,
   MediaSubscriberState,
-  VideoReceiverStats,
+  VideoReceiverCounters,
 } from "../codec/types";
 import type { Fetcher } from "../fetcher";
 import { MSF_VERSION, type Catalog, type CatalogTrack } from "../msf";
@@ -152,8 +153,20 @@ export interface SubscriberVideoObjectControl {
  * object / subgroupEnd コールバックから呼ばれる受け口を直接駆動する。
  */
 export interface SubscriberVideoGateControl extends SubscriberVideoObjectControl {
-  receiveVideoObject(obj: MoqtObject): void;
+  /** 受信の入口。受信時刻を省略すると呼び出した時点の時刻を使う */
+  receiveVideoObject(obj: MoqtObject, receivedAtMs?: number): void;
   receiveVideoSubgroupEnd(end: SubgroupStreamEnd): void;
+}
+
+/** 再配信の待機候補と計測用の受信時刻の検証用の制御口 */
+export interface SubscriberRepublishControl {
+  enableRepublishHandoff(
+    session: Session,
+    kind: "audio" | "video",
+    namespace: string[],
+    trackName: string,
+    generation: number,
+  ): PublishedTrackHandoff;
 }
 
 /** Group と Object ID を指定した Subgroup の stream の映像 Object (Frame Marking 無し) */
@@ -193,6 +206,7 @@ export interface SubscriberPreDecodeDelayControl extends SubscriberVideoGateCont
   videoPreDecodeStage: PreDecodeDelayStage<MoqtObject> | null;
   videoInitialConfigPending: boolean;
   pendingVideoObjects: MoqtObject[];
+  releasePendingVideoObjects(): void;
   currentState: MediaSubscriberState;
   handleAudioDecoderError(error: Error): void;
   handleVideoDecoderError(error: Error): void;
@@ -441,14 +455,20 @@ let originalAnimationFrame: ((callback: FrameRequestCallback) => number) | undef
 
 let originalCancelAnimationFrame: ((handle: number) => void) | undefined;
 
-/** 予約された表示周期のコールバックを 1 回実行する */
-export function runPendingAnimationFrame(): void {
+/**
+ * 予約された表示周期のコールバックを 1 回実行する
+ *
+ * @param timestampMs - コールバックへ渡す表示周期の時刻 (`performance.now()` の軸)。
+ *   省略すると実行時点の時刻を使う。指定すると、表示時刻の選択を実時間に依存させずに
+ *   検証できる
+ */
+export function runPendingAnimationFrame(timestampMs = performance.now()): void {
   const callback = pendingAnimationFrame;
   pendingAnimationFrame = null;
   if (callback === null) {
     return;
   }
-  callback(performance.now());
+  callback(timestampMs);
 }
 
 /** 表示周期の予約を消す (前のテストの持ち越しを防ぐ) */
@@ -508,7 +528,7 @@ export interface SubscriberLifecycleControl {
   // 再生の入口 (MediaPlayout)。AudioContext の時計の対応はその中が持つ
   readonly playout: MediaPlayout;
   audioStats: Pick<AudioReceiverStats, "framesReceived" | "bytesReceived">;
-  videoStats: VideoReceiverStats;
+  videoStats: VideoReceiverCounters;
   handleSessionClose(generation: number): Promise<void>;
 }
 

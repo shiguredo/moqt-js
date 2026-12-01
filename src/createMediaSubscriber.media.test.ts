@@ -13,7 +13,7 @@ import {
   isIndependentVideoObject,
 } from "./createMediaSubscriber";
 
-import { playoutAudioInputMapOf } from "./testSupport/mediaPlayoutInternals";
+import { playoutAudioInputMapOf, playoutVideoInputsOf } from "./testSupport/mediaPlayoutInternals";
 
 import { installAudioOutput, subscriberInternalsOf } from "./testSupport/mediaSubscriberInternals";
 
@@ -26,7 +26,7 @@ import { VideoInitialFill } from "./mediaSubscriber/videoInitialFill";
 import type { TrackSubscriptions } from "./mediaSubscriber/trackSubscriptions";
 import type { VideoDecodeOrder } from "./videoDecodeOrder";
 import { SubscriberImpl, type Subscriber, type RequestUpdateOptions } from "./subscriber";
-import { SessionImpl } from "./session";
+import { SessionImpl, type Session } from "./session";
 import { ControlStreamWriter } from "./controlStream";
 
 import type { MediaSubscriberState } from "./codec/types";
@@ -74,6 +74,7 @@ import {
   makeIdentifiedObject,
   type SubscriberVideoObjectControl,
   type SubscriberVideoGateControl,
+  type SubscriberRepublishControl,
   makeStreamVideoObject,
   type DelayedAudioItem,
   type SubscriberPreDecodeDelayControl,
@@ -881,6 +882,130 @@ test("handleVideoObject: Frame Marking がある場合は Object ID 0 でもキ�
   assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 1);
 });
 
+/**
+ * 復号の出力からは Object の位置、キーフレームか、受信した時刻が分からない。高レベル購読は
+ * 復号へ渡す直前の入力の記録にこれらを載せ、表示のときに present へ渡す。
+ *
+ * 受信の入口 (`receiveVideoObject`) を通して、受信時刻が復号入力の記録まで運ばれることと、
+ * Group の先頭の Object がキーフレームとして記録されることを固定する。
+ */
+test("decodeVideoObject: キーフレームと受信時刻を復号入力の記録へ渡す", () => {
+  const subscriber = createTestSubscriber({
+    video: {},
+  }).subscriber;
+  const control = subscriber as unknown as SubscriberVideoGateControl;
+  const decoded: { type: string; timestamp: number }[] = [];
+  control.videoDecoder = {
+    decode: (_payload, type, timestamp) => {
+      decoded.push({ type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+
+  // Group の先頭 (Object ID 0) かつ Frame Marking 無しなのでキーフレームになる。
+  // TIMESTAMP を持たせるため、壁時計の TIMESTAMP の Property を付ける
+  const timestampMicros = 33_333;
+  const receivedAtMs = 123.5;
+  const wire = LOC.encodeVideoProperties({ timestamp: 33_333n });
+  control.receiveVideoObject(makeVideoObject(0n, wire), receivedAtMs);
+
+  assert.equal(decoded.length, 1, "キーフレームを復号へ渡すこと");
+  assert.equal(decoded[0]?.type, "key");
+  const playout = subscriberInternalsOf(subscriber).playout;
+  const input = playoutVideoInputsOf(playout).take(decoded[0]?.timestamp ?? Number.NaN);
+  assert.isNotNull(input, "復号へ渡した入力の記録があること");
+  assert.equal(input?.location.group, 1n);
+  assert.equal(input?.location.object, 0n);
+  assert.isTrue(input?.keyframe, "キーフレームとして記録すること");
+  // 復号した時点ではなく、受信の入口へ渡した時刻をそのまま運ぶこと
+  assert.equal(input?.arrivalMs, receivedAtMs, "受信時刻をそのまま記録すること");
+  assert.equal(decoded[0]?.timestamp, timestampMicros);
+});
+
+/**
+ * 完了条件: TIMESTAMP を持たない映像でも `initialFill` が有効なら、合成 timestamp の
+ * 復号入力に位置・キーフレーム・受信時刻を載せる。`initialFill` が無効なら Object を
+ * 特定できないため記録しない。
+ */
+test("decodeVideoObject: initialFill の TIMESTAMP 無し映像でも受信時刻を記録する", () => {
+  const receivedAtMs = 321.5;
+  const obj = makeVideoObject(0n);
+  const decode = (decoded: number[]) => ({
+    decode: (_payload: Uint8Array, _type: "key" | "delta", timestamp: number) => {
+      decoded.push(timestamp);
+    },
+    close: async () => undefined,
+  });
+
+  // initialFill が有効なら、LOC の TIMESTAMP が無くても対応付け用の時刻で記録する
+  const { subscriber } = createTestSubscriber({ video: { initialFill: true } });
+  const control = subscriber as unknown as SubscriberVideoGateControl;
+  const decoded: number[] = [];
+  control.videoDecoder = decode(decoded) as unknown as SubscriberVideoGateControl["videoDecoder"];
+  control.videoDecoderConfigured = true;
+  control.receiveVideoObject(obj, receivedAtMs);
+
+  assert.equal(decoded.length, 1, "独立キーを復号へ渡すこと");
+  const input = playoutVideoInputsOf(subscriberInternalsOf(subscriber).playout).take(
+    decoded[0] ?? Number.NaN,
+  );
+  assert.isNotNull(input, "合成 timestamp の入力の記録があること");
+  assert.equal(input?.timestampKind, "none");
+  assert.equal(input?.location.group, 1n);
+  assert.equal(input?.keyframe, true);
+  assert.equal(input?.arrivalMs, receivedAtMs);
+
+  // initialFill が無効なら、TIMESTAMP の無い Object は復号入力の記録に載せない
+  const { subscriber: withoutFill } = createTestSubscriber({ video: {} });
+  const withoutFillControl = withoutFill as unknown as SubscriberVideoGateControl;
+  const withoutFillDecoded: number[] = [];
+  withoutFillControl.videoDecoder = decode(
+    withoutFillDecoded,
+  ) as unknown as SubscriberVideoGateControl["videoDecoder"];
+  withoutFillControl.videoDecoderConfigured = true;
+  withoutFillControl.receiveVideoObject(makeVideoObject(0n), receivedAtMs);
+  assert.equal(withoutFillDecoded.length, 1);
+  assert.equal(
+    playoutVideoInputsOf(subscriberInternalsOf(withoutFill).playout).size,
+    0,
+    "initialFill が無効なら記録しないこと",
+  );
+});
+
+/**
+ * 再配信の待機中に届いた Object は、引き継ぎの順序判定に使う受信時刻とは別に、待機した
+ * 時点の受信時刻を計測用の記録へ残す。高レベル購読の配線までを固定する。
+ */
+test("receiveVideoObject: 再配信の待機候補の受信時刻を計測用に記録する", () => {
+  const { subscriber } = createTestSubscriber({ video: {} });
+  const control = subscriber as unknown as SubscriberVideoGateControl & SubscriberRepublishControl;
+  // 購読の確立を待ち続ける最小のセッション (待機候補への通知だけを駆動する)
+  const session = {
+    subscribeTracks: () => new Promise<never>(() => {}),
+  } as unknown as Session;
+  const handoff = control.enableRepublishHandoff(session, "video", ["live"], "video", 0);
+  const candidate = handoff.open();
+  const decoded: number[] = [];
+  control.videoDecoder = {
+    decode: (_payload: Uint8Array, _type: "key" | "delta", timestamp: number) => {
+      decoded.push(timestamp);
+    },
+    close: async () => undefined,
+  } as unknown as SubscriberVideoGateControl["videoDecoder"];
+  control.videoDecoderConfigured = true;
+  const obj = makeVideoObject(0n, LOC.encodeVideoProperties({ timestamp: 33_333n }));
+
+  candidate.object(obj, "subgroup", 123.5);
+
+  // 引き継ぎ後に受信時刻なしで入口へ渡されても、最初の受信時刻を上書きしない
+  control.receiveVideoObject(obj, 999.5);
+  assert.equal(decoded.length, 1, "待機した Object を復号へ渡すこと");
+  const input = playoutVideoInputsOf(subscriberInternalsOf(subscriber).playout).take(
+    decoded[0] ?? Number.NaN,
+  );
+  assert.equal(input?.arrivalMs, 123.5, "待機した時点の受信時刻を保持すること");
+});
+
 /** 映像の保留を検証する購読を作り、復号に渡した Object の payload を記録する */
 function createVideoGateSubscriber(): {
   subscriber: MediaSubscriberImpl;
@@ -920,6 +1045,55 @@ test("receiveVideoObject: 前の Group の stream が終わるまで次の Group
 
   assert.deepEqual(decoded, [0x10, 0x11, 0x12, 0x20]);
   assert.equal(subscriber.getStats().video?.staleFramesDropped, 0);
+});
+
+/**
+ * 完了条件: Group の順序待ちは同じ Object の実体を保持するため、復号へ渡すときに
+ * 受信の入口で記録した時刻をそのまま引けること。
+ */
+test("receiveVideoObject: Group の順序待ちを挟んでも受信時刻を復号入力へ渡す", () => {
+  const { subscriber, control } = createVideoGateSubscriber();
+  const decoded: Array<{ type: string; timestamp: number }> = [];
+  control.videoDecoder = {
+    decode: (_payload: Uint8Array, type: "key" | "delta", timestamp: number) => {
+      decoded.push({ type, timestamp });
+    },
+    close: async () => undefined,
+  } as unknown as SubscriberVideoGateControl["videoDecoder"];
+  control.videoDecoderConfigured = true;
+
+  const first: MoqtObject = {
+    groupId: 1n,
+    subgroupId: 0n,
+    objectId: 0n,
+    status: 0,
+    payload: new Uint8Array([0x10]),
+    properties: LOC.encodeVideoProperties({ timestamp: 10_000n }),
+  };
+  const second: MoqtObject = {
+    groupId: 2n,
+    subgroupId: 0n,
+    objectId: 0n,
+    status: 0,
+    payload: new Uint8Array([0x20]),
+    properties: LOC.encodeVideoProperties({ timestamp: 20_000n }),
+  };
+  control.receiveVideoObject(first, 111.5);
+  control.receiveVideoObject(second, 222.5);
+  assert.deepEqual(
+    decoded.map(({ type }) => type),
+    ["key"],
+    "次の Group は順序待ちで保留すること",
+  );
+
+  control.receiveVideoSubgroupEnd({ groupId: 1n, subgroupId: 0n, reason: "fin" });
+  assert.deepEqual(
+    decoded.map(({ type }) => type),
+    ["key", "key"],
+  );
+  const inputs = playoutVideoInputsOf(subscriberInternalsOf(subscriber).playout);
+  assert.equal(inputs.take(decoded[0]?.timestamp ?? Number.NaN)?.arrivalMs, 111.5);
+  assert.equal(inputs.take(decoded[1]?.timestamp ?? Number.NaN)?.arrivalMs, 222.5);
 });
 
 // 前の Group の stream が上限の時間を過ぎても終わらなければ、保留した Object を復号する
@@ -1424,6 +1598,63 @@ test("receiveVideoObject: 初期 configure の保留中は復号前の段へ積�
   assert.equal(control.videoPreDecodeStage?.size ?? 0, 0, "復号前の段へ積まないこと");
   assert.equal(control.pendingVideoObjects.length, 1, "保留キューに積むこと");
   assert.deepEqual(decodedVideo, []);
+  await subscriber.close();
+});
+
+/**
+ * 完了条件: 復号前の遅延の段は Object の実体を保持する。受信の入口で記録した時刻が、
+ * 遅延の期限が来て復号へ渡すときにも復号入力の記録から引けること。
+ */
+test("receiveVideoObject: preDecodeDelayMs を挟んでも受信時刻を復号入力へ渡す", async () => {
+  const { subscriber, control } = createPreDecodeDelaySubscriber(80);
+  const decoded: number[] = [];
+  control.videoDecoder = {
+    decode: (_payload: Uint8Array, _type: "key" | "delta", timestamp: number) => {
+      decoded.push(timestamp);
+    },
+    close: async () => undefined,
+  } as unknown as SubscriberVideoGateControl["videoDecoder"];
+  control.videoDecoderConfigured = true;
+
+  const receivedAtMs = 456.5;
+  const wire = LOC.encodeVideoProperties({ timestamp: 33_333n });
+  control.receiveVideoObject(makeVideoObject(0n, wire), receivedAtMs);
+  assert.deepEqual(decoded, [], "期限前は復号しないこと");
+
+  await sleep(300);
+  assert.equal(decoded.length, 1, "期限後に復号すること");
+  const input = playoutVideoInputsOf(control.playout).take(decoded[0] ?? Number.NaN);
+  assert.equal(input?.arrivalMs, receivedAtMs, "復号時点ではなく受信時刻を記録すること");
+  await subscriber.close();
+});
+
+/**
+ * 完了条件: 初期 configure の完了まで Object を保留しても、受信の入口で記録した時刻が
+ * 復号入力の記録から引けること。保留の解放は保留キューを到着順に処理する経路を通す。
+ */
+test("receiveVideoObject: 初期 configure の保留を挟んでも受信時刻を復号入力へ渡す", async () => {
+  const { subscriber, control } = createPreDecodeDelaySubscriber(0);
+  const decoded: number[] = [];
+  control.videoDecoder = {
+    decode: (_payload: Uint8Array, _type: "key" | "delta", timestamp: number) => {
+      decoded.push(timestamp);
+    },
+    close: async () => undefined,
+  } as unknown as SubscriberVideoGateControl["videoDecoder"];
+  control.videoDecoderConfigured = true;
+  control.videoInitialConfigPending = true;
+
+  const receivedAtMs = 789.5;
+  const wire = LOC.encodeVideoProperties({ timestamp: 44_444n });
+  control.receiveVideoObject(makeVideoObject(0n, wire), receivedAtMs);
+  assert.equal(control.pendingVideoObjects.length, 1, "保留キューに積むこと");
+
+  // 初期 configure が完了した経路を直接駆動する
+  control.releasePendingVideoObjects();
+
+  assert.equal(decoded.length, 1, "保留の解放後に復号すること");
+  const input = playoutVideoInputsOf(control.playout).take(decoded[0] ?? Number.NaN);
+  assert.equal(input?.arrivalMs, receivedAtMs, "保留を挟んでも受信時刻を記録すること");
   await subscriber.close();
 });
 

@@ -203,7 +203,15 @@ moqt-devtools の Subscriber の設定画面に `Playback Delay (Audio + Video)`
 - 音声の自動予算 (A/V 時): `getStats().avSync.delays.audioDelay.*`。意図した保持時間はこの予算と分ける
 - 意図した遅延を含む音声の遅れ: `getStats().audio.playoutCatchUp.lagMs`
 - 意図した遅延を除いた復号の遅れ: `getStats().audio.playoutCatchUp.decodeLagMs`
-- 音声と映像の受信から表示までの時間: `audio.playoutTiming.*` / `video.playoutTiming.*`
+- 音声の復号出力の到着から実際に鳴り始めるまで: `audio.playoutTiming.*`。圧縮 Object の
+  受信からは測れない
+- 映像の Object の受信から表示予定時刻まで: `video.output` を指定したときの `present` の
+  第 2 引数 `presentationMs` と第 3 引数 `VideoPlayoutPresentation.arrivalMs` の差。意図した
+  再生の遅延 (`targetLatency` / jitter buffer)、復号前の遅延、復号を含む。`arrivalMs` は受信の
+  コールバックが呼ばれた時刻であり、メインスレッドの
+  遅れを含む。回線上の到着時刻ではない。実際の描画はこの後であり、この値は描画時刻を
+  保証しない。`presentationMs` が null のフレームは測れない。表示を渡した数と捨てた数は
+  `video.playoutTiming.*` で読む
 
 2 秒指定時の値は、利用者要件から決めた目標であり、実リレーでの実測はまだ無い。実測するときは
 `avSync.presentationDelayMs` が指定値の分だけ増えること、`decodeLagMs` が指定値に引きずられない

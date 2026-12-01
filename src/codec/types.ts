@@ -2,7 +2,8 @@
  * コーデック関連の型定義
  */
 
-import type { VideoPlayoutOutput } from "../playout/videoPlayoutSession";
+import type { VideoPlayoutOutput, VideoPlayoutTiming } from "../playout/videoPlayoutSession";
+import type { VideoPlayoutTimingSnapshot } from "../playout/videoPlayoutTimingStats";
 import type { PlayoutDelayBreakdown } from "../playout/timeline";
 import type { AudioPlayoutTimingSnapshot } from "../playout/audioPlayoutTimingStats";
 import type { AudioTimestampOffsetStats } from "../audioTimestampClock";
@@ -138,7 +139,19 @@ export interface VideoReceiverStats {
   // 参照するフレームが欠けているためキーフレームを待つ間に捨てたフレーム数
   // (VideoDecodeOrder の missing-reference)
   missingReferenceFramesDropped: number;
+  // 映像の再生の累積値。表示を出し先へ渡した数、渡せなかった数、提示しなかった数、
+  // 表示待ちの上限を超えて捨てた数。購読をやり直しても消えない
+  // (src/playout/videoPlayoutTimingStats.ts)
+  playoutTiming: VideoPlayoutTimingSnapshot;
 }
+
+/**
+ * 受信側ビデオ統計のうち、購読自身が数える再生の累積値を除いた値
+ *
+ * `getStats()` は受信の値に `playoutTiming` を足して返す。内部で受信の値だけを
+ * 持ち回るときに使う。
+ */
+export type VideoReceiverCounters = Omit<VideoReceiverStats, "playoutTiming">;
 
 // 送信側メディア統計
 export interface MediaStats {
@@ -279,6 +292,17 @@ export interface VideoSubscribeOptions {
    * 省略時はブラウザーの対応機能を使って映像トラックを生成する。
    */
   output?: VideoPlayoutOutput;
+  /**
+   * 捨てたフレームの記録先 (計器)。省略してもライブラリの累積値は更新する
+   *
+   * 高レベル購読は表示待ちのあふれ (`recordQueueDrop`) と提示しなかったフレーム
+   * (`recordLateDrop`) をこの記録先へ渡す。同時にライブラリ自身も数え、
+   * `getStats().video.playoutTiming` から累積値を読める。記録先は購読の作成時に固定する。
+   *
+   * 記録先のメソッドは throw しないこと。throw してもフレームは閉じ、表示は続くが、
+   * ライブラリの累積値は記録先の呼び出しより先に数える。
+   */
+  timing?: VideoPlayoutTiming;
   /**
    * 音声の出力位置で映像の選択を補正する。既定は false。
    * 音声と映像の両方を直接出力し、下流で追加の待ちがない場合に指定する。

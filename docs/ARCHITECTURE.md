@@ -95,8 +95,9 @@ MediaStreamTrackGenerator は 1 tick) を補って選ぶ。表示は rAF の tic
 
 ## 復号入力と出力の対応
 
-`AudioDecodeInputs` と `VideoDecodeInputs` は、復号前に渡した TIMESTAMP の種類と
-Object の位置を、復号出力の timestamp から引くための表である。
+`AudioDecodeInputs` と `VideoDecodeInputs` は、復号前に渡した TIMESTAMP の種類と Object の
+位置を、復号出力の timestamp から引くための表である。映像はキーフレームかどうかと受信時刻も
+引く。これらは表示するときの `present` の per-Object メタデータにも使う。
 音声は許容内の最も近い入力と直前の種類で補える。映像の同じ timestamp の複数入力は FIFO で保持する。
 decoder の再構成と復旧後は、破棄された未出力の映像入力だけを消す。
 

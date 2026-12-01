@@ -60,6 +60,7 @@ import {
   wallClockTimestampMicrosOf,
   createTimestampedRecordingFrame,
   installAnimationFrameRecorder,
+  runPendingAnimationFrame,
   restoreAnimationFrame,
   clearPendingAnimationFrame,
   type SubscriberLifecycleControl,
@@ -159,6 +160,16 @@ test("stop: 全参照を解放し unsubscribe と close を 1 回ずつ呼ぶ", 
   control.currentState = "active";
   const counts = injectLifecycleResources(control);
   fillStopRuntimeState(control);
+  // 表示の失敗を、write を持たない writer の TypeError ではなく明示的な write の失敗で作る
+  const lifecycleWriter = control.videoWriter;
+  control.videoWriter = {
+    write: () => {
+      throw new Error("write failed");
+    },
+    close: async () => {
+      await lifecycleWriter?.close();
+    },
+  } as unknown as SubscriberLifecycleControl["videoWriter"];
   control.audioStats.framesReceived = 7;
   control.videoStats.framesReceived = 9;
 
@@ -213,6 +224,17 @@ test("stop: 全参照を解放し unsubscribe と close を 1 回ずつ呼ぶ", 
     assert.isNotNull(
       playoutTimelineOf(control.playout).presentationDelayMs,
       "停止前は時間軸に観測があること",
+    );
+    const presentationMs = playoutTimelineOf(control.playout).presentationPerformanceMs(
+      "video",
+      timestampMicros,
+    );
+    assert.isNotNull(presentationMs, "停止前は表示時刻を決められること");
+    runPendingAnimationFrame(presentationMs ?? 0);
+    assert.equal(
+      subscriber.getStats().video?.playoutTiming.presentFailed,
+      1,
+      "停止前は表示に失敗した 1 枚を数えていること",
     );
 
     await subscriber.stop();
@@ -280,6 +302,11 @@ test("stop: 全参照を解放し unsubscribe と close を 1 回ずつ呼ぶ", 
   assert.equal(playoutVideoInputsOf(control.playout).size, 0, "映像の対応表を捨てること");
   assert.isNull(playoutTimelineOf(control.playout).presentationDelayMs, "時間軸を捨てること");
   assert.equal(control.playout.getStats().video?.queuedFrames, 0, "映像の表示待ちを捨てること");
+  assert.equal(
+    subscriber.getStats().video?.playoutTiming.presentFailed,
+    1,
+    "映像の再生の累積値を停止後も残すこと",
+  );
   // 予約済みの音声は drain の上限 (stop は 300 ms) で打ち切る
   assert.equal(
     subscriber.getStats().audio?.playoutTiming.lastDrain?.requestedMs,

@@ -17,7 +17,11 @@ import type { AudioPlayoutTimingStats } from "../playout/audioPlayoutTimingStats
 import type { AudioDecodeInput, AudioDecodeInputs } from "../playout/decodeInputTimestamps";
 import type { MediaPlayout } from "../playout/mediaPlayout";
 import type { PlayoutTimeline } from "../playout/timeline";
-import type { VideoDecodeInputs, VideoPlayoutSession } from "../playout/videoPlayoutSession";
+import type {
+  VideoDecodeInput,
+  VideoDecodeInputs,
+  VideoPlayoutSession,
+} from "../playout/videoPlayoutSession";
 
 /** 再生の入口の内部形状 (テストの中だけで使う) */
 export interface MediaPlayoutInternals {
@@ -88,6 +92,16 @@ export function playoutVideoSessionOf(playout: MediaPlayout): VideoPlayoutSessio
     throw new Error("この playout に video が設定されていない");
   }
   return video.session;
+}
+
+/** 表示待ちのフレームと復号入力の対応を読む (テストの中だけで使う) */
+export function videoPlayoutFrameInputMapOf(
+  session: VideoPlayoutSession,
+): ReadonlyMap<VideoFrame, VideoDecodeInput> {
+  const internals = session as unknown as {
+    readonly inputsByFrame: Map<VideoFrame, VideoDecodeInput>;
+  };
+  return internals.inputsByFrame;
 }
 
 /** 復号へ渡した音声 Object の対応表の Map を読む (テストの中だけで使う) */

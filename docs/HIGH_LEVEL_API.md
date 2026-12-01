@@ -674,6 +674,17 @@ SDK の `stop()` / `close()` は SDK の再生処理を終了するが、利用�
 指定した出力ノードの接続も切り離さない。SDK が生成したトラックと Context は SDK が解放する。
 映像の `present` はフレームの所有権を受け取り、成功と失敗のどちらでも閉じる。
 出力契約は低レイヤーの `VideoPlayoutOutput` と共通である。
+`present` の 3 番目の引数には、そのフレームの Object の位置、キーフレームか、受信した時刻が
+`VideoPlayoutPresentation` として渡る。`location` は必須であり、`keyframe` と `arrivalMs` は
+復号へ渡した入力の記録から引けないとき null になる。入力の記録自体が引けないフレームでは、
+この引数自体を省略する。
+`arrivalMs` は受信のコールバックが呼ばれた時刻 (`performance.now()`) であり、メインスレッドの
+遅れを含む。回線上の到着時刻ではない。
+`video.output` を指定した場合、この値と `presentationMs` から受信から表示予定時刻までの差を
+測れる。`presentationMs` が null のフレーム (表示時刻を決めない到着順表示) は測れない。
+実際の描画はその後であり、この値は描画時刻を保証しない。
+映像 Object が TIMESTAMP を持たず、`initialFill` も有効でない場合は、復号の出力から Object を
+特定できないため、この引数自体が省略される。
 
 直接出力では音量や描画先の管理は利用者が行う。MediaStream 出力や混在出力とは
 最終出力までの経路が異なるため、遅延と A/V 同期は利用する経路で確認する。
@@ -696,6 +707,8 @@ interface MediaSubscriberOptions {
   };
   video?: {
     output?: VideoPlayoutOutput; // 省略時は MediaStream
+    // 捨てたフレームの記録先 (計器)。省略時はライブラリの累積値だけを更新する
+    timing?: VideoPlayoutTiming;
     syncToAudioOutput?: boolean; // 両方を直接出力する場合のみ有効 (既定 false)
     initialFill?: boolean; // default: false
     trackName?: string; // 省略時の検索名は "video"
@@ -1184,6 +1197,18 @@ interface TimingSummary {
   max: number;
 }
 
+// 高レベル購読が数える映像の再生の累積値
+interface VideoPlayoutTimingSnapshot {
+  // 出し先の present が true を返した枚数 (画面への実描画は保証しない)
+  presented: number;
+  // 出し先の present が false を返した、または throw した枚数
+  presentFailed: number;
+  // 表示時刻を過ぎた、または同じ表示周期に重なって提示しなかった枚数
+  lateDropped: number;
+  // 表示待ちの上限を超えて捨てた枚数
+  queueDropped: number;
+}
+
 interface VideoReceiverStats {
   framesReceived: number;
   keyFramesReceived: number;
@@ -1192,6 +1217,9 @@ interface VideoReceiverStats {
   staleFramesDropped: number;
   // 参照するフレームが欠けているため、キーフレームを待つ間に捨てたフレーム数
   missingReferenceFramesDropped: number;
+  // 映像の再生の累積値。表示を出し先へ渡した数、渡せなかった数、提示しなかった数、
+  // 表示待ちの上限を超えて捨てた数。購読をやり直しても消えない
+  playoutTiming: VideoPlayoutTimingSnapshot;
 }
 
 interface AvSyncStats {
@@ -1479,6 +1507,25 @@ relay の cache から届いた分として復号へ渡さず捨てた数であ�
 (Section 10.9) が非存在を示す分を除き欠落として扱う。Object 単位のライブ配送では、参照の
 逆着を短い期限内で回収する。復号に必要な参照を回収できなかった Object は
 `missingReferenceFramesDropped` に数える。待ちの対象と上限は [再生制御](PLAYOUT.md) を参照すること。
+
+`VideoReceiverStats.playoutTiming` は、映像の再生の累積値である。`presented` は出し先の
+`present` が true を返した枚数であり、`MediaStreamTrackGenerator` や canvas へ渡した時点を
+数える。画面に実際に描画されたことや、物理的な表示装置までの遅延を保証する値ではない。
+既定の MediaStream 出力では書き込みの失敗を非同期で受け取るため、失敗したフレームも
+`presented` に含み得る。
+`presentFailed` は出し先が false を返した、または throw した枚数であり、`presented` には
+含めない。
+`lateDropped` は表示時刻を過ぎた、または同じ表示周期に重なって提示しなかった枚数、
+`queueDropped` は表示待ちの上限 (24 枚) を超えて捨てた枚数である。購読をやり直しても消えない。
+これらを合わせても、再生の入口が `present` も計器も通さずに閉じたフレーム (復号後の選別
+`video.admit` で表示しない、出し先が無い、停止後に復号出力が届いた等) と、購読の停止・
+track の切替・出し先が使えなくなったときに表示待ちを捨てたフレームは含まない。
+捨てたフレーム (`queue drop` / `late drop`) の記録先 (`VideoPlayoutTiming`) を `video.timing` に
+注入できる。`presented` / `presentFailed` は注入先へ渡らず、`getStats().video.playoutTiming`
+だけで読める。ライブラリの累積値は注入の有無にかかわらず更新される。受信から表示予定時刻
+までの時間は、`present` の第 2 引数 `presentationMs` と第 3 引数
+`VideoPlayoutPresentation.arrivalMs` の差から求める (`presentationMs` が null のフレームは
+測れない)。
 
 ---
 

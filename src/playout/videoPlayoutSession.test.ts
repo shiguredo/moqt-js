@@ -10,11 +10,13 @@
  */
 
 import { test, assert } from "vite-plus/test";
+import { videoPlayoutFrameInputMapOf } from "../testSupport/mediaPlayoutInternals";
 import {
   estimateRefreshMs,
   VideoDecodeInputs,
   VideoPlayoutSession,
   type VideoPlayoutOutput,
+  type VideoPlayoutPresentation,
   type VideoPlayoutResult,
   type VideoPlayoutTiming,
 } from "./videoPlayoutSession";
@@ -111,6 +113,8 @@ interface RecordedPresent {
   readonly timestamp: number;
   /** 表示時刻 (`performance.now()` のミリ秒)。決められなかったときは null */
   readonly presentationMs: number | null;
+  /** 復号へ渡した入力のメタデータ。指定が無かったときは省略する */
+  readonly presentation?: VideoPlayoutPresentation;
 }
 
 /** 表示の出し先の記録用オブジェクト */
@@ -140,8 +144,12 @@ function makeRecordingOutput(presentationLatencyTicks = 0): RecordedOutput {
     output: {
       presentationLatencyTicks,
       isAvailable: () => available,
-      present: (frame, presentationMs) => {
-        const record = { timestamp: frame.timestamp, presentationMs };
+      present: (frame, presentationMs, presentation) => {
+        const record = {
+          timestamp: frame.timestamp,
+          presentationMs,
+          ...(presentation === undefined ? {} : { presentation }),
+        };
         requested.push(record);
         if (!presented) {
           return false;
@@ -620,13 +628,120 @@ test("handleDecodedFrame: 表示待ちの上限を超えたフレームは計器
     maxQueuedFrames: 1,
   });
 
-  const first = handleArrivalOrderFrame(session, 1_000);
-  const second = handleArrivalOrderFrame(session, 2_000);
+  const first = makeVideoFrame(1_000);
+  session.handleDecodedFrame({
+    frame: first.frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 0n, object: 0n },
+      keyframe: true,
+      arrivalMs: 1,
+    },
+  });
+  const second = makeVideoFrame(2_000);
+  session.handleDecodedFrame({
+    frame: second.frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 0n, object: 1n },
+      keyframe: false,
+      arrivalMs: 2,
+    },
+  });
 
   assert.deepEqual(timing.queueDrops, [1_000]);
   assert.isTrue(first.isClosed(), "あふれて捨てたフレームを閉じていない");
   assert.equal(session.playout.size, 1);
   assert.isFalse(second.isClosed());
+  // あふれて捨てたフレームの入力の対応も消し、残ったフレームの対応だけを持つこと
+  assert.equal(videoPlayoutFrameInputMapOf(session).size, 1);
+  assert.isFalse(videoPlayoutFrameInputMapOf(session).has(first.frame));
+  assert.isTrue(videoPlayoutFrameInputMapOf(session).has(second.frame));
+});
+
+test("handleDecodedFrame: present へ復号へ渡した入力のメタデータを渡す", () => {
+  const { output, session, scheduler } = makeDefaultSession();
+  const recorded = makeVideoFrame(1_000);
+
+  session.handleDecodedFrame({
+    frame: recorded.frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 3n, object: 5n },
+      keyframe: true,
+      arrivalMs: 12.5,
+    },
+  });
+  scheduler.runNext(nowMs());
+
+  // Object の位置、キーフレームか、受信時刻が present の 3 番目の引数で読めること
+  assert.deepEqual(output.presented[0]?.presentation, {
+    location: { group: 3n, object: 5n },
+    keyframe: true,
+    arrivalMs: 12.5,
+  });
+
+  // 記録にキーフレームか受信時刻が無いときは、false / 0 と偽らず null にする
+  session.handleDecodedFrame({
+    frame: makeVideoFrame(2_000).frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 3n, object: 6n },
+    },
+  });
+  scheduler.runNext(nowMs());
+  assert.deepEqual(output.presented[1]?.presentation, {
+    location: { group: 3n, object: 6n },
+    keyframe: null,
+    arrivalMs: null,
+  });
+  assert.equal(
+    videoPlayoutFrameInputMapOf(session).size,
+    0,
+    "表示したフレームの対応を残さないこと",
+  );
+
+  // keyframe の false と arrivalMs の 0 を null に丸めないこと
+  session.handleDecodedFrame({
+    frame: makeVideoFrame(3_000).frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 3n, object: 7n },
+      keyframe: false,
+      arrivalMs: 0,
+    },
+  });
+  scheduler.runNext(nowMs());
+  assert.deepEqual(output.presented[2]?.presentation, {
+    location: { group: 3n, object: 7n },
+    keyframe: false,
+    arrivalMs: 0,
+  });
+});
+
+test("handleDecodedFrame: 入力の記録が無いフレームでは present のメタデータを省略する", () => {
+  const { output, session, scheduler } = makeDefaultSession();
+
+  session.handleDecodedFrame({
+    frame: makeVideoFrame(1_000).frame,
+    timestampKind: "none",
+    useTimeline: true,
+  });
+  scheduler.runNext(nowMs());
+
+  // 記録が無いことを空のメタデータで偽らない (受信時刻やキーフレームを 0 / false と誤解させない)
+  assert.isUndefined(output.requested[0]?.presentation);
+  assert.equal(videoPlayoutFrameInputMapOf(session).size, 0);
 });
 
 test("handleDecodedFrame: 表示周期に 1 枚だけ出す", () => {
@@ -849,17 +964,30 @@ test("handleDecodedFrame: 最後の表示から 250 ms たつと表示周期の�
 });
 
 test("clear(): 予約を取り消し、表示待ちを捨てる", () => {
-  // 復号へ渡した入力の対応表は呼び出し側 (MediaPlayout) が持つため、ここでは消さない
   const { session, scheduler } = makeDefaultSession();
 
-  const recorded = handleArrivalOrderFrame(session, 1_000);
+  const recorded = makeVideoFrame(1_000);
+  session.handleDecodedFrame({
+    frame: recorded.frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 0n, object: 0n },
+      keyframe: true,
+      arrivalMs: 1,
+    },
+  });
   assert.equal(session.playout.size, 1);
+  assert.equal(videoPlayoutFrameInputMapOf(session).size, 1);
   assert.isTrue(scheduler.pending);
 
   session.clear();
 
   assert.equal(session.playout.size, 0);
   assert.isTrue(recorded.isClosed(), "表示待ちのフレームを閉じていない");
+  // 呼び出し側の復号入力の対応表とは別に、ここが持つ表示待ちの対応も消す
+  assert.equal(videoPlayoutFrameInputMapOf(session).size, 0);
   assert.equal(scheduler.cancelled.length, 1);
   assert.isFalse(scheduler.pending);
 });

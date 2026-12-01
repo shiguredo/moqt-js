@@ -78,7 +78,8 @@ export type MediaPlayoutAudioDecodeInput = AudioDecodeInputRecord;
 /**
  * 復号へ渡した映像 Object の情報 (呼び出し側が記録する)
  *
- * `VideoFrame` は TIMESTAMP の種類も Object の位置も持たないため、復号へ渡す直前に記録する。
+ * `VideoFrame` は TIMESTAMP の種類、Object の位置、キーフレームか、受信した時刻を持たない
+ * ため、復号へ渡す直前に記録する。
  */
 export type MediaPlayoutVideoDecodeInput = VideoDecodeInput;
 
@@ -158,7 +159,7 @@ export interface MediaPlayoutVideoOptions {
    * 下流のメディア要素や外部処理の待ちがある出力には使用しない。
    */
   readonly syncToAudioOutput?: boolean;
-  /** 捨てたフレームの記録先 (計器)。省略すると記録しない */
+  /** 捨てたフレームの記録先 (計器)。省略すると低レベルの入口は記録しない */
   readonly timing?: VideoPlayoutTiming;
   /**
    * 表示するかどうかの選別 (省略するとすべて表示する)
@@ -533,9 +534,10 @@ export class MediaPlayout {
   /**
    * 復号へ渡した映像 Object の情報を記録する
    *
-   * `VideoDecoder.decode()` へ渡す直前に呼ぶ。復号の出力 (`VideoFrame`) では Object の位置が
-   * 分からないため、この記録を `pushVideo` が引く。位置は選別
-   * (`MediaPlayoutVideoOptions.admit`) にだけ使う。映像を構成していないときは何もしない。
+   * `VideoDecoder.decode()` へ渡す直前に呼ぶ。復号の出力 (`VideoFrame`) では Object の位置、
+   * キーフレームか、受信した時刻が分からないため、この記録を `pushVideo` が引く。位置は選別
+   * (`MediaPlayoutVideoOptions.admit`) に、位置・キーフレーム・受信時刻は表示するときの
+   * per-Object メタデータにも使う。映像を構成していないときは何もしない。
    *
    * @param args - LOC の TIMESTAMP (マイクロ秒) と入力情報。時刻無しは undefined と種類 `"none"` を渡す
    * @returns decoder へ渡す timestamp。LOC の時刻が無い場合は対応付けのためだけの値
@@ -709,6 +711,7 @@ export class MediaPlayout {
       frame: outputFrame,
       timestampKind: input?.timestampKind ?? "none",
       useTimeline: this.useTimeline,
+      ...(input === undefined ? {} : { input }),
     });
   }
 
