@@ -1,7 +1,7 @@
 # 高レベル購読の映像再生計器と per-Object メタデータを公開する
 
 - Created: 2026-12-01
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-01
 - Branch: feature/add-video-playout-timing
 - Polished: {YYYY-MM-DD}
 
@@ -61,6 +61,25 @@ publisher 側の `VideoStats` には `framesSent` / `bytesSent` / `droppedFrames
 - 注入した記録先や `present` が throw しても、フレームを閉じて表示を続け、ライブラリの累積値が失われないこと。
 - 追加したテストと既存のテストがすべて通ること。
 - docs と JSDoc が実装と一致し、`CHANGES.md` を更新していないこと。
+
+## 解決方法
+
+高レベル購読の映像に、再生の累積値と per-Object メタデータを追加した。
+
+- `src/playout/videoPlayoutTimingStats.ts` を追加し、`presented` / `presentFailed` / `lateDropped` / `queueDropped` を累積で数える `VideoPlayoutTimingStats` を購読の内部に持たせた。`VideoPlayoutTimingSnapshot` として `VideoReceiverStats.playoutTiming` から読める。`VideoSubscribeOptions.timing` で注入した記録先へ queue drop / late drop を渡し、throw してもフレームを閉じて表示を続ける。
+- `VideoDecodeInput` に `keyframe` / `arrivalMs` を追加し、`VideoPlayoutOutput.present` の第 3 引数 `VideoPlayoutPresentation` へ位置・キーフレーム・受信時刻を渡す。`VideoPlayoutRequest.input` と `VideoPlayoutSession` の対応表を追加し、表示・あふれ・遅延破棄・clear で対応を消す。高レベル購読は受信入口と再配信の待機候補で受信時刻を `WeakMap` に記録し、復号時に `arrivalMs` として渡す。
+- 既定出力の write が同期 throw したフレームは `presentFailed` に数える。`present` の false は「表示できなかった」と定義し、同期 throw では入口がフレームを閉じる。
+- docs (`HIGH_LEVEL_API` / `MEDIA_PLAYOUT` / `PLAYOUT_DELAY` / `ARCHITECTURE` / `PLAYOUT`) を更新した。`CHANGES.md` は CODEBASE.md の MOQT RFC ドラフト中の特別ルールにより更新していない。
+
+テスト:
+
+- `src/createMediaSubscriber.playout.test.ts`: presented / presentFailed / queueDropped / lateDropped、注入した記録先の throw、`present` の false / throw / 同期 throw、`pushVideo` のメタデータ、停止前後の計器。
+- `src/createMediaSubscriber.media.test.ts`: 受信時刻が復号前の遅延、初期 configure、Group の順序待ち、`initialFill`、再配信の待機、復号入力まで保たれること。
+- `src/playout/videoPlayoutSession.test.ts`: `present` のメタデータ、false / 0 と null、表示待ちの対応表の削除、clear。
+- `src/mediaSubscriber/publishedTrackHandoff.test.ts`: 待機候補の受信時刻の通知と、通知が throw しても引き継ぐこと。
+- `tests/e2e/media-playout-presentation.spec.ts`: 実ブラウザの合成 timestamp 経路で `present` の第 3 引数と timestamp の 0 戻しを確認する。
+
+`vp check`、`tsc --noEmit` (本体と devtools)、`vp test run` (5736 件)、`vp pack` を通した。E2E は CI の `e2e-test` で確認する。
 
 ## 参照
 
