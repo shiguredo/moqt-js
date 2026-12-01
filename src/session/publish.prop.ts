@@ -732,14 +732,31 @@ test("publishSendObjectInternal: END_OF_GROUP status がラウンドトリップ
 // ============================================================================
 
 /**
+ * delivery timeout の下限 (ミリ秒)
+ *
+ * 配送期限は送信関数へ入ってから Object を書き終えるまでの実時間で判定される
+ * (src/session/publish.ts の resetExpiredSubgroupObject)。テストの実行時間と
+ * 同じ桁の値を生成すると、実行環境が遅いときに期限切れで Subgroup がリセット
+ * され、2 件目が同じストリームに載らずにテストが落ちる。値の往復は値の大きさに
+ * 依らないため、テストが完走できる下限にして実行時間の揺らぎを排除する。
+ * 1 バイト / 2 バイト varint の往復は、実時間に依らない params.prop.ts と
+ * properties.test.ts が検証している。
+ */
+const deliveryTimeoutMinMs = 60_000n;
+
+/**
  * 先頭 Object の delivery timeout の任意構築
  *
  * どちらか一方は必ず指定し、Object Property が空にならない状況を作る。
  */
 const deliveryTimeoutArb = fc
   .record({
-    deliveryTimeout: fc.option(fc.bigInt({ min: 0n, max: 2n ** 40n }), { nil: undefined }),
-    subgroupDeliveryTimeout: fc.option(fc.bigInt({ min: 0n, max: 2n ** 40n }), { nil: undefined }),
+    deliveryTimeout: fc.option(fc.bigInt({ min: deliveryTimeoutMinMs, max: 2n ** 40n }), {
+      nil: undefined,
+    }),
+    subgroupDeliveryTimeout: fc.option(fc.bigInt({ min: deliveryTimeoutMinMs, max: 2n ** 40n }), {
+      nil: undefined,
+    }),
   })
   .filter(
     (value) => value.deliveryTimeout !== undefined || value.subgroupDeliveryTimeout !== undefined,
