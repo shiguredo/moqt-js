@@ -15,6 +15,7 @@ import {
   VideoDecodeInputs,
   VideoPlayoutSession,
   type VideoPlayoutOutput,
+  type VideoPlayoutPresentation,
   type VideoPlayoutResult,
   type VideoPlayoutTiming,
 } from "./videoPlayoutSession";
@@ -111,6 +112,8 @@ interface RecordedPresent {
   readonly timestamp: number;
   /** 表示時刻 (`performance.now()` のミリ秒)。決められなかったときは null */
   readonly presentationMs: number | null;
+  /** 復号へ渡した入力のメタデータ。指定が無かったときは省略する */
+  readonly presentation?: VideoPlayoutPresentation;
 }
 
 /** 表示の出し先の記録用オブジェクト */
@@ -140,8 +143,12 @@ function makeRecordingOutput(presentationLatencyTicks = 0): RecordedOutput {
     output: {
       presentationLatencyTicks,
       isAvailable: () => available,
-      present: (frame, presentationMs) => {
-        const record = { timestamp: frame.timestamp, presentationMs };
+      present: (frame, presentationMs, presentation) => {
+        const record = {
+          timestamp: frame.timestamp,
+          presentationMs,
+          ...(presentation === undefined ? {} : { presentation }),
+        };
         requested.push(record);
         if (!presented) {
           return false;
@@ -627,6 +634,62 @@ test("handleDecodedFrame: 表示待ちの上限を超えたフレームは計器
   assert.isTrue(first.isClosed(), "あふれて捨てたフレームを閉じていない");
   assert.equal(session.playout.size, 1);
   assert.isFalse(second.isClosed());
+});
+
+test("handleDecodedFrame: present へ復号へ渡した入力のメタデータを渡す", () => {
+  const { output, session, scheduler } = makeDefaultSession();
+  const recorded = makeVideoFrame(1_000);
+
+  session.handleDecodedFrame({
+    frame: recorded.frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 3n, object: 5n },
+      keyframe: true,
+      arrivalMs: 12.5,
+    },
+  });
+  scheduler.runNext(nowMs());
+
+  // Object の位置、キーフレームか、受信時刻が present の 3 番目の引数で読めること
+  assert.deepEqual(output.presented[0]?.presentation, {
+    location: { group: 3n, object: 5n },
+    keyframe: true,
+    arrivalMs: 12.5,
+  });
+
+  // 記録にキーフレームか受信時刻が無いときは、false / 0 と偽らず null にする
+  session.handleDecodedFrame({
+    frame: makeVideoFrame(2_000).frame,
+    timestampKind: "none",
+    useTimeline: true,
+    input: {
+      timestampKind: "none",
+      location: { group: 3n, object: 6n },
+    },
+  });
+  scheduler.runNext(nowMs());
+  assert.deepEqual(output.presented[1]?.presentation, {
+    location: { group: 3n, object: 6n },
+    keyframe: null,
+    arrivalMs: null,
+  });
+});
+
+test("handleDecodedFrame: 入力の記録が無いフレームでは present のメタデータを省略する", () => {
+  const { output, session, scheduler } = makeDefaultSession();
+
+  session.handleDecodedFrame({
+    frame: makeVideoFrame(1_000).frame,
+    timestampKind: "none",
+    useTimeline: true,
+  });
+  scheduler.runNext(nowMs());
+
+  // 記録が無いことを空のメタデータで偽らない (受信時刻やキーフレームを 0 / false と誤解させない)
+  assert.isUndefined(output.requested[0]?.presentation);
 });
 
 test("handleDecodedFrame: 表示周期に 1 枚だけ出す", () => {

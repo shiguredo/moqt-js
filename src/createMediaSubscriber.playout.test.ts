@@ -9,9 +9,18 @@ import { test, assert } from "vite-plus/test";
 
 import { MediaSubscriberImpl } from "./createMediaSubscriber";
 
-import { playoutAudioSchedulerOf, playoutTimelineOf } from "./testSupport/mediaPlayoutInternals";
+import {
+  playoutAudioSchedulerOf,
+  playoutTimelineOf,
+  playoutVideoSessionOf,
+} from "./testSupport/mediaPlayoutInternals";
 
 import type { MediaPlayout } from "./playout/mediaPlayout";
+import type {
+  VideoPlayoutOutput,
+  VideoPlayoutPresentation,
+  VideoPlayoutTiming,
+} from "./playout/videoPlayoutSession";
 
 import type { MediaReceiverStats } from "./codec/types";
 
@@ -843,4 +852,281 @@ test("setupDecoders: opus の configure は Catalog のレートではなく 48 
   assert.equal(configured.length, 1, "configure を 1 回呼ぶこと");
   assert.equal(configured[0]?.codec, "opus");
   assert.equal(configured[0]?.sampleRate, 48_000, "復号のレート (48 kHz) で configure すること");
+});
+
+/**
+ * 映像の再生の計器の検証用に、表示を記録する出し先を持つ購読を作る
+ *
+ * 出し先が受け取ったメタデータと、購読の映像の計器を同じテストで読めるようにする。
+ *
+ * @param timing - 注入する計器。省略すると注入しない
+ * @returns 購読、再生の入口の時間軸と映像の表示、表示の依頼の記録
+ */
+function createVideoTimingSubscriber(timing?: VideoPlayoutTiming): {
+  subscriber: MediaSubscriberImpl;
+  timeline: ReturnType<typeof playoutTimelineOf>;
+  session: ReturnType<typeof playoutVideoSessionOf>;
+  presented: Array<VideoPlayoutPresentation | undefined>;
+} {
+  const presented: Array<VideoPlayoutPresentation | undefined> = [];
+  const output: VideoPlayoutOutput = {
+    presentationLatencyTicks: 0,
+    isAvailable: () => true,
+    present: (frame, _presentationMs, presentation) => {
+      presented.push(presentation);
+      frame.close();
+      return true;
+    },
+  };
+  const { subscriber } = createTestSubscriber({
+    video: {
+      output,
+      ...(timing === undefined ? {} : { timing }),
+    },
+  });
+  const playout = (subscriber as unknown as { playout: MediaPlayout }).playout;
+  return {
+    subscriber,
+    timeline: playoutTimelineOf(playout),
+    session: playoutVideoSessionOf(playout),
+    presented,
+  };
+}
+
+test("getStats: 表示を出し先へ渡した枚数を presented に数える", () => {
+  const { subscriber, session, presented } = createVideoTimingSubscriber();
+  clearPendingAnimationFrame();
+  installAnimationFrameRecorder();
+  try {
+    session.handleDecodedFrame({
+      frame: createTimestampedRecordingFrame(1_000).frame,
+      timestampKind: "none",
+      useTimeline: true,
+      input: {
+        timestampKind: "none",
+        location: { group: 3n, object: 5n },
+        keyframe: true,
+        arrivalMs: 12.5,
+      },
+    });
+    runPendingAnimationFrame();
+
+    // present へ渡した per-Object のメタデータがそのまま出し先へ届くこと
+    assert.deepEqual(presented, [
+      { location: { group: 3n, object: 5n }, keyframe: true, arrivalMs: 12.5 },
+    ]);
+    // 表示を渡した 1 枚が累積値に数えられること
+    assert.deepEqual(subscriber.getStats().video?.playoutTiming, {
+      presented: 1,
+      presentFailed: 0,
+      lateDropped: 0,
+      queueDropped: 0,
+    });
+  } finally {
+    clearPendingAnimationFrame();
+    restoreAnimationFrame();
+  }
+});
+
+test("handleVideoDecodedData: pushVideo が復号入力のメタデータを present へ渡す", () => {
+  const presented: Array<VideoPlayoutPresentation | undefined> = [];
+  const output: VideoPlayoutOutput = {
+    presentationLatencyTicks: 0,
+    isAvailable: () => true,
+    present: (frame, _presentationMs, presentation) => {
+      presented.push(presentation);
+      frame.close();
+      return true;
+    },
+  };
+  const { subscriber } = createTestSubscriber({ video: { output } });
+  const control = subscriber as unknown as SubscriberAvSyncControl;
+  const observedMs = performance.timeOrigin + performance.now();
+  playoutTimelineOf(control.playout).observe(
+    "video",
+    observedMs,
+    wallClockTimestampMicrosOf(observedMs),
+  );
+  const timestampMicros = wallClockTimestampMicrosOf(observedMs);
+  control.playout.trackVideoDecodeInput(timestampMicros, {
+    timestampKind: "wallClock",
+    location: { group: 7n, object: 2n },
+    keyframe: true,
+    arrivalMs: 99.5,
+  });
+  clearPendingAnimationFrame();
+  installAnimationFrameRecorder();
+  try {
+    // 復号したフレームを入口へ渡すと、trackVideoDecodeInput の記録から入力が引かれ、
+    // present の 3 番目の引数まで運ばれる
+    control.handleVideoDecodedData({
+      frame: createTimestampedRecordingFrame(timestampMicros).frame,
+    });
+    const presentationMs = playoutTimelineOf(control.playout).presentationPerformanceMs(
+      "video",
+      timestampMicros,
+    );
+    assert.isNotNull(presentationMs);
+    runPendingAnimationFrame(presentationMs ?? observedMs);
+
+    assert.deepEqual(presented, [
+      { location: { group: 7n, object: 2n }, keyframe: true, arrivalMs: 99.5 },
+    ]);
+    assert.equal(subscriber.getStats().video?.playoutTiming.presented, 1);
+  } finally {
+    clearPendingAnimationFrame();
+    restoreAnimationFrame();
+  }
+});
+
+test("getStats: 出し先が表示できなかったフレームを presentFailed に数える", () => {
+  let failWithThrow = false;
+  const output: VideoPlayoutOutput = {
+    presentationLatencyTicks: 0,
+    isAvailable: () => true,
+    present: (frame) => {
+      frame.close();
+      if (failWithThrow) {
+        throw new Error("output present failed");
+      }
+      return false;
+    },
+  };
+  const { subscriber } = createTestSubscriber({ video: { output } });
+  const control = subscriber as unknown as SubscriberAvSyncControl;
+  clearPendingAnimationFrame();
+  installAnimationFrameRecorder();
+  try {
+    control.playout.pushVideo(createTimestampedRecordingFrame(1_000).frame);
+    runPendingAnimationFrame();
+    // false を返したフレームは presented ではなく presentFailed に数える
+    assert.deepEqual(subscriber.getStats().video?.playoutTiming, {
+      presented: 0,
+      presentFailed: 1,
+      lateDropped: 0,
+      queueDropped: 0,
+    });
+
+    failWithThrow = true;
+    control.playout.pushVideo(createTimestampedRecordingFrame(2_000).frame);
+    runPendingAnimationFrame();
+    // throw したフレームも失敗として数え、購読と表示の処理は続く
+    assert.deepEqual(subscriber.getStats().video?.playoutTiming, {
+      presented: 0,
+      presentFailed: 2,
+      lateDropped: 0,
+      queueDropped: 0,
+    });
+  } finally {
+    clearPendingAnimationFrame();
+    restoreAnimationFrame();
+  }
+});
+
+test("getStats: 表示待ちの上限を超えたフレームを数え、注入した計器へも渡す", () => {
+  const queueDrops: number[] = [];
+  const lateDrops: number[] = [];
+  const { subscriber, session } = createVideoTimingSubscriber({
+    recordQueueDrop: (timestamp) => {
+      queueDrops.push(timestamp);
+      // 注入した記録先が throw しても、ライブラリの累積値とフレームの後始末は先に済む
+      throw new Error("injected queue drop recorder failed");
+    },
+    recordLateDrop: (timestamp) => {
+      lateDrops.push(timestamp);
+    },
+  });
+  clearPendingAnimationFrame();
+  installAnimationFrameRecorder();
+  try {
+    // 既定の表示待ちの上限 (JITTER_BUFFER_MAX_QUEUED_FRAMES = 24 枚) を 1 枚超える
+    for (let index = 0; index < 25; index++) {
+      session.handleDecodedFrame({
+        frame: createTimestampedRecordingFrame(index).frame,
+        timestampKind: "none",
+        useTimeline: true,
+      });
+    }
+
+    // 古い 1 枚の TIMESTAMP が注入した計器へ届き、ライブラリの累積値にも残ること
+    assert.deepEqual(queueDrops, [0]);
+    assert.deepEqual(lateDrops, []);
+    assert.deepEqual(subscriber.getStats().video?.playoutTiming, {
+      presented: 0,
+      presentFailed: 0,
+      lateDropped: 0,
+      queueDropped: 1,
+    });
+  } finally {
+    clearPendingAnimationFrame();
+    restoreAnimationFrame();
+  }
+});
+
+test("getStats: 表示時刻を過ぎたフレームを lateDropped に数える", () => {
+  const lateDrops: Array<{ timestamp: number; presentationMs: number }> = [];
+  const { subscriber, timeline, session, presented } = createVideoTimingSubscriber({
+    recordQueueDrop: () => {},
+    recordLateDrop: (timestamp, presentationMs) => {
+      lateDrops.push({ timestamp, presentationMs });
+    },
+  });
+  // 基準を先に観測しておくと、過去の TIMESTAMP のフレームは表示時刻を過ぎた扱いになる
+  const observedMs = performance.timeOrigin + performance.now();
+  timeline.observe("video", observedMs, wallClockTimestampMicrosOf(observedMs));
+  clearPendingAnimationFrame();
+  installAnimationFrameRecorder();
+  try {
+    const oldTimestampMicros = wallClockTimestampMicrosOf(observedMs - 1_000);
+    session.handleDecodedFrame({
+      frame: createTimestampedRecordingFrame(oldTimestampMicros).frame,
+      timestampKind: "wallClock",
+      useTimeline: true,
+      input: {
+        timestampKind: "wallClock",
+        location: { group: 0n, object: 0n },
+        keyframe: false,
+        arrivalMs: 1,
+      },
+    });
+    // 表示時刻が今と同じフレームを 1 枚足し、古い方だけが選別で落ちるようにする
+    const currentTimestampMicros = wallClockTimestampMicrosOf(observedMs);
+    session.handleDecodedFrame({
+      frame: createTimestampedRecordingFrame(currentTimestampMicros).frame,
+      timestampKind: "wallClock",
+      useTimeline: true,
+      input: {
+        timestampKind: "wallClock",
+        location: { group: 0n, object: 1n },
+        keyframe: true,
+        arrivalMs: 2,
+      },
+    });
+    // 表示予定時刻を時間軸から求めて固定し、実時間の進行で判定が変わらないようにする
+    const currentPresentationMs = timeline.presentationPerformanceMs(
+      "video",
+      currentTimestampMicros,
+    );
+    assert.isNotNull(currentPresentationMs);
+    runPendingAnimationFrame(currentPresentationMs ?? observedMs);
+
+    // 古い 1 枚は提示せず、今の 1 枚だけを出す
+    assert.deepEqual(subscriber.getStats().video?.playoutTiming, {
+      presented: 1,
+      presentFailed: 0,
+      lateDropped: 1,
+      queueDropped: 0,
+    });
+    // 注入した記録先にも、遅延破棄したフレームの入力時刻と表示時刻が届くこと
+    assert.deepEqual(
+      lateDrops.map((late) => late.timestamp),
+      [oldTimestampMicros],
+    );
+    assert.isNumber(lateDrops[0]?.presentationMs);
+    // 残ったメタデータが、捨てたフレームのものではなく提示したフレームのものであること
+    assert.deepEqual(presented[0]?.location, { group: 0n, object: 1n });
+  } finally {
+    clearPendingAnimationFrame();
+    restoreAnimationFrame();
+  }
 });

@@ -38,6 +38,31 @@ test("旧購読の終了より早く届いた再配信を、保存したキー�
   assert.deepEqual(events, ["再開", 0n, 1n, 2n, 3n]);
 });
 
+test("待機候補に保持した Object の受信時刻を、引き継ぎの前に通知する", () => {
+  const arrivals: Array<[bigint, number]> = [];
+  const handoff = new PublishedTrackHandoff({
+    requireNewGroup: true,
+    canStart: () => true,
+    onResume: () => {},
+    onObject: () => {},
+    onStandbyObject: ({ objectId }, receivedAtMs) => {
+      arrivals.push([objectId, receivedAtMs]);
+    },
+  });
+  const candidate = handoff.open();
+
+  // 受信時刻が渡された場合はその値をそのまま通知する (引き継ぎの順序判定には使わない)
+  candidate.object(object(2n, 0n), "subgroup", 123.5);
+  assert.deepEqual(arrivals, [[0n, 123.5]]);
+
+  // 渡されなかった場合は保持した時点の時刻を使い、0 や undefined にしない
+  const beforeMs = performance.now();
+  candidate.object(object(2n, 1n));
+  const heldMs = arrivals[1]?.[1];
+  assert.isAtLeast(heldMs ?? 0, beforeMs);
+  assert.isAtMost(heldMs ?? Number.POSITIVE_INFINITY, performance.now());
+});
+
 test("Object 配送の再配信では期限内のキーと先着 delta を旧購読の drain 後に使う", () => {
   const events: Array<string | bigint> = [];
   const handoff = new PublishedTrackHandoff({

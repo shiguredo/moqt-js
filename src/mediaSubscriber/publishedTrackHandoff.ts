@@ -20,6 +20,13 @@ interface Options {
   onResume(subscriber: Subscriber): void;
   /** Object 単位配送の待機候補を引き継ぐときだけ、元の受信時刻を一緒に渡す。 */
   onObject(object: MoqtObject, delivery: Delivery, receivedAtMs?: number): void;
+  /**
+   * 待機候補に Object を保持した時点の受信時刻
+   *
+   * 順序の判定には使わない計測用の通知である。引き継ぎの `onObject` は Group 配送で
+   * 受信時刻を渡さないため、受信から表示までの計測はこの通知で元の時刻を残す。
+   */
+  onStandbyObject?(object: MoqtObject, receivedAtMs: number): void;
   /** 採用した Group に限り、先着差分の受信位置を計器に渡す。復号への再投入はしない。 */
   onLeadingObjectReceived?(position: LeadingPosition): void;
   onSubgroupEnd?(end: SubgroupStreamEnd): void;
@@ -176,11 +183,12 @@ export class PublishedTrackHandoff {
         if (candidate === this.active) {
           this.options.onObject(object, delivery);
         } else if (candidate === this.standby) {
+          const standbyReceivedAtMs = receivedAtMs ?? performance.now();
+          this.options.onStandbyObject?.(object, standbyReceivedAtMs);
           this.hold(candidate, {
             object,
             delivery,
-            receivedAtMs:
-              candidate.leading === null ? undefined : (receivedAtMs ?? performance.now()),
+            receivedAtMs: candidate.leading === null ? undefined : standbyReceivedAtMs,
           });
           this.tryResume();
         }

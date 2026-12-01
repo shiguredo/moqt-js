@@ -79,6 +79,8 @@ import {
   type MediaPlayout,
   type MediaPlayoutAudioStats,
 } from "./playout/mediaPlayout";
+import type { VideoPlayoutOutput, VideoPlayoutTiming } from "./playout/videoPlayoutSession";
+import { VideoPlayoutTimingStats } from "./playout/videoPlayoutTimingStats";
 import type { PlayoutTimestampKind } from "./playout/decodeInputTimestamps";
 import { MAX_PRE_DECODE_DELAY_MS } from "./playout/preDecodeDelay";
 import {
@@ -844,13 +846,18 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     bytesReceived: 0,
     catchUpObjectsSkipped: 0,
   };
-  private videoStats: VideoReceiverStats = {
+  private videoStats: Omit<VideoReceiverStats, "playoutTiming"> = {
     framesReceived: 0,
     keyFramesReceived: 0,
     bytesReceived: 0,
     staleFramesDropped: 0,
     missingReferenceFramesDropped: 0,
   };
+  // 映像の再生の累積値。高レベル購読が 1 つ持ち、購読をやり直しても消えない
+  private readonly videoPlayoutTimingStats = new VideoPlayoutTimingStats();
+  // 映像 Object を受信した時刻。順序待ち・初期 configure・復号前の遅延の段で保持されても
+  // 同じ Object の実体を辿れるよう、受信の入口で記録して復号へ渡すときに取り出す
+  private readonly videoArrivalMs = new WeakMap<MoqtObject, number>();
   // 映像 Object を復号してよいかを Group の順序と欠落から決める。decoder を構成し直した
   // ときと decoder のエラー後は、位置を保持してキーフレーム待ちへ戻す
   private readonly videoDecodeOrder = new VideoDecodeOrder();
@@ -1004,13 +1011,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
               this.options.video.syncToAudioOutput === true &&
               this.options.audio?.output !== undefined &&
               this.options.video.output !== undefined,
-            output: this.options.video.output ?? {
-              // 書いたフレームは次の vsync で表示される (Chromium 156 の実測)
-              presentationLatencyTicks: 1,
-              // 出し先は writer の有無だけで判定する (購読の停止では writer を先に外す)
-              isAvailable: () => this.videoWriter !== null,
-              present: (frame) => this.presentVideoFrame(frame),
-            },
+            output: this.createVideoPlayoutOutput(),
+            timing: this.createVideoPlayoutTiming(),
             ...(this.options.video.initialFill
               ? {
                   admit: (input) => this.videoCatchUpGate.evaluate(input?.location ?? null).live,
@@ -1561,7 +1563,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     const playoutStats = this.playout.getStats();
     return {
       audio: this.options.audio ? this.audioReceiverStats(playoutStats.audio) : null,
-      video: this.options.video ? { ...this.videoStats } : null,
+      video: this.options.video
+        ? {
+            ...this.videoStats,
+            playoutTiming: this.videoPlayoutTimingStats.snapshot(),
+          }
+        : null,
       avSync: this.avSyncStats(playoutStats.avSync),
     };
   }
@@ -2427,7 +2434,18 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         if (video) this.receiveVideoObject(object, receivedAtMs);
         else this.receiveAudioObject(object, delivery);
       },
-      ...(video ? { onSubgroupEnd: (end) => this.receiveVideoSubgroupEnd(end) } : {}),
+      ...(video
+        ? {
+            // 待機候補は Group 配送だと引き継ぎ時に受信時刻を渡さないため、保持した時点で
+            // 受信から表示までの計測用に元の時刻を残す
+            onStandbyObject: (object, receivedAtMs) => {
+              if (!this.videoArrivalMs.has(object)) {
+                this.videoArrivalMs.set(object, receivedAtMs);
+              }
+            },
+            onSubgroupEnd: (end) => this.receiveVideoSubgroupEnd(end),
+          }
+        : {}),
       onEnd: (done) => {
         if (video) this.clearVideoOrdering();
         this.handlePublishDone(done);
@@ -3558,6 +3576,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     nowMs = performance.now(),
   ): void {
     if (this.closed || this.activeDisposals > 0) return;
+    // 受信から表示までの実測に使うため、最初に届いた時刻を覚える。順序待ち・初期 configure・
+    // 復号前の遅延の段は同じ Object の実体を保持するため、復号へ渡すときに元の時刻を引ける
+    if (!this.videoArrivalMs.has(obj)) {
+      this.videoArrivalMs.set(obj, receivedAtMs ?? nowMs);
+    }
     // ライブの遅着や過去位置の FILL を受けても、切替点の基準は同じ購読の範囲で戻さない。
     const latest = this.lastVideoLocation;
     if (
@@ -3777,11 +3800,25 @@ export class MediaSubscriberImpl implements MediaSubscriber {
           ? "wallClock"
           : "mediaTime";
     const location = { group: obj.groupId, object: obj.objectId };
+    // 受信の入口で記録した時刻を取り出す。Object の実体は順序待ちや復号前の遅延の段を
+    // 通っても同じため、ここで元の受信時刻を引ける
+    const arrivalMs = this.videoArrivalMs.get(obj);
+    this.videoArrivalMs.delete(obj);
     let decodeTimestamp = timestamp;
     if (timestampKind !== "none") {
-      decodeTimestamp = this.playout.trackVideoDecodeInput(timestamp, { timestampKind, location });
+      decodeTimestamp = this.playout.trackVideoDecodeInput(timestamp, {
+        timestampKind,
+        location,
+        keyframe: isKeyFrame,
+        ...(arrivalMs === undefined ? {} : { arrivalMs }),
+      });
     } else if (this.options.video?.initialFill) {
-      decodeTimestamp = this.playout.trackVideoDecodeInput(undefined, { timestampKind, location });
+      decodeTimestamp = this.playout.trackVideoDecodeInput(undefined, {
+        timestampKind,
+        location,
+        keyframe: isKeyFrame,
+        ...(arrivalMs === undefined ? {} : { arrivalMs }),
+      });
     }
     // 復号。LOC は再生長を運ばないため duration は渡さない (復号した VideoFrame の duration は
     // null になり、長さ不明を 0 と偽らない)
@@ -3971,6 +4008,72 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       this.videoDecoderConfigured = configured;
       this.videoDecoderReconfiguring = false;
     }
+  }
+
+  /**
+   * 映像の出し先を、表示した枚数を数える計器で包む
+   *
+   * 出し先は利用者が注入したものと、既定の `MediaStreamTrackGenerator` へ書くものの
+   * どちらでもよい。`present` が true を返した枚数を
+   * `VideoReceiverStats.playoutTiming.presented`、false を返した / throw した枚数を
+   * `presentFailed` に数える。出し先の
+   * `presentationLatencyTicks` / `isAvailable` / `present` の契約は変えない。
+   *
+   * @returns 計器で包んだ出し先
+   */
+  private createVideoPlayoutOutput(): VideoPlayoutOutput {
+    const output: VideoPlayoutOutput = this.options.video?.output ?? {
+      // 書いたフレームは次の vsync で表示される (Chromium 156 の実測)
+      presentationLatencyTicks: 1,
+      // 出し先は writer の有無だけで判定する (購読の停止では writer を先に外す)
+      isAvailable: () => this.videoWriter !== null,
+      present: (frame) => this.presentVideoFrame(frame),
+    };
+    return {
+      presentationLatencyTicks: output.presentationLatencyTicks,
+      isAvailable: () => output.isAvailable(),
+      present: (frame, presentationMs, presentation) => {
+        try {
+          const presented = output.present(frame, presentationMs, presentation);
+          if (presented) {
+            this.videoPlayoutTimingStats.recordPresented();
+          } else {
+            this.videoPlayoutTimingStats.recordPresentFailed();
+          }
+          return presented;
+        } catch (error) {
+          // 出し先が throw しても、表示できなかったことを数えてから再生の入口へ返す
+          this.videoPlayoutTimingStats.recordPresentFailed();
+          throw error;
+        }
+      },
+    };
+  }
+
+  /**
+   * 映像の再生の計器を再生の入口へ渡す
+   *
+   * 利用者が `VideoSubscribeOptions.timing` を指定したときは、ライブラリの累積値と
+   * 利用者の記録先の両方へ記録する。利用者の記録先が throw しても、ライブラリの累積値は
+   * 呼び出しより先に数え終えている (再生の入口は記録の失敗でフレームを閉じ損ねない)。
+   *
+   * @returns 再生の入口へ渡す計器
+   */
+  private createVideoPlayoutTiming(): VideoPlayoutTiming {
+    const injected = this.options.video?.timing;
+    if (injected === undefined) {
+      return this.videoPlayoutTimingStats;
+    }
+    return {
+      recordQueueDrop: (timestamp) => {
+        this.videoPlayoutTimingStats.recordQueueDrop(timestamp);
+        injected.recordQueueDrop(timestamp);
+      },
+      recordLateDrop: (timestamp, presentationMs) => {
+        this.videoPlayoutTimingStats.recordLateDrop(timestamp, presentationMs);
+        injected.recordLateDrop(timestamp, presentationMs);
+      },
+    };
   }
 
   /**

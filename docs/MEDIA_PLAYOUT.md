@@ -298,6 +298,8 @@ track が同じ値を持つことは MUST だが、音声と映像で同じ値�
   `AudioMissEvent`、`AudioMissReason`、`AudioMissTotal`
 - 注入する実物の型: `AudioPlayoutContext` / `AudioPlayoutOutput`、`VideoPlayoutOutput`、
   `VideoPlayoutTiming`
+- `present` へ渡る型: `VideoPlayoutPresentation`
+- 高レベル購読が公開する型: `VideoPlayoutTimingSnapshot` (映像の再生の累積値)
 - 計器: `AudioPlayoutTimingStats` (公開クラス)、`AUDIO_PLAYOUT_TIMING_WINDOW_MS`、
   `AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD`、`AUDIO_MISS_REASONS`、
   `EMPTY_AUDIO_PLAYOUT_TIMING`、`formatAudioMissEvent`、`AudioPlayoutBasis`、
@@ -384,9 +386,23 @@ interface VideoPlayoutOutput {
   // フレームを表示する。presentationMs は時間軸が決めた表示時刻
   // (performance.now() と同じ軸のミリ秒)。届いた順に表示するフレームは null。
   // true / false にかかわらずフレームの所有権を受け取り、必ず閉じる
-  present(frame: VideoFrame, presentationMs: number | null): boolean;
+  // presentation は復号へ渡した入力のメタデータであり、記録から引けない項目は null
+  present(
+    frame: VideoFrame,
+    presentationMs: number | null,
+    presentation?: VideoPlayoutPresentation,
+  ): boolean;
   // 今フレームを出せるか
   isAvailable(): boolean;
+}
+
+interface VideoPlayoutPresentation {
+  // Object の位置 (Group ID と Object ID)。引けなかったときは null
+  location: Location | null;
+  // キーフレームか。分からないときは null
+  keyframe: boolean | null;
+  // Object を受信した時刻 (performance.now() と同じ軸のミリ秒)。分からないときは null
+  arrivalMs: number | null;
 }
 
 interface VideoPlayoutTiming {
@@ -409,8 +425,20 @@ interface VideoPlayoutTiming {
 vsync より前に表示できないため、最も近い vsync ではなく次の vsync 以降に表示される
 (到着の位相により 1〜2 tick 遅れる。フレームは捨てない)。
 
-`timing` は、捨てたフレームの記録先である。ライブラリは映像の計器を持たないため省略し、
-moqt-devtools は「受信から表示までの時間」の統計へ記録する。
+`timing` は、捨てたフレームの記録先である。再生の入口 (`createMediaPlayout`) は映像の計器を
+持たないため、計器が要る呼び出し側が注入する。高レベル購読は自分の累積値を数える計器を
+渡し、`VideoReceiverStats.playoutTiming` (presented / presentFailed / lateDropped /
+queueDropped) として公開する。moqt-devtools は「受信から表示までの時間」の統計へ記録する。
+
+`present` の 3 番目の引数は、復号へ渡した入力の記録から引いた per-Object のメタデータである。
+`trackVideoDecodeInput` に `keyframe` / `arrivalMs` を載せると、表示するときに同じ値が渡る。
+高レベル購読は受信のコールバックで記録した受信時刻と、Frame Marking または Group の先頭から
+判定したキーフレームかを載せる。TIMESTAMP を持たず `initialFill` も無効な映像は復号の出力から
+Object を特定できないため、この記録を作らず、`present` の引数自体を省略する。
+
+`VideoPlayoutTiming.recordQueueDrop` / `recordLateDrop` の `timestamp` は、復号へ渡した
+`VideoFrame.timestamp` である (TIMESTAMP を持たないフレームは対応付け用の合成値)。受信時刻や
+表示予定時刻ではない。受信から表示までの計測には、`present` のメタデータを使う。
 
 ## 復号へ渡した入力の記録
 
@@ -442,8 +470,13 @@ interface MediaPlayoutAudioDecodeInput {
 interface MediaPlayoutVideoDecodeInput {
   // TIMESTAMP が無い映像も、照合用の時刻から種類と位置を引ける
   timestampKind: PlayoutTimestampKind;
-  // LOC の Object の位置 (Group ID と Object ID)。選別 (admit) にだけ使う
+  // Object の位置 (Group ID と Object ID)。選別 (admit) と、present へ渡すメタデータに使う
   location: Location;
+  // キーフレームか。分からないときは省略する。present へ渡すメタデータに使う
+  keyframe?: boolean;
+  // Object を受信した時刻 (performance.now() と同じ軸のミリ秒)。分からないときは省略する。
+  // present へ渡すメタデータに使う
+  arrivalMs?: number;
 }
 ```
 

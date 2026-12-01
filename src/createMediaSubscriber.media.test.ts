@@ -13,7 +13,9 @@ import {
   isIndependentVideoObject,
 } from "./createMediaSubscriber";
 
-import { playoutAudioInputMapOf } from "./testSupport/mediaPlayoutInternals";
+import { playoutAudioInputMapOf, playoutVideoInputsOf } from "./testSupport/mediaPlayoutInternals";
+
+import type { MediaPlayout } from "./playout/mediaPlayout";
 
 import { installAudioOutput, subscriberInternalsOf } from "./testSupport/mediaSubscriberInternals";
 
@@ -879,6 +881,46 @@ test("handleVideoObject: Frame Marking がある場合は Object ID 0 でもキ�
   assert.deepEqual(decoded, []);
   assert.equal(subscriber.getStats().video?.keyFramesReceived, 0);
   assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 1);
+});
+
+/**
+ * 復号の出力からは Object の位置、キーフレームか、受信した時刻が分からない。高レベル購読は
+ * 復号へ渡す直前の入力の記録にこれらを載せ、表示のときに present へ渡す。
+ *
+ * 受信の入口 (`receiveVideoObject`) を通して、受信時刻が復号入力の記録まで運ばれることと、
+ * Group の先頭の Object がキーフレームとして記録されることを固定する。
+ */
+test("decodeVideoObject: キーフレームと受信時刻を復号入力の記録へ渡す", () => {
+  const subscriber = createTestSubscriber({
+    video: {},
+  }).subscriber;
+  const control = subscriber as unknown as SubscriberVideoGateControl;
+  const decoded: { type: string; timestamp: number }[] = [];
+  control.videoDecoder = {
+    decode: (_payload, type, timestamp) => {
+      decoded.push({ type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+
+  // Group の先頭 (Object ID 0) かつ Frame Marking 無しなのでキーフレームになる。
+  // TIMESTAMP を持たせるため、壁時計の TIMESTAMP の Property を付ける
+  const timestampMicros = 33_333;
+  const receivedAtMs = 123.5;
+  const wire = LOC.encodeVideoProperties({ timestamp: 33_333n });
+  control.receiveVideoObject(makeVideoObject(0n, wire), receivedAtMs);
+
+  assert.equal(decoded.length, 1, "キーフレームを復号へ渡すこと");
+  assert.equal(decoded[0]?.type, "key");
+  const playout = (subscriber as unknown as { playout: MediaPlayout }).playout;
+  const input = playoutVideoInputsOf(playout).take(decoded[0]?.timestamp ?? Number.NaN);
+  assert.isNotNull(input, "復号へ渡した入力の記録があること");
+  assert.equal(input?.location.group, 1n);
+  assert.equal(input?.location.object, 0n);
+  assert.isTrue(input?.keyframe, "キーフレームとして記録すること");
+  // 復号した時点ではなく、受信の入口へ渡した時刻をそのまま運ぶこと
+  assert.equal(input?.arrivalMs, receivedAtMs, "受信時刻をそのまま記録すること");
+  assert.equal(decoded[0]?.timestamp, timestampMicros);
 });
 
 /** 映像の保留を検証する購読を作り、復号に渡した Object の payload を記録する */

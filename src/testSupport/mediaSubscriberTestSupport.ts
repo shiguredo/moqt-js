@@ -152,7 +152,8 @@ export interface SubscriberVideoObjectControl {
  * object / subgroupEnd コールバックから呼ばれる受け口を直接駆動する。
  */
 export interface SubscriberVideoGateControl extends SubscriberVideoObjectControl {
-  receiveVideoObject(obj: MoqtObject): void;
+  /** 受信の入口。受信時刻を省略すると呼び出した時点の時刻を使う */
+  receiveVideoObject(obj: MoqtObject, receivedAtMs?: number): void;
   receiveVideoSubgroupEnd(end: SubgroupStreamEnd): void;
 }
 
@@ -441,14 +442,20 @@ let originalAnimationFrame: ((callback: FrameRequestCallback) => number) | undef
 
 let originalCancelAnimationFrame: ((handle: number) => void) | undefined;
 
-/** 予約された表示周期のコールバックを 1 回実行する */
-export function runPendingAnimationFrame(): void {
+/**
+ * 予約された表示周期のコールバックを 1 回実行する
+ *
+ * @param timestampMs - コールバックへ渡す表示周期の時刻 (`performance.now()` の軸)。
+ *   省略すると実行時点の時刻を使う。指定すると、表示時刻の選択を実時間に依存させずに
+ *   検証できる
+ */
+export function runPendingAnimationFrame(timestampMs = performance.now()): void {
   const callback = pendingAnimationFrame;
   pendingAnimationFrame = null;
   if (callback === null) {
     return;
   }
-  callback(performance.now());
+  callback(timestampMs);
 }
 
 /** 表示周期の予約を消す (前のテストの持ち越しを防ぐ) */
@@ -508,7 +515,7 @@ export interface SubscriberLifecycleControl {
   // 再生の入口 (MediaPlayout)。AudioContext の時計の対応はその中が持つ
   readonly playout: MediaPlayout;
   audioStats: Pick<AudioReceiverStats, "framesReceived" | "bytesReceived">;
-  videoStats: VideoReceiverStats;
+  videoStats: Omit<VideoReceiverStats, "playoutTiming">;
   handleSessionClose(generation: number): Promise<void>;
 }
 
