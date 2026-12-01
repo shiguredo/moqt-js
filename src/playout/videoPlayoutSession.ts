@@ -46,8 +46,11 @@ export interface VideoDecodeInput {
   /**
    * キーフレームか
    *
-   * 分からないときは省略する。高レベル購読は Object の Frame Marking と Group の先頭から
-   * 判定した値を渡す。
+   * 分からないときは省略する。高レベル購読は `isVideoKeyFrameObject` の判定結果を渡す。
+   * Frame Marking (draft-ietf-moq-loc-05 §2.3.2.2) が無い場合は Group の先頭を
+   * キーフレームとして扱う (Object ID 0 の定義は draft-ietf-moq-msf-02 §6.2、GOP を同じ
+   * Group に置く MUST は同 §4.1、Group ID を IDR 境界で進める例は
+   * draft-ietf-moq-loc-05 §4.2)。仕様はドラフトであり将来変更され得る。
    */
   readonly keyframe?: boolean;
   /**
@@ -133,16 +136,20 @@ export class VideoDecodeInputs {
  * 低レベルの入口は映像の計器を持たないため、計器が要る呼び出し側が注入する。高レベル購読は
  * 自分の累積値を数える計器を渡し、devtools は「受信から表示までの時間」の統計
  * (`devtools/src/utils/playoutTimingStats.ts`) へ記録する。
+ *
+ * `recordQueueDrop` / `recordLateDrop` の `timestamp` は、復号の出力の
+ * `VideoFrame.timestamp` である。TIMESTAMP を持たないフレームは `MediaPlayout.pushVideo` が
+ * `0` に戻すため 0 になり、受信時刻や表示時刻ではない。この `timestamp` からは TIMESTAMP を
+ * 持たないフレームの Object の位置を特定できない。
  */
 export interface VideoPlayoutTiming {
   /**
    * 表示待ちの上限を超えて捨てたフレーム
    *
-   * `timestamp` は復号へ渡した `VideoFrame.timestamp` である (TIMESTAMP が無いフレームは
-   * 対応付け用の合成値)。受信時刻や表示時刻ではない。
-   *
    * この関数は throw しないこと。throw してもフレームは閉じ、表示周期は続ける
    * (計器の失敗で表示が止まらないようにする)。
+   *
+   * @param timestamp - 復号の出力の `VideoFrame.timestamp`。TIMESTAMP を持たないフレームは 0
    */
   recordQueueDrop(timestamp: number): void;
   /**
@@ -152,10 +159,8 @@ export interface VideoPlayoutTiming {
    *
    * この関数は throw しないこと。throw してもフレームは閉じ、表示周期は続ける。
    *
-   * `timestamp` は復号へ渡した `VideoFrame.timestamp` である (TIMESTAMP が無いフレームは
-   * 対応付け用の合成値)。
-   *
-   * @param presentationMs - このフレームの表示時刻。決められないときは選択の目標時刻
+   * @param presentationMs - このフレームの表示時刻。決められないときは同期補正前の
+   *   選択の目標時刻
    */
   recordLateDrop(timestamp: number, presentationMs: number): void;
 }
@@ -163,13 +168,12 @@ export interface VideoPlayoutTiming {
 /**
  * 表示するフレームの per-Object メタデータ
  *
- * 復号の出力 (`VideoFrame`) は Object の位置、キーフレームか、受信した時刻を持たない。
- * 高レベル購読は `trackVideoDecodeInput` で記録した入力をフレームと対応づけ、`present` へ
- * この値を渡す。記録から引けなかった項目は null である。
+ * `VideoDecodeInput` の表示用の値である。再生の入口が復号へ渡した入力を `VideoFrame` と
+ * 対応づけ、`present` へ渡す。`keyframe` と `arrivalMs` は記録から引けなかったとき null である。
  */
 export interface VideoPlayoutPresentation {
-  /** Object の位置 (Group ID と Object ID)。引けなかったときは null */
-  readonly location: Location | null;
+  /** Object の位置 (Group ID と Object ID) */
+  readonly location: Location;
   /** キーフレームか。分からないときは null */
   readonly keyframe: boolean | null;
   /** Object を受信した時刻 (`performance.now()` のミリ秒)。分からないときは null */
@@ -197,16 +201,18 @@ export interface VideoPlayoutOutput {
    * フレームを表示する
    *
    * 所有権は true / false にかかわらず出し先へ移る。閉じる責任も出し先が負う
-   * (false を返して閉じない実装はフレームを漏らす)。false は「同期の実績に記録しない」
-   * という意味だけを持つ。
+   * (false を返して閉じない実装はフレームを漏らす)。false は「表示できなかった」という
+   * 意味を持ち、同期の実績にも記録しない。
    *
    * この関数は throw しないこと。throw した場合はフレームを閉じ、表示の実績に記録しない
    * (表示周期の中で呼ばれるため、呼び出し側へ status を返す経路は無い)。
    *
    * @param presentationMs - 時間軸が決めた表示時刻 (`performance.now()` のミリ秒)。表示時刻を
    *   決めずに届いた順に表示するフレームは null
-   * @param presentation - 復号へ渡した入力のメタデータ。記録から引けなかったときは省略する
-   * @returns 実際に表示したか。false のときは同期の実績として記録しない
+   * @param presentation - 復号へ渡した入力のメタデータ。入力の記録自体が引けないときは
+   *   省略し、記録の項目が欠けたときはその項目が null になる
+   * @returns 実際に表示したか。false のときは表示できなかったものとして扱い、
+   *   同期の実績に記録しない
    */
   present(
     frame: VideoFrame,
@@ -249,9 +255,9 @@ export interface VideoPlayoutRequest {
    * 復号へ渡した入力の情報
    *
    * 表示するときに `VideoPlayoutOutput.present` の 3 番目の引数として渡す。記録から
-   * 引けなかったとき、または呼び出し側が記録していないときは null または省略である。
+   * 引けなかったとき、または呼び出し側が記録していないときは省略する。
    */
-  readonly input?: VideoDecodeInput | null;
+  readonly input?: VideoDecodeInput;
 }
 
 /**
@@ -425,8 +431,8 @@ export class VideoPlayoutSession {
 
     // 復号の出力は Object の情報を持たない。表示するときに present へ渡せるよう、
     // フレームの実体と入力の情報を対応づけておく
-    const input = request.input ?? null;
-    if (input !== null) {
+    const input = request.input;
+    if (input !== undefined) {
       this.inputsByFrame.set(frame, input);
     }
 

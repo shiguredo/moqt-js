@@ -298,8 +298,6 @@ track が同じ値を持つことは MUST だが、音声と映像で同じ値�
   `AudioMissEvent`、`AudioMissReason`、`AudioMissTotal`
 - 注入する実物の型: `AudioPlayoutContext` / `AudioPlayoutOutput`、`VideoPlayoutOutput`、
   `VideoPlayoutTiming`
-- `present` へ渡る型: `VideoPlayoutPresentation`
-- 高レベル購読が公開する型: `VideoPlayoutTimingSnapshot` (映像の再生の累積値)
 - 計器: `AudioPlayoutTimingStats` (公開クラス)、`AUDIO_PLAYOUT_TIMING_WINDOW_MS`、
   `AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD`、`AUDIO_MISS_REASONS`、
   `EMPTY_AUDIO_PLAYOUT_TIMING`、`formatAudioMissEvent`、`AudioPlayoutBasis`、
@@ -308,6 +306,8 @@ track が同じ値を持つことは MUST だが、音声と映像で同じ値�
   `AUDIO_RECEIVE_CATCH_UP_JUMP_MS`、`AUDIO_RECEIVE_CATCH_UP_FLOOR_WINDOW_MS`、
   `AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS`、`AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS`、
   `AUDIO_RECEIVE_CATCH_UP_SKIP_MIN_MS`、`EMPTY_AUDIO_RECEIVE_CATCH_UP`
+- `present` へ渡る型: `VideoPlayoutPresentation`
+- 高レベル購読が公開する型: `VideoPlayoutTimingSnapshot` (映像の再生の累積値)
 - 既定値: `JITTER_BUFFER_MAX_QUEUED_FRAMES`
 
 `AudioPlayoutTimingStats` のメソッド引数と戻り値の型 (`AudioPlayoutBasis` /
@@ -370,8 +370,9 @@ setInterval(() => {
 
 表示の出し先は `VideoPlayoutOutput` として注入する。高レベル API は映像トラック (Generator または Canvas capture)
 の writer、moqt-devtools は canvas へ出す。`present` は true / false にかかわらず、渡された
-フレームの所有権を受け取り、閉じる責任を負う。false を返したときは、同期の実績として記録
-しないだけで、フレームを閉じるのは出し先である。`isAvailable` が false を返したときは、
+フレームの所有権を受け取り、閉じる責任を負う。false を返したときは、表示できなかったものと
+して扱い、同期の実績にも記録しない。フレームを閉じるのは出し先である。
+`isAvailable` が false を返したときは、
 フレームを表示せずに閉じ、表示待ちのフレームも捨てる (出せないままメモリを占め続けない
 ため)。`present` と `isAvailable` は throw しない契約である。throw した場合は、入口が
 フレームを閉じて表示しない扱いにする。
@@ -397,8 +398,8 @@ interface VideoPlayoutOutput {
 }
 
 interface VideoPlayoutPresentation {
-  // Object の位置 (Group ID と Object ID)。引けなかったときは null
-  location: Location | null;
+  // Object の位置 (Group ID と Object ID)
+  location: Location;
   // キーフレームか。分からないときは null
   keyframe: boolean | null;
   // Object を受信した時刻 (performance.now() と同じ軸のミリ秒)。分からないときは null
@@ -409,7 +410,8 @@ interface VideoPlayoutTiming {
   // 表示待ちの上限を超えて捨てたフレーム
   recordQueueDrop(timestamp: number): void;
   // 提示しなかったフレーム (表示時刻を過ぎたフレームと、同じ表示周期に重なって
-  // 提示できなかったフレーム)。presentationMs は表示時刻。決められないときは捨てた時刻
+  // 提示できなかったフレーム)。presentationMs は表示時刻。決められないときは同期補正前の
+  // 選択の目標時刻
   recordLateDrop(timestamp: number, presentationMs: number): void;
 }
 ```
@@ -429,22 +431,33 @@ vsync より前に表示できないため、最も近い vsync ではなく次�
 持たないため、計器が要る呼び出し側が注入する。高レベル購読は自分の累積値を数える計器を
 渡し、`VideoReceiverStats.playoutTiming` (presented / presentFailed / lateDropped /
 queueDropped) として公開する。moqt-devtools は「受信から表示までの時間」の統計へ記録する。
+`presentFailed` は、出し先の `present` が false を返した、または throw したフレームの数である。
+映像の計器クラス (`VideoPlayoutTimingStats`) は購読の内部でだけ使い、公開しない。同じ記録が
+低レベルで要る場合は `VideoPlayoutTiming` を実装して `video.timing` に渡す。
 
 `present` の 3 番目の引数は、復号へ渡した入力の記録から引いた per-Object のメタデータである。
 `trackVideoDecodeInput` に `keyframe` / `arrivalMs` を載せると、表示するときに同じ値が渡る。
-高レベル購読は受信のコールバックで記録した受信時刻と、Frame Marking または Group の先頭から
-判定したキーフレームかを載せる。TIMESTAMP を持たず `initialFill` も無効な映像は復号の出力から
-Object を特定できないため、この記録を作らず、`present` の引数自体を省略する。
+高レベル購読は受信のコールバックで記録した受信時刻と、Frame Marking
+(draft-ietf-moq-loc-05 §2.3.2.2) または Group の先頭 (Object ID 0 の定義は
+draft-ietf-moq-msf-02 §6.2、GOP を同じ Group に置く MUST は同 §4.1、Group ID を IDR 境界で
+進める例は draft-ietf-moq-loc-05 §4.2) から判定したキーフレームかを載せる。仕様はドラフトで
+あり将来変更され得る。TIMESTAMP を持たず
+`initialFill` も無効な映像は復号の出力から Object を特定できないため、この記録を作らず、
+`present` の引数自体を省略する。
 
-`VideoPlayoutTiming.recordQueueDrop` / `recordLateDrop` の `timestamp` は、復号へ渡した
-`VideoFrame.timestamp` である (TIMESTAMP を持たないフレームは対応付け用の合成値)。受信時刻や
-表示予定時刻ではない。受信から表示までの計測には、`present` のメタデータを使う。
+`VideoPlayoutTiming.recordQueueDrop` / `recordLateDrop` の `timestamp` は、復号の出力の
+`VideoFrame.timestamp` である。TIMESTAMP を持たないフレームは `MediaPlayout.pushVideo` が
+`0` に戻すため 0 になり、受信時刻や表示予定時刻ではない。この `timestamp` からは TIMESTAMP を
+持たないフレームの Object の位置を特定できない。受信から表示までの計測には、`present` の
+メタデータを使う。
 
 ## 復号へ渡した入力の記録
 
-復号の出力には TIMESTAMP の種類が無い (`AudioData`) か、Object の位置が分からない
-(`VideoFrame`)。そのため、decoder へ渡す直前に `trackAudioDecodeInput` /
-`trackVideoDecodeInput` で記録し、復号の出力を push したときに対応を引く。
+復号の出力には TIMESTAMP の種類が無い (`AudioData`) か、Object の位置・キーフレームか・
+受信時刻が分からない (`VideoFrame`)。そのため、decoder へ渡す直前に
+`trackAudioDecodeInput` / `trackVideoDecodeInput` で記録し、復号の出力を push したときに対応を
+引く。記録した Object の位置・キーフレームか・受信時刻は、表示するときの `present` の
+per-Object メタデータにも使う。
 
 ```typescript
 // TIMESTAMP の種類。音声と映像で共通 (draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.1.2)

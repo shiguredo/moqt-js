@@ -9,7 +9,13 @@
  *
  * 数は購読の開始や停止で消えない累積である (`VideoReceiverStats` の他の値と同じ)。
  * 時刻は記録しない。`VideoSubscribeOptions.timing` に独自の記録先を注入すると、捨てた
- * フレームの `VideoFrame.timestamp` と表示予定時刻を受け取れる。
+ * フレームの `VideoFrame.timestamp` を受け取れ、提示しなかったフレームでは表示予定時刻も
+ * 受け取れる。
+ *
+ * 再生の入口が `present` も計器も通さずに閉じたフレーム (復号後の選別で表示しない、出し先が
+ * 無い、停止後に復号出力が届いた、合成 timestamp の再生成に失敗した等) と、購読の停止・
+ * track の切替・出し先が使えなくなったときに表示待ちを捨てたフレームは、いずれの値にも
+ * 含まない。
  */
 
 import type { VideoPlayoutTiming } from "./videoPlayoutSession";
@@ -21,6 +27,8 @@ export interface VideoPlayoutTimingSnapshot {
    *
    * `VideoPlayoutOutput.present` が true を返した数である。`MediaStreamTrackGenerator` や
    * canvas へ渡した時点を数え、画面に実際に描画されたことや、その時刻を保証しない。
+   * 既定の MediaStream 出力では書き込みの失敗を非同期で受け取るため、失敗したフレームも
+   * `presented` に含み得る。
    */
   readonly presented: number;
   /**

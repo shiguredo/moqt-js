@@ -15,7 +15,7 @@ publisher 側の `VideoStats` には `framesSent` / `bytesSent` / `droppedFrames
 
 ## 現状
 
-- `src/codec/types.ts` の `VideoSubscribeOptions` には `timing` がなく、再生の入口 (`createMediaPlayout`) の `MediaPlayoutVideoOptions.timing` を高レベル購読から注入できない。高レベル購読は内部で `VideoPlayoutTiming` を組み立てるが、利用者へ公開しない。
+- `src/codec/types.ts` の `VideoSubscribeOptions` には `timing` がなく、再生の入口 (`createMediaPlayout`) の `MediaPlayoutVideoOptions.timing` を高レベル購読から注入できない。高レベル購読は `VideoPlayoutTiming` を再生の入口へ渡しておらず、計器のインスタンスも利用者へ渡さない (型は公開済み)。
 - `VideoReceiverStats` は受信量と復号前の破棄数だけを持ち、表示を渡した数・出し先が表示できなかった数・提示しなかった数・表示待ちの上限超過を持たない。
 - `src/playout/videoPlayoutSession.ts` の `VideoPlayoutOutput.present` は `(frame, presentationMs)` の 2 引数であり、`VideoDecodeInput` は `timestampKind` と `location` だけを持つ。復号へ渡した入力の記録 (`VideoDecodeInputs`) は位置を `admit` に渡すために使われるが、`present` へは渡らない。
 - 受信時刻は `src/createMediaSubscriber.ts` の `receiveVideoObject` が `ReceivedVideoObject.receivedAtMs` として順序待ちへ渡す。しかし復号へ渡す入力の記録には残らず、復号前の遅延、初期 configure の保留、Group の順序待ち、track 切替、再配信の待機を挟むと、復号時点の時刻しか得られない。
@@ -27,7 +27,7 @@ publisher 側の `VideoStats` には `framesSent` / `bytesSent` / `droppedFrames
 ### 高レベル購読の映像計器
 
 - `src/playout/videoPlayoutTimingStats.ts` を追加し、`VideoPlayoutTimingSnapshot` とその計器クラスを持つ。高レベル購読は 1 つを保持し、購読をやり直しても累積値を消さない。
-- `VideoPlayoutTimingSnapshot` は次の 4 つの累積値を持つ。`presented` は `VideoPlayoutOutput.present` が true を返した数、`presentFailed` は false を返した / throw した数、`lateDropped` は提示しなかった数、`queueDropped` は表示待ちの上限 (24 枚) を超えて捨てた数である。
+- `VideoPlayoutTimingSnapshot` は次の 4 つの累積値を持つ。`presented` は `VideoPlayoutOutput.present` が true を返した数、`presentFailed` は false を返した / throw した数、`lateDropped` は表示時刻を過ぎた、または同じ表示周期に重なって提示しなかった数、`queueDropped` は表示待ちの上限 (24 枚) を超えて捨てた数である。
 - `VideoReceiverStats` に `playoutTiming` を追加し、`getStats().video.playoutTiming` で読めるようにする。
 - 購読の停止、track の切替、出し先が使えなくなったときの表示待ちの破棄は、いずれの値にも含めない。計器は「再生の入口が表示の判断をしたフレーム」だけを数える。
 - `VideoSubscribeOptions.timing` を追加し、`MediaPlayoutVideoOptions.timing` へ渡す。利用者の記録先とライブラリの計器の両方へ記録し、ライブラリの値を先に更新する。利用者の記録先が throw してもフレームを閉じて表示を続け、ライブラリの値は残す。
@@ -39,23 +39,25 @@ publisher 側の `VideoStats` には `framesSent` / `bytesSent` / `droppedFrames
 - `VideoPlayoutOutput.present` の第 3 引数に任意の `VideoPlayoutPresentation` を追加する。`location` は必須で、`keyframe` と `arrivalMs` は記録から引けないとき null とする。既存の出し先が 2 引数のまま実装できるよう省略可能にする。
 - `VideoPlayoutRequest` に入力の情報を追加し、`MediaPlayout.pushVideo` が `VideoDecodeInputs.take` で引いた入力を `VideoPlayoutSession` へ渡す。`VideoPlayoutSession` は表示待ちの `VideoFrame` と入力を対応づけ、表示・あふれ破棄・遅延破棄・clear の各経路で対応を消す。対応は `VideoFrame` の実体をキーにし、timestamp の合成値の衝突を避ける。
 - 高レベル購読は `receiveVideoObject` の入口で Object を受信した時刻を `WeakMap<MoqtObject, number>` に記録し、`decodeVideoObject` で取り出して `trackVideoDecodeInput` に渡す。順序待ち、初期 configure の保留、初期補完、復号前の遅延、track 切替は同じ `MoqtObject` の実体を保持するため、元の受信時刻を引ける。
-- 再配信の待機 (`PublishedTrackHandoff`) は、引き継ぎの順序判定に使う `receivedAtMs` の契約を変えない。待機候補に保持した時点の受信時刻を新しい通知 (`onStandbyObject`) で高レベル購読へ渡し、計測用の `WeakMap` にだけ残す。Group 配送の引き継ぎでは `onObject` の `receivedAtMs` を従来どおり渡さない。
+- 再配信の待機 (`PublishedTrackHandoff`) は、引き継ぎの順序判定に使う `receivedAtMs` の契約を変えない。待機候補に届いた時点の受信時刻を新しい通知 (`onStandbyObject`) で高レベル購読へ渡し、計測用の `WeakMap` にだけ残す。Group 配送の引き継ぎでは `onObject` の `receivedAtMs` を従来どおり渡さない。
 - キーフレームかは既存の `isVideoKeyFrameObject` の判定結果を載せる。
 - TIMESTAMP を持たず `initialFill` も無効な映像は、復号の出力から Object を特定できないため `VideoDecodeInputs` に記録しない。この場合は `present` の第 3 引数自体を省略する。
 - `VideoPlayoutTiming.recordQueueDrop` / `recordLateDrop` の `timestamp` は `VideoFrame.timestamp` であり、受信時刻ではない。受信から表示までの計測は `present` のメタデータを使うことを docs に明記する。
 
 ### ドキュメントと検証
 
-- `docs/HIGH_LEVEL_API.md`、`docs/MEDIA_PLAYOUT.md`、`docs/PLAYOUT_DELAY.md` と JSDoc を更新する。`CHANGES.md` は CODEBASE.md の MOQT RFC ドラフト中の特別ルールにより更新しない。
+- `docs/HIGH_LEVEL_API.md`、`docs/MEDIA_PLAYOUT.md`、`docs/PLAYOUT_DELAY.md`、`docs/ARCHITECTURE.md`、`docs/PLAYOUT.md` と JSDoc を更新する。`CHANGES.md` は CODEBASE.md の MOQT RFC ドラフト中の特別ルールにより更新しない。
 - 単体テストで、計器の 4 つの値、注入した記録先への転送と throw 時の順序、`pushVideo` から `present` までのメタデータの配線、`present` の false / throw、再配信待機中の受信時刻を固定する。
 - `vp check`、`tsc --noEmit` (本体と devtools)、`vp test run`、`vp pack` を通す。
 
 ## 完了条件
 
 - `video.timing` を指定した高レベル購読で、queue drop と late drop が利用者の記録先へ届くこと。
-- `getStats().video.playoutTiming` が `presented` / `presentFailed` / `lateDropped` / `queueDropped` を累積で返し、購読をやり直しても消えないこと。
+- `getStats().video.playoutTiming` が `presented` / `presentFailed` / `lateDropped` / `queueDropped` を累積で返し、購読の停止後も消えないこと。
 - `present` の第 3 引数に Object の位置、キーフレームか、受信時刻が渡り、受信の入口で記録した時刻が復号前の遅延や再配信の待機を挟んでも変わらないこと。
-- TIMESTAMP を持たない映像では第 3 引数が省略され、記録に無い項目は null になること。
+- TIMESTAMP を持たず `initialFill` も無効な映像では第 3 引数自体が省略されること。第 3 引数が
+  渡る場合、記録に無い `keyframe` / `arrivalMs` は null になること。`initialFill` が有効なら
+  第 3 引数が渡ること。
 - 注入した記録先や `present` が throw しても、フレームを閉じて表示を続け、ライブラリの累積値が失われないこと。
 - 追加したテストと既存のテストがすべて通ること。
 - docs と JSDoc が実装と一致し、`CHANGES.md` を更新していないこと。
@@ -67,5 +69,7 @@ publisher 側の `VideoStats` には `framesSent` / `bytesSent` / `droppedFrames
 - `src/playout/videoPlayoutSession.ts` の `VideoDecodeInput` / `VideoPlayoutOutput.present` / `VideoPlayoutTiming`
 - `src/playout/mediaPlayout.ts` の `pushVideo` / `trackVideoDecodeInput`
 - `src/mediaSubscriber/publishedTrackHandoff.ts` の `PublishedTrackHandoff`
-- `docs/HIGH_LEVEL_API.md` の統計情報、`docs/MEDIA_PLAYOUT.md` の映像の出し先、`docs/PLAYOUT_DELAY.md` の確認方法
+- `docs/HIGH_LEVEL_API.md` の統計情報、`docs/MEDIA_PLAYOUT.md` の映像の出し先、
+  `docs/PLAYOUT_DELAY.md` の確認方法、`docs/ARCHITECTURE.md` の復号入力と出力の対応、
+  `docs/PLAYOUT.md` の復号入力の記録
 - `CODEBASE.md` の「MOQT RFC ドラフト中の特別ルール」

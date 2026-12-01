@@ -145,6 +145,14 @@ export interface VideoReceiverStats {
   playoutTiming: VideoPlayoutTimingSnapshot;
 }
 
+/**
+ * 受信側ビデオ統計のうち、購読自身が数える再生の累積値を除いた値
+ *
+ * `getStats()` は受信の値に `playoutTiming` を足して返す。内部で受信の値だけを
+ * 持ち回るときに使う。
+ */
+export type VideoReceiverCounters = Omit<VideoReceiverStats, "playoutTiming">;
+
 // 送信側メディア統計
 export interface MediaStats {
   audio: AudioStats | null;

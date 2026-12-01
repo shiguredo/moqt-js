@@ -11,6 +11,7 @@ import { playoutInternalsOf } from "./mediaPlayoutInternals";
 import { type SubscriberAudioOutput } from "./mediaSubscriberInternals";
 import { PreDecodeDelayStage } from "../playout/preDecodeDelayStage";
 import type { MediaPlayout } from "../playout/mediaPlayout";
+import type { PublishedTrackHandoff } from "../mediaSubscriber/publishedTrackHandoff";
 import type { FetchOptions, PublishDoneInfo, Session, SubscribeOptions } from "../session";
 import type { Subscriber } from "../subscriber";
 import type {
@@ -19,7 +20,7 @@ import type {
   MediaSubscriberCallbacks,
   MediaSubscriberOptions,
   MediaSubscriberState,
-  VideoReceiverStats,
+  VideoReceiverCounters,
 } from "../codec/types";
 import type { Fetcher } from "../fetcher";
 import { MSF_VERSION, type Catalog, type CatalogTrack } from "../msf";
@@ -157,6 +158,17 @@ export interface SubscriberVideoGateControl extends SubscriberVideoObjectControl
   receiveVideoSubgroupEnd(end: SubgroupStreamEnd): void;
 }
 
+/** 再配信の待機候補と計測用の受信時刻の検証用の制御口 */
+export interface SubscriberRepublishControl {
+  enableRepublishHandoff(
+    session: Session,
+    kind: "audio" | "video",
+    namespace: string[],
+    trackName: string,
+    generation: number,
+  ): PublishedTrackHandoff;
+}
+
 /** Group と Object ID を指定した Subgroup の stream の映像 Object (Frame Marking 無し) */
 export function makeStreamVideoObject(groupId: bigint, objectId: bigint): MoqtObject {
   return {
@@ -194,6 +206,7 @@ export interface SubscriberPreDecodeDelayControl extends SubscriberVideoGateCont
   videoPreDecodeStage: PreDecodeDelayStage<MoqtObject> | null;
   videoInitialConfigPending: boolean;
   pendingVideoObjects: MoqtObject[];
+  releasePendingVideoObjects(): void;
   currentState: MediaSubscriberState;
   handleAudioDecoderError(error: Error): void;
   handleVideoDecoderError(error: Error): void;
@@ -515,7 +528,7 @@ export interface SubscriberLifecycleControl {
   // 再生の入口 (MediaPlayout)。AudioContext の時計の対応はその中が持つ
   readonly playout: MediaPlayout;
   audioStats: Pick<AudioReceiverStats, "framesReceived" | "bytesReceived">;
-  videoStats: Omit<VideoReceiverStats, "playoutTiming">;
+  videoStats: VideoReceiverCounters;
   handleSessionClose(generation: number): Promise<void>;
 }
 

@@ -78,7 +78,8 @@ export type MediaPlayoutAudioDecodeInput = AudioDecodeInputRecord;
 /**
  * 復号へ渡した映像 Object の情報 (呼び出し側が記録する)
  *
- * `VideoFrame` は TIMESTAMP の種類も Object の位置も持たないため、復号へ渡す直前に記録する。
+ * `VideoFrame` は TIMESTAMP の種類、Object の位置、キーフレームか、受信した時刻を持たない
+ * ため、復号へ渡す直前に記録する。
  */
 export type MediaPlayoutVideoDecodeInput = VideoDecodeInput;
 
@@ -710,7 +711,7 @@ export class MediaPlayout {
       frame: outputFrame,
       timestampKind: input?.timestampKind ?? "none",
       useTimeline: this.useTimeline,
-      input: input ?? null,
+      ...(input === undefined ? {} : { input }),
     });
   }
 

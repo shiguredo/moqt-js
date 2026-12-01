@@ -105,6 +105,7 @@ import type {
   MediaSubscriberOptions,
   MediaSubscriberState,
   VideoCodecType,
+  VideoReceiverCounters,
   VideoReceiverStats,
   VideoSubscribeOptions,
 } from "./codec/types";
@@ -831,7 +832,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   // 音声と映像の短縮量を揃える操作の再入を止めるフラグ
   private synchronizingPreDecodeDelay = false;
 
-  // 統計情報 (受信の分。再生の分は getStats のたびに再生の入口 (MediaPlayout) から読む)
+  // 統計情報 (受信の分。音声の再生の分は getStats のたびに再生の入口 (MediaPlayout) から
+  // 読み、映像の再生の累積値は購読自身が持つ)
   private audioStats: Pick<
     AudioReceiverStats,
     | "framesReceived"
@@ -846,7 +848,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     bytesReceived: 0,
     catchUpObjectsSkipped: 0,
   };
-  private videoStats: Omit<VideoReceiverStats, "playoutTiming"> = {
+  private videoStats: VideoReceiverCounters = {
     framesReceived: 0,
     keyFramesReceived: 0,
     bytesReceived: 0,
@@ -1556,8 +1558,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   /**
    * 統計情報を取得する
    *
-   * 再生の統計は再生の入口 (`MediaPlayout`) が持つ。時間軸 (直近の窓) の値は呼び出した
-   * 時点で求めるため、音声と映像と同期の推定を 1 回の呼び出しで揃えて読む。
+   * 音声の再生の統計は再生の入口 (`MediaPlayout`) が持つ。映像の再生の累積値は購読自身が
+   * 持ち、音声の時間軸 (直近の窓) の値は呼び出した時点で求めるため、音声と映像と同期の
+   * 推定を 1 回の呼び出しで揃えて読む。
    */
   getStats(): MediaReceiverStats {
     const playoutStats = this.playout.getStats();
@@ -1689,7 +1692,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * 入力の対応表、AudioContext の時計の対応と直前の音である。
    * 受信側の音声の追いつきの観測は、停止直後の統計として読めるよう `MediaPlayout.clearAll`
    * が残す (次に AudioContext を作り直す createOutputStream の `resetAudioPlayback` で消える)。
-   * 統計 (audioStats / videoStats) は publisher と同じく再 start へ引き継ぐ。
+   * 統計 (audioStats / videoStats / videoPlayoutTimingStats) は publisher と同じく再 start へ
+   * 引き継ぐ。
    * 音声の再生の予約の基準 (`MediaPlayout` の音声の再生の組み立て) は AudioContext と対で
    * 作り直すため、ここでは消さず (統計の playoutLatenessMs が読む)、createOutputStream が
    * `resetAudioPlayback` で取り直す。
@@ -1846,7 +1850,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       }
     });
 
-    // 実行時状態を初期値に戻す (統計 (audioStats / videoStats) は引き継ぐ)
+    // 実行時状態を初期値に戻す (統計 (audioStats / videoStats / videoPlayoutTimingStats) は
+    // 引き継ぐ)
 
     // 映像の保留は最初の await より前に破棄済み。音声の保留と上限超過の通知だけを戻す。
     this.audioInitialConfigPending = false;
@@ -2436,7 +2441,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       },
       ...(video
         ? {
-            // 待機候補は Group 配送だと引き継ぎ時に受信時刻を渡さないため、保持した時点で
+            // 待機候補は Group 配送だと引き継ぎ時に受信時刻を渡さないため、届いた時点で
             // 受信から表示までの計測用に元の時刻を残す
             onStandbyObject: (object, receivedAtMs) => {
               if (!this.videoArrivalMs.has(object)) {
@@ -3576,8 +3581,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     nowMs = performance.now(),
   ): void {
     if (this.closed || this.activeDisposals > 0) return;
-    // 受信から表示までの実測に使うため、最初に届いた時刻を覚える。順序待ち・初期 configure・
-    // 復号前の遅延の段は同じ Object の実体を保持するため、復号へ渡すときに元の時刻を引ける
+    // 受信から表示までの実測に使うため、最初に届いた時刻を覚える。同じ Object の実体を
+    // 保持する後段でも、復号へ渡すときにこの時刻を引ける
     if (!this.videoArrivalMs.has(obj)) {
       this.videoArrivalMs.set(obj, receivedAtMs ?? nowMs);
     }
@@ -3800,8 +3805,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
           ? "wallClock"
           : "mediaTime";
     const location = { group: obj.groupId, object: obj.objectId };
-    // 受信の入口で記録した時刻を取り出す。Object の実体は順序待ちや復号前の遅延の段を
-    // 通っても同じため、ここで元の受信時刻を引ける
+    // 受信の入口で記録した時刻を取り出して削除する
     const arrivalMs = this.videoArrivalMs.get(obj);
     this.videoArrivalMs.delete(obj);
     let decodeTimestamp = timestamp;
@@ -4079,12 +4083,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   /**
    * 表示すると決めたフレームを映像トラックの生成先へ書く
    *
-   * 成功時は出力側の所有となるため閉じない。失敗時はここで閉じる。書けたかどうかは
-   * `writer.write` の Promise で決まり、ここでは待たない (表示の実績は再生の入口が
-   * `present` を呼んだ時点で記録する)。
+   * 成功時は出力側の所有となるため閉じない。書く先が無いときと `writer.write` が同期
+   * throw したときはここで閉じて false を返す。`writer.write` の Promise は待たず、
+   * 非同期の失敗は catch で閉じる (表示の実績は再生の入口が `present` を呼んだ時点で
+   * 記録する)。
    *
    * @param frame - 書くフレーム
-   * @returns 常に true (書く先があれば書いたものとして扱う)
+   * @returns 書く先があれば true。書く先が無い、または write が同期 throw したときは false
    */
   private presentVideoFrame(frame: VideoFrame): boolean {
     const writer = this.videoWriter;
@@ -4098,6 +4103,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       });
     } catch {
       frame.close();
+      return false;
     }
     return true;
   }

@@ -38,7 +38,7 @@ test("旧購読の終了より早く届いた再配信を、保存したキー�
   assert.deepEqual(events, ["再開", 0n, 1n, 2n, 3n]);
 });
 
-test("待機候補に保持した Object の受信時刻を、引き継ぎの前に通知する", () => {
+test("待機候補に届いた Object の受信時刻を通知する", () => {
   const arrivals: Array<[bigint, number]> = [];
   const handoff = new PublishedTrackHandoff({
     requireNewGroup: true,
@@ -61,6 +61,33 @@ test("待機候補に保持した Object の受信時刻を、引き継ぎの前
   const heldMs = arrivals[1]?.[1];
   assert.isAtLeast(heldMs ?? 0, beforeMs);
   assert.isAtMost(heldMs ?? Number.POSITIVE_INFINITY, performance.now());
+});
+
+test("待機候補の計測通知が throw しても、引き継ぎを止めない", () => {
+  const events: Array<string | bigint> = [];
+  let notified = 0;
+  const handoff = new PublishedTrackHandoff({
+    requireNewGroup: true,
+    canStart: ({ objectId }) => objectId === 0n,
+    onResume: () => events.push("再開"),
+    onObject: ({ objectId }) => events.push(objectId),
+    onStandbyObject: () => {
+      notified++;
+      throw new Error("standby recorder failed");
+    },
+  });
+  const candidate = handoff.open();
+  candidate.object(object(2n, 3n));
+  candidate.object(object(2n, 0n));
+  candidate.object(object(2n, 2n));
+  candidate.object(object(2n, 1n));
+  candidate.establish(new SubscriberImpl(["live"], "video", 1n, 1n, () => {}));
+
+  handoff.endPrimary({ group: 1n, object: 10n });
+  candidate.object(object(2n, 3n));
+  // 計測の失敗は握りつぶし、保留した Object はキーから順に引き継いでライブへ戻る
+  assert.equal(notified, 4, "待機候補に届いた 4 件すべてを通知すること");
+  assert.deepEqual(events, ["再開", 0n, 1n, 2n, 3n]);
 });
 
 test("Object 配送の再配信では期限内のキーと先着 delta を旧購読の drain 後に使う", () => {

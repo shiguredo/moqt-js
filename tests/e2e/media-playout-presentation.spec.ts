@@ -7,6 +7,9 @@
  *
  * 表示周期の計測のため `requestAnimationFrame` をラップする。テストのページは他の用途と
  * 共有しないため、ラップはこのテストの中だけで元に戻す。
+ *
+ * 実 `VideoFrame` が要る合成 timestamp の再生成 (0 戻し) は node の単体テストで再現できない
+ * ため、そこで `present` へ渡る per-Object メタデータもここで確かめる。
  */
 import { test, expect } from "@playwright/test";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
@@ -280,4 +283,62 @@ test("canvas は表示時刻に最も近い vsync で描く", async ({ page }) =
   const p50Interval = sortedIntervals[Math.floor(sortedIntervals.length * 0.5)] ?? Number.NaN;
   expect(p50Interval).toBeGreaterThanOrEqual(31);
   expect(p50Interval).toBeLessThanOrEqual(36);
+});
+
+test("TIMESTAMP を持たない映像でも per-Object メタデータを present へ渡す", async ({ page }) => {
+  // node の単体テストは記録用の最小オブジェクトを使うため、pushVideo の合成 timestamp の
+  // 再生成は実 VideoFrame が必要なここでだけ通る
+  await openPlayoutPage(page);
+  const measurement = await evaluatePlayout(page, async ({ moduleUrl, harnessUrl }) => {
+    const { createMediaPlayout } = (await import(moduleUrl)) as typeof import("../../src/index");
+    const harness = (await import(harnessUrl)) as typeof import("./playoutBrowserHarness");
+
+    const records: Array<{
+      presentationMs: number | null;
+      frameTimestamp: number;
+      group: string;
+      object: string;
+      keyframe: boolean | null;
+      arrivalMs: number | null;
+    }> = [];
+    const output: import("../../src/index").VideoPlayoutOutput = {
+      presentationLatencyTicks: 0,
+      isAvailable: () => true,
+      present: (frame, presentationMs, presentation) => {
+        records.push({
+          presentationMs,
+          frameTimestamp: frame.timestamp,
+          group: presentation?.location.group.toString() ?? "",
+          object: presentation?.location.object.toString() ?? "",
+          keyframe: presentation?.keyframe ?? null,
+          arrivalMs: presentation?.arrivalMs ?? null,
+        });
+        frame.close();
+        return true;
+      },
+    };
+    const playout = createMediaPlayout({ video: { output } });
+    const synthetic = playout.trackVideoDecodeInput(undefined, {
+      timestampKind: "none",
+      location: { group: 1n, object: 0n },
+      keyframe: true,
+      arrivalMs: 123.5,
+    });
+    const result = playout.pushVideo(harness.createI420Frame(synthetic));
+    await harness.waitFor(() => records.length > 0, 2_000, "present の呼び出し");
+    playout.clearAll();
+    return { status: result.status, records };
+  });
+
+  expect(measurement.status).toBe("queued");
+  expect(measurement.records).toEqual([
+    {
+      presentationMs: null,
+      frameTimestamp: 0,
+      group: "1",
+      object: "0",
+      keyframe: true,
+      arrivalMs: 123.5,
+    },
+  ]);
 });
