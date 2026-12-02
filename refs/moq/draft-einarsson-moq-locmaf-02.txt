@@ -4,12 +4,12 @@
 
 Media Over QUIC                                             T. Einarsson
 Internet-Draft                                        Eyevinn Technology
-Intended status: Informational                               5 July 2026
-Expires: 6 January 2027
+Intended status: Informational                           1 December 2026
+Expires: 4 June 2027
 
 
              Low Overhead CMAF for Media over QUIC (LOCMAF)
-                     draft-einarsson-moq-locmaf-01
+                     draft-einarsson-moq-locmaf-02
 
 Abstract
 
@@ -53,9 +53,9 @@ About This Document
 
 
 
-Einarsson                Expires 6 January 2027                 [Page 1]
+Einarsson                  Expires 4 June 2027                  [Page 1]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
 Status of This Memo
@@ -73,7 +73,7 @@ Status of This Memo
    time.  It is inappropriate to use Internet-Drafts as reference
    material or to cite them other than as "work in progress."
 
-   This Internet-Draft will expire on 6 January 2027.
+   This Internet-Draft will expire on 4 June 2027.
 
 Copyright Notice
 
@@ -92,85 +92,90 @@ Copyright Notice
 Table of Contents
 
    1.  Introduction  . . . . . . . . . . . . . . . . . . . . . . . .   4
+     1.1.  Related Work  . . . . . . . . . . . . . . . . . . . . . .   5
    2.  Conventions and Definitions . . . . . . . . . . . . . . . . .   5
-   3.  MOQT Group / Object Mapping . . . . . . . . . . . . . . . . .   6
+   3.  MOQT Group / Object Mapping . . . . . . . . . . . . . . . . .   7
    4.  Scope and Publisher Requirements  . . . . . . . . . . . . . .   7
      4.1.  Mandatory preconditions . . . . . . . . . . . . . . . . .   7
-     4.2.  Recommended source properties . . . . . . . . . . . . . .   7
+     4.2.  Recommended source properties . . . . . . . . . . . . . .   8
      4.3.  Optional encoder modes  . . . . . . . . . . . . . . . . .   8
    5.  Catalog Signaling . . . . . . . . . . . . . . . . . . . . . .   8
-   6.  CMAF Header Delivery  . . . . . . . . . . . . . . . . . . . .   9
-   7.  Object Encoding . . . . . . . . . . . . . . . . . . . . . . .  10
-     7.1.  Element sequence and dispatch . . . . . . . . . . . . . .  10
-     7.2.  Header element layout . . . . . . . . . . . . . . . . . .  13
-     7.3.  Property encoding (parity rule) . . . . . . . . . . . . .  13
-     7.4.  Zigzag vi64 encoding  . . . . . . . . . . . . . . . . . .  15
-   8.  Generic Boxes (genBox)  . . . . . . . . . . . . . . . . . . .  15
+   6.  CMAF Header Delivery  . . . . . . . . . . . . . . . . . . . .  10
+   7.  Object Encoding . . . . . . . . . . . . . . . . . . . . . . .  11
+     7.1.  Element sequence and dispatch . . . . . . . . . . . . . .  11
+     7.2.  Header element layout . . . . . . . . . . . . . . . . . .  14
+     7.3.  Property encoding (parity rule) . . . . . . . . . . . . .  14
+     7.4.  Zigzag vi64 encoding  . . . . . . . . . . . . . . . . . .  16
 
 
 
-Einarsson                Expires 6 January 2027                 [Page 2]
+Einarsson                  Expires 4 June 2027                  [Page 2]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
-     8.1.  Byte layout . . . . . . . . . . . . . . . . . . . . . . .  16
-     8.2.  Full bytes, no delta  . . . . . . . . . . . . . . . . . .  16
-     8.3.  Reconstruction  . . . . . . . . . . . . . . . . . . . . .  16
-     8.4.  Ordering  . . . . . . . . . . . . . . . . . . . . . . . .  17
-     8.5.  Box carriage  . . . . . . . . . . . . . . . . . . . . . .  17
-   9.  Raw Boxes (rawBoxes)  . . . . . . . . . . . . . . . . . . . .  17
-     9.1.  Byte layout . . . . . . . . . . . . . . . . . . . . . . .  18
-     9.2.  Sole element of its Object  . . . . . . . . . . . . . . .  18
-     9.3.  Delta-state reset . . . . . . . . . . . . . . . . . . . .  18
-     9.4.  Reconstruction  . . . . . . . . . . . . . . . . . . . . .  18
-   10. Field Reference . . . . . . . . . . . . . . . . . . . . . . .  19
-     10.1.  Sample flags carry the full 32-bit value . . . . . . . .  21
-     10.2.  Indexing and list lengths  . . . . . . . . . . . . . . .  21
-     10.3.  CENC fields stay inside the header . . . . . . . . . . .  21
-     10.4.  Delta deletion marker  . . . . . . . . . . . . . . . . .  22
-   11. Full Chunk Encoding . . . . . . . . . . . . . . . . . . . . .  22
-     11.1.  Emission rules . . . . . . . . . . . . . . . . . . . . .  22
-     11.2.  Sample-size derivation . . . . . . . . . . . . . . . . .  24
-   12. Delta Chunk Encoding  . . . . . . . . . . . . . . . . . . . .  24
-     12.1.  Field value encoding . . . . . . . . . . . . . . . . . .  25
-       12.1.1.  List length changes  . . . . . . . . . . . . . . . .  25
-     12.2.  tfdt BMDT derivation . . . . . . . . . . . . . . . . . .  26
-     12.3.  Deletions  . . . . . . . . . . . . . . . . . . . . . . .  26
-     12.4.  Empty delta  . . . . . . . . . . . . . . . . . . . . . .  27
-   13. DRM and Common Encryption . . . . . . . . . . . . . . . . . .  27
-     13.1.  Protection schemes . . . . . . . . . . . . . . . . . . .  27
-     13.2.  Box handling . . . . . . . . . . . . . . . . . . . . . .  28
-   14. Event-Only Tracks . . . . . . . . . . . . . . . . . . . . . .  29
-   15. Canonical Reconstruction  . . . . . . . . . . . . . . . . . .  30
-     15.1.  Effective values . . . . . . . . . . . . . . . . . . . .  30
-     15.2.  Chunk box order  . . . . . . . . . . . . . . . . . . . .  31
-     15.3.  mfhd . . . . . . . . . . . . . . . . . . . . . . . . . .  31
-     15.4.  tfhd . . . . . . . . . . . . . . . . . . . . . . . . . .  32
-     15.5.  tfdt . . . . . . . . . . . . . . . . . . . . . . . . . .  32
-     15.6.  trun . . . . . . . . . . . . . . . . . . . . . . . . . .  33
-       15.6.1.  Canonical sample-size layout . . . . . . . . . . . .  33
-     15.7.  data_offset and the mdat header  . . . . . . . . . . . .  34
-     15.8.  CENC senc / saiz / saio reconstruction . . . . . . . . .  34
-     15.9.  Canonical encoding . . . . . . . . . . . . . . . . . . .  36
-     15.10. Implementation note  . . . . . . . . . . . . . . . . . .  36
-   16. Consumption: Chunk and Frame Interfaces . . . . . . . . . . .  37
-   17. Use Outside MOQT  . . . . . . . . . . . . . . . . . . . . . .  37
-   18. Security Considerations . . . . . . . . . . . . . . . . . . .  39
-   19. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  40
-   20. References  . . . . . . . . . . . . . . . . . . . . . . . . .  40
-     20.1.  Normative References . . . . . . . . . . . . . . . . . .  40
-     20.2.  Informative References . . . . . . . . . . . . . . . . .  41
-   Acknowledgments . . . . . . . . . . . . . . . . . . . . . . . . .  41
+   8.  Generic Boxes (genBox)  . . . . . . . . . . . . . . . . . . .  16
+     8.1.  Byte layout . . . . . . . . . . . . . . . . . . . . . . .  17
+     8.2.  Full bytes, no delta  . . . . . . . . . . . . . . . . . .  17
+     8.3.  Reconstruction  . . . . . . . . . . . . . . . . . . . . .  17
+     8.4.  Ordering  . . . . . . . . . . . . . . . . . . . . . . . .  18
+     8.5.  Box carriage  . . . . . . . . . . . . . . . . . . . . . .  18
+   9.  Raw Boxes (rawBoxes)  . . . . . . . . . . . . . . . . . . . .  19
+     9.1.  Byte layout . . . . . . . . . . . . . . . . . . . . . . .  19
+     9.2.  Sole element of its Object  . . . . . . . . . . . . . . .  20
+     9.3.  Delta-state reset . . . . . . . . . . . . . . . . . . . .  20
+     9.4.  Reconstruction  . . . . . . . . . . . . . . . . . . . . .  20
+   10. Field Reference . . . . . . . . . . . . . . . . . . . . . . .  20
+     10.1.  Sequence number  . . . . . . . . . . . . . . . . . . . .  22
+     10.2.  Sample flags carry the full 32-bit value . . . . . . . .  22
+     10.3.  Indexing and list lengths  . . . . . . . . . . . . . . .  22
+     10.4.  CENC fields stay inside the header . . . . . . . . . . .  23
+     10.5.  Delta deletion marker  . . . . . . . . . . . . . . . . .  23
+   11. Full Chunk Encoding . . . . . . . . . . . . . . . . . . . . .  23
+     11.1.  Emission rules . . . . . . . . . . . . . . . . . . . . .  24
+     11.2.  Sample-size derivation . . . . . . . . . . . . . . . . .  25
+   12. Delta Chunk Encoding  . . . . . . . . . . . . . . . . . . . .  26
+     12.1.  Field value encoding . . . . . . . . . . . . . . . . . .  26
+       12.1.1.  List length changes  . . . . . . . . . . . . . . . .  27
+     12.2.  tfdt BMDT derivation . . . . . . . . . . . . . . . . . .  28
+     12.3.  mfhd sequence-number derivation  . . . . . . . . . . . .  28
+     12.4.  Deletions  . . . . . . . . . . . . . . . . . . . . . . .  29
+     12.5.  Empty delta  . . . . . . . . . . . . . . . . . . . . . .  29
+   13. DRM and Common Encryption . . . . . . . . . . . . . . . . . .  29
+     13.1.  Protection schemes . . . . . . . . . . . . . . . . . . .  30
+     13.2.  Box handling . . . . . . . . . . . . . . . . . . . . . .  30
+   14. Event-Only Tracks . . . . . . . . . . . . . . . . . . . . . .  31
+   15. Canonical Reconstruction  . . . . . . . . . . . . . . . . . .  32
+     15.1.  Effective values . . . . . . . . . . . . . . . . . . . .  32
+     15.2.  Chunk box order  . . . . . . . . . . . . . . . . . . . .  33
+     15.3.  mfhd . . . . . . . . . . . . . . . . . . . . . . . . . .  34
+     15.4.  tfhd . . . . . . . . . . . . . . . . . . . . . . . . . .  34
+     15.5.  tfdt . . . . . . . . . . . . . . . . . . . . . . . . . .  34
+     15.6.  trun . . . . . . . . . . . . . . . . . . . . . . . . . .  35
+       15.6.1.  Canonical sample-size layout . . . . . . . . . . . .  36
+     15.7.  data_offset and the mdat header  . . . . . . . . . . . .  37
+     15.8.  CENC senc / saiz / saio reconstruction . . . . . . . . .  37
+     15.9.  Canonical encoding . . . . . . . . . . . . . . . . . . .  38
+     15.10. Implementation note  . . . . . . . . . . . . . . . . . .  39
+   16. Consumption: Chunk and Frame Interfaces . . . . . . . . . . .  39
+   17. Use Outside MOQT  . . . . . . . . . . . . . . . . . . . . . .  40
+   18. Security Considerations . . . . . . . . . . . . . . . . . . .  41
+   19. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  43
+   20. References  . . . . . . . . . . . . . . . . . . . . . . . . .  43
 
 
 
-Einarsson                Expires 6 January 2027                 [Page 3]
+Einarsson                  Expires 4 June 2027                  [Page 3]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
-   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .  41
+     20.1.  Normative References . . . . . . . . . . . . . . . . . .  43
+     20.2.  Informative References . . . . . . . . . . . . . . . . .  44
+   Appendix A.  Change Log . . . . . . . . . . . . . . . . . . . . .  45
+     A.1.  Since draft-einarsson-moq-locmaf-01 . . . . . . . . . . .  45
+   Acknowledgments . . . . . . . . . . . . . . . . . . . . . . . . .  46
+   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .  46
 
 1.  Introduction
 
@@ -216,15 +221,41 @@ Internet-Draft                   LOCMAF                        July 2026
 
 
 
-
-
-
-
-
-Einarsson                Expires 6 January 2027                 [Page 4]
+Einarsson                  Expires 4 June 2027                  [Page 4]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
+
+1.1.  Related Work
+
+   LOCMAF combines two techniques that each have a precedent: delta
+   coding of headers against a shared reference, and a compact form that
+   the receiver expands into standard ISO BMFF boxes.
+
+   RObust Header Compression (ROHC) [RFC3095] [RFC5795] compresses
+   headers such as IP, UDP, and RTP on a link.  Compressor and
+   decompressor each keep a context, which packets carrying complete
+   headers initialize; later headers are sent encoded relative to it.
+   Because packets on the link can be lost or damaged, ROHC verifies
+   decompressed headers with CRCs and repairs the context through
+   feedback from the decompressor or, on one-way links, through periodic
+   refreshes.  LOCMAF ties its reference to a MOQT group instead.  The
+   group starts with a full chunk, its Objects arrive in order on one
+   subgroup stream, and a later full chunk re-anchors the reference much
+   like a ROHC refresh.  After a gap, the receiver resumes at the next
+   full chunk or group (see Section 3).
+
+   The Low-overhead Image File Format, added to the HEIF image file
+   format by Amendment 2 of ISO/IEC 23008-12 [HEIF-AMD2], uses a compact
+   form for still images.  A single MinimizedImageBox (mini) replaces
+   the meta and mdat boxes of a HEIF file.  It fixes the item structure,
+   packs the remaining values at bit level, and leaves out values that
+   have defaults, which can shrink the container overhead of a small
+   image from a few hundred bytes to a few tens of bytes.  A reader
+   treats the mini box as if the equivalent meta and mdat boxes were
+   present, much as a LOCMAF receiver expands an Object into a CMAF
+   chunk (see Section 15).  The format describes one standalone image,
+   so it has no delta coding.
 
 2.  Conventions and Definitions
 
@@ -235,7 +266,7 @@ Internet-Draft                   LOCMAF                        July 2026
    capitals, as shown here.
 
    Throughout this document, vi64 denotes a variable-length integer as
-   defined in Section 1.4.1 of [MOQT].
+   defined in Section 8.1 of [MOQT].
 
    The following terms are used throughout this document:
 
@@ -244,13 +275,20 @@ Internet-Draft                   LOCMAF                        July 2026
       top-level boxes (e.g. uuid), as defined in [CMAF] §7.3.3.2.  The
       smallest CMAF addressable media object.
 
+
+
+Einarsson                  Expires 4 June 2027                  [Page 5]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    CMAF fragment:  One or more CMAF chunks whose first chunk starts at a
-      Stream Access Point ([CMAF] §7.3.2.2).  A fragment is logically a
+      Stream Access Point ([CMAF] §7.3.2.4).  A fragment is logically a
       single MovieFragmentBox worth of samples; in "chunked" CMAF the
       samples are split across multiple smaller moof + mdat pairs.
 
    CMAF segment:  One or more CMAF fragments in decode order ([CMAF]
-      §7.3.2.4).  The segment is the typical unit of HTTP delivery in
+      §7.3.3.1).  The segment is the typical unit of HTTP delivery in
       DASH and HLS-fMP4; in LOCMAF the segment corresponds to one MOQT
       group.
 
@@ -274,14 +312,6 @@ Internet-Draft                   LOCMAF                        July 2026
       BMFF boxes verbatim, including their box headers, as the entire
       payload of a LOCMAF Object.  See Section 9.
 
-
-
-
-Einarsson                Expires 6 January 2027                 [Page 5]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
    locmafHeader:  The single moof-header element of a LOCMAF Object.  It
       carries the tagged moof fields in either a full (absolute) or
       delta encoding and marks the position of moof in the reconstructed
@@ -298,6 +328,15 @@ Internet-Draft                   LOCMAF                        July 2026
       Section 12.
 
    BMDT:  Abbreviation for tfdt.baseMediaDecodeTime ([ISOBMFF]).
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                  [Page 6]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
 3.  MOQT Group / Object Mapping
 
@@ -323,20 +362,10 @@ Internet-Draft                   LOCMAF                        July 2026
    carries Objects of one group in ascending Object ID order on a single
    stream, while datagrams are unordered.  A publisher MUST therefore
    send all Objects of a LOCMAF group in a single subgroup, and MUST NOT
-   use the Datagram forwarding preference for LOCMAF tracks.  The first
-   moof-carrying Object of each group MUST be a full LOCMAF chunk so a
+   use the Datagram Delivery Mode for LOCMAF tracks.  The first moof-
+   carrying Object of each group MUST be a full LOCMAF chunk so a
    subscriber tuning in at a group boundary has a complete reference
    (see Section 7.1).
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                 [Page 6]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
    When a receiver detects that Objects are missing within a group — a
    gap in Object IDs, or a reset of the subgroup's stream — it MUST NOT
@@ -354,6 +383,16 @@ Internet-Draft                   LOCMAF                        July 2026
 4.1.  Mandatory preconditions
 
    A LOCMAF publisher MUST ensure that:
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                  [Page 7]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    1.  *Single trak per moov.* The CMAF Header contains exactly one trak
        box.  Multi-track ISO BMFF files MUST be demuxed before LOCMAF
@@ -381,19 +420,6 @@ Internet-Draft                   LOCMAF                        July 2026
    2.  *Stable trex defaults.* Keeping trex consistent across the stream
        maximizes what can be omitted from each chunk header.
 
-
-
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                 [Page 7]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
 4.3.  Optional encoder modes
 
    A LOCMAF encoder MAY operate in *strict cmf2 mode*, in which it
@@ -414,6 +440,16 @@ Internet-Draft                   LOCMAF                        July 2026
    extends the allowed packaging values defined in [MSF] with one new
    entry, in the same manner that [CMSF] adds "cmaf":
 
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                  [Page 8]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
                     +========+========+===============+
                     | Name   | Value  | Reference     |
                     +========+========+===============+
@@ -425,42 +461,55 @@ Internet-Draft                   LOCMAF                        July 2026
    Every track entry in a CMSF catalog that carries LOCMAF-encoded media
    MUST declare a packaging value of "locmaf".  As with "cmaf", the
    "locmaf" packaging is defined for CMSF catalogs only, not for plain
-   MSF [MSF] catalogs.  The "locmaf" packaging value and the
-   locmafVersion field below are expected to migrate into [CMSF] once it
-   registers them; until then they are defined here.
+   MSF [MSF] catalogs.  The "locmaf" packaging value is expected to
+   migrate into [CMSF] once it registers it; until then it is defined
+   here.
+
+   Apart from the encoding of the Object payload, a locmaf track follows
+   the packaging that [CMSF] defines for a cmaf track: the switching-
+   set, Group, and Object packaging requirements of [CMSF] apply to each
+   LOCMAF Object as the CMAF chunk it reconstructs to.
 
    The LOCMAF Object encoding is versioned independently of the CMSF
-   catalog version.  This document adds one track-level catalog field,
-   following the field-definition conventions of [MSF]:
+   catalog version.  A locmaf track signals its LOCMAF packaging version
+   in the packagingMetadata track field of [MSF], a list of key=value
+   pairs whose keys are defined by the specification of the track's
+   packaging value.  This document defines one key for the "locmaf"
+   packaging value, version, which holds the track's LOCMAF packaging
+   version.
 
-     +=========+===============+==========+=============+===========+
-     | Field   | Name          | Location | Required    | JSON Type |
-     +=========+===============+==========+=============+===========+
-     | LOCMAF  | locmafVersion | T        | Conditional | String    |
-     | version |               |          |             |           |
-     +---------+---------------+----------+-------------+-----------+
+   A locmaf track MUST carry packagingMetadata with a version key.  The
+   version specified by this document is 0.4, so the track entry carries
+   "packagingMetadata": "version=0.4".  A receiver MUST NOT subscribe to
+   a LOCMAF track whose version it does not support, or whose
+   packagingMetadata has no version key; when the catalog offers the
+   same source under an alternative packaging, it MAY select that
+   instead.  As [MSF] requires, a receiver ignores any key not defined
+   for the "locmaf" packaging value, so a later version of this document
+   can add keys.
 
-                                 Table 2
-
-
-
-
-Einarsson                Expires 6 January 2027                 [Page 8]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
-   locmafVersion identifies the LOCMAF packaging version of the track.
-   It MUST be present when packaging is "locmaf" and MUST NOT be present
-   otherwise.  The version specified by this document is "0.3".  A
-   receiver MUST NOT subscribe to a LOCMAF track whose locmafVersion it
-   does not support; when the catalog offers the same source under an
-   alternative packaging, it MAY select that instead.
+   This document defines no streamMapping key for the "locmaf" packaging
+   value.  [MSF] defines that key for the "loc" packaging value, where
+   it selects how Objects are mapped to subgroups.  A locmaf track
+   always carries the Objects of a group in a single subgroup
+   (Section 3).
 
    The unknown-field rule of Section 7.3 covers additive evolution
-   within a version; locmafVersion signals behavioral changes that
-   reinterpret existing wire syntax, which a receiver cannot detect from
-   the wire bytes alone.
+   within a version: fields a receiver can ignore and still reconstruct
+   decode-equivalent CMAF.  The version key signals changes a receiver
+   cannot ignore: new fields needed for decoding, behavioral changes
+
+
+
+Einarsson                  Expires 4 June 2027                  [Page 9]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+   that reinterpret existing wire syntax, and changes to the canonical
+   reconstruction (Section 15), whose bytes conformance testing compares
+   exactly.  A receiver cannot detect any of these from the wire bytes
+   alone.
 
    The CMAF Header for a locmaf track is carried by the *same* mechanism
    [CMSF] uses for a cmaf track: an initDataList entry referenced from
@@ -473,6 +522,11 @@ Internet-Draft                   LOCMAF                        July 2026
    refer to the same initData entry; only the per-chunk Object encoding
    differs.
 
+   [MSF] lists the track fields that are required for each pair of
+   packaging value and track role.  For the "locmaf" packaging value,
+   packagingMetadata and initRef are required for every role, in
+   addition to the fields [MSF] requires on every track.
+
    DRM is signaled exactly as for a cmaf track, by the CMSF [CMSF] root-
    level contentProtections array referenced from the track entry by
    contentProtectionRefIDs, following the DASH-IF content-protection
@@ -480,8 +534,8 @@ Internet-Draft                   LOCMAF                        July 2026
    objects mechanism; the encryption metadata travels inside the
    reconstructed CMAF boxes (see Section 13).  The precise catalog field
    names are those defined by [MSF] and [CMSF]; beyond the packaging
-   value "locmaf" and the locmafVersion field, LOCMAF introduces no
-   catalog fields.
+   value "locmaf" and its version key in packagingMetadata, LOCMAF
+   introduces no catalog fields.
 
    cmaf and locmaf tracks MAY be mixed in the same catalog under the
    same namespace — for example video using cmaf packaging while audio
@@ -501,9 +555,11 @@ Internet-Draft                   LOCMAF                        July 2026
 
 
 
-Einarsson                Expires 6 January 2027                 [Page 9]
+
+
+Einarsson                  Expires 4 June 2027                 [Page 10]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    The moov in the CMAF Header MUST contain exactly one trak box (see
@@ -557,9 +613,9 @@ Internet-Draft                   LOCMAF                        July 2026
 
 
 
-Einarsson                Expires 6 January 2027                [Page 10]
+Einarsson                  Expires 4 June 2027                 [Page 11]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    The second shape is a single raw-boxes element spanning the entire
@@ -609,13 +665,13 @@ Internet-Draft                   LOCMAF                        July 2026
    |              |                   | 9)        |                   |
    +--------------+-------------------+-----------+-------------------+
 
-                                 Table 3
+                                 Table 2
 
 
 
-Einarsson                Expires 6 January 2027                [Page 11]
+Einarsson                  Expires 4 June 2027                 [Page 12]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    The mdat payload carries no element_type tag — it is whatever bytes
@@ -669,9 +725,9 @@ Internet-Draft                   LOCMAF                        July 2026
 
 
 
-Einarsson                Expires 6 January 2027                [Page 12]
+Einarsson                  Expires 4 June 2027                 [Page 13]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    5.  The receiver MUST dispatch on the header element_type alone.  It
@@ -725,9 +781,9 @@ Internet-Draft                   LOCMAF                        July 2026
 
 
 
-Einarsson                Expires 6 January 2027                [Page 13]
+Einarsson                  Expires 4 June 2027                 [Page 14]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    *  *Even ID — scalar.* The value is a single vi64 with no length
@@ -760,32 +816,36 @@ Internet-Draft                   LOCMAF                        July 2026
 
    *  deltaDeletedLocmafIDs (ID 27): delta-only control list whose
       elements are plain unsigned vi64 field IDs, never zigzag (see
-      Section 10.4).
+      Section 10.5).
 
-   Two fields are additionally restricted to one header kind:
-   tfdtBaseMediaDecodeTime (ID 10) appears only in full headers — a
-   delta chunk's BMDT is always derived (see Section 12.2) — and
-   deltaDeletedLocmafIDs (ID 27) appears only in delta headers.
+   Four fields are additionally restricted to one header kind.
+   tfdtBaseMediaDecodeTime (ID 10) and mfhdSequenceNumber (ID 18) appear
+   only in full headers — a delta chunk's BMDT and sequence number are
+   always derived (see Section 12.2 and Section 12.3).
+   mfhdSequenceNumberStep (ID 20) and deltaDeletedLocmafIDs (ID 27)
+   appear only in delta headers.
 
    A receiver that encounters a field ID not defined in this document
    MUST skip its value using the parity rule — one vi64 for an even ID,
    byte_length bytes for an odd ID — and MUST otherwise ignore it.  New
-   field IDs can therefore be added backward-compatibly, as long as a
-   reconstruction that ignores them remains correct; an extension that
-   cannot be safely ignored requires a new packaging value instead.
+   field IDs can therefore be added backward-compatibly when a
+   reconstruction that ignores them stays decode-equivalent: the same
+   samples, timing, sample flags, and decryption parameters, even if its
+   canonical bytes (Section 15) differ.  An extension that changes what
+   the samples decode to requires a new LOCMAF packaging version (see
+   Section 5).
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 15]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    The ID space is structurally aligned with the parity rule: every
    scalar/default field has an even ID and every list or byte field has
    an odd ID.  A field ID MUST NOT appear twice in one property block; a
    receiver MUST reject a property block that repeats one.  Field IDs
-
-
-
-Einarsson                Expires 6 January 2027                [Page 14]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
    MAY appear in any order and receivers MUST tolerate any ordering;
    encoders SHOULD emit IDs in ascending order, and the canonical
    encoding (Section 15.9) requires it.
@@ -824,23 +884,25 @@ Internet-Draft                   LOCMAF                        July 2026
 
 8.  Generic Boxes (genBox)
 
-   A genBox is the single generic carrier for every box that sits
-   outside the moof in a CMAF chunk — styp, prft, emsg, uuid, and any
-   other ISO box type.  One genBox element carries exactly one ISO box.
+   A genBox is the single generic carrier for every box that precedes
+   the moof in a CMAF chunk — styp, prft, emsg, uuid, and any other ISO
+   box type.  One genBox element carries exactly one ISO box.
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 16]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    Boxes _inside_ moof.traf are not genBoxes.  In particular the CENC
    boxes senc, saiz, and saio live inside traf, so their data is carried
    as moof-header fields (senc) or recomputed on reconstruction (saiz,
    saio); see Section 10 and Section 13.  Only boxes outside the moof
    are genBoxes.
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 15]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
 8.1.  Byte layout
 
@@ -884,19 +946,19 @@ Internet-Draft                   LOCMAF                        July 2026
    To reconstruct the ISO box from a genBox, the receiver wraps payload
    in a standard ISO box header:
 
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 17]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    1.  Let L = 4 + box_size.  L MUST fit in 32 bits: a box_size above
        0xFFFFFFFB is malformed and the receiver MUST reject the Object.
 
    2.  Emit the box header uint32be(L) | box_name(4), then payload.  The
        total box is L bytes.
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 16]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
    3.  For a uuid box (box_name == 'uuid'), the 16-byte usertype is the
        first 16 bytes of payload (see above) and is therefore emitted
@@ -916,13 +978,39 @@ Internet-Draft                   LOCMAF                        July 2026
    the moof; the mdat immediately follows the moof.  The reconstructed
    chunk is genBox* (in payload order), then moof, then mdat.
 
+   A chunk with boxes between its moof and its mdat does not fit this
+   shape.  Such boxes are outside the CMAF chunk structure, but ISO BMFF
+   allows them, since data_offset can skip them.  A publisher MUST carry
+   such a chunk as a rawBoxes Object (Section 9) holding the whole
+   chunk, including any boxes before its moof.  It MUST NOT move the
+   boxes before the moof as genBoxes: that would change the chunk's
+   bytes and its data_offset, and give one chunk two encodings for
+   canonical comparison (Section 15).  As after any rawBoxes Object, the
+   next moof-carrying Object of the group is a full header.
+
+   A box after the last mdat of a CMAF segment precedes no moof in the
+   group, so no genBox can carry it, and LOCMAF does not carry it.  CMAF
+   describes such boxes only before a chunk, and a box between one
+   segment's last mdat and the next segment's styp belongs to neither
+   segment.  A box that covers a whole segment, such as a signature, is
+   placed before the moof of the segment's last chunk, where it is a
+   genBox of that chunk.
+
 8.5.  Box carriage
 
    The payload of every genBox is simply the box contents as defined by
    [ISOBMFF] (or the specification owning the box type), carried
    verbatim — LOCMAF re-encodes no fields.
 
-   The set of box types carried as genBoxes is open: any box outside the
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 18]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+   The set of box types carried as genBoxes is open: any box before the
    moof is carried under its ISO box_name FourCC, which is self-
    describing and needs no LOCMAF identifier allocation.
 
@@ -941,18 +1029,9 @@ Internet-Draft                   LOCMAF                        July 2026
       round-trip exactly.
 
    *  *Verbatim chunk carriage.* A chunk whose moof uses structures
-      outside the LOCMAF field model rides verbatim, at plain-CMAF cost,
+      outside the LOCMAF field model, or that has boxes between its moof
+      and its mdat (Section 8), rides verbatim, at plain-CMAF cost,
       without forcing the whole track onto plain CMAF packaging.
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 17]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
 9.1.  Byte layout
 
@@ -973,6 +1052,19 @@ Internet-Draft                   LOCMAF                        July 2026
    file) and 1 (64-bit largesize follows) are not allowed: every box in
    boxes MUST carry its actual size in the 32-bit size field.  An empty
    boxes is malformed.
+
+
+
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 19]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
 9.2.  Sole element of its Object
 
@@ -1003,13 +1095,6 @@ Internet-Draft                   LOCMAF                        July 2026
    This is also its canonical form (Section 15): no normalization is
    applied, and canonical comparison is plain byte equality.
 
-
-
-Einarsson                Expires 6 January 2027                [Page 18]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
 10.  Field Reference
 
    This section defines the (field_id, value) tuples carried inside a
@@ -1018,57 +1103,36 @@ Internet-Draft                   LOCMAF                        July 2026
    level element-type IDs; they MUST NOT be confused with them.
 
    Framing and value encoding follow the parity rule of Section 7.3,
-   including its four per-field exceptions.  LOCMAF governs these IDs in
-   this document; they are not LOC properties and are not registered
-   with IANA (see Section 19).
+   including the per-field exceptions and header-kind restrictions
+   listed there.  LOCMAF governs these IDs in this document; they are
+   not LOC properties and are not registered with IANA (see Section 19).
 
-   The fields are drawn from the boxes inside moof.traf.  Each symbol
-   prefix names its containing box, and the table groups them by box in
-   reconstruction order — tfhd, then tfdt, then trun, then senc.  The
-   field IDs are therefore not consecutive: the parity rule
+   The fields are drawn from the boxes inside moof.  Each symbol prefix
+   names its containing box, and the table groups them by box in
+   reconstruction order — mfhd, then tfhd, then tfdt, then trun, then
+   senc.  The field IDs are therefore not consecutive: the parity rule
    (Section 7.3) fixes every scalar to an even ID and every list to an
    odd ID, and the lowest IDs are held for the common-media fields so
    they encode in a single byte.  The field IDs are identical across
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 20]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    full and delta headers; only the value encoding differs (absolute in
    a full header, delta in a delta header — see Section 11 and
    Section 12).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 19]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
          +====+==================================+===============+
          | ID | Symbol                           | Kind          |
          +====+==================================+===============+
+         | 18 | mfhdSequenceNumber               | scalar        |
+         +----+----------------------------------+---------------+
+         | 20 | mfhdSequenceNumberStep           | scalar        |
+         +----+----------------------------------+---------------+
          |  2 | tfhdSampleDescriptionIndex       | scalar        |
          +----+----------------------------------+---------------+
          |  4 | tfhdDefaultSampleDuration        | scalar        |
@@ -1104,25 +1168,48 @@ Internet-Draft                   LOCMAF                        July 2026
          | 27 | deltaDeletedLocmafIDs            | list          |
          +----+----------------------------------+---------------+
 
-                                  Table 4
+                                  Table 3
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 21]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    ‡ Signed: elements are zigzag vi64 values (see Section 7.4) in both
    full and delta context (see Section 7.3).
 
+10.1.  Sequence number
 
+   mfhdSequenceNumber (ID 18) and mfhdSequenceNumberStep (ID 20) carry
+   the mfhd sequence_number ([ISOBMFF] §8.8.5).  Neither [ISOBMFF] nor
+   [CMAF] fixes how the value evolves, and [CMAF] §7.5.15 explicitly
+   allows values that repeat or that do not follow decode order.
+   Packagers commonly either repeat one value, such as the segment
+   number, in every chunk of a segment, or increment it by one per
+   chunk.
 
+   Applications can nevertheless depend on the value.  In C2PA live
+   video [C2PA] §19.4.1, the segment sequenceNumber can be the mfhd
+   sequence_number, and the signed segment hash covers the moof bytes
+   unless the signer excludes them.  Such a hash can only match a
+   reconstructed chunk that restores the source sequence number.
 
+   mfhdSequenceNumber is the absolute sequence number of a full chunk.
+   It appears only in full headers, and its value MUST NOT exceed
+   0xFFFFFFFF. mfhdSequenceNumberStep is the difference to the previous
+   chunk's sequence number, from which a delta chunk's sequence number
+   is derived (see Section 12.3).  It appears only in delta headers.  A
+   receiver MUST reject a delta header that carries ID 18, a full header
+   that carries ID 20, and an ID 18 value above 0xFFFFFFFF.
 
+   A receiver that does not implement these fields reconstructs
+   sequence_number = 0.  The chunk plays, but it is not the canonical
+   form, so a hash over the source moof cannot match.
 
-
-
-
-Einarsson                Expires 6 January 2027                [Page 20]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
-10.1.  Sample flags carry the full 32-bit value
+10.2.  Sample flags carry the full 32-bit value
 
    trunSampleFlags (ID 7), tfhdDefaultSampleFlags (ID 8), and
    trunFirstSampleFlags (ID 12) each carry the complete 32-bit ISO
@@ -1130,7 +1217,7 @@ Internet-Draft                   LOCMAF                        July 2026
    header, and a difference in a delta header, both as vi64 (the
    difference signed, see Section 7.4).
 
-10.2.  Indexing and list lengths
+10.3.  Indexing and list lengths
 
    The per-sample list fields (IDs 1, 3, 5, 7, 11) carry the sample[i].*
    values from their source box.  The per-subsample list fields (IDs 13,
@@ -1139,6 +1226,13 @@ Internet-Draft                   LOCMAF                        July 2026
    over all samples. sencInitializationVector (ID 9) is the
    concatenation of per-sample IVs, each per_sample_IV_size bytes long
    (see Section 13).
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 22]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    trunSampleCount (ID 14) — always present in a full header, and
    carried in a delta header only when it changes — anchors every list
@@ -1149,7 +1243,7 @@ Internet-Draft                   LOCMAF                        July 2026
    therefore knows the length of every list field before parsing its
    bytes.
 
-10.3.  CENC fields stay inside the header
+10.4.  CENC fields stay inside the header
 
    sencInitializationVector (9), sencSubsampleCount (11),
    sencBytesOfClearData (13), sencBytesOfProtectedData (15), and
@@ -1167,18 +1261,7 @@ Internet-Draft                   LOCMAF                        July 2026
    defined only for protected tracks, so implementations could not
    otherwise agree on what such a chunk reconstructs to.
 
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 21]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
-10.4.  Delta deletion marker
+10.5.  Delta deletion marker
 
    deltaDeletedLocmafIDs (ID 27) is a control field used only in a delta
    header.  It carries the list of field IDs that were present in the
@@ -1197,6 +1280,15 @@ Internet-Draft                   LOCMAF                        July 2026
    source chunk (styp, prft, emsg, …) are carried as genBox elements
    ahead of the header (see Section 8); the mdat payload follows the
    header's property block unchanged.
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 23]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    In a full header, values are absolute, encoded per Section 7.3.  The
    first moof-carrying Object of every MOQT group MUST carry a full
@@ -1220,19 +1312,15 @@ Internet-Draft                   LOCMAF                        July 2026
    tfdtBaseMediaDecodeTime (10)
       always.
 
+   mfhdSequenceNumber (18)
+      emit iff the sequence number ≠ 0.
+
    tfhdSampleDescriptionIndex (2)
       emit iff the effective sample-description index ≠
       trex.default_sample_description_index.
 
    trunSampleDurations (3)
       emit iff the effective sample durations are not all equal.
-
-
-
-Einarsson                Expires 6 January 2027                [Page 22]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
    tfhdDefaultSampleDuration (4)
       emit iff the effective sample durations are all equal AND that
@@ -1250,6 +1338,13 @@ Internet-Draft                   LOCMAF                        July 2026
    trunSampleFlags (7)
       emit iff the effective sample flags are neither all equal, nor
       equal on all samples but the first.
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 24]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    trunFirstSampleFlags (12)
       emit iff sample_count > 1 AND the first sample's effective flags
@@ -1282,14 +1377,6 @@ Internet-Draft                   LOCMAF                        July 2026
    affecting the decoded effective values or the canonical
    reconstruction (Section 15).
 
-
-
-
-Einarsson                Expires 6 January 2027                [Page 23]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
 11.2.  Sample-size derivation
 
    Let n = trunSampleCount and let P be the chunk's mdat-payload length
@@ -1304,6 +1391,16 @@ Internet-Draft                   LOCMAF                        July 2026
 
    *  Else if tfhdDefaultSampleSize (ID 6) is present, all n samples
       have that size.
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 25]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    *  Else if n == 1, the lone sample's size is P.  The encoder omits
       all size fields for a single-sample chunk (see below), so the
@@ -1338,17 +1435,28 @@ Internet-Draft                   LOCMAF                        July 2026
    chunk in the same MOQT group.  Delta encoding is additive: a field
    absent from the delta header is unchanged from the previous chunk.
 
-
-
-
-Einarsson                Expires 6 January 2027                [Page 24]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
 12.1.  Field value encoding
 
    Each emitted field's value is interpreted relative to its kind:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 26]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
      +===========+===============================+==================+
      | Kind      | Wire encoding                 | Reconstruction   |
@@ -1364,7 +1472,7 @@ Internet-Draft                   LOCMAF                        July 2026
      | (odd ID)  |                               | previous bytes   |
      +-----------+-------------------------------+------------------+
 
-                                 Table 5
+                                 Table 4
 
    The "previous value" for each field is its value in the in-group
    reference state: the represented fields stored from the previous
@@ -1394,18 +1502,17 @@ Internet-Draft                   LOCMAF                        July 2026
       carries zigzag(current[i] − previous[i]) and the receiver
       reconstructs current[i] = previous[i] + delta[i].
 
-
-
-
-Einarsson                Expires 6 January 2027                [Page 25]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
    *  For indices i in [len(previous), len(current)) (current longer):
       the wire carries zigzag(current[i]), the absolute value,
       equivalent to treating the missing previous entry as 0.  The
       receiver reconstructs current[i] = delta[i].
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 27]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    *  For indices i in [len(current), len(previous)) (current shorter):
       no bytes are emitted for these positions; the receiver truncates
@@ -1429,34 +1536,60 @@ Internet-Draft                   LOCMAF                        July 2026
    in-group reference, which is also what a recovering or late-joining
    receiver needs at exactly that point.
 
-12.3.  Deletions
+12.3.  mfhd sequence-number derivation
+
+   The receiver derives a delta chunk's sequence number from the
+   previous chunk's sequence number and the current step:
+
+   sequence_number = (previous_sequence_number + step) mod 2^32
+
+   The step is the value of mfhdSequenceNumberStep (ID 20) in the in-
+   group reference state after the current delta header has been
+   applied.  It is delta-coded like any scalar field: a delta header
+   that carries ID 20 adds its zigzag value to the step, and one that
+   omits ID 20 leaves the step unchanged.  A full header cannot carry ID
+   20, so the step is 0 after a full header.  For the step, absence and
+   the value 0 are the same state, and listing ID 20 in
+   deltaDeletedLocmafIDs sets it to 0.  The step is signed; a receiver
+   MUST reject a delta header that takes it outside the range from −2^31
+   to 2^31 − 1.
+
+   An encoder computes each delta chunk's step as its sequence number
+   minus the previous chunk's, reduced modulo 2^32 into that range, so a
+   wrap from 0xFFFFFFFF to 0 is a step of +1.  It emits ID 20 whenever
+   this step differs from the previous chunk's.  As a result:
+
+   *  A value repeated in every chunk of a group costs nothing after the
+      full header: the step stays 0.
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 28]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+   *  A value that increments by one per chunk costs one two-byte tuple,
+      a step of +1, in the first delta header of the group; later delta
+      headers carry no sequence-number field.
+
+   *  Any other change, including a decrease or a reset, is a step
+      change in the delta header where it occurs, followed by another
+      one in the next delta header if the earlier pattern resumes.  An
+      encoder MAY instead emit a full header.
+
+12.4.  Deletions
 
    Because delta encoding is additive, a field that was present in the
    previous chunk but is genuinely gone from the current chunk cannot be
    signaled by mere absence — absence means "unchanged."  The deletion
-   marker deltaDeletedLocmafIDs (ID 27, see Section 10.4) provides that
+   marker deltaDeletedLocmafIDs (ID 27, see Section 10.5) provides that
    signal: it lists the field IDs present in the previous chunk that no
    longer apply.  The receiver MUST apply deletions *before* applying
    deltas, removing each listed field from the previous-chunk state so
    the current chunk falls back to the appropriate default (trex-derived
    or absent).
-
-
-
-
-
-
-
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 26]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
    The motivating case is trunFirstSampleFlags (ID 12).  A SAP-1 random-
    access chunk emits this field to flag its first sample as a sync
@@ -1470,7 +1603,7 @@ Internet-Draft                   LOCMAF                        July 2026
    tfhdDefaultSampleFlags (ID 8) instead: the sync chunk emits ID 8 and
    the next chunk deletes it, falling back to trex.default_sample_flags.
 
-12.4.  Empty delta
+12.5.  Empty delta
 
    An empty delta property block (properties_length == 0) is valid and
    means "no field changed since the previous chunk."  This is the
@@ -1485,6 +1618,14 @@ Internet-Draft                   LOCMAF                        July 2026
    encryption defaults are carried in the CMAF Header's tenc box (inside
    schi inside sinf) and signaled in the catalog through CMSF
    contentProtections and contentProtectionRefIDs (see Section 5).  The
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 29]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    per-sample material that varies chunk to chunk is carried as
    locmafHeader fields.
 
@@ -1499,20 +1640,6 @@ Internet-Draft                   LOCMAF                        July 2026
    per-sample initialization vectors (cenc, cbc1, cens) carry them
    explicitly in sencInitializationVector (ID 9) on every chunk; LOCMAF
    defines no IV derivation or prediction rule.
-
-
-
-
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 27]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
    One scheme has scheme-specific behavior.  Under cbcs (AES-128-CBC
    subsample pattern encryption), the constant initialization vector
@@ -1548,27 +1675,17 @@ Internet-Draft                   LOCMAF                        July 2026
    |      | moov    |                                                  |
    +------+---------+--------------------------------------------------+
 
-                                  Table 6
+
+
+Einarsson                  Expires 4 June 2027                 [Page 30]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+                                  Table 5
 
    The following DRM boxes are not supported.  Sources that require them
    MUST use plain CMAF packaging:
-
-
-
-
-
-
-
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 28]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
     +================+================================================+
     | Box            | Reason for exclusion                           |
@@ -1585,7 +1702,7 @@ Internet-Draft                   LOCMAF                        July 2026
     |                | profiles (e.g. im1i) is out of scope.          |
     +----------------+------------------------------------------------+
 
-                                  Table 7
+                                  Table 6
 
 14.  Event-Only Tracks
 
@@ -1611,20 +1728,21 @@ Internet-Draft                   LOCMAF                        July 2026
        derivation increment (Section 12.2).  This costs a few bytes per
        chunk and is recommended for sparse event-only tracks.
 
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 31]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    2.  *Synthetic per-chunk sample.* The encoder sets trunSampleCount =
        1 with a default_sample_duration equal to the intended per-chunk
        advancement and a zero-size sample.  BMDT derivation then works,
        and subsequent chunks use delta headers.  This matches how DASH-
        IF Ingest commonly shapes sparse metadata tracks (urim, stpp).
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 29]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
    For new MOQT deployments, an MSF eventtimeline companion track [MSF]
    is the preferred mechanism for event metadata.  LOCMAF event-only
@@ -1664,23 +1782,25 @@ Internet-Draft                   LOCMAF                        July 2026
 15.1.  Effective values
 
    Decoding a chunk — applying deltas and deletions to the in-group
-   reference, then the derivations of Section 11.2 and Section 12.2 —
-   yields the chunk's _effective values_:
+   reference, then the derivations of Section 11.2, Section 12.2, and
+   Section 12.3 — yields the chunk's _effective values_:
 
-   *  n = trunSampleCount and the BMDT;
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 32]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+   *  n = trunSampleCount, the BMDT, and the sequence number (field 18
+      in a full chunk, 0 when absent; derived in a delta chunk);
 
    *  the effective sample-description index: field 2 when present, else
       trex.default_sample_description_index;
 
    *  for each sample i in [0, n):
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 30]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
       -  duration[i]: field 3's element i when present, else field 4
          when present, else trex.default_sample_duration;
@@ -1703,7 +1823,8 @@ Internet-Draft                   LOCMAF                        July 2026
    The effective values are the chunk's meaning: they are what a frame
    interface consumes directly (Section 16), and the only chunk-derived
    input to the canonical reconstruction below.  The remaining inputs
-   come from the CMAF Header moov: the single trak's track_ID, the trex
+   come from the CMAF Header moov: the single trak's track_ID, its hdlr
+   handler type and whether it has an EditListBox (elst), the trex
    defaults, mdhd.timescale, and (when CENC is in use) the tenc
    defaults.
 
@@ -1722,23 +1843,19 @@ Internet-Draft                   LOCMAF                        July 2026
    senc appended in that order.  This saiz/saio/ senc order is fixed by
    this section (see Section 15.8).
 
+
+
+Einarsson                  Expires 4 June 2027                 [Page 33]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
 15.3.  mfhd
 
-   version=0, flags=0.  LOCMAF does not carry mfhd.sequence_number and
-   it is not reconstructable from the LOCMAF object alone;
-   mfhd.sequence_number is not load-bearing for CMAF chunk decode in
-   playback pipelines.  The canonical rule is therefore
-   mfhd.sequence_number = 0.  (An implementation that needs the real
-   sequence number can derive it from the MOQT object identity, but
-
-
-
-Einarsson                Expires 6 January 2027                [Page 31]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
-   canonical comparison uses 0.)
+   version=0, flags=0, and sequence_number set to the chunk's effective
+   sequence number (Section 15.1).  A track whose full headers carry no
+   mfhdSequenceNumber therefore reconstructs with sequence_number = 0 in
+   every chunk.
 
 15.4.  tfhd
 
@@ -1781,23 +1898,52 @@ Internet-Draft                   LOCMAF                        July 2026
    dependent conditional in the canonical form, and live decode
    timelines routinely exceed 32 bits anyway (2^32 ticks is under 14
    hours at a 90 kHz timescale, and wallclock-anchored timelines are
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 34]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    past it from the start); the 4 extra bytes exist only in the
    reconstructed chunk, not on the wire.
-
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 32]
-
-Internet-Draft                   LOCMAF                        July 2026
-
 
 15.6.  trun
 
    trun.version = 1 iff any effective composition-time offset is
-   negative, otherwise 0.
+   negative, or the track is a video track (hdlr handler type vide)
+   whose CMAF Header has no EditListBox (elst).  Otherwise the version
+   is 0.
+
+   The version follows the track, not the individual chunk.  [CMAF]
+   §9.2.5 gives a video track two ways to make each fragment's earliest
+   presentation time equal its baseMediaDecodeTime, and a track uses one
+   of them, not both: version 1 TrackRunBoxes whose composition-time
+   offsets, negative where needed, achieve this (see also [CMAF]
+   §7.5.17); or an offset edit list in the CMAF Header with version 0
+   TrackRunBoxes.  A rule based only on the chunk's offsets would mix
+   the two forms in one track: a chunk without B-frames, or a short
+   chunk whose offsets are all non-negative, would get version 0 between
+   version 1 chunks and fit neither form.  Hence:
+
+   *  a video track without an edit list gets version 1 in every chunk,
+      including chunks whose offsets are all zero;
+
+   *  a video track with an edit list gets version 0.  A chunk with a
+      negative offset still gets version 1, since version 0 cannot carry
+      one; such a source does not conform to [CMAF] §9.2.5, but its
+      timing is preserved;
+
+   *  any other track (audio, subtitles, metadata) gets version 1 only
+      in a chunk with a negative offset.
+
+   Only the presence of an EditListBox matters, not its entries: in a
+   CMAF Header, [CMAF] §7.5.13 allows only an offset edit list, with a
+   single entry that shifts the timeline.  The choice changes only the
+   version byte of the canonical trun, not the timing: an effective
+   composition-time offset is a signed 32-bit value, and a non-negative
+   offset has the same meaning in both versions.
 
    The canonical tr_flags, set and emitted in this order:
 
@@ -1806,6 +1952,15 @@ Internet-Draft                   LOCMAF                        July 2026
    *  first-sample-flags-present (0x000004) — set iff n > 1 and the
       first sample's effective flags differ from the (equal) effective
       flags of all other samples;
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 35]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    *  sample-duration-present (0x000100) — set iff the effective
       durations are not all equal;
@@ -1842,14 +1997,6 @@ Internet-Draft                   LOCMAF                        July 2026
       sample chunk is trivially uniform with s = P).  Place s in
       tfhd.default_sample_size and set its flag per Section 15.4 iff s ≠
       trex.default_sample_size; when s equals trex.default_sample_size,
-
-
-
-Einarsson                Expires 6 January 2027                [Page 33]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
       omit it from tfhd and rely on trex.  Emit no per-sample sizes in
       trun and clear sample-size-present.  Note that while the wire
       omits a single sample's size (Section 11.2), the canonical CMAF
@@ -1862,6 +2009,14 @@ Internet-Draft                   LOCMAF                        July 2026
       tfhd.default_sample_size.  On the wire LOCMAF carries n − 1 sizes
       (field 1); the canonical trun reconstructs all n with
       sample_size[n−1] = P − sum(first n−1 sizes).
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 36]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    Malformed cases the receiver MUST reject:
 
@@ -1896,16 +2051,6 @@ Internet-Draft                   LOCMAF                        July 2026
    layouts; saiz and saio are never carried on the wire (see Section 13)
    and are recomputed here.
 
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 34]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
    When a protected chunk has no per-sample auxiliary information —
    per_sample_IV_size is 0 and there is no subsample map, as under cbcs
    full-sample encryption with a constant IV — none of the three boxes
@@ -1921,6 +2066,14 @@ Internet-Draft                   LOCMAF                        July 2026
    *  when flags = 0x000002: subsample_count[i] as uint16 (from field
       11; 0 for a sample without subsamples), followed by
       subsample_count[i] pairs of (BytesOfClearData as uint16,
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 37]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
       BytesOfProtectedData as uint32) drawn from fields 13 and 15,
       flattened in chunk order.  Every sample carries the
       subsample_count field when the flag is set.
@@ -1953,15 +2106,6 @@ Internet-Draft                   LOCMAF                        July 2026
 
    saio.offset = offset_of_senc_within_moof + 16
 
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 35]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
    where offset_of_senc_within_moof is the byte offset of the senc box
    from the start of the moof, and the 16 bytes skip the senc box header
    (8 bytes), the FullBox version and flags (4 bytes), and the
@@ -1977,13 +2121,25 @@ Internet-Draft                   LOCMAF                        July 2026
    *  every full and delta header emits exactly the fields required by
       the emission rules of Section 11, with no redundant fields;
 
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 38]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    *  every delta header carries exactly the fields whose represented
       values changed from the in-group reference state — a list field
       counts as changed when its length changes, even when the surviving
       prefix is element-wise identical, so canonical encoding never
       relies on inherited-list truncation alone — plus
       deltaDeletedLocmafIDs listing exactly the fields that leave that
-      state (Section 12.3);
+      state (Section 12.4);
+
+   *  the sequence-number step changes only through ID 20 deltas and is
+      never listed in deltaDeletedLocmafIDs (Section 12.3);
 
    *  a full header appears only as the first moof-carrying Object of
       each group, immediately after a rawBoxes Object (Section 9), or
@@ -2008,16 +2164,6 @@ Internet-Draft                   LOCMAF                        July 2026
    reconstructed genBox and moof bytes exactly; the mdat payload is
    passed through unchanged.
 
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 36]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
 16.  Consumption: Chunk and Frame Interfaces
 
    LOCMAF carries the same elementary encoded samples as LOC [LOC]: the
@@ -2032,6 +2178,14 @@ Internet-Draft                   LOCMAF                        July 2026
       feed it to an interface that accepts ISO BMFF / CMAF input,
       initialized with the CMAF Header (see Section 6).  In the browser
       this is Media Source Extensions (MSE): append the chunk to a
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 39]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
       SourceBuffer whose initialization segment is the CMAF Header.
       Native media pipelines built around a fragmented-MP4 demuxer
       consume the same reconstructed chunks.
@@ -2064,16 +2218,6 @@ Internet-Draft                   LOCMAF                        July 2026
    minimal wrapping; a full specification of such carriage is out of
    scope for this document.
 
-
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 37]
-
-Internet-Draft                   LOCMAF                        July 2026
-
-
    A _LOCMAF segment_ is the self-framed equivalent of one MOQT group:
    the concatenation of the group's LOCMAF Objects (Section 7) in decode
    order, each prefixed by its length —
@@ -2090,6 +2234,14 @@ Internet-Draft                   LOCMAF                        July 2026
    directly a file on disk, and segments concatenate into longer files
    that remain parseable, since every Object is length-prefixed and
    every full header re-anchors decoding.  The CMAF Header is either
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 40]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
    stored alongside, as for CMAF initialization and media segments, or
    carried in-band as a leading length-prefixed rawBoxes Object
    (Section 9) holding the ftyp + moov bytes verbatim.  The in-band form
@@ -2114,21 +2266,13 @@ Internet-Draft                   LOCMAF                        July 2026
       the same file as stored at rest.
 
    The catalog signaling of Section 5 has no MPD or playlist counterpart
-   defined here: at minimum the packaging, the locmafVersion, the
-   initialization-data reference, and any content-protection signaling
-   need manifest-level equivalents, and the segments need a dedicated
-   media type (such as video/locmaf, audio/locmaf, or application/
-   locmaf) so that clients do not mistake them for CMAF.  Registration
-   of such media types would accompany a future specification of this
-   carriage.
-
-
-
-
-Einarsson                Expires 6 January 2027                [Page 38]
-
-Internet-Draft                   LOCMAF                        July 2026
-
+   defined here: at minimum the packaging, the LOCMAF packaging version,
+   the initialization-data reference, and any content-protection
+   signaling need manifest-level equivalents, and the segments need a
+   dedicated media type (such as video/locmaf, audio/locmaf, or
+   application/locmaf) so that clients do not mistake them for CMAF.
+   Registration of such media types would accompany a future
+   specification of this carriage.
 
 18.  Security Considerations
 
@@ -2138,6 +2282,21 @@ Internet-Draft                   LOCMAF                        July 2026
    sample encryption metadata defined by [CENC] is preserved through the
    LOCMAF round-trip; LOCMAF neither weakens nor strengthens the
    underlying DRM scheme.
+
+   A LOCMAF receiver takes the packaging version and the CMAF Header,
+   including the trex and tenc defaults that seed the reconstruction
+   state, from the catalog.  The security considerations of [MSF] on
+   catalog integrity and authenticity therefore apply to a catalog that
+   signals a locmaf track.
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 41]
+
+Internet-Draft                   LOCMAF                    December 2026
+
 
    A receiver expands attacker-influenceable input (the delta state, the
    per-sample lists, the genBox payloads) into ISO BMFF [ISOBMFF] boxes
@@ -2168,6 +2327,9 @@ Internet-Draft                   LOCMAF                        July 2026
    *  The receiver MUST reject the malformed sample-size cases listed in
       Section 15.6.1.
 
+   *  The receiver MUST reject a sequence number or step outside the
+      ranges of Section 10.1 and Section 12.3.
+
    *  The receiver MUST treat an unknown leading element_type as a
       malformed object (see Section 7.1): unknown top-level element
       types are not self-delimiting and MUST NOT be skipped.
@@ -2181,9 +2343,15 @@ Internet-Draft                   LOCMAF                        July 2026
 
 
 
-Einarsson                Expires 6 January 2027                [Page 39]
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 42]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    A rawBoxes element's boxes content (Section 9) is likewise attacker-
@@ -2207,7 +2375,7 @@ Internet-Draft                   LOCMAF                        July 2026
 
    [CENC]     "Information technology — MPEG systems technologies — Part
               7: Common encryption in ISO base media file format files",
-              ISO/IEC 23001-7:2024, 2024.
+              ISO/IEC 23001-7:2023, 2023.
 
    [CMAF]     "Information technology — Multimedia application format
               (MPEG-A) — Part 19: Common media application format (CMAF)
@@ -2221,31 +2389,31 @@ Internet-Draft                   LOCMAF                        July 2026
 
    [ISOBMFF]  "Information technology — Coding of audio-visual objects —
               Part 12: ISO base media file format", ISO/
-              IEC 14496-12:2024, 2024.
+              IEC 14496-12:2026, 2026.
 
    [LOC]      Zanaty, M., Nandakumar, S., and P. Thatcher, "Low Overhead
               Media Container", Work in Progress, Internet-Draft, draft-
-              ietf-moq-loc-02, 15 March 2026,
+              ietf-moq-loc-05, 2 November 2026,
               <https://datatracker.ietf.org/doc/html/draft-ietf-moq-loc-
-              02>.
+              05>.
 
    [MOQT]     Nandakumar, S., Vasiliev, V., Swett, I., and A. Frindell,
               "Media over QUIC Transport", Work in Progress, Internet-
-              Draft, draft-ietf-moq-transport-18, 12 May 2026,
+              Draft, draft-ietf-moq-transport-23, 2 November 2026,
               <https://datatracker.ietf.org/doc/html/draft-ietf-moq-
-              transport-18>.
+              transport-23>.
 
 
 
-Einarsson                Expires 6 January 2027                [Page 40]
+Einarsson                  Expires 4 June 2027                 [Page 43]
 
-Internet-Draft                   LOCMAF                        July 2026
+Internet-Draft                   LOCMAF                    December 2026
 
 
    [MSF]      Law, W. and S. Nandakumar, "MOQT Streaming Format", Work
-              in Progress, Internet-Draft, draft-ietf-moq-msf-01, 2 June
-              2026, <https://datatracker.ietf.org/doc/html/draft-ietf-
-              moq-msf-01>.
+              in Progress, Internet-Draft, draft-ietf-moq-msf-02, 15
+              November 2026, <https://datatracker.ietf.org/doc/html/
+              draft-ietf-moq-msf-02>.
 
    [RFC2119]  Bradner, S., "Key words for use in RFCs to Indicate
               Requirement Levels", BCP 14, RFC 2119,
@@ -2258,6 +2426,11 @@ Internet-Draft                   LOCMAF                        July 2026
 
 20.2.  Informative References
 
+   [C2PA]     Coalition for Content Provenance and Authenticity, "C2PA
+              Technical Specification, Version 2.4", n.d.,
+              <https://spec.c2pa.org/specifications/specifications/2.4/
+              specs/C2PA_Specification.html>.
+
    [DASH-IF-INGEST]
               "DASH-IF Live Media Ingest Protocol", n.d.,
               <https://dashif.org/Ingest/>.
@@ -2267,10 +2440,107 @@ Internet-Draft                   LOCMAF                        July 2026
               Protection (ECCP)", 2023,
               <https://dashif.org/docs/DASH-IF-ECCP-v1.0.0.pdf>.
 
+   [HEIF-AMD2]
+              "Information technology — High efficiency coding and media
+              delivery in heterogeneous environments — Part 12: Image
+              File Format — Amendment 2: Low-overhead image file
+              format", ISO/IEC 23008-12:2025/Amd 2:2026, 2026.
+
    [LOCMAF-REPO]
               "LOCMAF — reference implementation, conformance test
               vectors, golden files, and worked examples", n.d.,
               <https://github.com/Eyevinn/locmaf>.
+
+   [RFC3095]  Bormann, C., Burmeister, C., Degermark, M., Fukushima, H.,
+              Hannu, H., Jonsson, L., Hakenberg, R., Koren, T., Le, K.,
+              Liu, Z., Martensson, A., Miyazaki, A., Svanbro, K.,
+              Wiebke, T., Yoshimura, T., and H. Zheng, "RObust Header
+              Compression (ROHC): Framework and four profiles: RTP, UDP,
+              ESP, and uncompressed", RFC 3095, DOI 10.17487/RFC3095,
+              July 2001, <https://www.rfc-editor.org/rfc/rfc3095>.
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 44]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+   [RFC5795]  Sandlund, K., Pelletier, G., and L. Jonsson, "The RObust
+              Header Compression (ROHC) Framework", RFC 5795,
+              DOI 10.17487/RFC5795, March 2010,
+              <https://www.rfc-editor.org/rfc/rfc5795>.
+
+Appendix A.  Change Log
+
+   This section is to be removed before publishing as an RFC.
+
+A.1.  Since draft-einarsson-moq-locmaf-01
+
+   Changes that affect implementations:
+
+   *  The LOCMAF packaging version is now 0.4.
+
+   *  Catalog: a locmaf track signals its LOCMAF version as the version
+      key of the MSF packagingMetadata track field ("packagingMetadata":
+      "version=0.4"), which replaces the locmafVersion track field.
+      packagingMetadata and initRef are required on every locmaf track
+      (Section 5).
+
+   *  New fields mfhdSequenceNumber (ID 18, full headers only) and
+      mfhdSequenceNumberStep (ID 20, delta headers only) carry the mfhd
+      sequence_number.  A delta chunk derives it from the previous
+      chunk's value and a delta-coded step.  The canonical mfhd carries
+      this effective value instead of 0 (Section 10.1, Section 12.3).
+
+   *  Canonical trun version: a video track without an edit list gets
+      version 1 in every chunk, so a reconstructed video track no longer
+      mixes versions 0 and 1 (Section 15.6).  The canonical bytes of
+      most video chunks therefore change.
+
+   *  A chunk with boxes between its moof and its mdat is carried as a
+      rawBoxes Object holding the whole chunk.  A box after a segment's
+      last mdat is not carried; a box that covers the segment goes
+      before the moof of its last chunk (Section 8).
+
+   Clarifications:
+
+   *  A new field can be added within a version when a receiver that
+      ignores it still reconstructs decode-equivalent CMAF, even if the
+      canonical bytes differ (Section 7.3).  The version key also covers
+      changes to the canonical reconstruction (Section 5).
+
+   *  A genBox carries the boxes that precede the moof, rather than all
+      boxes outside it (Section 8).
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 45]
+
+Internet-Draft                   LOCMAF                    December 2026
+
+
+   *  Apart from the Object payload encoding, a locmaf track follows the
+      CMSF packaging of a cmaf track.  No streamMapping key is defined,
+      as a group is always a single subgroup (Section 5).
+
+   *  The MSF security considerations on catalog integrity apply to a
+      catalog with locmaf tracks (Section 18).
+
+   Editorial:
+
+   *  New Related Work subsection on ROHC and the low-overhead image
+      file format of HEIF (Section 1.1).
+
+   *  References updated to [MOQT] draft-23, [MSF] draft-02, [LOC]
+      draft-05, ISO/IEC 14496-12:2026, and ISO/IEC 23001-7:2023.  The
+      vi64 definition is now cited from Section 8.1 of [MOQT], and the
+      Datagram restriction uses the MOQT term Delivery Mode.
+
+   *  Corrected the [CMAF] clause numbers cited for the CMAF fragment
+      and CMAF segment definitions.
 
 Acknowledgments
 
@@ -2293,4 +2563,14 @@ Author's Address
 
 
 
-Einarsson                Expires 6 January 2027                [Page 41]
+
+
+
+
+
+
+
+
+
+
+Einarsson                  Expires 4 June 2027                 [Page 46]
