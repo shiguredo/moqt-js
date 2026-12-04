@@ -44,8 +44,8 @@
     "e2e-test:relay": "vp run build && vp exec playwright test --project='relay' --project='chromium-production-relay'"
   },
   "devDependencies": {
-    "@fast-check/vitest": "0.6.0",
-    "@playwright/test": "1.65.1",
+    "@fast-check/vitest": "0.6.1",
+    "@playwright/test": "1.65.2",
     "@types/node": "26.6.11",
     "fast-check": "4.11.0",
     "typescript": "7.0.2",
