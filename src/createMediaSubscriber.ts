@@ -23,6 +23,8 @@ import {
 // import できるよう再公開する (テストと、catalog の検証で使う呼び出し側のため)
 export { resolveAuthorizationToken };
 import { PublishedTrackHandoff } from "./mediaSubscriber/publishedTrackHandoff";
+import { OpusDecodeOrder } from "./mediaSubscriber/opusDecodeOrder";
+import { opusPlayoutDeadline } from "./mediaSubscriber/opusPlayoutDeadline";
 import {
   VIDEO_INITIAL_FILL_OPTIONS,
   VIDEO_INITIAL_FILL_TIMEOUT_MS,
@@ -777,6 +779,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
   // デコーダー
   private audioDecoder: AudioDecoderWrapper | null = null;
+  private opusDecodeOrder: OpusDecodeOrder<PendingAudioObject> | null = null;
   private videoDecoder: VideoDecoderWrapper | null = null;
 
   // デコーダー設定状態
@@ -841,12 +844,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     | "datagramFramesReceived"
     | "bytesReceived"
     | "catchUpObjectsSkipped"
+    | "lateOpusObjectsDropped"
   > = {
     framesReceived: 0,
     subgroupFramesReceived: 0,
     datagramFramesReceived: 0,
     bytesReceived: 0,
     catchUpObjectsSkipped: 0,
+    lateOpusObjectsDropped: 0,
   };
   private videoStats: VideoReceiverCounters = {
     framesReceived: 0,
@@ -1070,7 +1075,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
             this.audioPreDecodeStage?.stop();
             return;
           }
-          this.decodeAudioObject(item.object, item.delivery, item.arrivalWallClockMs);
+          this.submitAudioObject(item);
         }
       },
       onOverflow: (overflow) => this.notifyPreDecodeOverflow("audio", overflow),
@@ -1711,6 +1716,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 停止の要求として、新しい音声 Object の受付をここで止める。以降に届く Object は
     // 復号前の段にも復号にも渡さない (flush した Object だけは drain の間に復号する)
     this.audioReceiveStopped = true;
+    if (drainMaxMs === null) this.opusDecodeOrder?.reset();
     // 音声の cache の境界も消す。次の購読は SUBSCRIBE_OK の LARGEST_OBJECT で設定し直す
     // (停止の直後に届く Object を、前の購読の境界で捨てない)
     this.audioCatchUpGate.reset();
@@ -1778,9 +1784,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       // flush の間に復号へ渡した Object の timestamp を覚え、復号の出力と対応させる。
       // 停止の前に投入していた Object の出力を flush 分として数えないためである
       this.capturingAudioDrainFlush = true;
-      let flushedObjects = 0;
+      // 固定遅延段の flush で、先に順序器が保持していた Object も解放され得る。
+      const ordering = this.opusDecodeOrder;
+      let flushedObjects = ordering?.pendingCount ?? 0;
       try {
-        flushedObjects = this.audioPreDecodeStage?.flush() ?? 0;
+        flushedObjects += this.audioPreDecodeStage?.flush() ?? 0;
+        ordering?.flush();
       } finally {
         this.capturingAudioDrainFlush = false;
       }
@@ -1806,6 +1815,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
     // ここから先は flush 分も復号しない (復号前の段の onDue も decodeAudioObject も止まる)
     this.audioDecodeStopped = true;
+    this.opusDecodeOrder?.reset();
+    this.opusDecodeOrder = null;
 
     // 音声デコーダを閉じる (drain の後: flush した Object の復号出力を待つため)
     const audioDecoder = this.audioDecoder;
@@ -1856,6 +1867,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 映像の保留は最初の await より前に破棄済み。音声の保留と上限超過の通知だけを戻す。
     this.audioInitialConfigPending = false;
     this.pendingAudioObjects = [];
+    this.recentAudioObjectIds.length = 0;
+    this.recentAudioObjectIdSet.clear();
     this.pendingAudioQueueState.bytes = 0;
     this.pendingAudioQueueState.overflowNotified = false;
     // 復号前の遅延の段も破棄する。タイマーが残っていると、閉じた購読で復号が走る
@@ -2218,6 +2231,25 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       // (確保したデコーダは start の巻き戻しが閉じる)
       this.assertStartNotDisposed(startGeneration);
       this.audioDecoderConfigured = true;
+      if (audioCodec === "opus" && this.audioTrackInfo.packaging === "loc") {
+        this.opusDecodeOrder = new OpusDecodeOrder({
+          submit: ({ object, delivery, arrivalWallClockMs }) => {
+            try {
+              this.decodeAudioObject(object, delivery, arrivalWallClockMs);
+            } catch (error) {
+              this.notifyPreDecodeDueError(error);
+            }
+          },
+          deadline: (preceding, successor) =>
+            opusPlayoutDeadline(
+              this.playout,
+              preceding,
+              successor,
+              this.trackSubscriptions.audioSubscriber?.trackProperties,
+            ),
+          discard: () => this.audioStats.lateOpusObjectsDropped++,
+        });
+      }
     }
 
     // 映像デコーダー
@@ -2647,9 +2679,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         {
           object: (obj) => this.receiveAudioObject(obj, "subgroup"),
           // draft-ietf-moq-transport-23 §11.2: Datagram で届いた音声も同じ処理へ流し、経路だけを
-          // 数える。Datagram は順序が保証されず (QUIC 上の WebTransport)、再送もされないが、
-          // 音声は 1 Object = 1 Group であり (draft-ietf-moq-loc-05 §4.1)、届いた順に復号へ
-          // 渡して足りる (devtools の購読側と同じ方針)
+          // 数える。順序が保証されないため、LOC の Opus は配送方法によらず復号前に順序を守る。
           datagram: (obj) => this.receiveAudioObject(obj, "datagram"),
           end: lifecycle.end,
           error: (error) => this.callbacks.onError?.(error),
@@ -3072,15 +3102,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /**
-   * 音声 Object を復号へ渡す
-   *
-   * 到着した経路 (Subgroup / Datagram) を統計へ数える (draft-ietf-moq-transport-23 §11)。
-   * 経路は保留キューを経由しても保つ (保留中の Object は到着時の経路で数える)
-   *
-   * @param obj - 受信した Object
-   * @param delivery - 到着した経路
-   */
-  /**
    * 同じ音声 Object を既に受け取っているか (2 回目を捨てる)
    *
    * 音声は既定で datagram で届き、再送されない (RFC 9221)。経路の損失に備えて配信側が同じ
@@ -3147,6 +3168,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 停止の解放中に届いた Object は捨てる。復号前の段や復号へ渡すと、drain が終わった後に
     // 予約が増え、閉じた AudioContext への予約や統計の取りこぼしになる
     if (this.audioReceiveStopped) return;
+    // 音声のない境界通知は、重複除去にも復号器にも入れない。
+    if (obj.status !== ObjectStatus.NORMAL || obj.payload.byteLength === 0) return;
     // 購読より前に publish された cache の音声は復号へ渡さない。境界より後の最初の
     // Object から live として扱う
     if (!this.admitAudioObjectByCatchUp(obj)) return;
@@ -3186,11 +3209,16 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       return;
     }
     if (!this.audioDecoder || !this.audioDecoderConfigured) return;
-    if (this.audioPreDecodeStage === null) {
-      this.decodeAudioObject(obj, delivery, arrivalWallClockMs);
-      return;
-    }
-    this.audioPreDecodeStage.push({ object: obj, delivery, arrivalWallClockMs });
+    const item = { object: obj, delivery, arrivalWallClockMs };
+    if (this.audioPreDecodeStage === null) this.submitAudioObject(item);
+    else this.audioPreDecodeStage.push(item);
+  }
+
+  /** 設定された保持を終えた後も、既存の再生期限を越えて順序回復を待たない。 */
+  private submitAudioObject(item: PendingAudioObject): void {
+    if (this.opusDecodeOrder === null) {
+      this.decodeAudioObject(item.object, item.delivery, item.arrivalWallClockMs);
+    } else this.opusDecodeOrder.push(item, this.capturingAudioDrainFlush);
   }
 
   /**
@@ -3968,6 +3996,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private handleAudioDecoderError(error: Error): void {
     this.discardPendingAudioDecodes();
     this.audioPreDecodeStage?.stop();
+    this.opusDecodeOrder?.reset();
     try {
       this.callbacks.onError?.(error);
     } catch {

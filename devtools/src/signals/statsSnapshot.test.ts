@@ -249,6 +249,7 @@ test("buildSubscriberStats: 音声の受信とデコード、再生の状態を�
   instance.duplicateObjectsDropped.value = 4;
   instance.outOfOrderObjectsReceived.value = 3;
   instance.maxOutOfOrderGroupDistance.value = 7;
+  instance.lateOpusObjectsDropped.value = 5;
   instance.audioDecoderConfigured.value = true;
   instance.audioPlaybackEnabled.value = true;
 
@@ -262,6 +263,7 @@ test("buildSubscriberStats: 音声の受信とデコード、再生の状態を�
   assert.equal(stats.audio.duplicateObjectsDropped, 4);
   assert.equal(stats.audio.outOfOrderObjectsReceived, 3);
   assert.equal(stats.audio.maxOutOfOrderGroupDistance, 7);
+  assert.equal(stats.audio.lateOpusObjectsDropped, 5);
   assert.equal(stats.audio.decoderConfigured, true);
   assert.equal(stats.audio.playbackEnabled, true);
 });

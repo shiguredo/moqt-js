@@ -782,8 +782,8 @@ MediaPublisherOptions も `audio` / `video` / `useWorker` / `serverCertificateHa
 `PendingObjectQueueOptions` (上限の型) と `DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS` (既定値)
 は `moqt-js` から import できる。
 
-`preDecodeDelayMs` は、受信した Object を復号へ渡すまでの追加遅延 (ミリ秒) である。0 (既定) は
-追加しない。2 秒以上も指定でき、上限は `MAX_PRE_DECODE_DELAY_MS` (30 秒) である。復号済みの
+`preDecodeDelayMs` は、受信した Object を復号へ渡すまでの固定の追加遅延 (ミリ秒) である。0 (既定) は
+固定の遅延を追加しない。2 秒以上も指定でき、上限は `MAX_PRE_DECODE_DELAY_MS` (30 秒) である。復号済みの
 `VideoFrame` を保持するのではなく、圧縮済みの Object を復号前に保持するため、2 秒以上の遅延でも
 フレームのメモリが遅延に比例して増えない。保持上限 (トラックごとに 64 MiB / 8,192 件) を
 超えた場合は古い Object から破棄し、残りの Object の期限を保持できる時間まで前倒しする
@@ -1062,6 +1062,8 @@ interface AudioReceiverStats {
   // SUBSCRIBE_OK の LARGEST_OBJECT 以前の音声 Object を、relay の cache から届いた分として
   // 復号へ渡さず捨てた数 (累積)
   catchUpObjectsSkipped: number;
+  // LOC Opus で、復号順が確定した位置以前に遅れて届いたため復号へ渡さなかった数 (累積)
+  lateOpusObjectsDropped: number;
   // 再生の統計。値は購読をやり直しても消えない (今の遅れだけが 0 に戻る)
   // 目標を使わない並べ方で、基準を取り直した回数
   // (鳴らす時刻を過ぎて届いた音、timestamp が大きく飛んだ音)
@@ -1499,6 +1501,11 @@ relay の cache から届いた分として復号へ渡さず捨てた数であ�
 購読を始めるたびに境界を設定し直し、停止すると境界を消す。境界が無い
 (LARGEST_OBJECT が省略された) 購読では捨てず、全 Object を live として扱う
 (src/catchUpGate.ts)。
+
+LOC Opus は、隣接する 2 つの Group の順序を戻せる場合だけ、次の Object を既存の再生締切まで最長 10 ms 保留する。
+連続する音声や、既存の予約から締切を決められない音声は待たせない。この待ちは `preDecodeDelayMs` の固定遅延とは別である。
+復号順を確定した後に届いた古い Object は復号せず、`lateOpusObjectsDropped` に数える (`framesReceived` には含めない)。
+この値は経路で本当に欠落した Object や、復号済みだが再生に間に合わなかった音声の合計ではない。
 
 受信した映像は Group の順序と欠落を見て、参照するフレームを復号済みの Object だけを
 復号する。Object は順不同で届きうる (draft-ietf-moq-transport-23 Section 2.3.1) ため、

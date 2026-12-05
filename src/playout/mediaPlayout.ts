@@ -27,7 +27,9 @@
  */
 
 import type { AvSyncStats } from "../codec/types";
+import type { Location } from "../message/types";
 import type { AudioOutputMediaPosition } from "./audioOutputSync";
+import type { AudioRecoverySuccessor } from "./audioReservationOrder";
 import {
   AUDIO_PLAYOUT_TIMING_WINDOW_MS,
   AudioPlayoutTimingStats,
@@ -524,6 +526,19 @@ export class MediaPlayout {
       return;
     }
     this.audioInputs.remember(timestampMicros, input);
+  }
+
+  /** @internal 直前の PCM 予約を起点とする復号投入の締切。未観測なら復号を待たせない。 */
+  missingAudioDecodeDeadline(
+    preceding: Location,
+    successor: AudioRecoverySuccessor,
+  ): number | null {
+    const output = this.audioOutput;
+    if (output === null || !this.useTimeline) return null;
+    return (
+      this.audio?.session.missingAudioDecodeDeadline(output, this.timeline, preceding, successor) ??
+      null
+    );
   }
 
   /** 復号器を初期化して未出力の音を捨てたとき、古い対応だけを消す。予約や計器は維持する。 */

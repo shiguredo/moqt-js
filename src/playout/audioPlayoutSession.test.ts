@@ -7,6 +7,7 @@ import { assert, test } from "vite-plus/test";
 import {
   audioDrainPositionMs,
   AudioPlayoutSession,
+  recordRenderedPosition,
   updateAudioOutputClock,
 } from "./audioPlayoutSession";
 import { AudioPlayoutTimingStats } from "./audioPlayoutTimingStats";
@@ -143,6 +144,130 @@ test("代用時計への切り替えと実時計の復帰は、旧時計の残�
   assert.isTrue(session.clock.hasFreshOutputClock(1_055));
   assert.isFalse(session.clock.hasFreshOutputClock(1_055, 1.02));
   assert.isNull(history.positionAt(49_000, epoch));
+});
+
+test("描画報告は実績と位置を分けたまま、同じ観測で記録して旧世代と代用時計を採らない", () => {
+  const { session } = createSession();
+  const timeOriginMs = performance.timeOrigin;
+  const timeline = new PlayoutTimeline({ timeOriginMs, maxQueuedFrames: 24 });
+  const outputSync = new AudioOutputSync(48_000);
+  const epoch = timeline.audioPresentationEpoch;
+  const timestampMicroseconds = Math.round((timeOriginMs + 1_000) * 1_000);
+  timeline.observe("audio", timeOriginMs + 1_000, timestampMicroseconds);
+  // 実出力の時計を鮮度のある状態にする。報告の処理はこの観測時刻を使う。
+  updateAudioOutputClock(
+    session.clock,
+    timeline,
+    outputSync,
+    { contextTime: 0.9, performanceTime: 900 },
+    0.95,
+    900,
+    48_000,
+  );
+  const sample = {
+    epoch,
+    timestampMicroseconds,
+    targetPerformanceMs: 950,
+    contextTimeSeconds: 1,
+  };
+  const microsecondsPerFrame = 1_000_000 / 48_000;
+  const realSpan = {
+    kind: "real" as const,
+    epoch,
+    firstFrame: 49_000,
+    endFrame: 49_100,
+    timestampMicroseconds: 1_000_000,
+  };
+  const concealedSpan = {
+    kind: "concealed" as const,
+    epoch,
+    firstFrame: 49_100,
+    endFrame: 49_200,
+    timestampMicroseconds: 1_000_000 + 100 * microsecondsPerFrame,
+  };
+
+  // 位置だけの報告でも、実音と補間の区別を保って記録する。
+  recordRenderedPosition(session.clock, timeline, outputSync, { spans: [realSpan] }, 900);
+  assert.deepEqual(outputSync.positionAt(49_000, epoch), {
+    kind: "real",
+    timestampMicroseconds: 1_000_000,
+  });
+  const correctionBefore = timeline.delayBreakdown.audioPlayoutCorrectionMs;
+
+  // 実績と位置が同じ報告で届いても、実績を記録し、補間は補間のまま残す。
+  recordRenderedPosition(
+    session.clock,
+    timeline,
+    outputSync,
+    { sample, spans: [concealedSpan] },
+    900,
+  );
+  assert.isAbove(
+    timeline.delayBreakdown.audioPlayoutCorrectionMs,
+    correctionBefore,
+    "実績を記録すること",
+  );
+  assert.equal(
+    outputSync.positionAt(49_150, epoch)?.kind,
+    "concealed",
+    "補間を実音と区別して記録すること",
+  );
+
+  // 世代をまたぐ量子が届いても、旧世代の時刻と位置だけを捨てる。
+  timeline.resetStream("audio");
+  const currentEpoch = timeline.audioPresentationEpoch;
+  const currentSpan = { ...realSpan, epoch: currentEpoch, firstFrame: 50_500, endFrame: 50_600 };
+  outputSync.clear(0);
+  recordRenderedPosition(
+    session.clock,
+    timeline,
+    outputSync,
+    { sample, spans: [realSpan, currentSpan] },
+    900,
+  );
+  assert.equal(timeline.delayBreakdown.audioPlayoutCorrectionMs, 0, "旧世代の実績を採らないこと");
+  assert.isNull(outputSync.positionAt(49_000, currentEpoch), "旧世代の位置を採らないこと");
+  assert.isNotNull(outputSync.positionAt(50_500, currentEpoch), "新世代の範囲は捨てないこと");
+
+  // 代用時計の観測は、実績にも位置にも使わない。
+  updateAudioOutputClock(
+    session.clock,
+    timeline,
+    outputSync,
+    { contextTime: 1.04, performanceTime: 0 },
+    1.05,
+    1_040,
+    48_000,
+  );
+  assert.isTrue(session.clock.usingFallback);
+  recordRenderedPosition(
+    session.clock,
+    timeline,
+    outputSync,
+    { sample: { ...sample, epoch: currentEpoch }, spans: [currentSpan] },
+    1_040,
+  );
+  assert.equal(timeline.delayBreakdown.audioPlayoutCorrectionMs, 0, "代用時計で実績を採らないこと");
+  assert.isNull(outputSync.positionAt(50_500, currentEpoch), "代用時計で位置を採らないこと");
+
+  // 実時計が戻った後は、同じ報告を受け付ける。
+  updateAudioOutputClock(
+    session.clock,
+    timeline,
+    outputSync,
+    { contextTime: 1.06, performanceTime: 1_060 },
+    1.08,
+    1_065,
+    48_000,
+  );
+  assert.isFalse(session.clock.usingFallback);
+  const recoveredSpan = {
+    ...currentSpan,
+    firstFrame: 52_000,
+    endFrame: 52_100,
+  };
+  recordRenderedPosition(session.clock, timeline, outputSync, { spans: [recoveredSpan] }, 1_065);
+  assert.isNotNull(outputSync.positionAt(52_000, currentEpoch), "実時計の復帰後は記録すること");
 });
 
 test("代用時計へ切り替えた音の到着を、失効した予算で共有解除しない", () => {

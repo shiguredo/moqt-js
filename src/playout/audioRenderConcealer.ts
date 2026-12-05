@@ -80,6 +80,8 @@ export class AudioRenderConcealer {
   private formatChannels = 0;
   private headRemaining = 0;
   private headFrames = 1;
+  // 残数が 0 になった直後のサンプルも、まだ全振幅ではない。
+  private lastRealUsedHeadFade = false;
   private mergeRemaining = 0;
   readonly fadeFrames: number;
   readonly historyLimit: number;
@@ -143,6 +145,7 @@ export class AudioRenderConcealer {
       this.hasPrediction = false;
       this.position?.reset();
       this.headRemaining = 0;
+      this.lastRealUsedHeadFade = false;
       this.mergeRemaining = 0;
       this.stopFadeRemaining = 0;
       this.uncoveredRunFrames = 0;
@@ -282,7 +285,8 @@ export class AudioRenderConcealer {
     }
     this.historyHead = (this.historyHead + 1) % this.historyLimit;
     this.historyFrames = Math.min(this.historyLimit, this.historyFrames + 1);
-    if (this.headRemaining > 0) this.headRemaining--;
+    this.lastRealUsedHeadFade = this.headRemaining > 0;
+    if (this.lastRealUsedHeadFade) this.headRemaining--;
     if (this.mergeRemaining > 0) {
       this.mergeRemaining--;
       this.expansionIndex++;
@@ -293,7 +297,20 @@ export class AudioRenderConcealer {
   /** 補間音を描画し、予測波形が実際に存在したかを返す。 */
   private renderGap(output: readonly Float32Array[], index: number): boolean {
     if (this.wasReal) {
-      this.predict();
+      if (this.lastRealUsedHeadFade) {
+        // 初回の開始フェードが終わらないうちに欠落へ移った場合、履歴はフェード途中の
+        // 実音だけで、通常の予測音は未加工の振幅へ戻ってしまう。
+        // 最後に描画した値から 2 ms で減衰させ、開始フェードはここで終える。
+        this.expansion = Array.from({ length: output.length }, (_, channel) =>
+          new Float32Array(this.fadeFrames).fill(this.lastOutput[channel] ?? 0),
+        );
+        this.expansionIndex = 0;
+        this.hasPrediction = false;
+        this.headRemaining = 0;
+        this.mergeRemaining = 0;
+      } else {
+        this.predict();
+      }
       this.fadeExpansionTail();
       this.concealments++;
     }

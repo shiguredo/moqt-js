@@ -9,7 +9,11 @@ import {
   type AudioRenderBlock,
   type AudioRenderBlockMessage,
 } from "./audioRenderQueue";
-import type { AudioRenderRepairResult, AudioRenderedPresentation } from "./audioOutputRenderer";
+import type {
+  AudioRenderedPositionMessage,
+  AudioRenderRepairResult,
+  AudioRenderedPresentation,
+} from "./audioOutputRenderer";
 
 // AudioWorklet 専用のグローバルだけを宣言し、メインスレッドの DOM 型へ追加しない。
 declare const sampleRate: number;
@@ -184,16 +188,17 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
    * 変わった時点の値だけで足りる。終了時は最後の値を必ず送る。
    */
   private report(force: boolean): void {
+    const sample = this.presentation;
     const spans = this.concealer.takePositions();
-    if (this.presentation !== null) {
-      // 同じ周期の実績と同梱し、正常時にメインスレッドへの通知回数を増やさない。
+    if (sample !== null || spans.length > 0) {
+      // 実績と位置を 1 通にまとめ、正常時にメインスレッドへの通知回数を増やさない。
       this.port.postMessage({
-        type: "presentation",
-        sample: this.presentation,
+        type: "renderedPosition",
+        ...(sample === null ? {} : { sample }),
         ...(spans.length === 0 ? {} : { spans }),
-      });
+      } satisfies AudioRenderedPositionMessage);
       this.presentation = null;
-    } else if (spans.length > 0) this.port.postMessage({ type: "position", spans });
+    }
     const counters: RenderedCounters = {
       concealedFrames: this.concealer.concealedFrames,
       uncoveredFrames: this.concealer.uncoveredFrames,

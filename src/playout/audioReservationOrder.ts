@@ -18,6 +18,8 @@ export interface OrderedAudioMedia {
   readonly location?: Location | undefined;
 }
 
+export type AudioRecoverySuccessor = Pick<OrderedAudioMedia, "kind" | "timestampMicroseconds">;
+
 interface Gap {
   readonly basis: AudioPlayoutBasis;
   readonly after: number;
@@ -69,6 +71,28 @@ export class AudioReservationOrder {
   private latestLocation: Location | undefined;
   private untimedSinceLatest = false;
   private readonly gaps: Gap[] = [];
+
+  /** 欠落の直前の予約が現世代にあるときだけ、復号前に使える出力上の始点を返す。 */
+  missingStartSeconds(
+    preceding: Location,
+    successor: AudioRecoverySuccessor & { readonly epoch: number },
+  ): number | null {
+    const latest = this.latest;
+    if (
+      latest === null ||
+      this.untimedSinceLatest ||
+      compareLocated(latest.media.location, preceding) !== 0 ||
+      latest.media.epoch !== successor.epoch ||
+      latest.media.kind !== successor.kind
+    )
+      return null;
+    const gapMicros = successor.timestampMicroseconds - mediaEnd(latest.media);
+    // 一つの欠落を回収するための始点であり、無時間の境界や時計の段差は推定しない。
+    return gapMicros > MEDIA_ROUNDING_MICROSECONDS &&
+      gapMicros <= 2_000_000 * latest.media.durationSeconds + MEDIA_ROUNDING_MICROSECONDS
+      ? latest.endAtSeconds
+      : null;
+  }
 
   plan(
     media: OrderedAudioMedia | null,

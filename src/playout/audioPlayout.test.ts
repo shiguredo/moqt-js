@@ -255,8 +255,11 @@ test("AudioClockBridge: 停止を検出したら対応をそのまま取り直�
   bridge.update({ contextTime: 1, performanceTime: 2_000 }, 1, 2_000);
   assert.closeTo(valueOf(bridge.toPerformanceMs(1)), 2_000, EPSILON);
 
-  // 1 秒の停止: currentTime は 1 秒のまま、performance.now() だけが 3,000 ms へ進む
+  // 停止中は同じ出力位置に新しい時刻が付いても、それを再開後の観測にしない。
   bridge.update({ contextTime: 1, performanceTime: 3_000 }, 1, 3_000);
+  assert.isFalse(bridge.hasFreshOutputClock(3_000));
+  // 1 秒の停止から復帰し、両方の音声時計が 20 ms 進んだ最初の点で対応を採る。
+  bridge.update({ contextTime: 1.02, performanceTime: 3_020 }, 1.02, 3_020);
   assert.closeTo(
     valueOf(bridge.toPerformanceMs(1)),
     3_000,
@@ -293,6 +296,81 @@ test("AudioClockBridge: 入力が続いても出力だけの停止を検出し�
   assert.isTrue(bridge.hasFreshOutputClock(1640, 1.06));
   assert.isFalse(bridge.hasFreshOutputClock(1640 + AUDIO_CLOCK_STALL_MS));
   assert.closeTo(valueOf(bridge.toAudioSeconds(1690)), 1.09, EPSILON);
+});
+
+test("AudioClockBridge: 供給が続いても出力時計の停止を検出し、再開後の 1 回の観測で取り直す", () => {
+  const bridge = new AudioClockBridge();
+  const startContextSeconds = 1;
+  const startPerformanceMs = 1_000;
+  bridge.update(
+    { contextTime: startContextSeconds, performanceTime: startPerformanceMs },
+    startContextSeconds + 0.02,
+    startPerformanceMs,
+  );
+  assert.isTrue(bridge.hasFreshOutputClock(startPerformanceMs));
+
+  // 供給 (currentTime) は 20 ms ごとに進むが、getOutputTimestamp は停止したまま同じ組を返す。
+  // 描画だけが止まり、AudioContext の時計は進む環境 (WebKit) を表す。
+  const stallMs = 500;
+  for (let elapsedMs = 20; elapsedMs <= stallMs; elapsedMs += 20) {
+    const change = bridge.update(
+      { contextTime: startContextSeconds, performanceTime: startPerformanceMs },
+      startContextSeconds + elapsedMs / 1_000,
+      startPerformanceMs + elapsedMs,
+    );
+    assert.equal(change, "unchanged", "同じ観測の再読で対応を動かさないこと");
+  }
+  assert.isFalse(
+    bridge.hasFreshOutputClock(startPerformanceMs + stallMs),
+    "停止した古い観測を実出力の位置に使わないこと",
+  );
+
+  // 再開後は出力位置が停止前の近くから進み、観測の時刻だけが停止した長さだけ進む。
+  // 前回の呼び出しとの差 (供給の 20 ms) では停止の全長を得られないため、観測の進みと
+  // 音声時計の進みの差で判定する。
+  const resumedPerformanceMs = startPerformanceMs + stallMs;
+  const resumedContextSeconds = startContextSeconds + 0.02;
+  const resumedCurrentTimeSeconds = startContextSeconds + (stallMs + 20) / 1_000;
+  const change = bridge.update(
+    { contextTime: resumedContextSeconds, performanceTime: resumedPerformanceMs },
+    resumedCurrentTimeSeconds,
+    resumedPerformanceMs + 20,
+  );
+  assert.equal(change, "rebased", "停止の段差を上限まで分割せず、新しい対応を採ること");
+  assert.closeTo(
+    valueOf(bridge.toAudioSeconds(resumedPerformanceMs + 60)),
+    resumedContextSeconds + 0.06,
+    EPSILON,
+  );
+  // 再開後の描画位置だけを使い、停止前の描画位置は新しい対応で読まない。
+  assert.isFalse(
+    bridge.hasFreshOutputClock(resumedPerformanceMs + 20, resumedCurrentTimeSeconds - 0.02),
+  );
+  assert.isTrue(bridge.hasFreshOutputClock(resumedPerformanceMs + 20, resumedCurrentTimeSeconds));
+  assert.isFalse(bridge.hasFreshOutputClock(resumedPerformanceMs + 20 + AUDIO_CLOCK_STALL_MS));
+});
+
+test("AudioClockBridge: 出力位置が止まったまま観測時刻だけが更新されても実出力として扱わない", () => {
+  const clock = new AudioClockBridge();
+  clock.update({ contextTime: 1, performanceTime: 1_000 }, 1.045, 1_000);
+  // 同じ位置に新しい performanceTime が付いても、音声が進むまでは再開ではない。
+  for (let nowMs = 1_020; nowMs <= 1_500; nowMs += 20)
+    clock.update({ contextTime: 1, performanceTime: nowMs }, nowMs / 1_000 + 0.045, nowMs);
+  assert.isFalse(clock.hasFreshOutputClock(1_500));
+  assert.equal(
+    clock.update({ contextTime: 1.01, performanceTime: 1_520 }, 1.565, 1_520),
+    "rebased",
+  );
+  assert.isTrue(clock.hasFreshOutputClock(1_520));
+  assert.isFalse(clock.hasFreshOutputClock(1_520, 1.4));
+});
+
+test("AudioClockBridge: 音声時計が戻る観測を停止として扱わない", () => {
+  const bridge = new AudioClockBridge();
+  bridge.update({ contextTime: 1, performanceTime: 1_000 }, 1.02, 1_000);
+  // 音声時計だけが戻る入力 (時計の巻き戻し) は停止ではない。平滑化の対象に留める。
+  const change = bridge.update({ contextTime: 0.98, performanceTime: 1_020 }, 1.02, 1_020);
+  assert.notEqual(change, "rebased", "戻る観測を停止として扱わないこと");
 });
 
 test("AudioClockBridge: reset で対応と代用の印を消す", () => {

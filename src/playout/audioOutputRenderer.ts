@@ -15,6 +15,20 @@ export interface AudioRenderedPresentation extends Omit<AudioRenderPresentation,
   readonly contextTimeSeconds: number;
 }
 
+/**
+ * 実音を描画した報告。実績 (sample) と、実音と補間を区別した描画位置 (spans) を
+ * 同じ通知にまとめる。片方だけの報告もある。
+ */
+export interface AudioRenderedPositionReport {
+  readonly sample?: AudioRenderedPresentation;
+  readonly spans?: readonly AudioRenderedPositionSpan[];
+}
+
+/** 音声 Worklet が主スレッドへ返す描画報告。統計の通知とは別のメッセージである。 */
+export type AudioRenderedPositionMessage = AudioRenderedPositionReport & {
+  readonly type: "renderedPosition";
+};
+
 export interface AudioRenderRepairResult {
   readonly type: "repairResult";
   readonly repairId: number;
@@ -55,7 +69,6 @@ export interface AudioRenderStatistics {
 const AUDIO_OUTPUT_CLOCK_START_WAIT_MS = 3_000;
 
 const preparations = new WeakMap<BaseAudioContext, { promise: Promise<void>; ready: boolean }>();
-const ignorePosition = (): void => {};
 
 /** 同じ Context にモジュールを重複登録しない。失敗も共有し、無限に再試行しない。 */
 function prepareContext(context: BaseAudioContext): Promise<void> {
@@ -97,10 +110,8 @@ export class AudioOutputRenderer {
   constructor(
     readonly output: AudioPlayoutOutput,
     private readonly onRendered: (statistics: AudioRenderStatistics) => void,
-    private readonly onPresentation: (presentation: AudioRenderedPresentation) => void = () => {},
-    private readonly onPosition: (
-      spans: readonly AudioRenderedPositionSpan[],
-    ) => void = ignorePosition,
+    private readonly onRenderedPosition: (report: AudioRenderedPositionReport) => void = () => {},
+    private readonly trackPositions = false,
     private readonly onRepairResult?: (result: AudioRenderRepairResult) => void,
   ) {
     this.context = output.destination.context;
@@ -125,7 +136,7 @@ export class AudioOutputRenderer {
       channelCount: 1,
       processorOptions: {
         stopFrame: this.stopFrame,
-        trackPositions: this.onPosition !== ignorePosition,
+        trackPositions: this.trackPositions,
       },
     });
     // Firefox は未接続の入力では出力を 1 チャンネルに保つため、無音の実入力を接続する。
@@ -150,12 +161,7 @@ export class AudioOutputRenderer {
     node.port.onmessage = (
       event: MessageEvent<
         | AudioRenderStatistics
-        | {
-            type: "presentation";
-            sample: AudioRenderedPresentation;
-            spans?: readonly AudioRenderedPositionSpan[];
-          }
-        | { type: "position"; spans: readonly AudioRenderedPositionSpan[] }
+        | AudioRenderedPositionMessage
         | AudioRenderRepairResult
         | { type: "finished" }
       >,
@@ -164,13 +170,8 @@ export class AudioOutputRenderer {
         disconnect();
         return;
       }
-      if (event.data.type === "presentation") {
-        this.onPresentation(event.data.sample);
-        if (event.data.spans !== undefined) this.onPosition(event.data.spans);
-        return;
-      }
-      if (event.data.type === "position") {
-        this.onPosition(event.data.spans);
+      if (event.data.type === "renderedPosition") {
+        this.onRenderedPosition(event.data);
         return;
       }
       if (event.data.type === "repairResult") {

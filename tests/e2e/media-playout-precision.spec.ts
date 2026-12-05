@@ -62,7 +62,7 @@ for (const { minDelayMs, stallMs } of [
                 sample?: { timestampMicroseconds: number; contextTimeSeconds: number };
               }>,
             ) => {
-              if (event.data.type !== "presentation" || event.data.sample === undefined) return;
+              if (event.data.type !== "renderedPosition" || event.data.sample === undefined) return;
               const mapping = output.context.getOutputTimestamp();
               if (mapping.performanceTime <= 0) return;
               const sample = event.data.sample;

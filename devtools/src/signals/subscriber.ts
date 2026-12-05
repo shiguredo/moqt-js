@@ -252,6 +252,11 @@ export interface SubscriberInstance {
   // datagram の冗長化などで同じ Object を 2 回以上受け取り、復号へ渡さず捨てた数。
   // 配信側の冗長度が経路上で効いているか (2 個目の copy が届いているか) を確かめる
   duplicateObjectsDropped: Signal<number>;
+  // 復号へ渡す前に、既に復号へ渡した位置以前として捨てた音声 Object の数。
+  // 順序器 (src/mediaSubscriber/opusDecodeOrder.ts) は一つ先の Group を短く保留して
+  // 媒体順を戻し、期限を過ぎてから届いた古い Object は復号へ渡さない。同じ Object の
+  // 冗長化 copy を捨てる duplicateObjectsDropped とは別に数える
+  lateOpusObjectsDropped: Signal<number>;
   // 受信した音声 Object の Location が、同じ購読で受信済みの最大 Location より小さかった数。
   // Group が異なる Object の順序は保証されない (draft-ietf-moq-transport-23 §2.3.1)。
   // 音声は 1 Object = 1 Group なので、datagram でも subgroup でも順序逆転が起き得る。
@@ -403,6 +408,7 @@ export function createSubscriberInstance(id: string): SubscriberInstance {
     audioMaxReceiveDelayMs: signal<number | null>(null),
     audioCatchUpObjectsSkipped: signal(0),
     duplicateObjectsDropped: signal(0),
+    lateOpusObjectsDropped: signal(0),
     outOfOrderObjectsReceived: signal(0),
     maxOutOfOrderGroupDistance: signal(0),
     audioPlaybackEnabled: signal(false),
