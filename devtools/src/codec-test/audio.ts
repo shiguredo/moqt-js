@@ -10,7 +10,11 @@
 
 import { AudioDecoderWrapper } from "../../../src/codec/AudioDecoder.ts";
 import { AudioEncoderWrapper } from "../../../src/codec/AudioEncoder.ts";
-import type { AudioCodecType, EncodedChunkData } from "../../../src/codec/types.ts";
+import type {
+  AudioCodecType,
+  DecodedAudioOutput,
+  EncodedChunkData,
+} from "../../../src/codec/types.ts";
 import {
   AUDIO_BITRATE,
   AUDIO_CHANNELS,
@@ -200,13 +204,13 @@ export async function runAudioDecoderTest(useWorker: boolean): Promise<AudioDeco
   const codec = selection.codec;
   const referenceChunks = await encodeReferenceAudioChunks(useWorker, codec);
 
-  const pendingAudioData: AudioData[] = [];
+  const pendingAudioData: DecodedAudioOutput[] = [];
   const errorMessages: string[] = [];
   let decodedCount = 0;
 
   const decoder = new AudioDecoderWrapper(useWorker, {
-    output: (data) => {
-      pendingAudioData.push(data.data);
+    output: (output) => {
+      pendingAudioData.push(output);
       decodedCount += 1;
     },
     error: (error) => {
@@ -215,13 +219,17 @@ export async function runAudioDecoderTest(useWorker: boolean): Promise<AudioDeco
   });
 
   // 読み出しと close をまとめて行う (AudioData を保持し続けない)
+  // 出力の時刻は、復号器が付けた AudioData.timestamp ではなく、復号へ投入した媒体時刻
+  // (timestampMicroseconds) を使う
+  const outputTimestamps: number[] = [];
   const drainAudioData = (): ObservedAudioData[] => {
     const drained: ObservedAudioData[] = [];
     // 第 2 引数を省略すると start 以降の全要素を削除する
     const audioDataList = pendingAudioData.splice(0);
-    for (const audioData of audioDataList) {
-      drained.push(summarizeAudioData(audioData));
-      audioData.close();
+    for (const output of audioDataList) {
+      drained.push(summarizeAudioData(output.data));
+      outputTimestamps.push(output.timestampMicroseconds);
+      output.data.close();
     }
     return drained;
   };
@@ -291,7 +299,7 @@ export async function runAudioDecoderTest(useWorker: boolean): Promise<AudioDeco
     decodedCount,
     decoded,
     inputTimestamps: referenceChunks.map((chunk) => chunk.timestamp),
-    outputTimestamps: decoded.map((audioData) => audioData.timestamp),
+    outputTimestamps,
     decodeAfterClose,
     errorMessages,
   };

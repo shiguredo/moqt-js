@@ -9,12 +9,10 @@
  * 出力が予約されるのは drain の待ちが始まった後になる。何件 flush したかを覚えておき、
  * 復号の出力が届くたびに減らして 0 になるまで待つ (予約が尽きているだけでは終えない)。
  *
- * flush した Object と復号の出力の対応は、復号へ渡す直前に採番する通し番号で行う
- * (復号の出力は投入順に届くため、出力ごとに先頭の通し番号を取り出す)。停止の開始時に
- * 番号を消さず、停止の開始時点の番号を境界にして「その後に復号へ渡した flush 分だけ」を
- * 待つ。前の停止の flush 分が出力待ちのまま残っていても、今の停止の待ちに含めないためである。
- * 通し番号を捨てるのは購読の開始時 (`resetDrainTracking`) と、復号器が未処理の入力を
- * 捨てたとき (`discardFlushedOutputs`) だけである。
+ * flush した Object と復号の出力の対応は、再生側の共有実装 (`AudioDrainFlush`) が持つ
+ * 通し番号で行う。DevTools は復号チェーンへ非同期に積むため、復号へ渡る前の flush 分も
+ * 待つ必要がある。共有の計数は投入済みの出力だけを `isFlushSettled` とするので、この
+ * クラスは未提出の数も含めて待つ。
  *
  * 二重に呼ばれた場合は同じ Promise を返す。停止の完了を待てない経路 (パネルの削除、
  * アンマウント、セッションの close 通知) は返値の Promise を待たずに呼び、`AudioContext`
@@ -25,6 +23,7 @@
  */
 
 import { AUDIO_PLAYOUT_DRAIN_MAX_MS, type MediaPlayoutDrainOptions } from "moqt-js";
+import { AudioDrainFlush } from "../../../src/playout/audioDrainFlush";
 
 /** 停止処理が使う対象 (フックから渡す) */
 export interface SubscriberAudioStopTarget {
@@ -62,20 +61,8 @@ export interface SubscriberAudioStopTarget {
 export class SubscriberAudioStop {
   // 進行中の停止処理 (二重呼び出しで共有する)
   private stopPromise: Promise<void> | null = null;
-  // 復号へ渡した音の通し番号 (復号の出力は投入順に届くため、出力と対応させる)
-  private audioDecodeSequence = 0;
-  // 復号へ渡したが、まだ出力が届いていない音の通し番号 (投入順)
-  private readonly audioDecodeSequences: number[] = [];
-  // 停止の flush で復号へ渡した音の通し番号。出力が届くか、捨てるまで残す
-  private readonly flushedAudioSequences = new Set<number>();
-  // 今の停止で flush した Object の件数 (復号へ渡る前の分を含む)
-  private flushedObjects = 0;
-  // 今の停止で復号へ渡した flush 分の件数
-  private flushedSubmitted = 0;
-  // flush したが復号へ渡らなかった件数 (undecodedFlushedObjects に含める)
-  private discardedFlushedObjects = 0;
-  // 今の停止で待つ flush 分の通し番号の境界 (停止の開始時点の番号。これ以降の分だけ待つ)
-  private flushSequenceBoundary = 0;
+  // flush した Object と復号の出力の対応。待つ範囲はこのクラスが決める
+  private readonly drain = new AudioDrainFlush();
   // 停止の処理中か (遅れて届く Object を復号へ積まないために呼び出し側が見る)
   private stoppingFlag = false;
 
@@ -86,13 +73,7 @@ export class SubscriberAudioStop {
    * 通し番号の境界で区別する。復号器を作り直したときは `discardFlushedOutputs` で外す。
    */
   resetDrainTracking(): void {
-    this.audioDecodeSequence = 0;
-    this.audioDecodeSequences.length = 0;
-    this.flushedAudioSequences.clear();
-    this.flushedObjects = 0;
-    this.flushedSubmitted = 0;
-    this.discardedFlushedObjects = 0;
-    this.flushSequenceBoundary = 0;
+    this.drain.reset();
   }
 
   /**
@@ -105,15 +86,7 @@ export class SubscriberAudioStop {
    * @returns 採番した通し番号
    */
   noteAudioDecode(flushed: boolean): number {
-    const sequence = this.audioDecodeSequence;
-    this.audioDecodeSequence += 1;
-    this.audioDecodeSequences.push(sequence);
-    // 前の停止の flush 分 (今の停止の開始より前の採番) は、今の停止の待ちに含めない
-    if (flushed && sequence >= this.flushSequenceBoundary) {
-      this.flushedAudioSequences.add(sequence);
-      this.flushedSubmitted += 1;
-    }
-    return sequence;
+    return this.drain.noteSubmit(flushed);
   }
 
   /**
@@ -122,10 +95,7 @@ export class SubscriberAudioStop {
    * 復号の出力は投入順に届くため、先頭の通し番号を取り出して flush の待ちから外す。
    */
   noteAudioDecoded(): void {
-    const sequence = this.audioDecodeSequences.shift();
-    if (sequence !== undefined) {
-      this.flushedAudioSequences.delete(sequence);
-    }
+    this.drain.noteOutput();
   }
 
   /**
@@ -136,46 +106,28 @@ export class SubscriberAudioStop {
    * に含めるため、待ちから外しても残りに数える。
    */
   discardFlushedOutputs(): void {
-    this.audioDecodeSequences.length = 0;
-    this.discardedFlushedObjects += this.pendingFlushedObjects();
-    this.flushedAudioSequences.clear();
+    this.drain.discardOutputs();
   }
 
   /**
-   * flush した Object のうち、復号の出力がまだ届いていない数
+   * 今の停止で復号されなかった flush 分
    *
-   * 復号へまだ渡っていない flush 分 (通し番号がまだ無い) も含む。drain の結果の
-   * `undecodedFlushedObjects` に使う。
+   * 復号へまだ渡っていない分、復号へ渡したが出力が届いていない分、復号器が捨てた分の
+   * 合計。drain の結果の `undecodedFlushedObjects` に使う。
    */
   get remainingFlushedObjects(): number {
-    return (
-      Math.max(0, this.flushedObjects - this.flushedSubmitted) +
-      this.pendingFlushedObjects() +
-      this.discardedFlushedObjects
-    );
+    return this.drain.remainingFlushedObjects;
   }
 
   /** drain の完了判定。今の停止の flush 分の復号の出力がすべて届いたか */
   get isFlushSettled(): boolean {
-    return (
-      Math.max(0, this.flushedObjects - this.flushedSubmitted) + this.pendingFlushedObjects() === 0
-    );
+    // flush したが復号チェーンへまだ積んでいない分も待つ (SDK は同期で積むため待たない)
+    return this.drain.isFlushSettled && this.drain.unsubmittedFlushedObjects === 0;
   }
 
   /** 停止の処理中か */
   get isStopping(): boolean {
     return this.stoppingFlag;
-  }
-
-  /** 今の停止で待つ flush 分のうち、復号の出力がまだ届いていない数 */
-  private pendingFlushedObjects(): number {
-    let pending = 0;
-    for (const sequence of this.flushedAudioSequences) {
-      if (sequence >= this.flushSequenceBoundary) {
-        pending += 1;
-      }
-    }
-    return pending;
   }
 
   /**
@@ -197,10 +149,7 @@ export class SubscriberAudioStop {
       try {
         // 前の停止の flush 分は消さず、今の停止で流す分だけを待つ。停止の開始時点の番号より
         // 後に復号へ渡った音だけが、今の停止の flush 分である
-        this.flushSequenceBoundary = this.audioDecodeSequence;
-        this.flushedObjects = 0;
-        this.flushedSubmitted = 0;
-        this.discardedFlushedObjects = 0;
+        this.drain.beginStop();
         // 復号前の段の保持分を flush して復号へ流す。flush の通知先 (復号チェーン) を
         // 外すのは flush の後である (外すと flush した Object が復号へ流れない)
         let flushed = 0;
@@ -209,7 +158,7 @@ export class SubscriberAudioStop {
         } catch {
           // flush の失敗で停止そのものを失敗させない。AudioContext は下で必ず閉じる
         }
-        this.flushedObjects = flushed;
+        this.drain.setFlushedObjects(flushed);
         try {
           // 予約が尽き、かつ flush した分の復号の出力が届くまで待つ
           await target.drain({

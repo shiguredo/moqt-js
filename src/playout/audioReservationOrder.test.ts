@@ -13,6 +13,27 @@ function media(startMs: number, durationMs = 20, epoch = 1): OrderedAudioMedia {
   };
 }
 
+test("復号前の順序回復には直前の音の確定済み終端だけを使う", () => {
+  const order = new AudioReservationOrder();
+  const location = { group: 10n, object: 0n };
+  const successor = media(40);
+
+  // 未観測の開始時刻を推定して、正常な復号を待たせない。
+  assert.isNull(order.missingStartSeconds(location, successor));
+  order.commitAppend({ ...media(0), location }, 1, 0.018, "timestamp");
+  // 媒体長ではなく、時間圧縮が反映された実際の終端へつなぐ。
+  assert.closeTo(order.missingStartSeconds(location, successor) ?? 0, 1.018, 1e-12);
+  assert.isNull(order.missingStartSeconds({ group: 9n, object: 0n }, successor));
+  assert.isNull(order.missingStartSeconds(location, { ...successor, epoch: 2 }));
+  assert.isNull(order.missingStartSeconds(location, { ...successor, kind: "mediaTime" }));
+  assert.isNull(order.missingStartSeconds(location, media(20)));
+  assert.isNull(order.missingStartSeconds(location, media(4_000)));
+
+  // 間に媒体位置不明の音を予約したら、以前の始点を欠落の締切へ流用しない。
+  order.commitAppend(null, 1.018, 0.02, "arrival");
+  assert.isNull(order.missingStartSeconds(location, successor));
+});
+
 test("後続の予約を待たせず、まだ書き込める隙間へ逆順の音を差し込む", () => {
   const order = new AudioReservationOrder();
   // 0 → 40 ms の実音は、来ていない 20 ms の音のために保留しない。

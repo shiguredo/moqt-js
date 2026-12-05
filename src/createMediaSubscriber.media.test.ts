@@ -1781,19 +1781,17 @@ test("handleAudioDecoderError / handleVideoDecoderError: 復号前の段を破�
   control.receiveVideoObject(makeStreamVideoObject(1n, 0n));
   assert.equal(control.audioPreDecodeStage?.size, 1);
   assert.equal(control.videoPreDecodeStage?.size, 1);
-  // 復号器へ渡したまま出力が来なかった音の対応 (購読中に増え続ける分) を入れておく
-  subscriberInternalsOf(subscriber).audioDecodeSubmitSequences.push(0, 1);
+  // 復号器へ渡したまま出力が来なかった flush 分を入れておく。
+  const drain = subscriberInternalsOf(subscriber).audioDrain;
+  drain.beginStop();
+  drain.noteSubmit(true);
 
   control.handleAudioDecoderError(new Error("audio decoder failed"));
   control.handleVideoDecoderError(new Error("video decoder failed"));
 
   assert.equal(control.audioPreDecodeStage?.size, 0, "音声の段を破棄すること");
   assert.equal(control.videoPreDecodeStage?.size, 0, "映像の段を破棄すること");
-  assert.equal(
-    subscriberInternalsOf(subscriber).audioDecodeSubmitSequences.length,
-    0,
-    "復号器へ渡した音の投入順の対応を捨てること",
-  );
+  assert.isTrue(drain.isFlushSettled, "復号器へ渡した音の投入順の対応を捨てること");
   assert.equal(errors.length, 2, "失敗を onError へ通知すること");
   await subscriber.close();
 });
@@ -1883,7 +1881,7 @@ test("handleAudioDecodedData: 音声変換失敗時に onError 通知し AudioDa
     },
   } as unknown as AudioData;
 
-  control.handleAudioDecodedData({ data: audioData });
+  control.handleAudioDecodedData({ data: audioData, timestampMicroseconds: audioData.timestamp });
 
   assert.equal(errors.length, 1);
   assert.isTrue(closed);
@@ -1916,7 +1914,7 @@ test("handleAudioDecodedData: 出力先不在時はフレームを閉じる", ()
     },
   } as unknown as AudioData;
 
-  control.handleAudioDecodedData({ data: audioData });
+  control.handleAudioDecodedData({ data: audioData, timestampMicroseconds: audioData.timestamp });
 
   assert.isTrue(audioClosed);
   assert.equal(errors.length, 0);
@@ -1974,7 +1972,7 @@ test("handleAudioDecodedData: 音声再生開始の失敗時も onError 通知�
     },
   } as unknown as AudioData;
 
-  control.handleAudioDecodedData({ data: audioData });
+  control.handleAudioDecodedData({ data: audioData, timestampMicroseconds: audioData.timestamp });
 
   assert.equal(errors.length, 1);
   assert.isTrue(closed);

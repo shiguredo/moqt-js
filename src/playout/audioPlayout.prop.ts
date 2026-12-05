@@ -1,7 +1,12 @@
 /** 受理した実音だけを確定し、任意の到着・媒体飛び・伸縮・再生基準で上限を保つ。 */
 import { test, assert } from "vite-plus/test";
 import * as fc from "fast-check";
-import { AudioPlayoutScheduler, AudioClockBridge, AUDIO_CLOCK_MAX_CHANGE_MS } from "./audioPlayout";
+import {
+  AudioPlayoutScheduler,
+  AudioClockBridge,
+  AUDIO_CLOCK_MAX_CHANGE_MS,
+  AUDIO_CLOCK_STALL_MS,
+} from "./audioPlayout";
 
 const EPSILON = 1e-9;
 const EPSILON_MS = 1e-6;
@@ -217,5 +222,91 @@ test("AudioClockBridge: 定常誤差への収束は新規観測の頻度に依�
         assert.closeTo(run(intervalMs), offsetMs, 0.01);
       },
     ),
+  );
+});
+
+test("AudioClockBridge: 描画だけの停止は再開後の最初の観測で取り直す", () => {
+  fc.assert(
+    fc.property(
+      fc.integer({ min: 350, max: 2_000 }),
+      fc.integer({ min: 1, max: 20 }),
+      fc.integer({ min: 1, max: 100 }),
+      fc.boolean(),
+      (stallMs, supplyStepMs, contextProgressMs, updatePerformanceTime) => {
+        const startContextSeconds = 1;
+        const startPerformanceMs = 1_000;
+        const bridge = new AudioClockBridge();
+        bridge.update(
+          { contextTime: startContextSeconds, performanceTime: startPerformanceMs },
+          startContextSeconds,
+          startPerformanceMs,
+        );
+        let currentTimeSeconds = startContextSeconds;
+        let nowMs = startPerformanceMs;
+        // 供給 (currentTime) は進むが、getOutputTimestamp の出力位置は止まったままになる。
+        while (nowMs - startPerformanceMs < stallMs) {
+          const stepMs = Math.min(supplyStepMs, stallMs - (nowMs - startPerformanceMs));
+          currentTimeSeconds += stepMs / 1_000;
+          nowMs += stepMs;
+          assert.equal(
+            bridge.update(
+              {
+                contextTime: startContextSeconds,
+                performanceTime: updatePerformanceTime ? nowMs : startPerformanceMs,
+              },
+              currentTimeSeconds,
+              nowMs,
+            ),
+            "unchanged",
+            "止まった観測の再読で対応を動かさないこと",
+          );
+        }
+        assert.isFalse(bridge.hasFreshOutputClock(nowMs), "停止中は時計を失効させること");
+        // 再開後は音声位置がわずかだけ進み、観測の時刻は停止した長さだけ進む。
+        const resumedContextSeconds = startContextSeconds + contextProgressMs / 1_000;
+        const resumedCurrentTimeSeconds = currentTimeSeconds + supplyStepMs / 1_000;
+        const resumedNowMs = nowMs + supplyStepMs;
+        const change = bridge.update(
+          { contextTime: resumedContextSeconds, performanceTime: nowMs },
+          resumedCurrentTimeSeconds,
+          resumedNowMs,
+        );
+        assert.equal(change, "rebased", "停止の段差を 1 回で取り直すこと");
+        const observedMs = resumedContextSeconds * 1_000 - nowMs;
+        assert.closeTo(
+          -valueOf(bridge.toPerformanceMs(0)),
+          observedMs,
+          Math.max(1, Math.abs(observedMs)) * 1e-9,
+          "停止の段差を分割せず観測値を採ること",
+        );
+        assert.isTrue(
+          bridge.hasFreshOutputClock(resumedNowMs, resumedCurrentTimeSeconds),
+          "再開後の描画位置を使うこと",
+        );
+        // stallMs は contextProgressMs + AUDIO_CLOCK_STALL_MS 以上なので、必ず停止と判定される。
+        assert.isAtLeast(stallMs - contextProgressMs, AUDIO_CLOCK_STALL_MS);
+      },
+    ),
+    { numRuns: 100 },
+  );
+});
+
+test("AudioClockBridge: 音声時計が戻る観測は停止としない", () => {
+  fc.assert(
+    fc.property(
+      fc.integer({ min: 1, max: 20 }),
+      fc.integer({ min: 1, max: 200 }),
+      (stepMs, rewindMs) => {
+        const bridge = new AudioClockBridge();
+        bridge.update({ contextTime: 1, performanceTime: 1_000 }, 1, 1_000);
+        const change = bridge.update(
+          { contextTime: 1 - rewindMs / 1_000, performanceTime: 1_000 + stepMs },
+          1 + stepMs / 1_000,
+          1_000 + stepMs,
+        );
+        assert.notEqual(change, "rebased", "戻る観測を停止として扱わないこと");
+      },
+    ),
+    { numRuns: 100 },
   );
 });

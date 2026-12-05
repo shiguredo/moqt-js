@@ -250,11 +250,11 @@ async function withEncodedReplay(result) {
   const errors = [];
   const decoder = new AudioDecoderWrapper(true, {
     error: (error) => errors.push(error.message),
-    output: ({ data }) => {
+    output: ({ data, timestampMicroseconds }) => {
       try {
         const samples = new Float32Array(data.numberOfFrames);
         data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
-        decoded.push({ timestamp: data.timestamp, samples });
+        decoded.push({ timestamp: timestampMicroseconds, samples });
       } finally {
         data.close();
       }
@@ -359,15 +359,15 @@ export async function measure(caseName, { seconds = 6 } = {}) {
     await playout.prepareAudio();
     watchSchedules(playout, schedules);
     watchReservations(playout, context, reservations);
-    const push = (data) => {
+    const push = (data, timestampMicroseconds) => {
       const before = playout.audio.session.playout.compressed;
       const at = performance.now();
-      playout.trackAudioDecodeInput(data.timestamp, { timestampKind: "mediaTime" });
-      const result = playout.pushAudio(data);
+      playout.trackAudioDecodeInput(timestampMicroseconds, { timestampKind: "mediaTime" });
+      const result = playout.pushAudio(data, timestampMicroseconds);
       const handlingMs = performance.now() - at;
       if (result.status === "error") errors.push(result.error.message);
       audio.push({
-        timestamp: data.timestamp,
+        timestamp: timestampMicroseconds,
         compressedDeltaMs: (playout.audio.session.playout.compressed - before) * 1000,
         status: result.status,
         atMs: at,
@@ -377,7 +377,7 @@ export async function measure(caseName, { seconds = 6 } = {}) {
     };
     decoder = new AudioDecoderWrapper(true, {
       error: (e) => errors.push(e.message),
-      output: ({ data }) => {
+      output: ({ data, timestampMicroseconds }) => {
         const samples = new Float32Array(data.numberOfFrames);
         data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
         const plain = context.createBufferSource();
@@ -393,12 +393,12 @@ export async function measure(caseName, { seconds = 6 } = {}) {
         plain.onended = () => plain.disconnect();
         try {
           decodedFrames.push({
-            timestamp: data.timestamp,
+            timestamp: timestampMicroseconds,
             sampleRate: data.sampleRate,
             channels: data.numberOfChannels,
             samples: Array.from(samples),
           });
-          push(data);
+          push(data, timestampMicroseconds);
         } finally {
           data.close();
         }

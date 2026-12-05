@@ -96,15 +96,21 @@ MediaStreamTrackGenerator は 1 tick) を補って選ぶ。表示は rAF の tic
 ## 復号入力と出力の対応
 
 `AudioDecodeInputs` と `VideoDecodeInputs` は、復号前に渡した TIMESTAMP の種類と Object の
-位置を、復号出力の timestamp から引くための表である。映像はキーフレームかどうかと受信時刻も
+位置を、出力に対応する媒体時刻から引くための表である。映像はキーフレームかどうかと受信時刻も
 引く。これらは表示するときの `present` の per-Object メタデータにも使う。
-音声は許容内の最も近い入力と直前の種類で補える。映像の同じ timestamp の複数入力は FIFO で保持する。
-decoder の再構成と復旧後は、破棄された未出力の映像入力だけを消す。
+音声は許容内の最も近い入力と直前の種類で補える。映像の同じ時刻の複数入力は投入順で保持する。
+復号器を作り直した場合は、その復号器に渡した未出力の入力との対応を消す。
 
-raw Opus の媒体 timestamp の復元は、これとは別に
-`src/codec/opusDecoderTimestamps.ts` が行う。検証した 1 パケット 1 出力の形式で投入順を使い、
-直接復号と Worker 復号の両方で同じ復元と失敗通知を行う。
-時刻なしの null と媒体時刻 0 は区別する。
+[音声復号時刻の処理](../src/codec/audioDecoderTimestamps.ts) は、1 パケット 1 出力と確認した
+形式に限り、直接復号と Worker の両方で、投入順に元の媒体時刻を `AudioData` とは別に返す。
+PCM の複製や `AudioData.timestamp` の書き換えは行わない。時刻なしと媒体時刻 0 は区別し、
+対応が保証できない場合は復号器の時刻を使う。
+
+SDK と DevTools は [音声 Object の読み取り](../src/mediaSubscriber/locAudioObject.ts) と
+[復号順と再生締切の結線](../src/mediaSubscriber/audioPlayoutDeadline.ts) を共有する。
+受信位置の重複除去は [最近の Object の位置](../src/mediaSubscriber/recentObjectLocations.ts)、
+停止時に復号出力を待つための計数は [音声停止の計数](../src/playout/audioDrainFlush.ts) が扱う。
+購読の寿命と非同期チェーンの管理はそれぞれの呼び出し側に残す。
 
 ## 低レベルセッション
 

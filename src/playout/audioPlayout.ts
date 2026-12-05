@@ -276,6 +276,13 @@ interface AudioClockMapping {
  *   判定は最後に音声が進んだ時刻からの累積で行う。入力が 20 ms ごとに届いても 1 回の呼び出し
  *   間の差は小さく、その差だけでは停止を見逃すためである。停止の間に読んだ同じ組を
  *   「再開後の対応」として採らず、新しい観測が届くまで取り直しを保留する
+ * - 供給 (`currentTime`) が進み続けても `getOutputTimestamp()` の出力位置が止まる場合
+ *   (描画だけの停止) は、観測の時刻 (`performanceTime`) の進みが音声時計 (`contextTime`) の
+ *   進みより `AUDIO_CLOCK_STALL_MS` 以上大きいときに停止とみなす。停止が
+ *   `AUDIO_CLOCK_STALL_MS` 続くと古い観測を `hasFreshOutputClock` が偽にし、再開後に
+ *   最初に進んだ観測で段差をそのまま取り直す。出力位置が同じ観測は時刻だけが変わっても
+ *   使わない。
+ *   音声時計が戻る入力は停止ではないため、この判定でも対象にしない
  * - `AudioContext` を作り直したときは `reset()` で対応を消し、次の予約で取り直す
  * - `getOutputTimestamp()` が未開始 (両方 0) のときは `currentTime` と `performance.now()` の
  *   差で代用する。この差は音声の出力遅延を含まないため、鳴るのは目標より出力遅延の分だけ
@@ -290,6 +297,9 @@ export class AudioClockBridge {
   private offsetMs: number | null = null;
   private fallback = false;
   private lastObservationMs: number | null = null;
+  // 最後に観測が進んだときの音声時計 (`contextTime`、ミリ秒)。観測の進みと音声時計の
+  // 進みの差で、供給が続く間の描画だけの停止を見分ける。
+  private lastObservationContextTimeMs: number | null = null;
   private lastCurrentTimeSeconds: number | null = null;
   // 新しい入力のたびに同じ currentTime を読んでも、最後に描画が進んだ時刻を残す。
   private lastAudioProgressMs: number | null = null;
@@ -347,11 +357,10 @@ export class AudioClockBridge {
       mapping === null
         ? currentTimeSeconds * 1_000 - performanceNowMs
         : mapping.contextTime * 1_000 - mapping.performanceTime;
-    // AudioContext が停止していたとみなすのは、音声の時計が最後に進んだ時刻から
-    // AUDIO_CLOCK_STALL_MS 以上、performance.now() だけが進んだ場合である。停止中は
-    // currentTime が止まるため、再開後の対応は段差になる。80 ms ずつ補正すると数百 ms
-    // 残り、再開直後の予約が未来になって破棄されるため、段差をそのまま取り直す。
-    // 入力は 20 ms ごとに届くため、前回の呼び出しとの差だけでは停止の全長を得られない。
+    // 停止には 2 つの形がある。1 つは AudioContext の時計そのものが止まる形で、
+    // 最後に音声が進んだ時刻から AUDIO_CLOCK_STALL_MS 以上、performance.now() だけが
+    // 進んだ場合である。入力は 20 ms ごとに届くため、前回の呼び出しとの差だけでは
+    // 停止の全長を得られないため、最後に進んだ時刻からの累積で見る。
     // currentTime が戻る入力 (時計の巻き戻し) は停止ではないため、進んだ場合だけを対象にする
     const audioElapsedMs =
       this.lastCurrentTimeSeconds === null
@@ -366,33 +375,50 @@ export class AudioClockBridge {
       this.rebasePending = true;
     }
     const observationMs = mapping?.performanceTime ?? performanceNowMs;
+    const previousObservationMs = this.lastObservationMs;
+    const observationElapsedMs =
+      previousObservationMs === null ? null : observationMs - previousObservationMs;
+    // もう 1 つの形は、供給 (currentTime) は進むが getOutputTimestamp() の出力位置が
+    // 止まる形である。停止中は観測の時刻だけが進み、音声時計はほとんど進まない。
+    // 代用 (mapping が null) では両者が同じ進み方をするため、実出力の観測だけを対象にする。
+    // 音声時計が戻る観測は停止ではないため、進んだ場合だけを対象にする
+    const observationClockElapsedMs =
+      mapping !== null && this.lastObservationContextTimeMs !== null
+        ? mapping.contextTime * 1_000 - this.lastObservationContextTimeMs
+        : null;
+    const observationStalled =
+      observationElapsedMs !== null &&
+      observationClockElapsedMs !== null &&
+      observationElapsedMs > 0 &&
+      observationClockElapsedMs >= 0 &&
+      observationElapsedMs - observationClockElapsedMs >= AUDIO_CLOCK_STALL_MS;
+    const newObservation =
+      observationElapsedMs !== null && observationElapsedMs > 0 && observationClockElapsedMs !== 0;
     // 停止前の組が再開時にも返ることがある。新しい対応が得られるまで再基準化を保留する。
     // 代用への移行と代用からの復帰は別の計測方法なので、観測間の平滑化を行わない。
     const previousOffsetMs = this.offsetMs;
     const rebased =
       previousOffsetMs === null ||
       this.fallback !== (mapping === null) ||
-      (this.rebasePending &&
-        this.lastObservationMs !== null &&
-        observationMs > this.lastObservationMs);
+      (newObservation && (this.rebasePending || observationStalled));
     let change: "rebased" | "updated" | "unchanged" = "unchanged";
     if (rebased) {
       this.offsetMs = observedMs;
       this.lastObservationMs = observationMs;
+      this.lastObservationContextTimeMs = mapping === null ? null : mapping.contextTime * 1_000;
       this.rebasePending = false;
       this.firstMappedRenderSeconds = currentTimeSeconds;
       change = "rebased";
-    } else if (this.lastObservationMs !== null && observationMs > this.lastObservationMs) {
+    } else if (newObservation) {
       // 呼び出し回数ではなく実観測の経過時間で重みを決める。サンプル再読による
       // 多重更新と、短フレームほど速く追従してしまう依存を作らない。
-      const weight = -Math.expm1(
-        -(observationMs - this.lastObservationMs) / AUDIO_CLOCK_SMOOTHING_MS,
-      );
+      const weight = -Math.expm1(-observationElapsedMs / AUDIO_CLOCK_SMOOTHING_MS);
       const changeMs = (observedMs - previousOffsetMs) * weight;
       this.offsetMs =
         previousOffsetMs +
         Math.max(-AUDIO_CLOCK_MAX_CHANGE_MS, Math.min(AUDIO_CLOCK_MAX_CHANGE_MS, changeMs));
       this.lastObservationMs = observationMs;
+      this.lastObservationContextTimeMs = mapping === null ? null : mapping.contextTime * 1_000;
       change = "updated";
     }
     this.fallback = mapping === null;
@@ -427,6 +453,7 @@ export class AudioClockBridge {
     this.fallback = false;
     this.outputUsable = false;
     this.lastObservationMs = null;
+    this.lastObservationContextTimeMs = null;
     // 作り直した Context の進み方を前の Context と比較しない。
     this.lastCurrentTimeSeconds = null;
     this.lastAudioProgressMs = null;

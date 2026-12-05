@@ -20,7 +20,7 @@ import {
   warnCodecNotConfigured,
 } from "./codecLifecycle";
 import type { AudioDecoderWorkerData, AudioDecoderWorkerDecodeRequest } from "./workerMessages";
-import { OpusDecoderTimestamps } from "./opusDecoderTimestamps";
+import { AudioDecoderTimestamps, audioDecoderTimestampsForConfig } from "./audioDecoderTimestamps";
 
 /**
  * オーディオデコーダーラッパークラス
@@ -31,7 +31,7 @@ export class AudioDecoderWrapper {
   private worker: Worker | null = null;
   private callbacks: AudioDecoderWrapperCallbacks;
   private configured = false;
-  private timestamps = new OpusDecoderTimestamps(false);
+  private timestamps = new AudioDecoderTimestamps(false);
   // 直近に configure() へ渡した設定。追いつきの作り直し (reset) で使い回す
   private lastConfig: AudioDecoderConfig | null = null;
   // configure() 発行ごとの世代管理 (並行 configure の所有権分離用)
@@ -112,6 +112,7 @@ export class AudioDecoderWrapper {
         const message = response as AudioDecoderWorkerData;
         this.callbacks.output({
           data: message.data,
+          timestampMicroseconds: message.timestampMicroseconds,
         });
       },
       notifyError: (error) => this.callbacks.error(error),
@@ -120,18 +121,17 @@ export class AudioDecoderWrapper {
 
   private configureDirect(config: AudioDecoderConfig): void {
     // 旧世代の出力が新世代の入力記録を消費しないよう、callback は同じ記録を捕捉する。
-    const timestamps = new OpusDecoderTimestamps(config.codec === "opus");
+    const timestamps = audioDecoderTimestampsForConfig(config);
     this.timestamps = timestamps;
     this.decoder = replaceCodec(
       this.decoder,
       new AudioDecoder({
         output: (audioData: AudioData) => {
-          const data = timestamps.restoreOrReport(audioData, (error) =>
-            this.callbacks.error(error),
-          );
-          if (data === null) return;
+          // 波形は複製せず、復号器の timestamp も書き換えない。入力の媒体時刻は
+          // 付加値として別に渡す
           this.callbacks.output({
-            data,
+            data: audioData,
+            timestampMicroseconds: timestamps.resolveTimestamp(audioData),
           });
         },
         error: (error: DOMException) => {

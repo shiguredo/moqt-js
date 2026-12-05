@@ -1121,3 +1121,119 @@ test("受信側の追いつきは復号だけが足した遅延で決める", as
     expect(result.second).toEqual([true, false, false, false, false]);
   });
 });
+
+// 復号層は波形を複製せず、元の媒体時刻を sidecar として返す (src/codec/AudioDecoder.ts)。
+// 復号器が付けた出力時刻は、パケットの欠落や順序の逆転のあとに元の媒体時刻からずれる。
+// ずれた出力を渡しても、対応表・時間軸・統計はすべて元の媒体時刻で扱う。
+test("復号出力の時刻が元の媒体時刻からずれても、元の媒体時刻で対応と時間軸を使う", async ({
+  page,
+}) => {
+  await test.step("テストページを開く", () => openPlayoutPage(page));
+
+  const result = await test.step("sidecar の有無を変えて同じ音を渡し、結果を集める", () =>
+    evaluatePlayout(page, async ({ moduleUrl, harnessUrl }) => {
+      const { createMediaPlayout } = (await import(moduleUrl)) as typeof import("../../src/index");
+      const harness = (await import(harnessUrl)) as typeof import("./playoutBrowserHarness");
+      const audio = await harness.createSilentAudioOutput();
+      /**
+       * 復号器の出力時刻と元の媒体時刻をずらした音を 1 つ鳴らす
+       *
+       * 復号器の出力時刻は元の媒体時刻より 100 ms 前である。対応表には元の媒体時刻で
+       * 記録し、sidecar を渡さなかった場合は対応を引けない (許容は音 1 つの半分の 10 ms)。
+       */
+      const run = async (useSidecar: boolean) => {
+        const admittedKinds: (string | null)[] = [];
+        const videoOutput = harness.createCanvasVideoOutput();
+        const playout = createMediaPlayout({
+          audio: {
+            context: audio.context,
+            destination: audio.destination,
+            admit: (input) => {
+              // 対応表から引けたかを、種類ではなく入力の有無で区別する
+              admittedKinds.push(input === null ? null : input.timestampKind);
+              return true;
+            },
+          },
+          video: { output: videoOutput.output },
+        });
+        try {
+          await playout.prepareAudio();
+          // 元の媒体時刻は 120 ms 前であり、復号器の出力時刻はさらに 100 ms 前である
+          const original = harness.wallClockNowMicros(-120);
+          const native = original - 100_000;
+          playout.trackAudioDecodeInput(original, { timestampKind: "wallClock" });
+          const data = harness.createAudioData(native);
+          try {
+            const decision = useSidecar
+              ? playout.pushAudio(data, original)
+              : playout.pushAudio(data);
+            return {
+              status: decision.status,
+              matchedKind: admittedKinds[0] ?? null,
+              // 時間軸へ記録した時刻と到着の差。sidecar を使えば元の媒体時刻になる
+              baseDelayMs: playout.getStats().avSync?.delays.audio.baseDelayMs ?? null,
+            };
+          } finally {
+            data.close();
+          }
+        } finally {
+          await playout.drainAudio();
+          playout.clearAll();
+          videoOutput.canvas.remove();
+        }
+      };
+      /** 媒体時刻 0 を sidecar として渡したとき、対応表から入力を引けるかを返す */
+      const pushZeroSidecar = async (): Promise<string | null> => {
+        const admittedKinds: (string | null)[] = [];
+        const playout = createMediaPlayout({
+          audio: {
+            context: audio.context,
+            destination: audio.destination,
+            admit: (input) => {
+              admittedKinds.push(input === null ? null : input.timestampKind);
+              return false;
+            },
+          },
+        });
+        try {
+          await playout.prepareAudio();
+          // 元の媒体時刻 0 は有効な値である。復号器の出力時刻は 20 ms 後へずらす
+          playout.trackAudioDecodeInput(0, { timestampKind: "mediaTime" });
+          const data = harness.createAudioData(20_000);
+          try {
+            playout.pushAudio(data, 0);
+          } finally {
+            data.close();
+          }
+          return admittedKinds[0] ?? null;
+        } finally {
+          playout.clearAll();
+        }
+      };
+      try {
+        const withSidecar = await run(true);
+        const withoutSidecar = await run(false);
+        const zeroInputKind = await pushZeroSidecar();
+        return { withSidecar, withoutSidecar, zeroInputKind };
+      } finally {
+        await harness.closeSilentAudioOutput(audio);
+      }
+    }));
+
+  await test.step("元の媒体時刻が対応表と時間軸に使われたことを検証する", () => {
+    // sidecar を渡すと、元の媒体時刻で入力の対応を引ける
+    expect(result.withSidecar.status).toBe("played");
+    expect(result.withSidecar.matchedKind).toBe("wallClock");
+    // sidecar を渡さないと、復号器の出力時刻 (100 ms 前) は許容の外になり、対応を引けずに
+    // 直前の種類だけを補う
+    expect(result.withoutSidecar.status).toBe("played");
+    expect(result.withoutSidecar.matchedKind).toBeNull();
+    // 時間軸への記録にも元の媒体時刻を使う。到着との差が sidecar の分だけ小さくなる
+    expect(result.withSidecar.baseDelayMs).not.toBeNull();
+    expect(result.withoutSidecar.baseDelayMs).not.toBeNull();
+    expect(result.withSidecar.baseDelayMs ?? Number.NaN).toBeLessThan(150);
+    expect(result.withoutSidecar.baseDelayMs ?? Number.NaN).toBeGreaterThan(180);
+    // 媒体時刻 0 は「省略」ではなく有効な値として対応表から引ける
+    expect(result.zeroInputKind).toBe("mediaTime");
+  });
+});

@@ -19,12 +19,7 @@ import {
   type Publisher,
   type Session,
 } from "moqt-js";
-import {
-  getCatalogCodec,
-  getEncoderConfig,
-  isSameCodecDescription,
-  parseResolution,
-} from "../utils/codec";
+import { getCatalogCodec, getEncoderConfig, parseResolution } from "../utils/codec";
 import type {
   AudioCodecType,
   AudioDelivery,
@@ -49,7 +44,7 @@ import {
 import { startPublisherAudioMeter, stopPublisherAudioMeter } from "./publisherAudioMeter";
 import { AudioEncoderWrapper } from "../../../src/codec/AudioEncoder.ts";
 import type { AudioEncodedChunkData } from "../../../src/codec/types.ts";
-import { getAudioEncoderConfig } from "../../../src/codec/config.ts";
+import { getAudioEncoderConfig, isSameCodecDescription } from "../../../src/codec/config.ts";
 import { probeAudioEncoderConfig } from "../../../src/codec/configSupport.ts";
 import {
   allocateAudioObject,

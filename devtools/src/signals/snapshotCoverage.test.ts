@@ -244,6 +244,7 @@ const SUBSCRIBER_COVERAGE: CoverageExpectation = {
     duplicateObjectsDropped: "audio.duplicateObjectsDropped",
     outOfOrderObjectsReceived: "audio.outOfOrderObjectsReceived",
     maxOutOfOrderGroupDistance: "audio.maxOutOfOrderGroupDistance",
+    lateAudioObjectsDropped: "audio.lateAudioObjectsDropped",
     audioDecoderConfigured: "audio.decoderConfigured",
     audioPlaybackEnabled: "audio.playbackEnabled",
     // 音声出力 (AudioContext と実出力機器) の診断

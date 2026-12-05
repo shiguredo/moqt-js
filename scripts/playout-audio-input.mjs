@@ -1,6 +1,6 @@
 /** 実際の音源の準備と Opus 往復。旧実装との比較や遅延制御には依存しない。 */
 import { encodeObjectDatagram, decodeObjectDatagram } from "../src/dataStream/datagram.ts";
-import { OpusDecoderTimestamps } from "../src/codec/opusDecoderTimestamps.ts";
+import { AudioDecoderTimestamps } from "../src/codec/audioDecoderTimestamps.ts";
 import { requireAudioFrame } from "./playout-measurement-guards.mjs";
 
 const RATE = 48000;
@@ -70,18 +70,19 @@ export async function opusFrames(
   await encoder.flush();
   encoder.close();
   if (encoded.length < count) throw new Error("Incomplete Opus encoding");
-  const timestamps = new OpusDecoderTimestamps(transport !== null);
+  const timestamps = new AudioDecoderTimestamps(transport !== null);
   const pendingIndices = [];
   const submittedIndices = [];
   const rawOutput = [];
   const decoder = new AudioDecoder({
     output: (data) => {
       rawOutput.push(data.timestamp);
-      data = timestamps.restore(data);
+      // 波形は複製せず、入力した媒体時刻を付加値として受け取る
+      const timestampMicroseconds = timestamps.resolveTimestamp(data);
       const samples = new Float32Array(data.numberOfFrames);
       data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
       decoded.push({
-        timestamp: data.timestamp,
+        timestamp: timestampMicroseconds,
         samples,
         packetIndex: pendingIndices.shift(),
       });

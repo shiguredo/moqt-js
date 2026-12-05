@@ -39,7 +39,7 @@ import type {
   MediaPlayoutDrainStats,
 } from "./audioPlayoutTimingStats";
 import { AudioReceiveCatchUp } from "./audioReceiveCatchUp";
-import { AudioOutputRenderer } from "./audioOutputRenderer";
+import { AudioOutputRenderer, type AudioRenderedPositionReport } from "./audioOutputRenderer";
 import {
   AUDIO_OUTPUT_HISTORY_MS,
   AudioOutputSync,
@@ -49,6 +49,7 @@ import { compressSamples, preemptivelyExpandSamples, type AudioSamples } from ".
 import type { AudioRenderPresentation } from "./audioRenderQueue";
 import {
   AudioReservationOrder,
+  type AudioRecoverySuccessor,
   type AudioReservationPlacement,
   type OrderedAudioMedia,
 } from "./audioReservationOrder";
@@ -57,6 +58,8 @@ import type { Location } from "../message/types";
 
 /** フレーム長の半分以上の媒体欠落は、予約が連続していても実音の継ぎ目を接続する。 */
 const MEDIA_GAP_SPLICE_FRAME_RATIO = 0.5;
+// 予約の先行量とは別に非同期復号を見込んで早めに打ち切る。間に合うことは保証しない。
+const AUDIO_RECOVERY_DECODE_MARGIN_MS = 3;
 
 /**
  * Web Audio のうち、音声の再生で使う部分
@@ -121,6 +124,40 @@ export function updateAudioOutputClock(
       performance.timeOrigin + nowMs,
     );
   }
+}
+
+/**
+ * 1 回の描画報告から、実音の提示実績と、実音と補間を区別した描画位置を記録する。
+ *
+ * 時計の観測と鮮度の判定は呼び出し側が同じ `nowMs` で 1 回だけ行い、この関数は
+ * その観測をそのまま使う。実績と位置は別の条件で採否を決める。
+ */
+export function recordRenderedPosition(
+  clock: AudioClockBridge,
+  timeline: PlayoutTimeline,
+  outputSync: AudioOutputSync | null,
+  report: AudioRenderedPositionReport,
+  nowMs: number,
+): void {
+  const { sample, spans } = report;
+  if (!clock.hasFreshOutputClock(nowMs)) return;
+  const epoch = timeline.audioPresentationEpoch;
+  if (
+    sample !== undefined &&
+    sample.epoch === epoch &&
+    clock.hasFreshOutputClock(nowMs, sample.contextTimeSeconds)
+  ) {
+    const presentedMs = clock.toPerformanceMs(sample.contextTimeSeconds);
+    if (presentedMs !== null)
+      timeline.recordPresentation(
+        "audio",
+        sample.timestampMicroseconds,
+        BigInt(Math.round((performance.timeOrigin + presentedMs) * 1_000)),
+        BigInt(Math.round((performance.timeOrigin + sample.targetPerformanceMs) * 1_000)),
+      );
+  }
+  // 再基準化の境界では、提示サンプルと媒体の範囲が別の世代を示し得る。範囲は個別に選ぶ。
+  if (spans !== undefined) outputSync?.record(spans, epoch);
 }
 
 /** 未観測の currentTime や壁時計の経過を、出力済みの位置として採らない。 */
@@ -189,6 +226,16 @@ export interface AudioPlayoutRequest {
    * `wallClock` のときだけ、共有の時間軸へ記録して目標の開始時刻を決める
    */
   readonly timestampKind: PlayoutTimestampKind;
+  /**
+   * 復号層が復元した元の媒体時刻 (マイクロ秒)。省略したときは `data.timestamp` を使う
+   *
+   * 復号器が付けた `AudioData.timestamp` は、パケットの欠落や順序の逆転のあとに元の媒体時刻
+   * からずれることがある。復号層は波形を複製せず、対応表から戻した元の媒体時刻を sidecar と
+   * して返す (`src/codec/AudioDecoder.ts`)。この値があるときは、予約順・時間軸の観測・
+   * 追いつきの判定・描画位置の通知のすべてでこの値を使う。0 は有効な媒体時刻であり、
+   * 省略と区別する。
+   */
+  readonly mediaTimestampMicroseconds?: number;
   /** 対応する Object の位置を引けた場合、TIMESTAMP の段差と配送順の逆転を区別する。 */
   readonly location: Location | null;
   /** 同じ時刻に複数の入力が対応する音は、順序や壁時計の観測に使わない。 */
@@ -414,8 +461,13 @@ export class AudioPlayoutSession {
       const renderer = this.getRenderer(output);
       renderer.assertReady();
 
+      // 復号層が元の媒体時刻を返していればそちらを使う (省略時は復号器の時刻)。
+      // 予約順・時間軸・追いつき・描画位置のすべてで同じ値を使う。0 は有効な媒体時刻であり、
+      // `??` で省略と区別する
+      const mediaTimestampMicroseconds = request.mediaTimestampMicroseconds ?? data.timestamp;
       const orderedMedia = this.getOrderedMedia(
         request,
+        mediaTimestampMicroseconds,
         durationSeconds,
         sampleRate,
         numberOfChannels,
@@ -494,7 +546,7 @@ export class AudioPlayoutSession {
           ? playoutDelaySeconds
           : arrivalDelaySeconds) * 1000;
       // 対応が曖昧なラベルから、到着順の予約に新たな穴を作らない。
-      const mediaTimestamp = request.ambiguousTimestamp ? null : data.timestamp;
+      const mediaTimestamp = request.ambiguousTimestamp ? null : mediaTimestampMicroseconds;
       const decision = this.playout.schedule(contextNowSeconds, mediaTimestamp, durationSeconds, {
         targetStartSeconds,
         // 低遅延の指定より大きい不感帯で、停止後の余分な待ちを固定しない。
@@ -628,9 +680,45 @@ export class AudioPlayoutSession {
     return this.reservations.plan(media, writableFromSeconds, timestampDiscontinuity);
   }
 
+  /** 可聴時点ではなく、実音の PCM がまだ予約可能な出力時計を締切に使う。 */
+  missingAudioDecodeDeadline(
+    output: AudioPlayoutOutput,
+    timeline: PlayoutTimeline,
+    preceding: Location,
+    successor: AudioRecoverySuccessor,
+  ): number | null {
+    if (
+      this.draining ||
+      this.renderer?.output.context !== output.context ||
+      this.renderer.output.destination !== output.destination ||
+      output.destination.context.state !== "running"
+    )
+      return null;
+    const nowMs = performance.now();
+    if (
+      successor.kind === "wallClock" &&
+      timeline.hasTimestampDiscontinuity(
+        "audio",
+        performance.timeOrigin + nowMs,
+        successor.timestampMicroseconds,
+      )
+    )
+      return null;
+    const start = this.reservations.missingStartSeconds(preceding, {
+      ...successor,
+      epoch: timeline.audioPresentationEpoch,
+    });
+    if (start === null) return null;
+    const slackMs =
+      (start - output.context.currentTime - AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS) * 1_000 -
+      AUDIO_RECOVERY_DECODE_MARGIN_MS;
+    return slackMs > 0 ? nowMs + slackMs : null;
+  }
+
   /** 時間軸を使うときだけ、入力が確定した時刻を順序と同期の根拠にする。 */
   private getOrderedMedia(
     request: AudioPlayoutRequest,
+    mediaTimestampMicroseconds: number,
     durationSeconds: number,
     sampleRate: number,
     channelCount: number,
@@ -639,7 +727,7 @@ export class AudioPlayoutSession {
       return null;
     return {
       kind: request.timestampKind,
-      timestampMicroseconds: request.data.timestamp,
+      timestampMicroseconds: mediaTimestampMicroseconds,
       durationSeconds,
       sampleRate,
       channelCount,
@@ -892,37 +980,15 @@ export class AudioPlayoutSession {
           statistics.boundaryStepCount,
         );
       },
-      (sample) => {
+      // 実績と位置は同じ報告で届く。時計の読み直しと鮮度の判定を 1 回で済ませる。
+      (report) => {
         const timeline = this.presentationTimeline;
-        if (
-          this.renderer !== renderer ||
-          timeline === null ||
-          sample.epoch !== timeline.audioPresentationEpoch
-        )
-          return;
+        if (this.renderer !== renderer || timeline === null) return;
         const nowMs = performance.now();
         this.updateOutputClock(output.context, timeline, nowMs);
-        if (!this.clock.hasFreshOutputClock(nowMs, sample.contextTimeSeconds)) return;
-        const presentedMs = this.clock.toPerformanceMs(sample.contextTimeSeconds);
-        if (presentedMs !== null)
-          timeline.recordPresentation(
-            "audio",
-            sample.timestampMicroseconds,
-            BigInt(Math.round((performance.timeOrigin + presentedMs) * 1000)),
-            BigInt(Math.round((performance.timeOrigin + sample.targetPerformanceMs) * 1000)),
-          );
+        recordRenderedPosition(this.clock, timeline, outputSync, report, nowMs);
       },
-      outputSync === null
-        ? undefined
-        : (spans) => {
-            const timeline = this.presentationTimeline;
-            if (this.renderer !== renderer || timeline === null) return;
-            const nowMs = performance.now();
-            this.updateOutputClock(output.context, timeline, nowMs);
-            if (this.clock.hasFreshOutputClock(nowMs)) {
-              outputSync.record(spans, timeline.audioPresentationEpoch);
-            }
-          },
+      outputSync !== null,
       (result) => {
         if (this.renderer === renderer)
           this.timing.recordRepairResult(result.repairId, result.accepted);

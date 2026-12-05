@@ -9,6 +9,7 @@
 
 import { test, assert } from "vite-plus/test";
 import { AudioDecoderWrapper } from "./AudioDecoder";
+import type { DecodedAudioOutput } from "./types";
 import { withAudioDecoder, withEncodedAudioChunk } from "../testSupport/helpers";
 
 /** 置き換えた AudioDecoder の decode() が受け取った chunk の記録 */
@@ -50,14 +51,28 @@ function createObservedEncodedAudioChunk(): unknown {
   };
 }
 
+/** 置き換えた AudioDecoder へ Wrapper が渡した output callback の記録先 */
+interface ObservedOutputCallback {
+  output: ((data: unknown) => void) | null;
+}
+
 /**
  * 復号器の代役を組み立てる
  *
  * isCodecConfigured() は state === "configured" を要求するため、state を持たせる。
+ * 出力の検証をするときは outputCallback を渡し、復号器が返す AudioData の代わりに
+ * 形式だけを持つ値を Wrapper の output callback へ流す。
  */
-function createObservedAudioDecoder(decoded: ObservedChunk[]): unknown {
+function createObservedAudioDecoder(
+  decoded: ObservedChunk[],
+  outputCallback?: ObservedOutputCallback,
+): unknown {
   return class {
     readonly state = "configured";
+
+    constructor(init: { output: (data: unknown) => void }) {
+      if (outputCallback !== undefined) outputCallback.output = init.output;
+    }
 
     configure(): void {}
 
@@ -67,6 +82,14 @@ function createObservedAudioDecoder(decoded: ObservedChunk[]): unknown {
 
     close(): void {}
   };
+}
+
+/** 復号器が返す AudioData のうち、対応付けの判断と波形の不変性の確認に使う値 */
+interface ObservedDecodedAudioData {
+  timestamp: number;
+  numberOfFrames: number;
+  sampleRate: number;
+  numberOfChannels: number;
 }
 
 test("decode: 直接モードは chunk に duration を載せない", async () => {
@@ -116,4 +139,102 @@ test("decode: timestamp が null のときは chunk の timestamp が 0 にな�
   // LOC TIMESTAMP が無い Object は媒体時刻 0 として復号へ渡す (既存の契約)
   assert.equal(decoded.length, 1);
   assert.deepEqual(decoded[0], { type: "key", timestamp: 0, duration: null });
+});
+
+test("output: 波形を複製せず、投入した媒体時刻を付加値で返す (時刻 0 と 1 µs 差を含む)", async () => {
+  const decoded: ObservedChunk[] = [];
+  const callback: ObservedOutputCallback = { output: null };
+  await withEncodedAudioChunk(createObservedEncodedAudioChunk(), async () => {
+    await withAudioDecoder(createObservedAudioDecoder(decoded, callback), async () => {
+      const outputs: DecodedAudioOutput[] = [];
+      const errors: Error[] = [];
+      const wrapper = new AudioDecoderWrapper(false, {
+        output: (output) => {
+          outputs.push(output);
+        },
+        error: (error) => {
+          errors.push(error);
+        },
+      });
+      await wrapper.configure("opus", 48_000, 2);
+
+      // 媒体時刻 0 は「時刻なし」と区別し、復号器の連続時計 (12_345) に置き換えない
+      wrapper.decode(new Uint8Array([0x01]), "key", 0);
+      const zeroNative: ObservedDecodedAudioData = {
+        timestamp: 12_345,
+        numberOfFrames: 960,
+        sampleRate: 48_000,
+        numberOfChannels: 2,
+      };
+      callback.output?.(zeroNative);
+
+      // 復号器の時刻と 1 µs 違うだけでも、付加値は投入した媒体時刻のままにする
+      wrapper.decode(new Uint8Array([0x02]), "key", 20_001);
+      const roundingNative: ObservedDecodedAudioData = {
+        timestamp: 20_000,
+        numberOfFrames: 960,
+        sampleRate: 48_000,
+        numberOfChannels: 2,
+      };
+      callback.output?.(roundingNative);
+      wrapper.close();
+
+      assert.deepEqual(errors, []);
+      assert.deepEqual(
+        outputs.map((output) => output.timestampMicroseconds),
+        [0, 20_001],
+      );
+      // 復号した AudioData は複製せず、復号器が付けた timestamp も書き換えない
+      assert.equal(outputs[0]?.data, zeroNative as unknown as AudioData);
+      assert.equal(outputs[1]?.data, roundingNative as unknown as AudioData);
+      assert.equal(zeroNative.timestamp, 12_345);
+      assert.equal(roundingNative.timestamp, 20_000);
+    });
+  });
+});
+
+test("output: AAC の想定外の形状を見た世代は、以降の出力へ復号器の時刻を渡す", async () => {
+  const decoded: ObservedChunk[] = [];
+  const callback: ObservedOutputCallback = { output: null };
+  await withEncodedAudioChunk(createObservedEncodedAudioChunk(), async () => {
+    await withAudioDecoder(createObservedAudioDecoder(decoded, callback), async () => {
+      const outputs: DecodedAudioOutput[] = [];
+      const errors: Error[] = [];
+      const wrapper = new AudioDecoderWrapper(false, {
+        output: (output) => {
+          outputs.push(output);
+        },
+        error: (error) => {
+          errors.push(error);
+        },
+      });
+      // 48 kHz モノラルの AAC-LC の AudioSpecificConfig では 1024 フレームを期待する
+      await wrapper.configure("aac", 48_000, 1, Uint8Array.from([0x11, 0x88]));
+
+      wrapper.decode(new Uint8Array([0x03]), "key", 20_000);
+      // 1 AU 1 出力の前提が崩れる 2048 フレームを見た世代は、対応付けを無効化する
+      callback.output?.({
+        timestamp: 0,
+        numberOfFrames: 2048,
+        sampleRate: 48_000,
+        numberOfChannels: 1,
+      });
+
+      wrapper.decode(new Uint8Array([0x04]), "key", 40_000);
+      // 無効化後は期待する 1024 フレームに戻っても、復号器の時刻をそのまま渡す
+      callback.output?.({
+        timestamp: 1_024,
+        numberOfFrames: 1_024,
+        sampleRate: 48_000,
+        numberOfChannels: 1,
+      });
+      wrapper.close();
+
+      assert.deepEqual(errors, []);
+      assert.deepEqual(
+        outputs.map((output) => output.timestampMicroseconds),
+        [0, 1_024],
+      );
+    });
+  });
 });

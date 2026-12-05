@@ -2,9 +2,10 @@
  * SubscriberAudioStop (moqt-devtools の停止時の音声 drain) の単体テスト
  *
  * ブラウザ API の無い環境で、停止の順序 (flush → drain → AudioContext.close)、二重停止で
- * AudioContext を 1 回だけ閉じること、flush した Object と復号の出力を通し番号で対応させて
- * 待つこと (残りの数と、復号器が捨てたときの扱い)、停止中の表示用の文言が固定されている
- * ことを検証する。対象は記録用のオブジェクトで駆動し、実時間は使わない。
+ * AudioContext を 1 回だけ閉じること、共有の計数 (AudioDrainFlush) へ接続して復号前の
+ * 未提出分も待つこと、停止中の表示用の文言が固定されていることを検証する。通し番号と
+ * 出力の対応そのものは src/playout/audioDrainFlush.test.ts が持つ。対象は記録用の
+ * オブジェクトで駆動し、実時間は使わない。
  */
 
 import { test, assert } from "vite-plus/test";
@@ -105,48 +106,6 @@ test("SubscriberAudioStop: 二重停止は 1 回にまとめる", async (): Prom
   await stop.stop(recorder.target);
   assert.equal(recorder.flushCalls(), 2, "完了後の停止は新しく行うこと");
   assert.equal(recorder.closeCalls(), 2);
-});
-
-test("SubscriberAudioStop: flush した復号の出力を通し番号で対応させて待つ", async () => {
-  const recorder = makeStopTarget({ flushed: 3 });
-  const stop = new SubscriberAudioStop();
-
-  await stop.stop({
-    ...recorder.target,
-    drain: async (request) => {
-      assert.equal(request.flushedObjects, 3);
-      assert.isFalse(request.isFlushSettled(), "flush の直後はまだ待つこと");
-      // flush した 3 件が復号へ渡る。出力は投入順に届く
-      stop.noteAudioDecode(true);
-      stop.noteAudioDecode(true);
-      stop.noteAudioDecode(true);
-      assert.isFalse(request.isFlushSettled(), "復号へ渡っただけでは待ち終えないこと");
-      stop.noteAudioDecoded();
-      stop.noteAudioDecoded();
-      assert.isFalse(request.isFlushSettled(), "2 つ届いてもまだ待つこと");
-      stop.noteAudioDecoded();
-      assert.isTrue(request.isFlushSettled(), "すべて届いたら待ち終えること");
-      recorder.order.push("drain");
-    },
-  });
-
-  assert.deepEqual(recorder.order, ["flush", "drain", "close", "stopped"]);
-});
-
-test("SubscriberAudioStop: remainingFlushedObjects は復号へ渡る前の flush 分も数える", async () => {
-  const recorder = makeStopTarget({ flushed: 2 });
-  const stop = new SubscriberAudioStop();
-
-  await stop.stop({
-    ...recorder.target,
-    drain: async (request) => {
-      assert.equal(request.remainingFlushedObjects(), 2, "復号へ渡る前の 2 件が残ること");
-      stop.noteAudioDecode(true);
-      assert.equal(request.remainingFlushedObjects(), 2, "復号へ渡っても出力までは残ること");
-      stop.noteAudioDecoded();
-      assert.equal(request.remainingFlushedObjects(), 1, "出力が届いた分だけ減ること");
-    },
-  });
 });
 
 test("SubscriberAudioStop: discardFlushedOutputs は待ちを外し、届かなかった分を数える", async () => {

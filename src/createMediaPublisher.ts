@@ -32,7 +32,11 @@ import {
 import { AudioEncoderWrapper } from "./codec/AudioEncoder";
 import type { AudioEncodedChunkData } from "./codec/types";
 import { VideoEncoderWrapper } from "./codec/VideoEncoder";
-import { DEFAULT_KEYFRAME_INTERVAL_SECONDS, getAudioEncoderConfig } from "./codec/config";
+import {
+  DEFAULT_KEYFRAME_INTERVAL_SECONDS,
+  getAudioEncoderConfig,
+  isSameCodecDescription,
+} from "./codec/config";
 import { probeAudioEncoderConfig } from "./codec/configSupport";
 import {
   withCapturedAudioFormat,
@@ -586,30 +590,6 @@ export function shouldSendKeyFrame(
 //
 // WebCodecs が返す description (extradata) を LOC の Video Config / Audio Config
 // として送出するかの判断を、状態を持たない関数に切り出したもの。
-
-/**
- * 2 つの codec description が同じ値かを判定する純関数
- *
- * WebCodecs の `EncodedVideoChunkMetadata` / `EncodedAudioChunkMetadata` の
- * `decoderConfig.description` (LOC の Video Config / Audio Config の元になる extradata) は、
- * configure 後の最初の出力と構成変更時に渡る (実装依存。同じ値が繰り返し渡る実装もある)。
- * 変化したときだけ載せるかの判断に使う。
- *
- * @param previous - 直前に送った description (未送信なら null)
- * @param description - 今回の description
- * @returns 同じ値なら true
- */
-function isSameCodecDescription(previous: Uint8Array | null, description: Uint8Array): boolean {
-  if (previous === null || previous.length !== description.length) {
-    return false;
-  }
-  for (let i = 0; i < previous.length; i++) {
-    if (previous[i] !== description[i]) {
-      return false;
-    }
-  }
-  return true;
-}
 
 /** codec description (Video Config / Audio Config) の送出判断の結果 */
 export interface CodecConfigResolution {

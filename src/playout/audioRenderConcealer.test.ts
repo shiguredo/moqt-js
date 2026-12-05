@@ -211,6 +211,122 @@ test("予測できない短い履歴の減衰中に実音へ戻っても減衰�
   assert.equal(renderer.uncoveredFrames, 0);
 });
 
+test("初回の開始フェードが終わらないうちに欠落へ移っても、未加工の PCM へ跳ばない", () => {
+  // 実ブラウザーでは 128 サンプルの量子が連続する。9 量子を無音で描画した後に、
+  // 20 ms の初回実音区間が遅れて届くと、開始フェードを終える前に実音が途切れる。
+  // 48 kHz と 44.1 kHz のどちらでも、描画できる実音と欠落が同じ長さになる位置で固定する。
+  const cases = [
+    {
+      sampleRate: 48000,
+      renderedFrames: 1152,
+      startFrame: 216,
+      endFrame: 1176,
+      resumeFrame: 1200,
+    },
+    {
+      sampleRate: 44100,
+      renderedFrames: 1058,
+      startFrame: 198,
+      endFrame: 1080,
+      resumeFrame: 1102,
+    },
+  ];
+  for (const { sampleRate, renderedFrames, startFrame, endFrame, resumeFrame } of cases) {
+    const renderer = new AudioRenderConcealer(sampleRate);
+    // 実音が届いていない間は無音を描画し、その後で遅延到着した実音区間を登録する。
+    renderer.process([new Float32Array(renderedFrames)], [new Float32Array(renderedFrames)], 0);
+    renderer.control({ type: "range", start: startFrame, end: endFrame, channels: 1 });
+    // 途切れた実音と同じ PCM が欠落の後に戻るが、復帰の混合が終わる前に再度途切れる。
+    const reGapFrames = 16;
+    renderer.control({
+      type: "range",
+      start: resumeFrame,
+      end: resumeFrame + reGapFrames,
+      channels: 1,
+    });
+    renderer.control({
+      type: "range",
+      start: resumeFrame + reGapFrames * 2,
+      end: resumeFrame + reGapFrames * 2 + 192,
+      channels: 1,
+    });
+
+    const headFrames = renderer.fadeFrames;
+    const realFrames = endFrame - renderedFrames;
+    const gapFrames = resumeFrame - endFrame;
+    const transition = new Float32Array(realFrames + gapFrames);
+    // 実音として描画できるのは区間の末尾だけで、それより前の入力サンプルは使われない。
+    renderer.process(
+      [new Float32Array(transition.length).fill(0.25)],
+      [transition],
+      renderedFrames,
+    );
+    const lastReal = transition[realFrames - 1] ?? 0;
+    // 開始フェードは実音の末尾で 0.25 倍までしか進まず、そこで実音が途切れる。
+    const expectedLastReal = 0.25 * ((realFrames - 1) / headFrames);
+    assert.closeTo(lastReal, expectedLastReal, 1e-6, "開始フェードの途中で欠落へ移ること");
+    // 欠落の先頭は直前の出力へ接続し、未加工の 0.25 へ戻さない。
+    assert.isBelow(
+      Math.abs((transition[realFrames] ?? 0) - lastReal),
+      0.001,
+      "欠落の先頭で未加工の PCM へ跳ばないこと",
+    );
+    // 開始フェードを終えられなかった分は、直前の出力から 2 ms の減衰で埋める。
+    for (let index = 0; index < gapFrames; index++) {
+      assert.closeTo(
+        transition[realFrames + index] ?? 0,
+        lastReal * ((headFrames - index) / headFrames),
+        1e-6,
+        "欠落を直前の出力からの減衰で埋めること",
+      );
+    }
+
+    // 復帰は既存の混合で直前の減衰値から実音へ戻り、残った開始ゲインを掛け直さない。
+    const resumed = new Float32Array(192);
+    renderer.process([new Float32Array(192).fill(0.25)], [resumed], resumeFrame);
+    assert.isBelow(
+      Math.abs((resumed[0] ?? 0) - (transition.at(-1) ?? 0)),
+      0.001,
+      "復帰の先頭を欠落の末尾へ接続すること",
+    );
+    // 復帰の混合中に再度欠落しても、描画済みの値から接続し直す。
+    assert.isBelow(
+      Math.abs((resumed[reGapFrames] ?? 0) - (resumed[reGapFrames - 1] ?? 0)),
+      0.001,
+      "復帰中の再欠落で描画済みの値から跳ばないこと",
+    );
+    // 再欠落から戻った実音にも、残った開始ゲインを掛け直さない。
+    assert.isBelow(
+      Math.abs((resumed[reGapFrames * 2] ?? 0) - (resumed[reGapFrames * 2 - 1] ?? 0)),
+      0.001,
+      "再欠落からの復帰でも段差を作らないこと",
+    );
+    // 混合が終わった後は、連続する同じ実音を一切加工しない。
+    assert.isTrue(
+      resumed.subarray(reGapFrames * 2 + headFrames).every((value) => value === 0.25),
+      "混合が終わった実音を加工しないこと",
+    );
+    assert.equal(renderer.boundaryStepCount, 0, "クリックになる段差を数えないこと");
+    assert.equal(
+      renderer.concealedFrames,
+      gapFrames + reGapFrames,
+      "減衰で埋めた欠落だけを補間に数えること",
+    );
+    assert.equal(renderer.uncoveredFrames, 0, "減衰を未補間に数えないこと");
+  }
+});
+
+test("初回フェードの最後がまだ全振幅でないなら欠落を実出力につなぐ", () => {
+  const renderer = new AudioRenderConcealer(48_000, { ranges: [{ start: 0, end: 1 }] });
+  const output = new Float32Array(128);
+  // 一つしか描画しない予約では開始ゲインは 0 になる。残数が 0 でも実音はまだ全振幅ではない。
+  renderer.process([new Float32Array([0.25])], [output], 0);
+  assert.isTrue(
+    output.every((sample) => sample === 0),
+    "未加工の値を欠落へ持ち込まないこと",
+  );
+});
+
 test("reset 後は古い声を補間せず、次の実音まで無音にする", () => {
   const renderer = new AudioRenderConcealer(48000, { ranges: [{ start: 0, end: 1440 }] });
   renderer.process([tone(1440)], [new Float32Array(1440)], 0);

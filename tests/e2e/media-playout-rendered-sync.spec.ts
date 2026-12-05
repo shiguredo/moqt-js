@@ -19,7 +19,9 @@ test("音声の同期実績は AudioWorklet が実音を描画するまで通知
     const renderer = new AudioOutputRenderer(
       { context, destination: context.destination },
       () => {},
-      (sample: (typeof presentations)[number]) => presentations.push(sample),
+      (report: { sample?: (typeof presentations)[number] }) => {
+        if (report.sample !== undefined) presentations.push(report.sample);
+      },
     );
     await renderer.prepare();
     renderer.enqueue(0.1, [new Float32Array(960).fill(0.2)], 48000, false, {

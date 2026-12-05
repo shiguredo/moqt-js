@@ -76,7 +76,7 @@ Chromium 159.0.8154.6 の `OfflineAudioContext` を 1,152 サンプルで止め�
 
 比較は、全件を復号して予約する対照、同じパケット列から 1 個だけ復号前に除く条件、全件を復号してから
 同じ 20 ms の PCM だけを予約しない条件に分けた。`OfflineAudioContext` で実装の Worklet を動かし、
-[raw Opus の時刻復元処理](../../src/codec/opusDecoderTimestamps.ts#L35-L62) を通して、元の媒体位置に最も近い
+[raw Opus の時刻復元処理](../../src/codec/audioDecoderTimestamps.ts) を通して、元の媒体位置に最も近い
 出力サンプルへ予約した。
 生の復号出力の時刻は欠落後に約 20 ms 詰まったため、時刻復元を通さない比較では出力の穴を見失う。
 受信や再生時刻を決める処理、通信路、物理機器はこの試験に含めていない。
