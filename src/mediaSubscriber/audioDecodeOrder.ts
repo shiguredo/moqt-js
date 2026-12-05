@@ -1,17 +1,18 @@
 /**
- * 一つ先に届いた Opus Object を短く保留し、隣接する Group の逆転を復号前に戻す
+ * 一つ先に届いた音声 Object を短く保留し、隣接する Group の逆転を復号前に戻す
  *
  * Group ごとに 1 Object (Object ID 0) の音声配置 (draft-ietf-moq-loc-05 §4.1 の例。一般の
- * 要件ではない) では、隣接する Group の到着順が逆転し得る。Opus の復号器は前のパケットの
- * 状態を次のパケットに使うため、逆転した順の復号は PCM を並べ直しても戻らない差を残す
- * (docs/investigations/playout-audio-onset-2026-12-01.md)。2 つ先の Group が届いたときだけ
- * 再生締切まで保留し、期限内に欠けた Group が届けば先に渡す。状態付き Object と空 payload は
- * decoder に入らないため、順序にも位置にも関与させない。
+ * 要件ではない) では、隣接する Group の到着順が逆転し得る。音声の復号器には前のパケットの
+ * 状態を次のパケットに使うものがあり (Opus など)、逆転した順の復号は PCM を並べ直しても
+ * 戻らない差を残す (docs/investigations/playout-audio-onset-2026-12-01.md)。2 つ先の Group が
+ * 届いたときだけ再生締切まで保留し、期限内に欠けた Group が届けば先に渡す。状態付き Object と
+ * 空 payload は decoder に入らないため、順序にも位置にも関与させない。
  */
 
 import type { MoqtObject } from "../dataStream";
-import { ObjectStatus, type Location } from "../message";
+import type { Location } from "../message";
 import { compareLocations } from "../session/params";
+import { hasAudioPayload } from "./locAudioObject";
 
 /**
  * 保留の上限 (ミリ秒)
@@ -19,16 +20,16 @@ import { compareLocations } from "../session/params";
  * この調査の人工条件では 20 ms の音声で隣接 2 件の逆転が 6 ms 程度で解消したが、一般の
  * 配送を代表する値ではない。再生締切が先でも、待つ価値がある短い範囲に限る。
  */
-export const OPUS_DECODE_ORDER_MAX_HOLD_MS = 10;
+export const AUDIO_DECODE_ORDER_MAX_HOLD_MS = 10;
 
 /** 保留する 1 件のバイト数の上限 (payload と properties の合計) */
-export const OPUS_DECODE_ORDER_MAX_HOLD_BYTES = 64 * 1024;
+export const AUDIO_DECODE_ORDER_MAX_HOLD_BYTES = 64 * 1024;
 
 /** 再生締切 (performance.now() と同じ軸のミリ秒)。保留できなければ null */
-export type OpusDecodeOrderDeadline = (previous: Location, next: MoqtObject) => number | null;
+export type AudioDecodeOrderDeadline = (previous: Location, next: MoqtObject) => number | null;
 
-/** `OpusDecodeOrder` の設定 */
-export interface OpusDecodeOrderOptions<Packet extends { readonly object: MoqtObject }> {
+/** `AudioDecodeOrder` の設定 */
+export interface AudioDecodeOrderOptions<Packet extends { readonly object: MoqtObject }> {
   /**
    * 復号へ渡す。`flushed` は停止の flush の境界かどうか。throw しないこと。タイマーから
    * 呼ばれる場合、例外は呼び出し元へ伝播しない (SDK は notifyPreDecodeDueError、DevTools
@@ -36,7 +37,7 @@ export interface OpusDecodeOrderOptions<Packet extends { readonly object: MoqtOb
    */
   readonly submit: (packet: Packet, flushed: boolean) => void;
   /** 再生締切を求める。保留してよい組み合わせでだけ呼ばれる */
-  readonly deadline: OpusDecodeOrderDeadline;
+  readonly deadline: AudioDecodeOrderDeadline;
   /** 復号へ渡さない Object の通知 (遅着)。throw しないこと */
   readonly discard?: (packet: Packet) => void;
 }
@@ -50,16 +51,11 @@ function locationOf(object: MoqtObject): Location {
   return { group: object.groupId, object: object.objectId };
 }
 
-/** 状態付き Object と空 payload は decoder に入らない */
-function isDecodable(object: MoqtObject): boolean {
-  return object.status === ObjectStatus.NORMAL && object.payload.byteLength > 0;
-}
-
 /** 時刻を引数で受ける順序器。購読ごとに 1 つ持ち、作り直しで reset する */
-export class OpusDecodeOrderCore<Packet extends { readonly object: MoqtObject }> {
+export class AudioDecodeOrderCore<Packet extends { readonly object: MoqtObject }> {
   private lastSubmitted: Location | null = null;
   private pending: Pending<Packet> | null = null;
-  constructor(private readonly options: OpusDecodeOrderOptions<Packet>) {}
+  constructor(private readonly options: AudioDecodeOrderOptions<Packet>) {}
 
   /** 保留している件数 */
   get pendingCount(): number {
@@ -76,7 +72,7 @@ export class OpusDecodeOrderCore<Packet extends { readonly object: MoqtObject }>
     this.expire(nowMs, flushed);
     const next = packet.object;
     // decoder に入らない Object は、位置も保留も変えない (遅着としても数えない)。
-    if (!isDecodable(next)) return;
+    if (!hasAudioPayload(next)) return;
     const location = locationOf(next);
     // 復号済みの位置以前は、重複か締切を過ぎた遅着である。
     if (this.lastSubmitted !== null && compareLocations(location, this.lastSubmitted) <= 0) {
@@ -145,6 +141,17 @@ export class OpusDecodeOrderCore<Packet extends { readonly object: MoqtObject }>
     return 1;
   }
 
+  /**
+   * 保留だけを破棄する
+   *
+   * 設定の切り替えなど、保留中の Object を古い設定で復号したくない境界で呼ぶ。保留は
+   * 復号へ渡さず、遅着としても通知しない。復号へ渡した最後の位置は残すため、以後の
+   * Object はその位置との比較を続ける。
+   */
+  discardPending(): void {
+    this.pending = null;
+  }
+
   /** 保留と位置を破棄する。購読の lifecycle なので遅着としては通知しない */
   reset(): void {
     this.pending = null;
@@ -161,14 +168,14 @@ export class OpusDecodeOrderCore<Packet extends { readonly object: MoqtObject }>
       next.objectId !== 0n ||
       next.groupId !== previous.group + 2n ||
       next.payload.byteLength + (next.properties?.byteLength ?? 0) >
-        OPUS_DECODE_ORDER_MAX_HOLD_BYTES
+        AUDIO_DECODE_ORDER_MAX_HOLD_BYTES
     ) {
       return null;
     }
     const deadlineMs = this.options.deadline(previous, next);
     if (deadlineMs === null || !Number.isFinite(deadlineMs)) return null;
     // 再生締切まで待つと復号を遅らせすぎるため、短い上限で打ち切る。
-    const holdDeadlineMs = Math.min(deadlineMs, nowMs + OPUS_DECODE_ORDER_MAX_HOLD_MS);
+    const holdDeadlineMs = Math.min(deadlineMs, nowMs + AUDIO_DECODE_ORDER_MAX_HOLD_MS);
     return holdDeadlineMs > nowMs ? holdDeadlineMs : null;
   }
 }
@@ -179,12 +186,12 @@ export class OpusDecodeOrderCore<Packet extends { readonly object: MoqtObject }>
  * 停止時は固定遅延の段を flush する前に `pendingCount` を取る。段から戻った Object を
  * `push(packet, true)` で渡すと、消費された保留も `flushed` が真の submit になる。
  */
-export class OpusDecodeOrder<Packet extends { readonly object: MoqtObject }> {
-  private readonly core: OpusDecodeOrderCore<Packet>;
+export class AudioDecodeOrder<Packet extends { readonly object: MoqtObject }> {
+  private readonly core: AudioDecodeOrderCore<Packet>;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerDueMs: number | null = null;
-  constructor(options: OpusDecodeOrderOptions<Packet>) {
-    this.core = new OpusDecodeOrderCore(options);
+  constructor(options: AudioDecodeOrderOptions<Packet>) {
+    this.core = new AudioDecodeOrderCore(options);
   }
 
   /** 停止時に固定遅延の段を flush する前に取る保留件数 */
@@ -202,6 +209,17 @@ export class OpusDecodeOrder<Packet extends { readonly object: MoqtObject }> {
     const count = this.core.flush();
     this.schedule();
     return count;
+  }
+
+  /**
+   * 保留だけを破棄する
+   *
+   * core の保留と、その解放のために張ったタイマーだけを止める。復号へ渡した最後の
+   * 位置は残す。購読のやり直しでは reset を使う。
+   */
+  discardPending(): void {
+    this.core.discardPending();
+    this.cancelTimer();
   }
 
   reset(): void {

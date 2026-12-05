@@ -1,9 +1,34 @@
-/** Subscriber の LOC 解決から実 Opus decoder まで、時刻なし・0・TIMESCALE を通す。 */
+/** LOC の時刻と順序を実 Opus / AAC デコーダーの出力まで保つ。 */
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
 import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
 
 for (const useWorker of [false, true]) {
+  test(`LOC AAC-LC は媒体時刻と復号順を保ち、遅着した構成で巻き戻さない: worker=${useWorker}`, async ({
+    page,
+  }) => {
+    test.setTimeout(10_000);
+    await openPlayoutPage(page);
+    const result = await evaluatePlayout(
+      page,
+      async ({ harnessUrl, useWorker }) => {
+        const { measureLocAacSubscription } = (await import(
+          new URL("./aacSubscriptionBrowserProbe.ts", harnessUrl).href
+        )) as typeof import("./aacSubscriptionBrowserProbe");
+        return measureLocAacSubscription(useWorker);
+      },
+      { useWorker },
+    );
+    assert.equal(result.maxTimestampError, 0, "媒体時刻は PCM とは別に元の整数値を渡すこと");
+    assert.deepEqual(result.groups, [0, 1, 2, 3, 5, 6, 8, 9]);
+    assert.equal(result.whileHolding, 2);
+    assert.equal(result.afterRecovery, 4);
+    assert.deepEqual(result.configAfterLate, [0x11, 0x88, 0x56, 0xe5, 0x00]);
+    assert.deepEqual(result.finalConfig, [0x11, 0x88]);
+    assert.equal(result.late, 2);
+    assert.deepEqual(result.errors, []);
+  });
+
   test(`購読者の時刻なしと媒体時刻 0 を区別し TIMESCALE を復号時刻へ変換する: worker=${useWorker}`, async ({
     page,
   }) => {
@@ -38,8 +63,8 @@ for (const useWorker of [false, true]) {
           { onError: (error: Error) => errors.push(error.message) },
         );
         const decoder = new AudioDecoderWrapper(useWorker, {
-          output: ({ data }) => {
-            timestamps.push(data.timestamp);
+          output: ({ data, timestampMicroseconds }) => {
+            timestamps.push(timestampMicroseconds);
             data.close();
           },
           error: (error) => errors.push(error.message),
@@ -142,6 +167,7 @@ for (const useWorker of [false, true]) {
         );
         const control = subscriber as unknown as {
           audioTrackInfo: import("../../src/msf").CatalogTrack;
+          lastAppliedAudioConfig: Uint8Array | null;
           createOutputStream(): Promise<void>;
           setupDecoders(generation: number): Promise<void>;
           receiveAudioObject(
@@ -171,7 +197,11 @@ for (const useWorker of [false, true]) {
                 groupId: BigInt(sequence),
                 objectId: 0n,
                 status: 0,
-                properties: encodeAudioProperties({ timestamp: start + BigInt(sequence * 20_000) }),
+                properties: encodeAudioProperties({
+                  timestamp: start + BigInt(sequence * 20_000),
+                  // Opus の入力契約で使わない設定では復号器を作り直さない。
+                  ...(sequence === 1 ? { config: Uint8Array.of(0x11, 0x88) } : {}),
+                }),
                 payload,
               },
               sequence % 2 === 0 ? "datagram" : "subgroup",
@@ -206,9 +236,10 @@ for (const useWorker of [false, true]) {
           return {
             whileHolding,
             afterRepair,
-            late: stats?.lateOpusObjectsDropped,
+            late: stats?.lateAudioObjectsDropped,
             arrivals: [stats?.datagramFramesReceived, stats?.subgroupFramesReceived],
             pcmRepairs: stats?.playoutTiming.repairScheduledFrames,
+            appliedConfig: control.lastAppliedAudioConfig,
             errors,
           };
         } finally {
@@ -225,6 +256,7 @@ for (const useWorker of [false, true]) {
       late: 1,
       arrivals: [3, 2],
       pcmRepairs: 0,
+      appliedConfig: null,
       errors: [],
     });
   });

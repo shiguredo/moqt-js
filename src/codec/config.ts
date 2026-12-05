@@ -9,6 +9,25 @@ export const DEFAULT_AUDIO_SAMPLE_RATE = 48000;
 export const DEFAULT_AUDIO_CHANNELS = 2;
 export const DEFAULT_VIDEO_FRAMERATE = 30;
 
+/** Catalog の WebCodecs 形式をライブラリの音声コーデックへ解決する。 */
+export function parseAudioCodec(codec: string): AudioCodecType {
+  // draft-ietf-moq-msf-02 §5.2.19 (将来変更され得る)。検証側の AUDIO_CODEC_PREFIXES と揃える。
+  if (codec.startsWith("opus")) return "opus";
+  if (codec.startsWith("mp4a")) return "aac";
+  throw new Error(`unsupported audio codec: ${codec}`);
+}
+
+/** Audio Config / Video Config は同じバイト列なら再適用しない。 */
+export function isSameCodecDescription(
+  previous: Uint8Array | null | undefined,
+  current: Uint8Array | null | undefined,
+): boolean {
+  const before = previous ?? null;
+  const after = current ?? null;
+  if (before === null || after === null) return before === after;
+  return before.length === after.length && before.every((byte, index) => byte === after[index]);
+}
+
 // キーフレームを送る間隔の既定値 (秒)。フレーム数ではなく時間で指定するため、
 // framerate を変えても実際の間隔は変わらない
 export const DEFAULT_KEYFRAME_INTERVAL_SECONDS = 2;
@@ -194,8 +213,8 @@ export function getAudioEncoderConfig(
  *
  * Chromium の Opus 復号は、WebCodecs の configure に渡した sampleRate に関係なく
  * 常に 48 kHz の AudioData を返す (実測済み)。そのため、opus のときは Catalog の
- * samplerate に従わず `DEFAULT_AUDIO_SAMPLE_RATE` を使う。aac は configure の値に
- * 従ったレートで復号されるため、Catalog の samplerate をそのまま使う。
+ * samplerate に従わず `DEFAULT_AUDIO_SAMPLE_RATE` を使う。AAC は構成やビットストリームが
+ * 復号レートを決めるため、復号前は Catalog の samplerate を出力レートの見込みとして使う。
  *
  * @param codec - 購読する音声コーデック
  * @param catalogSampleRate - Catalog の `samplerate` (Hz)
@@ -208,8 +227,7 @@ export function resolveAudioContextSampleRate(
   if (codec === "opus") {
     return DEFAULT_AUDIO_SAMPLE_RATE;
   }
-  // aac は configure の sampleRate で復号される。Catalog の値が無い / 不正なときは、
-  // NaN を configure へ渡さないよう既定値へ落とす
+  // Catalog の値が無い、または不正なときは、NaN を configure へ渡さず既定値を使う。
   return Number.isFinite(catalogSampleRate) && catalogSampleRate > 0
     ? catalogSampleRate
     : DEFAULT_AUDIO_SAMPLE_RATE;
@@ -219,8 +237,7 @@ export function resolveAudioContextSampleRate(
  * コーデックが description (AudioSpecificConfig) を必要とするかを返す
  *
  * draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config):
- * AAC の復号には AudioSpecificConfig が必須である。opus は不要で、渡すと
- * codec delay の適用により復号 timestamp が変わるため運ばない。
+ * raw AAC の復号に使う。Opus では codec delay の適用を避けるため渡さない。
  */
 export function requiresAudioSpecificConfig(codec: AudioCodecType): boolean {
   return codec === "aac";
@@ -246,7 +263,7 @@ export function getAudioDecoderConfig(
       };
     case "aac":
       // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config):
-      // AAC の復号には AudioSpecificConfig (AudioDecoderConfig.description) が必須。
+      // raw AAC の復号には AudioSpecificConfig (AudioDecoderConfig.description) が必要。
       // exactOptionalPropertyTypes では undefined を渡せないため、値がある場合だけ載せる
       return description === undefined
         ? { codec: "mp4a.40.2", sampleRate, numberOfChannels: channels }

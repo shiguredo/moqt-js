@@ -72,8 +72,8 @@ export interface AudioReceiverStats {
   // 境界が無い (LARGEST_OBJECT が省略された) 購読では 0 のまま
   // (src/catchUpGate.ts)
   catchUpObjectsSkipped: number;
-  // 復号順が確定した位置以前に遅れて届き、同じ Opus 復号器へ渡さなかった数 (累積)。
-  lateOpusObjectsDropped: number;
+  // LOC の復号順が確定した位置以前に遅れて届き、音声を復号しなかった数 (累積)。
+  lateAudioObjectsDropped: number;
   // 目標を使わない並べ方で、基準を取り直した回数
   // (鳴らす時刻を過ぎて届いた音、timestamp が大きく飛んだ音)
   playoutRebases: number;
@@ -778,12 +778,18 @@ export interface AudioEncoderWrapperCallbacks {
 }
 
 // オーディオデコード済みデータ
-export interface AudioDecodedData {
+//
+// `data` は復号器が返した波形をそのまま持つ。`timestampMicroseconds` は入力した
+// raw Opus / raw AAC-LC の媒体時刻 (LOC TIMESTAMP) であり、`data.timestamp` の
+// 復号器の連続時計とは別に持つ。対象外の形式や時刻なしの入力では、復号器が付けた
+// `data.timestamp` と同じ値になる。波形は複製しない (AudioData の所有者は呼び出し側)。
+export interface DecodedAudioOutput {
   data: AudioData;
+  timestampMicroseconds: number;
 }
 
 // オーディオデコーダーコールバック
 export interface AudioDecoderWrapperCallbacks {
-  output: (data: AudioDecodedData) => void;
+  output: (data: DecodedAudioOutput) => void;
   error: (error: Error) => void;
 }

@@ -587,8 +587,16 @@ export class MediaPlayout {
    * 戻り値は `skipped` が優先される (`notAdmitted` より先に判定する)。
    *
    * @param data - 復号した音
+   * @param mediaTimestampMicroseconds - 復号層が復元した元の媒体時刻 (マイクロ秒)
+   *
+   *   復号器が付けた `AudioData.timestamp` は、パケットの欠落や順序の逆転のあとに元の
+   *   媒体時刻からずれることがある。復号層は波形を複製せず、対応表から戻した元の媒体時刻を
+   *   sidecar として返す (`src/codec/AudioDecoder.ts`)。この値を渡すと、復号へ渡した入力の
+   *   対応表の検索・予約順・時間軸の観測・遅延と追いつきの判定・描画位置の通知のすべてで
+   *   同じ時刻を使う。省略したときは `data.timestamp` を使う。媒体時刻 0 は有効な値であり、
+   *   省略と区別する。
    */
-  pushAudio(data: AudioData): MediaPlayoutAudioResult {
+  pushAudio(data: AudioData, mediaTimestampMicroseconds?: number): MediaPlayoutAudioResult {
     const audio = this.audio;
     if (audio === null) {
       // 音声を構成していない。AudioData は呼び出し側の所有物なので触らない
@@ -615,8 +623,10 @@ export class MediaPlayout {
       frameDurationMicros > 0
         ? Math.max(DECODER_OUTPUT_TIMESTAMP_TOLERANCE_MICROS, Math.floor(frameDurationMicros / 2))
         : DECODER_OUTPUT_TIMESTAMP_TOLERANCE_MICROS;
+    // 復号層が元の媒体時刻を返していれば、対応表もその値で引く。復号器の出力の時刻は
+    // 欠落の後に元の媒体時刻からずれるため、そのままでは隣の記録と取り違えたり引けなくなる
     const resolved = readable
-      ? this.audioInputs.resolve(inputTimestamp, toleranceMicros)
+      ? this.audioInputs.resolve(mediaTimestampMicroseconds ?? inputTimestamp, toleranceMicros)
       : { timestampKind: null, input: null, ambiguousTimestamp: false };
     const timestampKind: PlayoutTimestampKind = resolved.timestampKind ?? "none";
     const matched = resolved.input;
@@ -661,6 +671,8 @@ export class MediaPlayout {
     }
     const result = session.handleDecodedAudio({
       data,
+      // 復号層が返した元の媒体時刻をそのまま渡す。省略時はセッションが data.timestamp を使う
+      ...(mediaTimestampMicroseconds === undefined ? {} : { mediaTimestampMicroseconds }),
       timestampKind,
       location: matched?.location ?? null,
       ambiguousTimestamp: resolved.ambiguousTimestamp,

@@ -1062,8 +1062,8 @@ interface AudioReceiverStats {
   // SUBSCRIBE_OK の LARGEST_OBJECT 以前の音声 Object を、relay の cache から届いた分として
   // 復号へ渡さず捨てた数 (累積)
   catchUpObjectsSkipped: number;
-  // LOC Opus で、復号順が確定した位置以前に遅れて届いたため復号へ渡さなかった数 (累積)
-  lateOpusObjectsDropped: number;
+  // LOC の復号順が確定した位置以前に遅れて届いたため、音声を復号しなかった数 (累積)
+  lateAudioObjectsDropped: number;
   // 再生の統計。値は購読をやり直しても消えない (今の遅れだけが 0 に戻る)
   // 目標を使わない並べ方で、基準を取り直した回数
   // (鳴らす時刻を過ぎて届いた音、timestamp が大きく飛んだ音)
@@ -1502,9 +1502,12 @@ relay の cache から届いた分として復号へ渡さず捨てた数であ�
 (LARGEST_OBJECT が省略された) 購読では捨てず、全 Object を live として扱う
 (src/catchUpGate.ts)。
 
-LOC Opus は、隣接する 2 つの Group の順序を戻せる場合だけ、次の Object を既存の再生締切まで最長 10 ms 保留する。
-連続する音声や、既存の予約から締切を決められない音声は待たせない。この待ちは `preDecodeDelayMs` の固定遅延とは別である。
-復号順を確定した後に届いた古い Object は復号せず、`lateOpusObjectsDropped` に数える (`framesReceived` には含めない)。
+LOC の音声は、復号前に隣接 Group の順序を戻せる場合だけ、次の Object を既存の再生締切まで最長 10 ms 保留する。
+前後が Object ID 0 で欠けた Group が 1 つ、かつ出力を予測できる復号形式が適用済みで構成が変わらないことが条件である。
+現在は raw Opus と、モノラルまたはステレオ、1,024 サンプルの raw AAC-LC が対象である。
+順に届く音声や、既存の予約から締切を決められない音声は待たせない。この待ちは `preDecodeDelayMs` の固定遅延とは別である。
+復号順を確定した後に届いた古い Object は復号せず、`lateAudioObjectsDropped` に数える (`framesReceived` には含めない)。
+遅着した Object が復号器で使う新しい設定を運んでいる場合は、音を復号せず、設定だけを後続へ適用する。
 この値は経路で本当に欠落した Object や、復号済みだが再生に間に合わなかった音声の合計ではない。
 
 受信した映像は Group の順序と欠落を見て、参照するフレームを復号済みの Object だけを

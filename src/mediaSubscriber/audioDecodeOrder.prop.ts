@@ -1,5 +1,5 @@
 /**
- * OpusDecodeOrder の Property-Based Tests
+ * AudioDecodeOrder の Property-Based Tests
  *
  * 音声が Group ごとに 1 Object (Object ID 0) で届く配置
  * (draft-ietf-moq-loc-05 §4.1 の例) と、その中で起きる到着順の逆転を生成し、
@@ -7,21 +7,23 @@
  * 明示の時刻を与える。
  *
  * - 復号へ渡す Object の位置は単調に増える (復号器の状態を巻き戻さない)
- * - 各 Object は高々 1 回だけ復号か破棄になり、保留は一件を超えない
+ * - 各 Object は高々 1 回だけ復号・破棄・明示破棄になり、保留は一件を超えない
  * - decoder に入らない Object を復号へ渡さない
  * - 再生締切の問い合わせは、直前と一つ先の Group がともに通常の Object ID 0 で、
  *   Group の差が正確に 2 のときだけ行う
+ * - 設定の切り替えで保留だけを破棄しても、復号へ渡した位置は巻き戻らない
  * - 隣接する一組の逆転は、欠けた一件が 10 ms 以内に届けば媒体順で全て復号へ渡し、
  *   締切を過ぎれば先に進めた側だけを渡して遅着を復号しない
  *
- * 個別の境界 (重複、容量、flush、reset) は opusDecodeOrder.test.ts の単体テストが固定する。
+ * 個別の境界 (重複、容量、flush、discardPending、reset) は
+ * audioDecodeOrder.test.ts の単体テストが固定する。
  */
 
 import { assert, test } from "vite-plus/test";
 import { fc } from "@fast-check/vitest";
 import type { MoqtObject } from "../dataStream";
 import { ObjectStatus, type Location } from "../message";
-import { OPUS_DECODE_ORDER_MAX_HOLD_MS, OpusDecodeOrderCore } from "./opusDecodeOrder";
+import { AUDIO_DECODE_ORDER_MAX_HOLD_MS, AudioDecodeOrderCore } from "./audioDecodeOrder";
 
 /** テストで扱う音声 Object。id は同じ Location の重複を区別するために付ける */
 interface TestPacket {
@@ -35,7 +37,7 @@ interface DeadlineCall {
 }
 
 interface Recorder {
-  readonly order: OpusDecodeOrderCore<TestPacket>;
+  readonly order: AudioDecodeOrderCore<TestPacket>;
   readonly calls: DeadlineCall[];
   readonly submitted: TestPacket[];
   readonly discarded: TestPacket[];
@@ -62,7 +64,7 @@ function createRecorder(
   const calls: DeadlineCall[] = [];
   const submitted: TestPacket[] = [];
   const discarded: TestPacket[] = [];
-  const order = new OpusDecodeOrderCore<TestPacket>({
+  const order = new AudioDecodeOrderCore<TestPacket>({
     submit: (item) => {
       submitted.push(item);
     },
@@ -94,7 +96,12 @@ function compareLocations(left: MoqtObject, right: MoqtObject): number {
 }
 
 /** 保存している Object を検証する */
-function verify(recorder: Recorder, decodablePushCount: number, nowMs: number): void {
+function verify(
+  recorder: Recorder,
+  decodablePushCount: number,
+  nowMs: number,
+  explicitlyDiscardedCount: number,
+): void {
   const resolved = new Set<number>();
   let previous: MoqtObject | null = null;
   for (const item of recorder.submitted) {
@@ -110,9 +117,12 @@ function verify(recorder: Recorder, decodablePushCount: number, nowMs: number): 
   }
   assert.isAtMost(recorder.order.pendingCount, 1, "保留は一件まで");
   assert.equal(
-    recorder.submitted.length + recorder.discarded.length + recorder.order.pendingCount,
+    recorder.submitted.length +
+      recorder.discarded.length +
+      recorder.order.pendingCount +
+      explicitlyDiscardedCount,
     decodablePushCount,
-    "消失も二重解放もない",
+    "各 Object は一度だけ復号・破棄・保留・明示破棄のいずれかになる",
   );
   const holdDeadlineMs = recorder.order.holdDeadlineMs;
   if (holdDeadlineMs === null) {
@@ -120,7 +130,7 @@ function verify(recorder: Recorder, decodablePushCount: number, nowMs: number): 
   } else {
     assert.equal(recorder.order.pendingCount, 1);
     assert.isAbove(holdDeadlineMs, nowMs, "期限を過ぎた保留を残さない");
-    assert.isAtMost(holdDeadlineMs, nowMs + OPUS_DECODE_ORDER_MAX_HOLD_MS, "保留は上限を超えない");
+    assert.isAtMost(holdDeadlineMs, nowMs + AUDIO_DECODE_ORDER_MAX_HOLD_MS, "保留は上限を超えない");
   }
 }
 
@@ -142,6 +152,7 @@ test("任意の到着と時計で、復号へ渡す位置は単調に増え、�
     }),
     fc.record({ kind: fc.constant("expire" as const), advanceMs: fc.nat(15) }),
     fc.record({ kind: fc.constant("flush" as const) }),
+    fc.record({ kind: fc.constant("discardPending" as const) }),
   );
 
   fc.assert(
@@ -149,6 +160,9 @@ test("任意の到着と時計で、復号へ渡す位置は単調に増え、�
       let nowMs = 0;
       let nextId = 0;
       let decodablePushCount = 0;
+      // discardPending で明示的に捨てた保留の件数。復号も遅着も通知されないため、
+      // 保存則を確かめるために別に数える。
+      let explicitlyDiscardedCount = 0;
       const recorder = createRecorder((_previous, _next) => nowMs + 50);
       for (const event of events) {
         if (event.kind === "push") {
@@ -168,10 +182,21 @@ test("任意の到着と時計で、復号へ渡す位置は単調に増え、�
         } else if (event.kind === "expire") {
           nowMs += event.advanceMs;
           recorder.order.expire(nowMs);
-        } else {
+        } else if (event.kind === "flush") {
           recorder.order.flush();
+        } else {
+          // discardPending は保留だけを破棄し、復号へ渡す通知も遅着の通知もしない。
+          const hadPending = recorder.order.pendingCount === 1;
+          const submittedBefore = recorder.submitted.length;
+          const discardedBefore = recorder.discarded.length;
+          recorder.order.discardPending();
+          assert.equal(recorder.submitted.length, submittedBefore, "明示破棄は復号へ渡さない");
+          assert.equal(recorder.discarded.length, discardedBefore, "明示破棄は遅着にしない");
+          assert.equal(recorder.order.pendingCount, 0, "明示破棄は保留を残さない");
+          assert.isNull(recorder.order.holdDeadlineMs, "明示破棄は解放時刻を残さない");
+          if (hadPending) explicitlyDiscardedCount++;
         }
-        verify(recorder, decodablePushCount, nowMs);
+        verify(recorder, decodablePushCount, nowMs, explicitlyDiscardedCount);
       }
       // 再生締切は、一件だけ欠けた音声の配置でだけ問い合わせる。
       for (const { previous, next } of recorder.calls) {
@@ -190,7 +215,7 @@ const inversionCaseArbitrary = fc.integer({ min: 3, max: 12 }).chain((groupCount
   fc.record({
     groupCount: fc.constant(groupCount),
     inversionIndex: fc.integer({ min: 1, max: groupCount - 2 }),
-    lateDelayMs: fc.integer({ min: 0, max: OPUS_DECODE_ORDER_MAX_HOLD_MS - 1 }),
+    lateDelayMs: fc.integer({ min: 0, max: AUDIO_DECODE_ORDER_MAX_HOLD_MS - 1 }),
   }),
 );
 
@@ -248,7 +273,7 @@ test("締切を過ぎた隣接逆転は、先に進めた側だけを渡して�
     fc.record({
       groupCount: fc.constant(groupCount),
       inversionIndex: fc.integer({ min: 1, max: groupCount - 2 }),
-      lateDelayMs: fc.integer({ min: OPUS_DECODE_ORDER_MAX_HOLD_MS, max: 20 }),
+      lateDelayMs: fc.integer({ min: AUDIO_DECODE_ORDER_MAX_HOLD_MS, max: 20 }),
     }),
   );
   fc.assert(

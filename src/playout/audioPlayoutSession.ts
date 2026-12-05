@@ -226,6 +226,16 @@ export interface AudioPlayoutRequest {
    * `wallClock` のときだけ、共有の時間軸へ記録して目標の開始時刻を決める
    */
   readonly timestampKind: PlayoutTimestampKind;
+  /**
+   * 復号層が復元した元の媒体時刻 (マイクロ秒)。省略したときは `data.timestamp` を使う
+   *
+   * 復号器が付けた `AudioData.timestamp` は、パケットの欠落や順序の逆転のあとに元の媒体時刻
+   * からずれることがある。復号層は波形を複製せず、対応表から戻した元の媒体時刻を sidecar と
+   * して返す (`src/codec/AudioDecoder.ts`)。この値があるときは、予約順・時間軸の観測・
+   * 追いつきの判定・描画位置の通知のすべてでこの値を使う。0 は有効な媒体時刻であり、
+   * 省略と区別する。
+   */
+  readonly mediaTimestampMicroseconds?: number;
   /** 対応する Object の位置を引けた場合、TIMESTAMP の段差と配送順の逆転を区別する。 */
   readonly location: Location | null;
   /** 同じ時刻に複数の入力が対応する音は、順序や壁時計の観測に使わない。 */
@@ -451,8 +461,13 @@ export class AudioPlayoutSession {
       const renderer = this.getRenderer(output);
       renderer.assertReady();
 
+      // 復号層が元の媒体時刻を返していればそちらを使う (省略時は復号器の時刻)。
+      // 予約順・時間軸・追いつき・描画位置のすべてで同じ値を使う。0 は有効な媒体時刻であり、
+      // `??` で省略と区別する
+      const mediaTimestampMicroseconds = request.mediaTimestampMicroseconds ?? data.timestamp;
       const orderedMedia = this.getOrderedMedia(
         request,
+        mediaTimestampMicroseconds,
         durationSeconds,
         sampleRate,
         numberOfChannels,
@@ -531,7 +546,7 @@ export class AudioPlayoutSession {
           ? playoutDelaySeconds
           : arrivalDelaySeconds) * 1000;
       // 対応が曖昧なラベルから、到着順の予約に新たな穴を作らない。
-      const mediaTimestamp = request.ambiguousTimestamp ? null : data.timestamp;
+      const mediaTimestamp = request.ambiguousTimestamp ? null : mediaTimestampMicroseconds;
       const decision = this.playout.schedule(contextNowSeconds, mediaTimestamp, durationSeconds, {
         targetStartSeconds,
         // 低遅延の指定より大きい不感帯で、停止後の余分な待ちを固定しない。
@@ -703,6 +718,7 @@ export class AudioPlayoutSession {
   /** 時間軸を使うときだけ、入力が確定した時刻を順序と同期の根拠にする。 */
   private getOrderedMedia(
     request: AudioPlayoutRequest,
+    mediaTimestampMicroseconds: number,
     durationSeconds: number,
     sampleRate: number,
     channelCount: number,
@@ -711,7 +727,7 @@ export class AudioPlayoutSession {
       return null;
     return {
       kind: request.timestampKind,
-      timestampMicroseconds: request.data.timestamp,
+      timestampMicroseconds: mediaTimestampMicroseconds,
       durationSeconds,
       sampleRate,
       channelCount,

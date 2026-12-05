@@ -267,7 +267,7 @@ export interface SubscriberFrameControl {
   // 再生の入口 (MediaPlayout)。鳴らす先はテストが差し替えて入口へ渡す
   readonly playout: MediaPlayout;
   handleVideoDecodedData(data: { frame: VideoFrame }): void;
-  handleAudioDecodedData(data: { data: AudioData }): void;
+  handleAudioDecodedData(data: import("../codec/types").DecodedAudioOutput): void;
 }
 
 /**

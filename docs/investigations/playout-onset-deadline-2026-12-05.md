@@ -45,11 +45,12 @@ NetEq の既定初期目標 80 ms、10 ms の出力単位、補間 DSP は移植
 
 ## 実装と検証
 
-[復号順の判定](../../src/mediaSubscriber/opusDecodeOrder.ts) は高レベル購読と DevTools で共有する。
+[復号順の判定](../../src/mediaSubscriber/audioDecodeOrder.ts) は高レベル購読と DevTools で共有する。
 LOC の raw Opus で、直前と 2 つ先の Group がともに Object ID 0、時間軸に穴があり、同じ世代の直前の PCM 予約から
 [締切](../../src/playout/audioPlayoutSession.ts) を求められる場合だけ、先に届いた 1 Object を最長 10 ms 保留する。
 通常の連続入力は即時に復号へ渡す。時刻不明、明示された非存在、余裕なし、又はこれより大きい欠けでは待たない。
 復号順を確定した後に古いパケットを同じ復号器へ入れず、`lateOpusObjectsDropped` に数える。重複、未着、PCM の差し込み拒否は別である。
+その後 [AAC-LC との共通化](playout-aac-onset-2026-12-05.md) に伴い、統計名を `lateAudioObjectsDropped` へ変更した。
 10 ms は受信ごとの追加バッファではなく上限であり、ネットワーク上の順序逆転がこの範囲に収まるという保証ではない。
 
 高レベル購読の実際の受信入口へ同じ Opus を投入し、直接復号 / 専用 Worker を比較した。出力余裕を確保するため、この試行だけ再生下限は 90 ms とした。

@@ -495,9 +495,7 @@ interface SubscriberDrainControl extends SubscriberFrameControl {
   currentState: MediaSubscriberState;
   // 停止の drain の状態 (復号の停止と flush の復号待ちの残り)
   audioDecodeStopped: boolean;
-  audioDecodeSubmitSequences: number[];
-  audioDrainFlushedSequences: Set<number>;
-  audioDrainFlushedDiscarded: number;
+  audioDrain: import("./playout/audioDrainFlush").AudioDrainFlush;
   discardPendingAudioDecodes: () => void;
 }
 
@@ -522,16 +520,18 @@ test("handleAudioDecodedData: flush 由来の復号出力だけを drain の待�
 
   control.audioDecodeStopped = true;
   // 停止の前に復号へ渡した音 (通し番号 0) と、flush で復号へ渡した音 (通し番号 1)
-  control.audioDecodeSubmitSequences.push(0, 1);
-  control.audioDrainFlushedSequences.add(1);
+  control.audioDrain.noteSubmit(false);
+  control.audioDrain.beginStop();
+  control.audioDrain.noteSubmit(true);
+  control.audioDrain.setFlushedObjects(1);
 
   // 停止の前に投入していた Object の出力 (通し番号 0) では減らない
-  control.handleAudioDecodedData({ data: makeAudioData(100_000) });
-  assert.equal(control.audioDrainFlushedSequences.size, 1, "flush 分以外では減らさないこと");
+  control.handleAudioDecodedData({ data: makeAudioData(100_000), timestampMicroseconds: 100_000 });
+  assert.equal(control.audioDrain.pendingFlushedObjects, 1, "flush 分以外では減らさないこと");
 
   // flush した Object の出力 (通し番号 1) では減る
-  control.handleAudioDecodedData({ data: makeAudioData(200_000) });
-  assert.equal(control.audioDrainFlushedSequences.size, 0, "flush 分の出力で減ること");
+  control.handleAudioDecodedData({ data: makeAudioData(200_000), timestampMicroseconds: 200_000 });
+  assert.equal(control.audioDrain.pendingFlushedObjects, 0, "flush 分の出力で減ること");
 });
 
 /**
@@ -543,14 +543,15 @@ test("discardPendingAudioDecodes: 復号器の作り直しで投入順の対応�
     audio: {},
   }).subscriber;
   const control = subscriber as unknown as SubscriberDrainControl;
-  control.audioDecodeSubmitSequences.push(0, 1);
-  control.audioDrainFlushedSequences.add(1);
+  control.audioDrain.noteSubmit(false);
+  control.audioDrain.beginStop();
+  control.audioDrain.noteSubmit(true);
+  control.audioDrain.setFlushedObjects(1);
 
   control.discardPendingAudioDecodes();
 
-  assert.equal(control.audioDecodeSubmitSequences.length, 0, "投入順を捨てること");
-  assert.equal(control.audioDrainFlushedSequences.size, 0, "flush の待ちを残さないこと");
-  assert.equal(control.audioDrainFlushedDiscarded, 1, "捨てた flush 分を数えること");
+  assert.isTrue(control.audioDrain.isFlushSettled, "flush の待ちを残さないこと");
+  assert.equal(control.audioDrain.remainingFlushedObjects, 1, "捨てた flush 分を数えること");
 });
 
 /**

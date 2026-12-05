@@ -119,6 +119,8 @@ export interface VideoDecoderWorkerDecodedResponse {
 export interface AudioDecoderWorkerDecodedResponse {
   type: "decoded";
   data: AudioData;
+  // 入力した媒体時刻 (LOC TIMESTAMP)。対象外の形式や時刻なしでは data.timestamp と同じ
+  timestampMicroseconds: number;
 }
 
 /** Worker → Wrapper: キーフレーム待ちでスキップしたフレーム */

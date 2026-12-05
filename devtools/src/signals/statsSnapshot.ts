@@ -261,13 +261,13 @@ export interface SubscriberAudioStats {
    * 復号へ渡す前に、既に復号へ渡した位置以前として捨てた音声 Object の数
    *
    * 音声を Group ごとに 1 Object で送る LOC の配送では、隣接する Group が入れ替わって
-   * 届くと復号器へ渡す順序が逆転し、前のパケットの状態を使う Opus の復号結果が変わる。
-   * 順序器 (src/mediaSubscriber/opusDecodeOrder.ts) は一つ先の Group を再生締切まで短く
-   * 保留して媒体順を戻し、期限を過ぎてから届いた古い Object は復号へ渡さない。ここでは
-   * その破棄を数える。同じ Object の冗長化 copy を捨てる duplicateObjectsDropped と
-   * `objectsReceived` には含めない
+   * 届くと復号器へ渡す順序が逆転し、前のパケットの状態を使う音声 (Opus / AAC-LC) の
+   * 復号結果が変わる。順序器 (src/mediaSubscriber/audioDecodeOrder.ts) は一つ先の Group を
+   * 再生締切まで短く保留して媒体順を戻し、期限を過ぎてから届いた古い Object は復号へ
+   * 渡さない。ここではその破棄を数える。同じ Object の冗長化 copy を捨てる
+   * duplicateObjectsDropped と `objectsReceived` には含めない
    */
-  lateOpusObjectsDropped: number;
+  lateAudioObjectsDropped: number;
   /**
    * 受信した音声 Object の Location が、同じ購読で受信済みの最大 Location より
    * 小さかった数
@@ -599,7 +599,7 @@ export function buildSubscriberStats(sub: SubscriberInstance): SubscriberStats {
       maxReceiveDelayMs: sub.audioMaxReceiveDelayMs.value,
       catchUpObjectsSkipped: sub.audioCatchUpObjectsSkipped.value,
       duplicateObjectsDropped: sub.duplicateObjectsDropped.value,
-      lateOpusObjectsDropped: sub.lateOpusObjectsDropped.value,
+      lateAudioObjectsDropped: sub.lateAudioObjectsDropped.value,
       outOfOrderObjectsReceived: sub.outOfOrderObjectsReceived.value,
       maxOutOfOrderGroupDistance: sub.maxOutOfOrderGroupDistance.value,
       decoderConfigured: sub.audioDecoderConfigured.value,

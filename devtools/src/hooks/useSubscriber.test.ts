@@ -554,7 +554,7 @@ test("resetSubscriberStats: 映像と音声の統計を初期値へ戻す", () =
   instance.outOfOrderObjectsReceived.value = 4;
   instance.maxOutOfOrderGroupDistance.value = 6;
   // 順序器が復号へ渡す前に捨てた遅着も購読ごとに数え直す
-  instance.lateOpusObjectsDropped.value = 8;
+  instance.lateAudioObjectsDropped.value = 8;
   // 音声出力 (AudioContext と出力機器) の診断も購読ごとに数え直す
   instance.audioContextState.value = "suspended";
   instance.audioContextStateChanges.value = 2;
@@ -602,7 +602,7 @@ test("resetSubscriberStats: 映像と音声の統計を初期値へ戻す", () =
   assert.equal(instance.duplicateObjectsDropped.value, 0);
   assert.equal(instance.outOfOrderObjectsReceived.value, 0);
   assert.equal(instance.maxOutOfOrderGroupDistance.value, 0);
-  assert.equal(instance.lateOpusObjectsDropped.value, 0);
+  assert.equal(instance.lateAudioObjectsDropped.value, 0);
   // AudioContext と出力機器の診断も前の購読の値を持ち越さない
   assert.isNull(instance.audioContextState.value);
   assert.equal(instance.audioContextStateChanges.value, 0);

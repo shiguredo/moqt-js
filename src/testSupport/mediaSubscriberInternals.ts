@@ -23,8 +23,8 @@ export interface MediaSubscriberInternals {
   readonly playout: MediaPlayout;
   /** 音声の出力 (まだ構成していないときは null) */
   audioOutput: SubscriberAudioOutput | null;
-  /** 復号へ渡したが、まだ出力が届いていない音の通し番号 (投入順) */
-  audioDecodeSubmitSequences: number[];
+  /** 停止時の復号の待ち */
+  readonly audioDrain: import("../playout/audioDrainFlush").AudioDrainFlush;
 }
 
 /** `MediaSubscriber` を内部形状へキャストする (テストの中だけで使う) */

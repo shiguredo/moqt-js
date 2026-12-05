@@ -18,7 +18,7 @@ SDK の [音声 Object の受信時刻](../../src/createMediaSubscriber.ts#L3034
 
 ## 欠落と観測の境界
 
-- **媒体の欠落と出力の穴は別。** 既定の音声 Datagram の欠落は `MediaPlayout` に個別に通知されない。[受信の入口](../../src/createMediaSubscriber.ts#L3029-L3044) は重複を除き、届いた Object を後段へ渡す。raw Opus は[入力 TIMESTAMP の復元](../../src/codec/opusDecoderTimestamps.ts#L1-L12)によって復号後にも欠落による時刻の飛びを残す。飛びがあっても遅れた予約に吸収されて出力に穴がなければ、[AudioPlayoutSession](../../src/playout/audioPlayoutSession.ts#L586-L653) は欠落への対処として波形の継ぎ目だけを処理する。逆に、Object が失われていなくても、復号や Worklet への投入が締切に間に合わなければ、出力には穴ができる
+- **媒体の欠落と出力の穴は別。** 既定の音声 Datagram の欠落は `MediaPlayout` に個別に通知されない。[受信の入口](../../src/createMediaSubscriber.ts) は重複を除き、届いた Object を後段へ渡す。raw Opus は [入力 TIMESTAMP の復元](../../src/codec/audioDecoderTimestamps.ts) によって復号後にも欠落による時刻の飛びを残す。飛びがあっても遅れた予約に吸収されて出力に穴がなければ、[AudioPlayoutSession](../../src/playout/audioPlayoutSession.ts#L586-L653) は欠落への対処として波形の継ぎ目だけを処理する。逆に、Object が失われていなくても、復号や Worklet への投入が締切に間に合わなければ、出力には穴ができる
 - **音声の穴。** [AudioRenderConcealer](../../src/playout/audioRenderConcealer.ts#L195-L265) は出力サンプル位置に実音がなければ、直前の PCM から続き音を生成する。補間は通常最大 100 ms で、予測音を使い切った後は無音を出して未補間量に数える。実音には短いクロスフェードで復帰する。補間は失われた発話を復元する処理ではない。[補間器の入口](../../src/playout/audioRenderConcealer.ts#L107-L138)、[予測音の生成](../../src/playout/audioExpansion.ts#L156-L200) を参照
 - **映像の欠落。** [VideoDecodeOrder](../../src/videoDecodeOrder.ts#L102-L134) は参照が欠けたと判断するとキーフレームを待つ。復号前に失った参照は表示キューでは回復できない。音声の穴と、映像が新しいフレームを提示できない時間は別に記録する
 

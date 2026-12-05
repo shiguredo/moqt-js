@@ -11,6 +11,8 @@ import {
   getVideoDecoderConfig,
   getAudioEncoderConfig,
   getAudioDecoderConfig,
+  isSameCodecDescription,
+  parseAudioCodec,
   resolveAudioContextSampleRate,
   resolveAudioChannelCount,
   requiresAudioSpecificConfig,
@@ -18,6 +20,24 @@ import {
   DEFAULT_AUDIO_CHANNELS,
 } from "./config";
 import type { AudioCodecType, VideoCodecType } from "./types";
+
+test("parseAudioCodec: Catalog から復号器の種類を一箇所で解決する", () => {
+  assert.equal(parseAudioCodec(getAudioEncoderConfig("opus", 64_000).codec), "opus");
+  assert.equal(parseAudioCodec(getAudioEncoderConfig("aac", 64_000).codec), "aac");
+  // family の判定であり、この結果だけでプロファイルの互換性は保証しない。
+  assert.equal(parseAudioCodec("mp4a.40.5"), "aac");
+  assert.throws(() => parseAudioCodec("vp8"), /unsupported audio codec/);
+  assert.throws(() => parseAudioCodec(""), /unsupported audio codec/);
+});
+
+test("isSameCodecDescription: 未設定と同じバイト列をそれぞれ同じ設定として扱う", () => {
+  assert.isTrue(isSameCodecDescription(undefined, null));
+  assert.isFalse(isSameCodecDescription(undefined, Uint8Array.of()));
+  assert.isFalse(isSameCodecDescription(Uint8Array.of(1), undefined));
+  assert.isTrue(isSameCodecDescription(Uint8Array.of(1, 2), Uint8Array.of(1, 2)));
+  assert.isFalse(isSameCodecDescription(Uint8Array.of(1, 2), Uint8Array.of(1, 3)));
+  assert.isFalse(isSameCodecDescription(Uint8Array.of(1, 2), Uint8Array.of(1, 2, 3)));
+});
 
 // ============================================================================
 // getVideoEncoderConfig

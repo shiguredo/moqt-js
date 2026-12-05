@@ -170,7 +170,7 @@ for (const { minDelayMs, stallMs } of [
   });
 }
 
-test("直接出力は短い欠落で補間を報告し、長い欠落で位置を失い、実音へ復帰する", async ({
+test("直接出力は復号器の時刻が詰まっても欠落と復帰を元の媒体位置で報告する", async ({
   page,
 }, testInfo) => {
   await openPlayoutPage(page);
@@ -209,9 +209,11 @@ test("直接出力は短い欠落で補間を報告し、長い欠落で位置�
         // 欠けた音だけ投入しない。映像は届き続け、Worklet と機器の時計は実物を使う。
         const lost = (index >= 80 && index < 86) || (index >= 155 && index < 205);
         if (!lost) {
-          const data = harness.createAudioData(timestamp, { data: samples });
+          // 欠落の長さを詰めて時刻を付ける復号器を再現する。PCM は変更しない。
+          const decoderShift = index >= 205 ? 560_000 : index >= 86 ? 60_000 : 0;
+          const data = harness.createAudioData(timestamp - decoderShift, { data: samples });
           playout.trackAudioDecodeInput(timestamp, { timestampKind: "wallClock" });
-          const status = playout.pushAudio(data);
+          const status = playout.pushAudio(data, timestamp);
           data.close();
           if (status.status === "error") throw status.error;
         }
@@ -237,7 +239,8 @@ test("直接出力は短い欠落で補間を報告し、長い欠落で位置�
           if (position === null || position === undefined) observations.longUnknown++;
           else observations.longKnown++;
         }
-        if (position?.kind === "real" && mediaMs !== null && mediaMs >= 2200)
+        // 復帰の早い段階で元の時刻を観測する。復号器の時刻のままだとこの区間に届かない。
+        if (index < 250 && position?.kind === "real" && mediaMs !== null && mediaMs >= 2200)
           observations.recoveredReal++;
         if (stats !== null && stats !== undefined && stats.audioOutputSkew !== null)
           observations.paired++;

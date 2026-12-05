@@ -322,7 +322,7 @@ test("購読者の実音声出力で所有権、入力時刻、停止時の drai
       currentState: string;
       audioWallClockSeen: boolean;
       audioDecodeStopped: boolean;
-      handleAudioDecodedData(data: { data: AudioData }): void;
+      handleAudioDecodedData(data: import("../../src/codec/types").DecodedAudioOutput): void;
     };
     const context = new AudioContext({ sampleRate: 48000 });
     await context.resume();
@@ -342,7 +342,7 @@ test("購読者の実音声出力で所有権、入力時刻、停止時の drai
         data: new Float32Array(960).fill(0.2),
       });
       control.playout.trackAudioDecodeInput(frameTimestamp, { timestampKind });
-      control.handleAudioDecodedData({ data: frame });
+      control.handleAudioDecodedData({ data: frame, timestampMicroseconds: frameTimestamp });
       return frame.numberOfFrames;
     };
     control.playout.setAudioOutput(null);
@@ -362,7 +362,7 @@ test("購読者の実音声出力で所有権、入力時刻、停止時の drai
       timestampKind: "wallClock",
       inputLagMs: 27,
     });
-    control.handleAudioDecodedData({ data });
+    control.handleAudioDecodedData({ data, timestampMicroseconds: timestamp });
     const closedFrames = data.numberOfFrames;
     const seen = control.audioWallClockSeen;
     const stats = control.playout.getStats();
@@ -383,7 +383,7 @@ test("購読者の実音声出力で所有権、入力時刻、停止時の drai
       timestamp: timestamp + 20000,
       data: new Float32Array(960),
     });
-    control.handleAudioDecodedData({ data: lateData });
+    control.handleAudioDecodedData({ data: lateData, timestampMicroseconds: lateData.timestamp });
     return {
       closedFrames,
       seen,

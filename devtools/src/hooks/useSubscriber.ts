@@ -58,10 +58,19 @@ import {
   type ReceivedVideoObject,
 } from "../../../src/mediaSubscriber/videoInitialFill";
 import { GroupObjectOrderer, type GroupObjectOrderResult } from "../../../src/groupObjectOrderer";
-import { ObjectStatus } from "../../../src/message/types";
 import { PublishedTrackHandoff } from "../../../src/mediaSubscriber/publishedTrackHandoff";
-import { OpusDecodeOrder } from "../../../src/mediaSubscriber/opusDecodeOrder";
-import { opusPlayoutDeadline } from "../../../src/mediaSubscriber/opusPlayoutDeadline";
+import type { AudioDecodeOrder } from "../../../src/mediaSubscriber/audioDecodeOrder";
+import { AudioConfigLocation } from "../../../src/mediaSubscriber/audioConfigLocation";
+import { createLocAudioDecodeOrder } from "../../../src/mediaSubscriber/audioPlayoutDeadline";
+import { RecentObjectLocations } from "../../../src/mediaSubscriber/recentObjectLocations";
+import {
+  audioDecodeInputOf,
+  audioInputLagMs,
+  hasAudioPayload,
+  hasLocAudioDescription,
+  readLocAudioObject,
+} from "../../../src/mediaSubscriber/locAudioObject";
+import type { DecodedAudioOutput } from "../../../src/codec/types";
 import type { TrackEndState } from "../types";
 import { logDebugMessage } from "./debugMessageLog";
 import { DecoderWrapper } from "../utils/DecoderWrapper";
@@ -74,11 +83,12 @@ import {
 } from "../../../src/createMediaSubscriber.ts";
 import {
   DEFAULT_AUDIO_SAMPLE_RATE,
+  isSameCodecDescription,
+  parseAudioCodec,
   requiresAudioSpecificConfig,
   resolveAudioChannelCount,
   resolveAudioContextSampleRate,
 } from "../../../src/codec/config.ts";
-import { isSameCodecDescription, parseAudioCodec } from "../utils/codec";
 import {
   appendWaveform,
   readAudioSamples,
@@ -107,10 +117,7 @@ import {
 import { effectiveTargetLatencyMs, resolveSharedTargetLatencyMs } from "../../../src/msf/tracks.ts";
 import { browserIsChromium, resolvePanelHttpVersion } from "../utils/httpVersion";
 import { formatFullTrackName, fullTrackNameKey } from "../../../src/fullTrackName.ts";
-import {
-  AUDIO_RECEIVE_ORDER_WINDOW,
-  AudioReceiveOrderTracker,
-} from "../utils/audioReceiveOrder.ts";
+import { AudioReceiveOrderTracker } from "../utils/audioReceiveOrder.ts";
 // 音声と映像の購読 (トークンの解決、SUBSCRIBE オプションの組み立て) はライブラリの
 // 共有実装を使う (購読の作法を 2 か所へ置かない)
 import { subscribeTrack } from "../../../src/mediaSubscriber/trackSubscriptions.ts";
@@ -695,7 +702,6 @@ export function refreshTrackEndStatus(instance: sub.SubscriberInstance): void {
  * 時点で Object が無い) と、PUBLISH_DONE で終わったトラックは完了として扱う。
  */
 /** 同じ音声 Object を 2 回受け取ったときに、2 回目を捨てるために覚える数 (src と同じ) */
-const AUDIO_RECENT_OBJECT_IDS_MAX = AUDIO_RECEIVE_ORDER_WINDOW;
 
 export function applyCatchUpPending(instance: sub.SubscriberInstance, gates: CatchUpGates): void {
   // 終わったトラックは境界を越える Object が来ないため、完了していなくても追いつき中としない。
@@ -901,7 +907,7 @@ export function resetSubscriberStats(instance: sub.SubscriberInstance): void {
   instance.outOfOrderObjectsReceived.value = 0;
   instance.maxOutOfOrderGroupDistance.value = 0;
   // 順序器が復号へ渡す前に捨てた遅着も、購読ごとに数え直す
-  instance.lateOpusObjectsDropped.value = 0;
+  instance.lateAudioObjectsDropped.value = 0;
   instance.audioLastLevel.value = null;
   instance.audioPeakDbfsLeft.value = null;
   instance.audioPeakDbfsRight.value = null;
@@ -997,8 +1003,16 @@ export function buildVideoChunkPlan(
 interface DelayedAudioObject {
   readonly object: MoqtObject;
   readonly viaDatagram: boolean;
+  readonly source: number;
   /** object コールバックで受け取った時刻 (`performance.now()`) */
   readonly receivedAtMs: number;
+  /**
+   * 音を復号せず、明示された Audio Config の適用だけを行う Object か
+   *
+   * 順序器が遅着として捨てた Object でも、初めて見る新しい構成は失わないために使う。
+   * 受信と復号の統計には数えない。
+   */
+  readonly configurationOnly?: boolean;
 }
 
 /** Object が占めるバイト数 (受信統計と同じ定義) */
@@ -1397,9 +1411,10 @@ export function useSubscriber(
     ReceivedVideoObject,
     DelayedAudioObject
   > | null>(null);
-  // LOC の Opus の配送を媒体順に復号へ渡す順序器。購読ごとに 1 つ持ち、停止・破棄・
-  // 購読の世代が変わるところで破棄する。AAC と LOC 以外の packaging では使わない
-  const opusDecodeOrderRef = useRef<OpusDecodeOrder<DelayedAudioObject> | null>(null);
+  // LOC の音声の配送を媒体順に復号へ渡す順序器。購読ごとに 1 つ持ち、停止・破棄・
+  // 購読の世代が変わるところで破棄する。対象は Catalog が宣言する LOC の raw Opus と
+  // AAC-LC であり、それ以外の packaging / codec では使わない
+  const audioDecodeOrderRef = useRef<AudioDecodeOrder<DelayedAudioObject> | null>(null);
   // 購読中か。停止後に設定を変えても段を作らないために使う
   const preDecodeSubscribedRef = useRef(false);
   // 音声の段から復号チェーンへ流す関数。購読を始めるときに設定し、
@@ -1415,11 +1430,11 @@ export function useSubscriber(
    *
    * 購読の停止・削除・中断と、次の購読の開始前に呼ぶ。保留は復号へ渡さず、残った
    * タイマーも解除する。購読の切り替えで捨てた保留は遅着ではないため、
-   * lateOpusObjectsDropped には数えない。
+   * lateAudioObjectsDropped には数えない。
    */
-  function resetOpusDecodeOrder(): void {
-    const order = opusDecodeOrderRef.current;
-    opusDecodeOrderRef.current = null;
+  function resetAudioDecodeOrder(): void {
+    const order = audioDecodeOrderRef.current;
+    audioDecodeOrderRef.current = null;
     order?.reset();
   }
 
@@ -1429,7 +1444,7 @@ export function useSubscriber(
     // appendAudioPreDecodeRef 経由で復号チェーンへ積まれるため、flush の後に外す。
     // 順序器の保留は、段の flush の通知で解除され得る。保留件数は段より先に取り、
     // 残った保留は段の後で flush する (二重に数えたり、数え落としたりしない)
-    const order = opusDecodeOrderRef.current;
+    const order = audioDecodeOrderRef.current;
     let flushed = order?.pendingCount ?? 0;
     capturingAudioFlushRef.current = true;
     try {
@@ -1848,7 +1863,7 @@ export function useSubscriber(
     preDecodeDelayRef.current?.stop();
     appendAudioPreDecodeRef.current = null;
     // 順序器の保留とタイマーも残さない (停止の flush はこの前に済んでいる)
-    resetOpusDecodeOrder();
+    resetAudioDecodeOrder();
   }
 
   /**
@@ -2274,6 +2289,7 @@ export function useSubscriber(
       throw new Error("audio track codec is not specified in catalog");
     }
     const audioCodec = parseAudioCodec(audioTrack.codec);
+    const descriptionRequired = requiresAudioSpecificConfig(audioCodec);
     const catalogSampleRate = audioTrack.samplerate ?? DEFAULT_AUDIO_SAMPLE_RATE;
     // AudioContext と復号器の configure を、復号が実際に返すレートへ揃える。Chromium の
     // Opus 復号は configure の sampleRate に関係なく 48 kHz を返すため、Catalog が 44100 の
@@ -2289,8 +2305,8 @@ export function useSubscriber(
 
     // output はコンストラクタから同期で呼ばれないため、自身を参照しても TDZ にならない
     const audioDecoderInstance: AudioDecoderWrapper = new AudioDecoderWrapper(useWorker, {
-      output: (data) => {
-        handleAudioDecoded(data.data, audioDecoderInstance);
+      output: (output) => {
+        handleAudioDecoded(output, audioDecoderInstance);
       },
       error: (error) => {
         console.error(`[${subscriberId}] Audio decoder error:`, error);
@@ -2327,55 +2343,28 @@ export function useSubscriber(
 
     // 直前に decoder へ渡した Audio Config。AAC のときだけ使う
     let appliedAudioConfig: Uint8Array | undefined;
+    // Object の Audio Config が無いときに Track の値へ戻すか。一度構成を適用した後は、
+    // 明示された Object 単位の更新だけが構成を変える。PUBLISH へ引き継いだときは、
+    // 新しい購読の Track の構成を読み直すため true に戻す。
+    let fallbackToTrackConfig = true;
+    // 明示された Audio Config の位置。直列の復号チェーンで、新しい位置の構成だけを
+    // 適用する。遅着した Object の音を捨てても、初めて見る構成は失わない。
+    // PUBLISH へ引き継いだときは、新しい publisher の位置に戻すため reset する
+    const audioConfigLocation = new AudioConfigLocation();
+    let audioSource = 0;
 
-    // 同じ Object を 2 回受け取ったときに 2 回目を捨てるための最近の識別子。音声は datagram で
-    // 届き再送されない (RFC 9221) ため、経路の損失に備えて配信側が同じ Object を 2 回送る
-    // ことがある。渡すと同じ音を 2 回鳴らし、媒体時刻が実時間より先へ進む
-    const recentAudioObjectIds: string[] = [];
-    const recentAudioObjectIdSet = new Set<string>();
-
-    /**
-     * 受信した音声 Object の識別子を覚え、2 回目以降なら重複として捨てる
-     *
-     * LOC の Opus では順序器へ入れる前に受信の入口で捨て、それ以外の codec は今まで
-     * どおり復号チェーンの中で捨てる。同じ Object を保留へ入れると、同じ位置の 2 個目で
-     * 保留が置き換わったり、遅着の計器を汚したりするためである。
-     *
-     * @returns 2 回目以降で捨てたとき true
-     */
-    const rememberAudioObjectId = (obj: MoqtObject): boolean => {
-      const objectId = `${obj.groupId.toString()}:${obj.objectId.toString()}`;
-      if (recentAudioObjectIdSet.has(objectId)) {
-        // 2 回目以降の copy を捨てた。配信側の冗長度が経路上で効いているかを
-        // 読めるよう、捨てた数を数える
-        const current = getCurrentAudioSubscriber(audioDecoderInstance);
-        if (current !== null) {
-          current.duplicateObjectsDropped.value += 1;
-        }
-        return true;
-      }
-      recentAudioObjectIdSet.add(objectId);
-      recentAudioObjectIds.push(objectId);
-      if (recentAudioObjectIds.length > AUDIO_RECENT_OBJECT_IDS_MAX) {
-        const oldest = recentAudioObjectIds.shift();
-        if (oldest !== undefined) {
-          recentAudioObjectIdSet.delete(oldest);
-        }
-      }
-      return false;
-    };
+    const recentAudioObjects = new RecentObjectLocations();
 
     // 受信した音声 Object の順序逆転を測るための、購読ごとの観測器。
     // Group が異なる Object の到着順は保証されない (draft-ietf-moq-transport-23 §2.3.1)。
     // 復号順を戻せた場合も、届いたときの逆転は計器に残す。
-    const audioReceiveOrder = new AudioReceiveOrderTracker(AUDIO_RECENT_OBJECT_IDS_MAX);
+    const audioReceiveOrder = new AudioReceiveOrderTracker();
 
     /**
      * 受信した音声 Object の Location から、順序逆転の計器を更新する
      *
      * 比較は Group ID → Object ID の順である (draft-ietf-moq-transport-23 §8.2 の Location
-     * 比較)。同じ Location は重複である。重複は rememberAudioObjectId が
-     * `duplicateObjectsDropped` として数えるため、順序逆転としては数えない。
+     * 比較)。同じ Location は受信入口で `duplicateObjectsDropped` に数え、順序逆転には含めない。
      */
     const observeAudioReceiveLocation = (
       current: sub.SubscriberInstance,
@@ -2391,118 +2380,65 @@ export function useSubscriber(
       }
     };
 
-    const handleAudioObject = async (
-      obj: MoqtObject,
-      viaDatagram: boolean,
-      receivedAtMs: number,
-      flushed = false,
-    ): Promise<void> => {
+    const handleAudioObject = async (item: DelayedAudioObject, flushed: boolean): Promise<void> => {
       const current = getCurrentAudioSubscriber(audioDecoderInstance);
-      if (current === null) {
-        return;
-      }
+      if (current === null || item.source !== audioSource) return;
+      const { object: obj, viaDatagram, receivedAtMs, configurationOnly, source } = item;
+      if (configurationOnly && audioStopRef.current.isStopping) return;
 
-      current.audioObjectsReceived.value += 1;
-      if (viaDatagram) {
-        current.audioDatagramObjectsReceived.value += 1;
+      if (!configurationOnly) {
+        current.audioObjectsReceived.value += 1;
+        if (viaDatagram) current.audioDatagramObjectsReceived.value += 1;
       }
 
       try {
-        // draft-ietf-moq-loc-05 §2.3 は LOC Public Properties を Object Properties として
-        // 運ぶと定めるため、AUDIO_LEVEL は object 単位でしか届かない。載っていない
-        // object では null に戻す (前の object の値を持ち越さない)
-        const locProperties = LOC.resolveAudioProperties(
+        const { mediaTime, description, audioLevel } = readLocAudioObject(
           current.audioSubscriber.value?.trackProperties,
           obj.properties,
+          !configurationOnly && fallbackToTrackConfig,
         );
-        current.audioLastLevel.value = locProperties.audioLevel ?? null;
-
-        // 到着の遅れ (受信した壁時計 - LOC TIMESTAMP)。配信側が足した遅れ
-        // (audio.catchUp.sendLagMs) と対で読み、遅れが配信側にあるのか relay と経路に
-        // あるのかを分ける。壁時計の TIMESTAMP (TIMESCALE なし) のときだけ測れる。
-        // 同じ値を、復号が足している遅れを求める入力の遅れとしても使う
-        // (src/playout/audioReceiveCatchUp.ts の先頭のコメント)。受信の入口で測った到着時刻を
-        // 使うため、復号前の遅延を挟んでも遅延の分が入力の遅れに含まれない
-        let inputLagMs: number | null = null;
-        if (locProperties.timestamp !== undefined && locProperties.timescale === undefined) {
-          const receiveDelayMs =
-            performance.timeOrigin + receivedAtMs - Number(locProperties.timestamp) / 1_000;
-          current.audioReceiveDelayMs.value = receiveDelayMs;
-          const previousMax = current.audioMaxReceiveDelayMs.value;
-          current.audioMaxReceiveDelayMs.value =
-            previousMax === null ? receiveDelayMs : Math.max(previousMax, receiveDelayMs);
-          inputLagMs = receiveDelayMs;
+        const arrivalWallClockMs = performance.timeOrigin + receivedAtMs;
+        if (!configurationOnly) {
+          current.audioLastLevel.value = audioLevel ?? null;
+          const inputLagMs = audioInputLagMs(mediaTime, arrivalWallClockMs);
+          if (inputLagMs !== null) {
+            current.audioReceiveDelayMs.value = inputLagMs;
+            current.audioMaxReceiveDelayMs.value = Math.max(
+              current.audioMaxReceiveDelayMs.value ?? -Infinity,
+              inputLagMs,
+            );
+          }
         }
 
         // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config) が定める Audio Config は
         // AudioDecoderConfig の description に対応する。値が変わったときだけ
         // WebCodecs の configure をやり直す (同じ値を渡し続けない)
-        if (
-          requiresAudioSpecificConfig(audioCodec) &&
-          locProperties.config !== undefined &&
-          !isSameCodecDescription(appliedAudioConfig, locProperties.config)
-        ) {
-          const description = new Uint8Array(locProperties.config);
-          try {
-            // configure は未処理の出力を捨てる。復号の通し番号の対応と drain の flush の
-            // 待ちをそのままにすると、以後の対応がずれて drain が早く終わる
-            audioStopRef.current.discardFlushedOutputs();
-            mediaPlayoutRef.current?.clearAudioDecodeInputs();
-            await audioDecoderInstance.configure(audioCodec, sampleRate, channels, description);
-            appliedAudioConfig = description;
-          } catch (error) {
-            // 適用できなかった config は「適用済み」にしない。同じ config を持つ
-            // 後続 object で再試行できるようにする
-            console.error(`[${subscriberId}] failed to reconfigure audio decoder:`, error);
-            current.decodeErrors.value += 1;
-            return;
-          }
+        if (descriptionRequired && description !== undefined) {
+          // Object が明示した Audio Config だけを位置の比較 (AudioConfigLocation) に通す。
+          // Track のフォールバックで解決した構成は位置を持たないため、初期の適用として扱う
+          const applied = await applyAudioConfig(
+            description.data,
+            description.origin === "object" ? obj : undefined,
+            source,
+          );
+          if (!applied) return;
         }
 
-        if (!current.audioDecoderConfigured.value) {
-          return;
-        }
+        if (configurationOnly || !current.audioDecoderConfigured.value) return;
 
-        // TIMESTAMP は TIMESCALE の有無に応じてマイクロ秒へ換算する
-        // (draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.1.2)。
-        // Timescale がある TIMESTAMP は壁時計ではなくメディア時刻であるため、映像と
-        // 同じく、復号の出力で同期の表示時刻に使わない (kind は復号の出力で引く)
-        const timestampKind: PlayoutTimestampKind =
-          locProperties.timestamp === undefined
-            ? "none"
-            : locProperties.timescale === undefined
-              ? "wallClock"
-              : "mediaTime";
-        const timestamp =
-          locProperties.timestamp === undefined
-            ? 0
-            : Number(LOC.toDecoderMicroseconds(locProperties.timestamp, locProperties.timescale));
-
-        // 復号の出力で TIMESTAMP の種類と位置を引くために、再生の入口へ記録する
-        // (pushAudio が使う)。位置は relay の cache から追いつく途中かどうかの判定に使う。
-        // 入力の遅れは、復号が足している遅れ (出力の遅れ - 入力の遅れ) を受信側の追いつきへ
-        // 渡すのに使う。
-        // TIMESTAMP を持たない音は decoder へ 0 を渡すため、同じ TIMESTAMP の音がすべて
-        // 重なり、種類も位置も一意に引けない。それでも呼ぶのは、入口が種類 "none" の記録で
-        // 同じ TIMESTAMP に残った古い記録を消すためである (古い記録が残ると、次の復号の
-        // 出力が前の音の位置を引いてしまう)
-        mediaPlayoutRef.current?.trackAudioDecodeInput(timestamp, {
-          timestampKind,
-          location: { group: obj.groupId, object: obj.objectId },
-          inputLagMs,
-          // 復号へ渡すまで実際に保持した時間 (遅延の変更や上限超過の短縮も含む)
-          intentionalDelayMs: Math.max(0, performance.now() - receivedAtMs),
-        });
+        const { timestamp, record } = audioDecodeInputOf(
+          mediaTime,
+          { group: obj.groupId, object: obj.objectId },
+          arrivalWallClockMs,
+          performance.timeOrigin + performance.now(),
+        );
+        mediaPlayoutRef.current?.trackAudioDecodeInput(timestamp ?? 0, record);
 
         // 復号へ渡した音の通し番号を採番する。停止の flush で流した音は、復号の出力が
         // 届くまで drain の待ちに残る (採番は復号へ渡す直前に同期で行う)
         audioStopRef.current.noteAudioDecode(flushed);
         // LOC は再生長を運ばないため duration は渡さない
-        audioDecoderInstance.decode(
-          obj.payload,
-          "key",
-          timestampKind === "none" ? null : timestamp,
-        );
+        audioDecoderInstance.decode(obj.payload, "key", timestamp);
         current.audioChunksDecoded.value += 1;
       } catch (error) {
         // LOC properties の復号失敗など、この object だけの問題は次で回復し得るため
@@ -2512,53 +2448,104 @@ export function useSubscriber(
       }
     };
 
+    /**
+     * 音声の Audio Config を復号器へ適用する
+     *
+     * 明示された Audio Config の位置を `AudioConfigLocation` に通し、直列の復号チェーンで
+     * 新しい位置の構成だけを適用する。遅着した Object の音を捨てても初めて見る構成は
+     * 失わず、既に適用した位置より古い構成では巻き戻さない。
+     *
+     * @param config - 適用する AudioSpecificConfig
+     * @param location - Object が明示した Audio Config の位置。Track のフォールバックで
+     *   解決した構成は位置を持たないため undefined
+     * @param source - Object を受け取った購読の世代
+     * @returns 同じ世代で復号を続けてよいか
+     */
+    const applyAudioConfig = async (
+      config: Uint8Array,
+      location: Pick<MoqtObject, "groupId" | "objectId"> | undefined,
+      source: number,
+    ): Promise<boolean> => {
+      // 明示された構成だけを位置で照合する。Track の値を初めて適用するときは位置が無い
+      if (location !== undefined && !audioConfigLocation.accept(location)) return true;
+      if (
+        !instance.audioDecoderConfigured.value ||
+        !isSameCodecDescription(appliedAudioConfig, config)
+      ) {
+        const description = new Uint8Array(config);
+        instance.audioDecoderConfigured.value = false;
+        try {
+          // configure は未処理の出力を捨てる。復号の通し番号の対応と drain の flush の
+          // 待ちをそのままにすると、以後の対応がずれて drain が早く終わる
+          await audioDecoderInstance.configure(audioCodec, sampleRate, channels, description);
+          if (getCurrentAudioSubscriber(audioDecoderInstance) === null) return false;
+          audioStopRef.current.discardFlushedOutputs();
+          mediaPlayoutRef.current?.clearAudioDecodeInputs();
+          appliedAudioConfig = description;
+          instance.audioDecoderConfigured.value = true;
+        } catch (error) {
+          // 適用できなかった config は「適用済み」にしない。同じ config を持つ
+          // 後続 object で再試行できるようにする (Track のフォールバックも戻さない)
+          console.error(`[${subscriberId}] failed to reconfigure audio decoder:`, error);
+          const current = getCurrentAudioSubscriber(audioDecoderInstance);
+          if (current !== null) {
+            current.decodeErrors.value += 1;
+          }
+          return false;
+        }
+      }
+      // 構成を解決できた。以後の Object は、明示された Audio Config の更新だけが
+      // 構成を変える。Track の古い値を毎 Object のフォールバックに戻さない
+      if (source !== audioSource) return false;
+      fallbackToTrackConfig = false;
+      return true;
+    };
+
     // 順序を決めた音声 Object を、復号チェーンへ積む。映像とは独立したチェーンに
     // することで、映像のデコード待ちが音声の到着を遅らせないようにする。`await` で次の
     // Object の処理を待たせ、復号へ渡す順序を入れ替えない
     const enqueueAudioDecode = (item: DelayedAudioObject, flushed: boolean): void => {
       audioChainRef.current = audioChainRef.current
         .then(async () => {
-          // LOC の Opus は受信の入口で重複を捨てている (順序器の保留を乱さないため)。
-          // それ以外の codec は今までどおり、復号チェーンの中で重複を捨てる
-          if (opusOrder === null && rememberAudioObjectId(item.object)) {
-            return;
-          }
-          await handleAudioObject(item.object, item.viaDatagram, item.receivedAtMs, flushed);
+          if (item.source !== audioSource) return;
+          await handleAudioObject(item, flushed);
         })
         .catch((error: unknown) => {
           // handleAudioObject は内部で握るため、ここへ来るのは想定外の失敗だけ
           console.error(`[${subscriberId}] audio object chain failed:`, error);
         });
     };
-    // LOC の Opus の配送だけを媒体順へ戻す順序器。Subgroup と datagram の両方を同じ
-    // 1 本へ通す (同じ Track の音声は 1 本の順序で扱う。draft-ietf-moq-transport-23 §11)。
-    // 前の購読の保留とタイマーを残さず、codec が AAC に変わった購読でも作り直す
-    resetOpusDecodeOrder();
-    const opusOrder =
-      audioCodec === "opus" && audioTrack.packaging === "loc"
-        ? new OpusDecodeOrder<DelayedAudioObject>({
-            submit: (packet, flushed) => {
-              enqueueAudioDecode(packet, flushed);
-            },
-            deadline: (preceding, successor) =>
-              opusPlayoutDeadline(
-                mediaPlayoutRef.current,
-                preceding,
-                successor,
-                getCurrentAudioSubscriber(audioDecoderInstance)?.audioSubscriber.value
-                  ?.trackProperties,
-              ),
-            // 順序器が復号へ渡さず捨てるのは、既に復号した位置以前の遅着だけである
-            // (購読の lifecycle の破棄は discard を呼ばない)
-            discard: () => {
-              const current = getCurrentAudioSubscriber(audioDecoderInstance);
-              if (current !== null) {
-                current.lateOpusObjectsDropped.value += 1;
-              }
-            },
-          })
-        : null;
-    opusDecodeOrderRef.current = opusOrder;
+    // LOC の音声の配送を媒体順へ戻す順序器。Subgroup と datagram の両方を同じ 1 本へ
+    // 通す (同じ Track の音声は 1 本の順序で扱う。draft-ietf-moq-transport-23 §11)。
+    resetAudioDecodeOrder();
+    const audioOrder = createLocAudioDecodeOrder<DelayedAudioObject>(audioCodec, audioTrack, {
+      submit: enqueueAudioDecode,
+      recoveryState: () => {
+        const current = getCurrentAudioSubscriber(audioDecoderInstance);
+        return current?.audioDecoderConfigured.value
+          ? {
+              playout: mediaPlayoutRef.current,
+              trackProperties: current.audioSubscriber.value?.trackProperties,
+              appliedDescription: appliedAudioConfig,
+              useTrackDescription: fallbackToTrackConfig,
+            }
+          : null;
+      },
+      discard: (packet) => {
+        const current = getCurrentAudioSubscriber(audioDecoderInstance);
+        if (current === null) return;
+        current.lateAudioObjectsDropped.value += 1;
+        // 遅着した音は復号せず、明示された更新だけを直列の復号チェーンへ残す。
+        if (
+          descriptionRequired &&
+          !capturingAudioFlushRef.current &&
+          hasLocAudioDescription(packet.object)
+        ) {
+          enqueueAudioDecode({ ...packet, configurationOnly: true }, false);
+        }
+      },
+    });
+    audioDecodeOrderRef.current = audioOrder;
 
     /**
      * 復号前の段を通った音声 Object を、順序器または復号チェーンへ渡す
@@ -2567,8 +2554,9 @@ export function useSubscriber(
      * @param flushed - 停止の flush の境界で渡す Object か
      */
     const submitAudioObject = (item: DelayedAudioObject, flushed = false): void => {
-      if (opusOrder !== null) {
-        opusOrder.push(item, flushed);
+      if (item.source !== audioSource) return;
+      if (audioOrder !== null) {
+        audioOrder.push(item, flushed);
         return;
       }
       enqueueAudioDecode(item, flushed);
@@ -2590,35 +2578,46 @@ export function useSubscriber(
       if (audioStopRef.current.isStopping) {
         return;
       }
-      if (obj.status !== ObjectStatus.NORMAL || obj.payload.byteLength === 0) return;
+      if (!hasAudioPayload(obj)) return;
       // 到着時刻は復号前の遅延を挟んでも失わないよう、受信の入口で 1 回だけ測る。
       const receivedAtMs = performance.now();
       const currentAudioSubscriber = getCurrentAudioSubscriber(audioDecoderInstance);
       // 遅延段は現在の購読へつながるので、旧購読からの到着を入れない。
       if (currentAudioSubscriber === null) return;
       // 順序逆転は復号順を直す前に記録する。
-      observeAudioReceiveLocation(currentAudioSubscriber, {
-        group: obj.groupId,
-        object: obj.objectId,
-      });
+      const location = { group: obj.groupId, object: obj.objectId };
+      observeAudioReceiveLocation(currentAudioSubscriber, location);
       // メインスレッドの停止と、その間に待たされた到着の重なりを数える。到着の時刻は
       // ここで測った値を使う (復号前の遅延を挟んだ後の時刻ではない)
       hostDelayTrackerRef.current.recordArrival(receivedAtMs);
-      // LOC の Opus は復号前の段と順序器へ入れる前に重複を捨てる。同じ Object を保留へ
-      // 入れると、同じ位置の 2 個目で保留が置き換わったり、遅着の計器を汚したりする
-      if (opusOrder !== null && rememberAudioObjectId(obj)) {
+      // 冗長送信による重複は復号前の段に入れない。遅着とは別に、到着時点で数える。
+      if (recentAudioObjects.remember(location)) {
+        currentAudioSubscriber.duplicateObjectsDropped.value += 1;
         return;
       }
+      const item = { object: obj, viaDatagram, receivedAtMs, source: audioSource };
       const delay = preDecodeDelayRef.current;
-      if (delay === null || !delay.pushAudio({ object: obj, viaDatagram, receivedAtMs })) {
-        submitAudioObject({ object: obj, viaDatagram, receivedAtMs });
+      if (delay === null || !delay.pushAudio(item)) {
+        submitAudioObject(item);
       }
     };
     // SUBSCRIBE_TRACKS の PUBLISH から確立した購読も、既存の音声の経路へ流す
     instance.publishedAudioHandler = queueAudioObject;
     instance.publishedAudioResume = () => {
+      audioSource++;
       audioCatchUpGateRef.current.reset();
       refreshCatchUpPending(instance);
+      // 前の購読で保留していた 1 件は、その購読が終わったため欠けていた前の Object が
+      // 届くことはない。新しい publisher の Object と混ぜず、遅着としても数えずに破棄する
+      // (復号へ渡した最後の位置は残し、以降の位置の比較を続ける)
+      audioOrder?.discardPending();
+      // SUBSCRIBE_TRACKS の PUBLISH へ引き継ぐと Track Properties が変わり得る。明示された
+      // Object の更新だけを読む状態を戻し、次の Object で新しい Track の Audio Config を
+      // 解決し直す (適用済みの値は比較のため残す)
+      fallbackToTrackConfig = true;
+      // 新しい publisher の Group は前の購読の位置から続くとは限らないため、明示された
+      // Audio Config の位置も取り直す
+      audioConfigLocation.reset();
     };
 
     // 購読の作法 (トークンの解決、RENDEZVOUS_TIMEOUT の組み立て) をライブラリの共有実装に
@@ -2626,8 +2625,8 @@ export function useSubscriber(
     // §11.5.3)、authInfo があるのに解決できるトークンが無い場合は、共有実装が SUBSCRIBE の
     // 発行前に失敗させる (以前はトークン無しで SUBSCRIBE を出し、relay の REQUEST_ERROR 待ち
     // になっていた)
-    const resetCurrentOpusOrder = () => {
-      if (opusDecodeOrderRef.current === opusOrder) resetOpusDecodeOrder();
+    const resetCurrentAudioOrder = () => {
+      if (audioDecodeOrderRef.current === audioOrder) resetAudioDecodeOrder();
     };
     const audioSubscriberInstance = await subscribeTrack(
       session,
@@ -2669,7 +2668,7 @@ export function useSubscriber(
       },
     ).catch((error: unknown) => {
       // 購読の確立に失敗したときは、順序器の保留とタイマーを残さない
-      resetCurrentOpusOrder();
+      resetCurrentAudioOrder();
       throw error;
     });
 
@@ -2678,7 +2677,7 @@ export function useSubscriber(
     if (
       checkAborted(signal, () => {
         // 中断した購読の順序器も、タイマーごと破棄する
-        resetCurrentOpusOrder();
+        resetCurrentAudioOrder();
         void audioSubscriberInstance.unsubscribe().catch(() => {});
       })
     ) {
@@ -2812,17 +2811,17 @@ export function useSubscriber(
    * 可視化の読み出しも `close()` の前に済ませる。
    */
   function handleAudioDecoded(
-    audioData: AudioData,
+    { data: audioData, timestampMicroseconds }: DecodedAudioOutput,
     audioDecoderInstance: AudioDecoderWrapper,
   ): void {
-    // 復号の出力が 1 つ届いた。通し番号を投入順に取り出して、停止の flush の待ちから
-    // 外す (待ちの判定は捨てる判定より先に行う)
-    audioStopRef.current.noteAudioDecoded();
     const instance = getCurrentAudioSubscriber(audioDecoderInstance);
     if (instance === null) {
       audioData.close();
       return;
     }
+    // 復号の出力が 1 つ届いた。通し番号を投入順に取り出して、停止の flush の待ちから
+    // 外す (待ちの判定は捨てる判定より先に行う)
+    audioStopRef.current.noteAudioDecoded();
 
     try {
       // 可視化用の読み出しは close() の前に済ませる (所有者はこのハンドラ)。
@@ -2873,7 +2872,7 @@ export function useSubscriber(
       // 分の復号を飛ばすと適用を落とすことがある)。再生が無効なときも判定し、追いついた
       // ことを画面の「Catching up」へ伝える。位置が分からない音は鳴らす側に倒す。
       // 時間軸への記録・目標の決定・予約・計器への記録は再生の入口が行う
-      const result = playout.pushAudio(audioData);
+      const result = playout.pushAudio(audioData, timestampMicroseconds);
 
       if (result.status === "notAdmitted") {
         // 鳴らす先が無いときは入口が skipped を返すため、ここへ来る音には再生の対象がある。
@@ -2905,7 +2904,7 @@ export function useSubscriber(
       if (result.rebased) {
         instance.audioPlayoutRebases.value += 1;
       }
-      if (result.catchUpStarted) {
+      if (result.catchUpStarted && instance.audioDecoderConfigured.value) {
         // 受信側の追いつきを始めた。復号器に溜まった古い音は、鳴らさずに捨てるだけでは
         // 減らないため、復号器を作り直して捨てる (src/playout/audioReceiveCatchUp.ts)
         void resetAudioDecoderForCatchUp(audioDecoderInstance, instance);

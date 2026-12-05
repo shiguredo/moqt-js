@@ -4,7 +4,7 @@
 
 import { runWorkerInit, workerErrorResponse } from "../workerConfigure";
 import { closeCodecQuiet, isCodecConfigured, replaceCodec } from "../codecLifecycle";
-import { OpusDecoderTimestamps } from "../opusDecoderTimestamps";
+import { AudioDecoderTimestamps, audioDecoderTimestampsForConfig } from "../audioDecoderTimestamps";
 import {
   ignoreUnknownWorkerRequest,
   type WorkerCloseRequest,
@@ -20,7 +20,7 @@ type AudioDecoderWorkerRequest =
   | WorkerCloseRequest;
 
 let audioDecoder: AudioDecoder | null = null;
-let timestamps = new OpusDecoderTimestamps(false);
+let timestamps = new AudioDecoderTimestamps(false);
 
 self.onmessage = (event: MessageEvent<AudioDecoderWorkerRequest>) => {
   const message = event.data;
@@ -30,24 +30,23 @@ self.onmessage = (event: MessageEvent<AudioDecoderWorkerRequest>) => {
       // 初期化失敗時は "error" で応答し "configured" を送らない
       // (Wrapper の configure() が reject してハングしない前提)
       const result = runWorkerInit(() => {
-        const generationTimestamps = new OpusDecoderTimestamps(message.config.codec === "opus");
+        const generationTimestamps = audioDecoderTimestampsForConfig(message.config);
         timestamps = generationTimestamps;
         // 再 init では旧コーデックを閉じてから差し替える (解放漏れを防ぐ)
         audioDecoder = replaceCodec(
           audioDecoder,
           new AudioDecoder({
             output: (audioData: AudioData) => {
-              const restored = generationTimestamps.restoreOrReport(audioData, (error) =>
-                self.postMessage(workerErrorResponse(error)),
-              );
-              if (restored === null) return;
-              // AudioData は transferable
+              // 波形は複製せず、復号器の timestamp も書き換えない。入力の媒体時刻は
+              // 付加値として別に渡す (AudioData は transferable)
+              const timestampMicroseconds = generationTimestamps.resolveTimestamp(audioData);
               self.postMessage(
                 {
                   type: "decoded",
-                  data: restored,
+                  data: audioData,
+                  timestampMicroseconds,
                 },
-                [restored] as unknown as StructuredSerializeOptions,
+                [audioData] as unknown as StructuredSerializeOptions,
               );
             },
             error: (error: DOMException) => {

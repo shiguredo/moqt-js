@@ -134,6 +134,11 @@ function onDecodedFrame(data: AudioData): void {
 }
 ```
 
+復号器が入力の時刻を書き換える場合は、対応が確認できる元の媒体時刻を
+`pushAudio(data, mediaTimestampMicroseconds)` の第 2 引数で指定する。
+省略時は従来どおり `data.timestamp` を使う。再生の入力記録、予約と A/V 同期には同じ時刻を使い、
+`AudioData` の時刻や PCM は変更しない。
+
 映像だけを再生する場合は `audio` を省略する。
 
 ```typescript
