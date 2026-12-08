@@ -94,6 +94,24 @@ export class AudioReservationOrder {
       : null;
   }
 
+  /**
+   * 欠けた音の次に置く後続を、まだ予約できる出力時刻
+   *
+   * 欠けを復号へ渡す期限ではなく、その後続の復号を始められる期限を求める。欠けた音の
+   * 再生位置を過ぎても、後続の再生位置までに復号れば順序を戻せるためである。欠けが
+   * 2 音分以上あるときや、位置・世代・形式が合わないときは null を返す。
+   */
+  successorStartSeconds(
+    preceding: Location,
+    successor: AudioRecoverySuccessor & { readonly epoch: number },
+  ): number | null {
+    const start = this.missingStartSeconds(preceding, successor);
+    const latest = this.latest;
+    if (start === null || latest === null) return null;
+    const gapMicros = successor.timestampMicroseconds - mediaEnd(latest.media);
+    return start + gapMicros / 1_000_000;
+  }
+
   plan(
     media: OrderedAudioMedia | null,
     writableFromSeconds: number,

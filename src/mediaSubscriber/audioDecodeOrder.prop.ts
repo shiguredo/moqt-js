@@ -7,13 +7,14 @@
  * 明示の時刻を与える。
  *
  * - 復号へ渡す Object の位置は単調に増える (復号器の状態を巻き戻さない)
- * - 各 Object は高々 1 回だけ復号・破棄・明示破棄になり、保留は一件を超えない
+ * - 各 Object は高々 1 回だけ復号・破棄・明示破棄になり、保留は上限件数を超えない
  * - decoder に入らない Object を復号へ渡さない
  * - 再生締切の問い合わせは、直前と一つ先の Group がともに通常の Object ID 0 で、
  *   Group の差が正確に 2 のときだけ行う
  * - 設定の切り替えで保留だけを破棄しても、復号へ渡した位置は巻き戻らない
- * - 隣接する一組の逆転は、欠けた一件が 10 ms 以内に届けば媒体順で全て復号へ渡し、
- *   締切を過ぎれば先に進めた側だけを渡して遅着を復号しない
+ * - 隣接する一組の逆転は、欠けた一件が保留の上限以内に届けば媒体順で全て復号へ渡し、
+ *   締切を過ぎても保留を解放する前なら先に戻す。解放後は先に進めた側だけを渡して
+ *   遅着を復号しない
  *
  * 個別の境界 (重複、容量、flush、discardPending、reset) は
  * audioDecodeOrder.test.ts の単体テストが固定する。
@@ -23,7 +24,11 @@ import { assert, test } from "vite-plus/test";
 import { fc } from "@fast-check/vitest";
 import type { MoqtObject } from "../dataStream";
 import { ObjectStatus, type Location } from "../message";
-import { AUDIO_DECODE_ORDER_MAX_HOLD_MS, AudioDecodeOrderCore } from "./audioDecodeOrder";
+import {
+  AUDIO_DECODE_ORDER_MAX_HOLD_MS,
+  AUDIO_DECODE_ORDER_MAX_PENDING_PACKETS,
+  AudioDecodeOrderCore,
+} from "./audioDecodeOrder";
 
 /** テストで扱う音声 Object。id は同じ Location の重複を区別するために付ける */
 interface TestPacket {
@@ -115,7 +120,11 @@ function verify(
     assert.isFalse(resolved.has(item.id), "同じ Object を二度解放しない");
     resolved.add(item.id);
   }
-  assert.isAtMost(recorder.order.pendingCount, 1, "保留は一件まで");
+  assert.isAtMost(
+    recorder.order.pendingCount,
+    AUDIO_DECODE_ORDER_MAX_PENDING_PACKETS,
+    "保留は上限件数まで",
+  );
   assert.equal(
     recorder.submitted.length +
       recorder.discarded.length +
@@ -128,7 +137,7 @@ function verify(
   if (holdDeadlineMs === null) {
     assert.equal(recorder.order.pendingCount, 0);
   } else {
-    assert.equal(recorder.order.pendingCount, 1);
+    assert.isAtLeast(recorder.order.pendingCount, 1);
     assert.isAbove(holdDeadlineMs, nowMs, "期限を過ぎた保留を残さない");
     assert.isAtMost(holdDeadlineMs, nowMs + AUDIO_DECODE_ORDER_MAX_HOLD_MS, "保留は上限を超えない");
   }
@@ -231,6 +240,7 @@ function pushInvertedArrival(
   inversionIndex: number,
   lateDelayMs: number,
   setNow: (timeMs: number) => void,
+  expireBeforeMissing = false,
 ): void {
   let nextId = 0;
   const pushAt = (groupId: number, timeMs: number): void => {
@@ -241,6 +251,12 @@ function pushInvertedArrival(
     pushAt(groupId, groupId);
   }
   pushAt(inversionIndex + 1, inversionIndex);
+  if (expireBeforeMissing) {
+    // タイマーが締切で保留を解放した後は、遅着した Object を戻せない。
+    const deadline = inversionIndex + AUDIO_DECODE_ORDER_MAX_HOLD_MS;
+    setNow(deadline);
+    recorder.order.expire(deadline);
+  }
   pushAt(inversionIndex, inversionIndex + lateDelayMs);
   for (let groupId = inversionIndex + 2; groupId < groupCount; groupId += 1) {
     pushAt(groupId, inversionIndex + lateDelayMs + (groupId - inversionIndex - 1));
@@ -251,7 +267,8 @@ test("締切内に届いた隣接逆転は、媒体順で全て復号へ渡す",
   fc.assert(
     fc.property(inversionCaseArbitrary, ({ groupCount, inversionIndex, lateDelayMs }) => {
       let nowMs = 0;
-      const recorder = createRecorder((_previous, _next) => nowMs + 25);
+      // 再生締切は保留の上限より先に来ない。欠けは上限の範囲でだけ待つ。
+      const recorder = createRecorder((_previous, _next) => nowMs + 60);
       pushInvertedArrival(recorder, groupCount, inversionIndex, lateDelayMs, (timeMs) => {
         nowMs = timeMs;
       });
@@ -273,17 +290,27 @@ test("締切を過ぎた隣接逆転は、先に進めた側だけを渡して�
     fc.record({
       groupCount: fc.constant(groupCount),
       inversionIndex: fc.integer({ min: 1, max: groupCount - 2 }),
-      lateDelayMs: fc.integer({ min: AUDIO_DECODE_ORDER_MAX_HOLD_MS, max: 20 }),
+      lateDelayMs: fc.integer({
+        min: AUDIO_DECODE_ORDER_MAX_HOLD_MS + 1,
+        max: AUDIO_DECODE_ORDER_MAX_HOLD_MS + 20,
+      }),
     }),
   );
   fc.assert(
     fc.property(lateCaseArbitrary, ({ groupCount, inversionIndex, lateDelayMs }) => {
       let nowMs = 0;
-      const recorder = createRecorder((_previous, _next) => nowMs + 25);
-      pushInvertedArrival(recorder, groupCount, inversionIndex, lateDelayMs, (timeMs) => {
-        nowMs = timeMs;
-      });
-      // 締切を過ぎた保留は先に渡り、その後に届いた欠けていた一件は復号しない。
+      const recorder = createRecorder((_previous, _next) => nowMs + 60);
+      pushInvertedArrival(
+        recorder,
+        groupCount,
+        inversionIndex,
+        lateDelayMs,
+        (timeMs) => {
+          nowMs = timeMs;
+        },
+        true,
+      );
+      // 締切で保留を解放した後に届いた欠けていた一件は復号しない。
       assert.deepEqual(
         recorder.submitted.map(({ object }) => object.groupId),
         Array.from({ length: groupCount }, (_, groupId) => BigInt(groupId)).filter(
