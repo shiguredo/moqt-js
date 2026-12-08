@@ -64,6 +64,22 @@ test("出力の先行量と到着の揺らぎを足し、出力の都合で予�
   );
 });
 
+test("揺らぎがほぼ無い経路では、出力の先行量が下限を超えていても刻み 1 つ分の待ちを足さない", () => {
+  // 低遅延の設定 (下限 10 ms) では、出力の先行量 43 ms がそのまま予算の土台になる
+  const timeline = new PlayoutTimeline({
+    timeOriginMs: TIME_ORIGIN_MS,
+    maxQueuedFrames: 24,
+    audioMinDelayMs: 10,
+  });
+  // 到着のタイマーの揺れに相当する、幅 1.2 ms の小さな揺らぎだけを与える
+  drive(timeline, (stream, _mediaMs, index) => (stream === "audio" ? (index % 7) * 0.2 : 0));
+  const delay = timeline.audioDelayStats();
+  assert.isAtLeast(delay.targetMs, 43, "出力の先行量より手前を目標にしないこと");
+  // 揺らぎの推定を 10 ms 刻みへ切り上げると 53 ms になり、静かな経路の待ちが約 9 ms 増える。
+  // 実ブラウザの直接出力では、到着から可聴までの p95 が 45.5 ms から 54.2 ms へ増えた
+  assert.isAtMost(delay.targetMs, 45.01, "測った揺らぎの幅 (1 ms 単位) までしか足さないこと");
+});
+
 test("毎秒 1 回の遅着が続く経路では、遅着と出力の先行量の和を 100 ms で切らない", () => {
   const timeline = timelineOf();
   // 音声の 50 フレームに 1 つ (2 %) が 65 ms 遅れ、後続はその直後にまとめて届く。実会議で

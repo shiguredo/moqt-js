@@ -81,7 +81,8 @@ export interface AudioPlayoutDelayStats {
    * 繰り返す一時的な遅着から求めた、吸収すべき遅れ (ミリ秒)。未観測なら null
    *
    * 500 ms の区間ごとの遅れの最大値を約 30 秒覚え、その 95 百分位を 10 ms 刻みへ
-   * 切り上げた値である (src/playout/audioJitterEstimator.ts)
+   * 切り上げた値である。10 ms 以下のときは切り上げず、1 ms 単位の値になる
+   * (src/playout/audioJitterEstimator.ts)
    */
   readonly peakJitterMs: number | null;
   /** 今予約できる最早位置の先行量の p95 (ミリ秒)。有効な出力時計が未観測なら null */

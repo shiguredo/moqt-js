@@ -21,6 +21,11 @@
  * - 目標は `AUDIO_JITTER_STEP_MS` の倍数へ切り上げる。分位そのものを目標にすると、
  *   定義上 5 % の区間は目標を超える。同じ大きさの遅着が並ぶ経路では、切り上げた分が
  *   その並びの幅を吸収する。目標が数 ms ずつ動いて再生位置を動かすことも防ぐ
+ * - ただし分位が刻み 1 つ以下のときは切り上げず、1 ms 単位の値をそのまま使う。揺らぎが
+ *   ほぼ無い経路の分位は 1〜2 ms であり、これを刻みへ切り上げると、低遅延の設定や
+ *   先行量の大きい出力で待ちが約 9 ms 増える (実ブラウザの直接出力で、到着から可聴までの
+ *   p95 が 45.5 ms から 54.2 ms へ増えた)。この範囲の目標の動きは予約側の不感帯
+ *   (5 ms 以上) の内側であり、再生位置を動かさない
  * - 下げるときは、分位が刻みの半分を下回るまで 1 つ上の刻みに留まる。分位は標本の値を
  *   飛び移るため、刻みの境界をまたぐ 2 つの値の間を往復すると、目標と再生位置
  *   (時間圧縮と時間伸長) も往復する。上げる向きは待たない
@@ -49,7 +54,7 @@ export const AUDIO_JITTER_FORGET_FACTOR = 0.983;
 /** 目標にする、区間の最大値の重み付き分位 */
 export const AUDIO_JITTER_QUANTILE = 0.95;
 
-/** 目標を切り上げる刻み (ミリ秒) */
+/** 目標を切り上げる刻み (ミリ秒)。分位がこの値以下のときは切り上げず、1 ms 単位で使う */
 export const AUDIO_JITTER_STEP_MS = 10;
 
 /** 減衰が釣り合ったときの重みの合計。記録がこれに満たない分は遅れ 0 として数える */
@@ -141,17 +146,21 @@ export class AudioJitterEstimator {
         AUDIO_JITTER_QUANTILE,
       );
     }
-    let targetMs = Math.ceil(quantileMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
+    const steppedMs = Math.ceil(quantileMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
+    // 刻み 1 つ以下の揺らぎへ、刻み 1 つ分の待ちを足さない
+    let targetMs = quantileMs <= AUDIO_JITTER_STEP_MS ? Math.ceil(quantileMs) : steppedMs;
     const last = this.lastTargetMs;
     if (
       last !== null &&
-      targetMs < last &&
-      targetMs > 0 &&
-      quantileMs > targetMs - AUDIO_JITTER_STEP_MS / 2
+      last > AUDIO_JITTER_STEP_MS &&
+      steppedMs < last &&
+      steppedMs > 0 &&
+      quantileMs > steppedMs - AUDIO_JITTER_STEP_MS / 2
     ) {
-      // 刻みの上半分にいる間は 1 つ上に留まる。2 つ以上離れていれば、その手前までは下げる。
-      // 遅れが全く無い (分位が 0 の) ときは、留まる理由が無いため 0 まで下げる
-      targetMs = Math.min(last, targetMs + AUDIO_JITTER_STEP_MS);
+      // 刻みを超える目標から下げるとき、刻みの上半分にいる間は 1 つ上に留まる。2 つ以上
+      // 離れていれば、その手前までは下げる。遅れが全く無い (分位が 0 の) ときは、留まる
+      // 理由が無いため 0 まで下げる
+      targetMs = Math.min(last, steppedMs + AUDIO_JITTER_STEP_MS);
     }
     this.lastTargetMs = targetMs;
     return targetMs;

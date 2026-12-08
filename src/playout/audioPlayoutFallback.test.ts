@@ -58,7 +58,6 @@ import {
   AudioClockBridge,
   AudioPlayoutScheduler,
 } from "./audioPlayout";
-import { AUDIO_JITTER_STEP_MS } from "./audioJitterEstimator";
 import { AudioPlayoutTimingStats } from "./audioPlayoutTimingStats";
 import {
   AUDIO_PLAYOUT_DELAY_FLOOR_MS,
@@ -136,6 +135,9 @@ const VIDEO_JITTER_START_INDEX = 60;
 function arrivalJitterMs(index: number): number {
   return (((index * 7919) % 13) / 13) * 0.5 - 0.25;
 }
+
+/** `arrivalJitterMs` の幅 (0.5 ms) を覆う、揺らぎの予算 (ミリ秒)。1 ms 単位へ切り上がる */
+const ARRIVAL_JITTER_BUDGET_MS = 1;
 
 /** 模擬した結果の観測値と、そのときの内訳 */
 interface ScenarioResult {
@@ -493,12 +495,12 @@ test("TIMESTAMP が正しいときは、目標の時刻に従って鳴らし、�
     );
     // 目標の時刻は AudioClockBridge で実際に鳴る位置へ換算するため、出力のバッファの分は
     // 到着からの時間に乗らない (予約できる最も早い時刻より前には鳴らせない)。予約できる
-    // 最も早い時刻が targetLatency を超える出力では、その上に到着の揺らぎの分を 1 刻みだけ
-    // 持つ。この模擬の揺らぎは ±0.25 ms であり、刻み (`AUDIO_JITTER_STEP_MS`) へ切り上がる。
-    // 揺らぎの分が無いと、わずかに遅れた音がすべて予約の締切を過ぎる
+    // 最も早い時刻が targetLatency を超える出力では、その上に到着の揺らぎの分だけを持つ。
+    // この模擬の揺らぎは ±0.25 ms (幅 0.5 ms) であり、1 ms 単位へ切り上がる。刻み
+    // (10 ms) へは切り上げない。揺らぎの分が無いと、わずかに遅れた音がすべて予約の締切を過ぎる
     const audioDelayMs = Math.max(
       TARGET_LATENCY_MS,
-      AUDIO_PLAYOUT_MIN_LEAD_SECONDS * 1_000 + outputLeadMs + AUDIO_JITTER_STEP_MS,
+      AUDIO_PLAYOUT_MIN_LEAD_SECONDS * 1_000 + outputLeadMs + ARRIVAL_JITTER_BUDGET_MS,
     );
     assert.closeTo(result.startDelayP50, audioDelayMs, 1.5, "表示の遅れどおりに鳴ること");
     assert.isAtLeast(result.startDelayP50, AUDIO_PLAYOUT_DELAY_FLOOR_MS, "下限を下回らないこと");

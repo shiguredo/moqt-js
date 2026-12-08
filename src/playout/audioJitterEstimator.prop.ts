@@ -16,13 +16,17 @@ const FRAME_MS = 20;
 /** 学習する遅れの上限 (ミリ秒)。時間軸が渡す値と同じにする */
 const MAX_JITTER_MS = 500;
 
+/** 遅れの幅 `valueMs` に対して許す目標の上限。刻み 1 つまでは 1 ms 単位、超えたら刻みの倍数 */
 function ceilToStep(valueMs: number): number {
-  return Math.ceil(valueMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
+  return valueMs <= AUDIO_JITTER_STEP_MS
+    ? Math.ceil(valueMs)
+    : Math.ceil(valueMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
 }
 
-// 目標は「聞こえる単位で安定した待ち」であるため、刻みの倍数でしか動かない。また、与えた
-// 遅れの幅より大きな待ちを作らない (推定が入力に無い遅れを足さないこと)。通常の周期でない
-// 出力 (regular = false) を混ぜても同じである
+// 刻みを超える目標は「聞こえる単位で安定した待ち」であるため、刻みの倍数でしか動かない。
+// 刻み 1 つまでの目標は 1 ms 単位にする (静かな経路へ刻み 1 つ分の待ちを足さないため)。
+// どちらも、与えた遅れの幅より大きな待ちを作らない (推定が入力に無い遅れを足さないこと)。
+// 通常の周期でない出力 (regular = false) を混ぜても同じである
 test.prop(
   [
     fc.array(
@@ -35,7 +39,7 @@ test.prop(
     ),
   ],
   { numRuns: 100 },
-)("目標は刻みの倍数であり、与えた遅れの幅を超えない", (outputs) => {
+)("目標は決まった単位でしか動かず、与えた遅れの幅を超えない", (outputs) => {
   const estimator = new AudioJitterEstimator(MAX_JITTER_MS);
   let atMs = 0;
   let minOffsetMs = Infinity;
@@ -47,7 +51,8 @@ test.prop(
     estimator.observe(atMs, output.offsetMs, output.regular);
     const targetMs = estimator.targetMs();
     if (targetMs === null) continue;
-    assert.equal(targetMs % AUDIO_JITTER_STEP_MS, 0, "刻みの倍数であること");
+    const unitMs = targetMs > AUDIO_JITTER_STEP_MS ? AUDIO_JITTER_STEP_MS : 1;
+    assert.equal(targetMs % unitMs, 0, "刻みを超えたら刻みの倍数、それ以下は 1 ms 単位であること");
     assert.isAtLeast(targetMs, 0);
     assert.isAtMost(targetMs, ceilToStep(maxOffsetMs - minOffsetMs), "遅れの幅を超えないこと");
   }
@@ -74,11 +79,9 @@ test.prop(
     const offsetMs = 40 + noise + (shifted ? sizeMs : 0);
     // 到着の時刻は遅れの分だけ後ろへずれる
     estimator.observe(index * FRAME_MS + offsetMs, offsetMs, true);
-    assert.isAtMost(
-      estimator.targetMs() ?? 0,
-      AUDIO_JITTER_STEP_MS,
-      "通常の揺らぎ (刻み 1 つ) を超えないこと",
-    );
+    // 通常の揺らぎが刻み 1 つに満たなければ、切り上げずにその幅までにする。切り上げると、
+    // 揺らぎがほぼ無い経路でも低遅延の設定へ刻み 1 つ分 (10 ms) の待ちが乗る
+    assert.isAtMost(estimator.targetMs() ?? 0, noiseMs, "通常の揺らぎの幅を超えないこと");
   }
 });
 
