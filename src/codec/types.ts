@@ -83,6 +83,12 @@ export interface AudioReceiverStats {
   playoutConcealments: number;
   // 波形の周期を使って詰めた合計 (ms)
   playoutCompressedMs: number;
+  // 波形の周期を使って伸ばした合計 (ms)。浅くなった予約の深さを、穴を空けずに戻した量
+  playoutExpandedMs: number;
+  // 供給不足とみなした回数。予定を過ぎて届いた音で予約が尽きることが 1 秒のうちに 2 回
+  // 起きたら 1 回と数え、続いている間は増やさない。供給不足の間は圧縮を止め、到着から
+  // 予算の深さへ時間伸長で戻す (`AudioPlayoutScheduler`)
+  playoutStarvations: number;
   // 補間した合計 (ms)
   playoutConcealedMs: number;
   // 目標を守る並べ方で最後に並べた音の遅れ (ms)。基準を消すと 0 に戻る

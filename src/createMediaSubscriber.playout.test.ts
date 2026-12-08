@@ -691,6 +691,40 @@ test("getStats: 詰めと遅れの統計をミリ秒で返す", () => {
   assert.equal(updated?.playoutRebases, playoutAudioSchedulerOf(control.playout).rebases);
   assert.isAbove(updated?.playoutDrops ?? 0, 0);
   assert.equal(updated?.playoutDrops, playoutAudioSchedulerOf(control.playout).drops);
+  // 供給不足と時間伸長も 1 回ずつ作り、写像を非 0 で固定する
+  // 予定を過ぎて届いた音で予約が尽きることを 1 秒のうちに 2 回起こす。2 回目から供給不足として
+  // 扱い、到着から予算の深さへ戻すための時間伸長を求める
+  const scheduler = playoutAudioSchedulerOf(control.playout);
+  // 予算は 200 ms にする。再開の位置 (到着の 30 ms 後) との差が不感帯 (20 ms) を十分に超え、
+  // 1 フレーム分 (20 ms) の伸長を求める
+  const timed = (nowSeconds: number, targetStartSeconds: number) => ({
+    targetStartSeconds,
+    arrivalSeconds: nowSeconds,
+    enforceTarget: true,
+    delaySeconds: 0.2,
+    arrivalDelaySeconds: AUDIO_PLAYOUT_ARRIVAL_DELAY_MS / 1_000,
+    presentationDelaySeconds: 0.2,
+  });
+  // 予定どおりに届いた音。以後の音が「予約が尽きた」と判定されるための直前の音になる
+  const onTime = scheduler.schedule(400, 0, 0.02, timed(400, 400.1));
+  if (onTime.kind !== "play") assert.fail("予定どおりの音を予約できること");
+  scheduler.commit(onTime, { startAt: onTime.startAt, playedSeconds: 0.02 });
+  // 1 回目の遅着。予定 (400.9) を過ぎ、直前の音 (400.12 まで) も鳴り終えている
+  const firstLate = scheduler.schedule(401, 20_000, 0.02, timed(401, 400.9));
+  if (firstLate.kind !== "play") assert.fail("1 回目の遅着を予約できること");
+  scheduler.commit(firstLate, { startAt: firstLate.startAt, playedSeconds: 0.02 });
+  assert.equal(scheduler.starvations, 0, "1 回の遅着では供給不足とみなさないこと");
+  // 2 回目の遅着 (0.5 秒後)。ここから供給不足として扱い、伸長を求める
+  const secondLate = scheduler.schedule(401.5, 40_000, 0.02, timed(401.5, 401.4));
+  if (secondLate.kind !== "play") assert.fail("2 回目の遅着を予約できること");
+  assert.closeTo(secondLate.expandSeconds, 0.02, 1e-9);
+  scheduler.commit(secondLate, {
+    startAt: secondLate.startAt,
+    playedSeconds: 0.02 + secondLate.expandSeconds,
+  });
+  const starved = (control as unknown as { getStats(): MediaReceiverStats }).getStats().audio;
+  assert.equal(starved?.playoutStarvations, 1);
+  assert.closeTo(starved?.playoutExpandedMs ?? 0, secondLate.expandSeconds * 1_000, 1e-6);
 });
 
 /**

@@ -643,6 +643,8 @@ interface MediaPlayoutStats {
     drops: number; // 並べすぎなどで鳴らさなかった音の数
     concealments: number; // 補間した回数
     compressedMs: number; // 波形を詰めた合計
+    expandedMs: number; // 波形を伸ばした合計。浅くなった予約の深さを戻した量
+    starvations: number; // 供給不足とみなした回数。続いている間は 1 回と数える
     concealedMs: number; // 補間した合計
     latenessMs: number; // 最後の予約の目標超過。到着基準では到着 + 予算からの超過
     timing: AudioPlayoutTimingSnapshot; // 鳴るはずの時刻、鳴り始める時刻、鳴らなかった量

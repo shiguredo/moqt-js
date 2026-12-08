@@ -286,6 +286,15 @@ export interface MediaPlayoutAudioStats {
   readonly concealments: number;
   /** 波形を詰めた合計 (ミリ秒) */
   readonly compressedMs: number;
+  /** 波形を伸ばした合計 (ミリ秒)。浅くなった予約の深さを、穴を空けずに戻した量 */
+  readonly expandedMs: number;
+  /**
+   * 供給不足とみなした回数
+   *
+   * 予定を過ぎて届いた音で予約が尽きることが続いた回数である。続いている間は 1 回と数える。
+   * 供給不足の間は圧縮を止め、到着から予算の深さへ時間伸長で戻す。
+   */
+  readonly starvations: number;
   /** 補間した合計 (ミリ秒) */
   readonly concealedMs: number;
   /** 最後に並べた音の目標時刻または到着基準に対する遅れ (ミリ秒) */
@@ -922,6 +931,8 @@ export class MediaPlayout {
               drops: audio.session.playout.drops,
               concealments: audio.session.playout.concealments,
               compressedMs: audio.session.playout.compressed * 1_000,
+              expandedMs: audio.session.playout.expanded * 1_000,
+              starvations: audio.session.playout.starvations,
               concealedMs: audio.session.playout.concealed * 1_000,
               latenessMs: audio.session.playout.lateness * 1_000,
               timing: audio.timing.snapshot(performance.now()),

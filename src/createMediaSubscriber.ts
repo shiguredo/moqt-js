@@ -1578,6 +1578,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       playoutDrops: audio.drops,
       playoutConcealments: audio.concealments,
       playoutCompressedMs: audio.compressedMs,
+      playoutExpandedMs: audio.expandedMs,
+      playoutStarvations: audio.starvations,
       playoutConcealedMs: audio.concealedMs,
       playoutLatenessMs: audio.latenessMs,
       // 分布は直近 10 秒のため、呼び出した時点の値を取る

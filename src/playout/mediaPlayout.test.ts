@@ -291,6 +291,8 @@ test("getStats: 渡した計器へ記録した内容を同じ窓で返す", () =
   assert.strictEqual(stats.audio?.drops, 0);
   assert.strictEqual(stats.audio?.concealments, 0);
   assert.strictEqual(stats.audio?.compressedMs, 0);
+  assert.strictEqual(stats.audio?.expandedMs, 0);
+  assert.strictEqual(stats.audio?.starvations, 0);
   assert.strictEqual(stats.audio?.concealedMs, 0);
   assert.strictEqual(stats.audio?.latenessMs, 0);
   // 受信側の追いつきもまだ観測していない
