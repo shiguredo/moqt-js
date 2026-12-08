@@ -180,5 +180,7 @@ AudioContext や再生の入口を作り直した場合も準備が必要であ�
 繰り返す遅着がある経路では、補間を避けるために自動予算が 100 ms を超える。目安として 12 秒に
 1 回より少ない停滞は予算へ入れず、出力側の補間に任せる。遅着が止まってから予算が戻るまでは
 最長で約 90 秒かかる。根拠は [音声の jitter buffer の予算](investigations/playout-audio-jitter-2026-12-08.md) にある。
+供給不足の間は、音声が予算の深さの分だけ遅れる。実時間の半分以下しか届かない細りと長い停止は
+覆えない。根拠は [補間の連発](investigations/playout-audio-starvation-2026-12-08.md) にある。
 切り分けは [音声再生の診断](AUDIO_GLITCH_CAUSES.md)、測定の採否は
 [再生の計測](PLAYOUT_MEASUREMENT.md) を参照すること。
