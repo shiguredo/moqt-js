@@ -58,8 +58,10 @@ import type { Location } from "../message/types";
 
 /** フレーム長の半分以上の媒体欠落は、予約が連続していても実音の継ぎ目を接続する。 */
 const MEDIA_GAP_SPLICE_FRAME_RATIO = 0.5;
-// 予約の先行量とは別に非同期復号を見込んで早めに打ち切る。間に合うことは保証しない。
-const AUDIO_RECOVERY_DECODE_MARGIN_MS = 3;
+// 予約の先行量 (3 ms) だけを引いた後続の再生位置を締切にする。欠けた Object の後着を
+// 1 ms でも長く待つため、復号のための追加の余裕は引かない。復号が数 ms 遅れた分は
+// 再生側の押し直しで吸収する。間に合うことは保証しない。
+const AUDIO_RECOVERY_DECODE_MARGIN_MS = 0;
 
 /**
  * Web Audio のうち、音声の再生で使う部分
@@ -704,7 +706,9 @@ export class AudioPlayoutSession {
       )
     )
       return null;
-    const start = this.reservations.missingStartSeconds(preceding, {
+    // 欠けた音の再生位置ではなく、その後続の再生位置を締切にする。欠けた音が再生位置を
+    // 過ぎて届いても、その後続を媒体順に復号できれば、後続の PCM に差を残さない。
+    const start = this.reservations.successorStartSeconds(preceding, {
       ...successor,
       epoch: timeline.audioPresentationEpoch,
     });

@@ -156,6 +156,51 @@ test("期限を過ぎた保留は同じターンの先頭で解放し、後か�
   assert.equal(recorder.order.pendingCount, 0);
 });
 
+test("期限を過ぎても後続を渡す前なら、欠けた Object を先に戻して復号順を守る", () => {
+  // タイマーが遅れ、締切 (8) を過ぎた 9 に Group 11 が届いた。まだ Group 12 を復号へ
+  // 渡していないため、12 が数 ms 遅れても 11 を先に復号する方が差を残さない。
+  const recorder = createOrder(() => 8);
+  recorder.order.push(packet(0, 10n), 0);
+  recorder.order.push(packet(2, 12n), 1);
+  assert.equal(recorder.order.pendingCount, 1);
+  recorder.order.push(packet(1, 11n), 9);
+  assert.deepEqual(recorder.submitted, [
+    [0, false],
+    [1, false],
+    [2, false],
+  ]);
+  assert.equal(recorder.order.pendingCount, 0);
+  assert.isNull(recorder.order.holdDeadlineMs);
+  assert.isEmpty(recorder.discarded);
+});
+
+test("期限後の欠けを停止の flush で戻した場合も、保留とまとめて flushed にする", () => {
+  const recorder = createOrder(() => 8);
+  recorder.order.push(packet(0, 10n), 0);
+  recorder.order.push(packet(2, 12n), 1);
+  recorder.order.push(packet(1, 11n), 9, true);
+  assert.deepEqual(recorder.submitted, [
+    [0, false],
+    [1, true],
+    [2, true],
+  ]);
+  assert.equal(recorder.order.pendingCount, 0);
+});
+
+test("期限切れで解放した保留と同じ位置の Object を、再度復号へ渡さない", () => {
+  const recorder = createOrder(() => 8);
+  recorder.order.push(packet(0, 10n), 0);
+  recorder.order.push(packet(2, 12n), 1);
+  // 時刻 9 で Group 12 の複製が届いた。先に期限切れの保留を解放し、複製は遅着として捨てる。
+  recorder.order.push(packet(9, 12n), 9);
+  assert.deepEqual(recorder.submitted, [
+    [0, false],
+    [2, false],
+  ]);
+  assert.deepEqual(recorder.discarded, [9]);
+  assert.equal(recorder.order.pendingCount, 0);
+});
+
 test("タイマーによる期限の解放は保留一件だけを渡し、再び保留しない", () => {
   const recorder = createOrder(() => 8);
   recorder.order.push(packet(0, 10n), 0);
@@ -176,26 +221,61 @@ test("タイマーによる期限の解放は保留一件だけを渡し、再�
   ]);
 });
 
-test("保留中に別の後続が来たら古い保留を先に解放し、連続する音を待たせない", () => {
+test("保留中に別の後続が来ても欠けを待ち、期限に位置順でまとめて解放する", () => {
   const recorder = createOrder(() => 100);
   recorder.order.push(packet(0, 10n), 0);
   recorder.order.push(packet(2, 12n), 1);
-  // Group 13 が届いた。Group 11 はもう届かない。先に保留の Group 12 を渡す。
+  // Group 13 が届いても、Group 11 はまだ戻せる。Group 12 と 13 を位置順に積む。
   recorder.order.push(packet(3, 13n), 5);
-  assert.deepEqual(recorder.submitted, [
-    [0, false],
-    [2, false],
-    [3, false],
-  ]);
-  assert.isNull(recorder.order.holdDeadlineMs);
-  // 後続が連続しているだけなら、以後は待たない。
+  assert.deepEqual(recorder.submitted, [[0, false]]);
+  assert.equal(recorder.order.pendingCount, 2);
+  // 後続が届いても、同じ欠けを待つ間は期限を延ばさない。
+  const deadlineBefore = recorder.order.holdDeadlineMs;
   recorder.order.push(packet(4, 14n), 6);
+  assert.deepEqual(recorder.submitted, [[0, false]]);
+  assert.equal(recorder.order.holdDeadlineMs, deadlineBefore);
+  // Group 11 が届かなければ、期限で 12、13、14 を位置順に渡す。
+  assert.equal(deadlineBefore, 1 + AUDIO_DECODE_ORDER_MAX_HOLD_MS);
+  recorder.order.expire(deadlineBefore ?? -1);
   assert.deepEqual(recorder.submitted, [
     [0, false],
     [2, false],
     [3, false],
     [4, false],
   ]);
+  assert.isNull(recorder.order.holdDeadlineMs);
+  // 解放後の連続した後続は待たない。
+  recorder.order.push(packet(5, 15n), 32);
+  assert.deepEqual(recorder.submitted, [
+    [0, false],
+    [2, false],
+    [3, false],
+    [4, false],
+    [5, false],
+  ]);
+});
+
+test("遅れた Object が後続の到着より後に届いても、保留した後続とまとめて媒体順に渡す", () => {
+  // 20 ms 間隔の音声で、Group 11 が Group 12 の 20 ms 後に届く条件。Group 12 の到着で
+  // 打ち切らず、Group 13、14 も保留するため、遅れた Group 11 を復号の先頭に戻せる。
+  const recorder = createOrder(() => 1_000);
+  recorder.order.push(packet(0, 10n), 0);
+  recorder.order.push(packet(2, 12n), 20);
+  recorder.order.push(packet(3, 13n), 25);
+  recorder.order.push(packet(4, 14n), 30);
+  assert.deepEqual(recorder.submitted, [[0, false]]);
+  assert.equal(recorder.order.pendingCount, 3);
+  // Group 11 が Group 12 の到着から 20 ms 後に届いた。
+  recorder.order.push(packet(1, 11n), 40);
+  assert.deepEqual(recorder.submitted, [
+    [0, false],
+    [1, false],
+    [2, false],
+    [3, false],
+    [4, false],
+  ]);
+  assert.equal(recorder.order.pendingCount, 0);
+  assert.isNull(recorder.order.holdDeadlineMs);
 });
 
 test("保留の重複と復号済み位置以前の Object は破棄する", () => {
@@ -274,16 +354,16 @@ test("状態付き Object と空 payload は復号位置を進めず、欠けた
   assert.deepEqual(recorder.discarded, [8]);
 });
 
-test("期限を短くする上限は 10 ms で、現在時刻より先の保留だけを作る", () => {
+test("期限を短くする上限は 40 ms で、現在時刻より先の保留だけを作る", () => {
   let deadlineMs = 1_000;
   const recorder = createOrder(() => deadlineMs);
   recorder.order.push(packet(0, 10n), 100);
   recorder.order.push(packet(2, 12n), 100);
   // 再生締切が遠くても、固定で長く待たない。
   assert.equal(recorder.order.holdDeadlineMs, 100 + AUDIO_DECODE_ORDER_MAX_HOLD_MS);
-  recorder.order.expire(109.9);
+  recorder.order.expire(100 + AUDIO_DECODE_ORDER_MAX_HOLD_MS - 0.1);
   assert.equal(recorder.order.pendingCount, 1);
-  recorder.order.expire(110);
+  recorder.order.expire(100 + AUDIO_DECODE_ORDER_MAX_HOLD_MS);
   assert.deepEqual(recorder.submitted, [
     [0, false],
     [2, false],

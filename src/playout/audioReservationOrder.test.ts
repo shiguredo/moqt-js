@@ -34,6 +34,23 @@ test("復号前の順序回復には直前の音の確定済み終端だけを�
   assert.isNull(order.missingStartSeconds(location, successor));
 });
 
+test("復号前の順序回復は、欠けた音ではなくその後続を再生できる時刻まで待てる", () => {
+  const order = new AudioReservationOrder();
+  const location = { group: 10n, object: 0n };
+  // Group 10 の音は 0〜20 ms。欠けた Group 11 は 20〜40 ms、後続の Group 12 は 40 ms から。
+  const successor = media(40);
+  order.commitAppend({ ...media(0), location }, 1, 0.018, "timestamp");
+  // 欠けた音の再生位置は 1.018 秒である。
+  assert.closeTo(order.missingStartSeconds(location, successor) ?? 0, 1.018, 1e-12);
+  // 後続の再生位置は、欠けた 20 ms の分だけ後ろになる。ここまでは復号を待てる。
+  assert.closeTo(order.successorStartSeconds(location, successor) ?? 0, 1.038, 1e-12);
+  // 位置・世代・形式が合わない入力では、どちらの時刻も推定しない。
+  assert.isNull(order.successorStartSeconds({ group: 9n, object: 0n }, successor));
+  assert.isNull(order.successorStartSeconds(location, { ...successor, epoch: 2 }));
+  assert.isNull(order.successorStartSeconds(location, { ...successor, kind: "mediaTime" }));
+  assert.isNull(order.successorStartSeconds(location, media(4_000)));
+});
+
 test("後続の予約を待たせず、まだ書き込める隙間へ逆順の音を差し込む", () => {
   const order = new AudioReservationOrder();
   // 0 → 40 ms の実音は、来ていない 20 ms の音のために保留しない。
