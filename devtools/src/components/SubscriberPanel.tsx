@@ -902,6 +902,11 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 testId: "subscriber-audio-playback-jitter-ms",
               },
               {
+                label: "peakJitterMs",
+                value: formatMs(stats.audio.audioDelay.peakJitterMs),
+                testId: "subscriber-audio-playback-peak-jitter-ms",
+              },
+              {
                 label: "outputLeadMs",
                 value: formatMs(stats.audio.audioDelay.outputLeadMs),
                 testId: "subscriber-audio-playback-output-lead-ms",
@@ -1466,6 +1471,11 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 label: "jitterMs",
                 value: formatMs(stats.avSync.delays.audioDelay.jitterMs),
                 testId: "subscriber-av-sync-audio-target-jitter",
+              },
+              {
+                label: "peakJitterMs",
+                value: formatMs(stats.avSync.delays.audioDelay.peakJitterMs),
+                testId: "subscriber-av-sync-audio-target-peak-jitter",
               },
               {
                 label: "outputLeadMs",

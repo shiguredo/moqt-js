@@ -1,0 +1,219 @@
+/**
+ * 音声の到着に繰り返し現れる一時的な遅着から、jitter buffer が吸収すべき遅れを求める
+ *
+ * 音声は 1 フレームの遅着がそのまま 1 回の補間 (可聴の乱れ) になる。映像と同じ
+ * 「1 秒に 1 フレームの遅着を許す百分位」を直近 2 秒の窓へ掛けると、毎秒 1 回の遅着を
+ * 設計として受け入れることになり、遅着が止まると 2 秒で忘れる。実会議の統計
+ * (docs/investigations/playout-audio-jitter-2026-12-08.md) では、約 2 % の音声フレームが
+ * 50〜65 ms 遅れて届く経路でこの状態になり、補間と時間圧縮を繰り返していた。
+ *
+ * そこで WebRTC NetEq の UnderrunOptimizer と同じ統計を使う
+ * (https://webrtc.googlesource.com/src/+/dd414f9a218bd7f19cdff8a594733cd190488fa2/modules/audio_coding/neteq/underrun_optimizer.cc)。
+ * 上流の移植ではなく、考え方の採用である。上流の方式は将来変わり得る。
+ *
+ * - 区間 (`AUDIO_JITTER_PEAK_INTERVAL_MS`) ごとの遅れの最大値を 1 つの標本にする。
+ *   フレーム単位の百分位は「遅着するフレームの割合」を決めるが、聞こえるのは
+ *   「乱れる区間の割合」であるため、区間の最大値で数える
+ * - 標本は区間が進むたびに `AUDIO_JITTER_FORGET_FACTOR` 倍へ減衰させる。重みの合計は
+ *   約 59 区間 (約 30 秒) 分であり、毎秒 1 回の遅着も 10 秒に 1 回の遅着も同じ分布に残る
+ * - 重み付きの `AUDIO_JITTER_QUANTILE` 分位を目標にする。重みの 5 % に満たない
+ *   まれな停滞 (目安として 12 秒に 1 回より少ないもの) のために常時の待ちを増やさない
+ * - 目標は `AUDIO_JITTER_STEP_MS` の倍数へ切り上げる。分位そのものを目標にすると、
+ *   定義上 5 % の区間は目標を超える。同じ大きさの遅着が並ぶ経路では、切り上げた分が
+ *   その並びの幅を吸収する。目標が数 ms ずつ動いて再生位置を動かすことも防ぐ
+ * - 下げるときは、分位が刻みの半分を下回るまで 1 つ上の刻みに留まる。分位は標本の値を
+ *   飛び移るため、刻みの境界をまたぐ 2 つの値の間を往復すると、目標と再生位置
+ *   (時間圧縮と時間伸長) も往復する。上げる向きは待たない
+ *
+ * 上流と違う点が 2 つある。
+ *
+ * - 遅れは、直前と当該の 2 区間の最小値から測る (上流は直近 2 秒の最小値)。一時的な
+ *   遅着は、遅れた音の後に溜まった音がまとめて届き、同じ区間の中で元の水準へ戻る。
+ *   経路の遅れの水準が上がったまま戻らない場合と、TIMESTAMP の段差 (実測では到着が
+ *   乱れないまま 445 ms ずれた) では、区間の最小値も一緒に上がるため、標本は多くても
+ *   2 つしか大きくならない。水準の変化は基準の遅れが吸収するものであり、ここで覚えると、
+ *   その大きさの待ちを約 30 秒持ち続け、映像も同じだけ遅らせてしまう
+ * - 記録が約 30 秒分に満たない間は、足りない分を遅れ 0 の標本として数える。分位を
+ *   動かすには常に重みの 5 % (新しい標本で 3〜4 つ) が必要になり、起動直後の 1 回の
+ *   停滞や、上の 2 つの標本だけで目標が跳ねない
+ *
+ * ブラウザ API に依存せず、時刻は引数で受ける。
+ */
+
+/** 遅れの最大値を 1 つの標本にまとめる区間 (ミリ秒) */
+export const AUDIO_JITTER_PEAK_INTERVAL_MS = 500;
+
+/** 区間が 1 つ進むたびに過去の標本へ掛ける重み。約 59 区間 (約 30 秒) の記憶になる */
+export const AUDIO_JITTER_FORGET_FACTOR = 0.983;
+
+/** 目標にする、区間の最大値の重み付き分位 */
+export const AUDIO_JITTER_QUANTILE = 0.95;
+
+/** 目標を切り上げる刻み (ミリ秒) */
+export const AUDIO_JITTER_STEP_MS = 10;
+
+/** 減衰が釣り合ったときの重みの合計。記録がこれに満たない分は遅れ 0 として数える */
+const FULL_WEIGHT = 1 / (1 - AUDIO_JITTER_FORGET_FACTOR);
+
+/** 重みがこれを下回った標本は分位へ影響しないため捨てる (約 270 区間後) */
+const MIN_PEAK_WEIGHT = 0.01;
+
+/** 確定した区間の最大の遅れ */
+interface Peak {
+  readonly jitterMs: number;
+  /** 分位での重み。確定した直後が 1 で、区間が進むたびに減衰する */
+  weight: number;
+}
+
+/** 進行中の区間 */
+interface OpenInterval {
+  readonly startedAtMs: number;
+  /** 区間に届いたすべての出力の「復号の出力の時刻 - TIMESTAMP」の最小値 (ミリ秒) */
+  minOffsetMs: number;
+  /** 通常の周期で届いた出力の同じ値の最大値 (ミリ秒)。まだ無ければ null */
+  maxOffsetMs: number | null;
+}
+
+export class AudioJitterEstimator {
+  private readonly maxJitterMs: number;
+  // 確定した区間の標本。古い順に並ぶ
+  private readonly peaks: Peak[] = [];
+  private open: OpenInterval | null = null;
+  // 直前の区間の最小値 (ミリ秒)。区間が連続していなければ null
+  private previousMinOffsetMs: number | null = null;
+  // 直前に返した目標 (ミリ秒)。下げる向きの往復を防ぐために持つ
+  private lastTargetMs: number | null = null;
+
+  /**
+   * @param maxJitterMs - 学習する遅れの上限 (ミリ秒)。これを超える遅れは再生遅延では
+   *   吸収できないため、分布へ入れない
+   */
+  constructor(maxJitterMs: number) {
+    this.maxJitterMs = maxJitterMs;
+  }
+
+  /**
+   * 復号出力を 1 つ記録する
+   *
+   * 水準 (区間の最小値) はすべての出力から求める。停滞の後にまとめて届いた後続が、
+   * 元の水準へ戻ったことを示すためである。遅れの最大値は `regular` の出力だけから
+   * 求める。停滞の後は最初に届いた出力が最も遅れているため、それだけで停滞の長さを
+   * 学習できる。追いつき中の古い出力は遅着ではないため、最大値に使わない。
+   *
+   * @param atMs - 復号の出力の時刻 (ミリ秒)
+   * @param offsetMs - 復号の出力の時刻 - TIMESTAMP (ミリ秒)
+   * @param regular - 通常の周期で届いた出力か (まとめて届いた後続と追いつき中は false)
+   */
+  observe(atMs: number, offsetMs: number, regular: boolean): void {
+    if (!Number.isFinite(atMs) || !Number.isFinite(offsetMs)) return;
+    const open = this.open;
+    if (open !== null && atMs < open.startedAtMs) {
+      // 時計が戻った。進行中の区間は長さを決められないため、確定させずに取り直す
+      this.open = null;
+      this.previousMinOffsetMs = null;
+    } else if (open !== null && atMs - open.startedAtMs >= AUDIO_JITTER_PEAK_INTERVAL_MS) {
+      this.close(open);
+      // 区間 1 つ分より長く何も届かなかった。古い水準を次の区間の起点にしない
+      this.previousMinOffsetMs =
+        atMs - open.startedAtMs >= 2 * AUDIO_JITTER_PEAK_INTERVAL_MS ? null : open.minOffsetMs;
+    }
+    this.open ??= { startedAtMs: atMs, minOffsetMs: offsetMs, maxOffsetMs: null };
+    this.open.minOffsetMs = Math.min(this.open.minOffsetMs, offsetMs);
+    if (regular) {
+      this.open.maxOffsetMs = Math.max(this.open.maxOffsetMs ?? offsetMs, offsetMs);
+    }
+  }
+
+  /**
+   * 吸収すべき遅れ (ミリ秒)。まだ何も記録していなければ null
+   *
+   * 進行中の区間は、確定した分布の分位を上げる場合だけ含める。区間の始めは最大値が
+   * まだ小さく、そのまま含めると区間のたびに目標が下がって戻る。上げる向きは待たない:
+   * 遅着は届いた時点で予約に穴を作っており、その音から深さを取り直せる。
+   */
+  targetMs(): number | null {
+    const openJitterMs = this.open === null ? null : this.jitterOf(this.open);
+    if (this.peaks.length === 0 && openJitterMs === null) return null;
+    let quantileMs = weightedQuantile(this.peaks, AUDIO_JITTER_QUANTILE);
+    if (openJitterMs !== null && openJitterMs > quantileMs) {
+      quantileMs = weightedQuantile(
+        [...this.peaks, { jitterMs: openJitterMs, weight: 1 }],
+        AUDIO_JITTER_QUANTILE,
+      );
+    }
+    let targetMs = Math.ceil(quantileMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
+    const last = this.lastTargetMs;
+    if (
+      last !== null &&
+      targetMs < last &&
+      targetMs > 0 &&
+      quantileMs > targetMs - AUDIO_JITTER_STEP_MS / 2
+    ) {
+      // 刻みの上半分にいる間は 1 つ上に留まる。2 つ以上離れていれば、その手前までは下げる。
+      // 遅れが全く無い (分位が 0 の) ときは、留まる理由が無いため 0 まで下げる
+      targetMs = Math.min(last, targetMs + AUDIO_JITTER_STEP_MS);
+    }
+    this.lastTargetMs = targetMs;
+    return targetMs;
+  }
+
+  /** 記録をすべて消す (基準の取り直し、購読のやり直し) */
+  reset(): void {
+    this.peaks.length = 0;
+    this.open = null;
+    this.previousMinOffsetMs = null;
+    this.lastTargetMs = null;
+  }
+
+  /**
+   * 区間の最大の遅れ (ミリ秒)。通常の周期の出力がまだ無いか、吸収できない大きさなら null
+   *
+   * 直前の区間の最小値も起点に含める。遅着が区間の境界をまたいでも、遅れる前の水準から
+   * 測るためである。
+   */
+  private jitterOf(interval: OpenInterval): number | null {
+    if (interval.maxOffsetMs === null) return null;
+    const baselineMs = Math.min(
+      interval.minOffsetMs,
+      this.previousMinOffsetMs ?? interval.minOffsetMs,
+    );
+    const jitterMs = interval.maxOffsetMs - baselineMs;
+    return jitterMs <= this.maxJitterMs ? jitterMs : null;
+  }
+
+  /** 進行中の区間を確定し、それより古い標本を減衰させる */
+  private close(open: OpenInterval): void {
+    const jitterMs = this.jitterOf(open);
+    this.open = null;
+    // 通常の周期の出力が無かった区間は、遅着があったとも無かったとも言えない
+    if (jitterMs === null) return;
+    for (const peak of this.peaks) peak.weight *= AUDIO_JITTER_FORGET_FACTOR;
+    while ((this.peaks[0]?.weight ?? 1) < MIN_PEAK_WEIGHT) this.peaks.shift();
+    this.peaks.push({ jitterMs, weight: 1 });
+  }
+}
+
+/**
+ * 重み付きの分位 (nearest-rank 法)
+ *
+ * 重みの合計が `FULL_WEIGHT` に満たない分は、遅れ 0 の標本として先に数える。小さい方から
+ * 重みを足し、合計の `ratio` に達した最初の値を返す。
+ */
+function weightedQuantile(
+  samples: readonly { readonly jitterMs: number; readonly weight: number }[],
+  ratio: number,
+): number {
+  const sorted = [...samples].sort((left, right) => left.jitterMs - right.jitterMs);
+  let recorded = 0;
+  for (const sample of sorted) recorded += sample.weight;
+  const total = Math.max(recorded, FULL_WEIGHT);
+  // 浮動小数点の誤差で、最後の標本まで足しても閾値に届かないことを避ける
+  const threshold = total * ratio - total * 1e-12;
+  let accumulated = total - recorded;
+  if (accumulated >= threshold) return 0;
+  for (const sample of sorted) {
+    accumulated += sample.weight;
+    if (accumulated >= threshold) return sample.jitterMs;
+  }
+  return sorted[sorted.length - 1]?.jitterMs ?? 0;
+}

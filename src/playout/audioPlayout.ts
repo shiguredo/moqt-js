@@ -18,6 +18,8 @@ export function arrivalPlayoutDelaySeconds(
 }
 /** 連続予約の丸め誤差を吸収する範囲。過去の音にはスナップしない。 */
 const AUDIO_PLAYOUT_SNAP_SECONDS = 0.0005;
+/** 媒体が連続しているとみなす TIMESTAMP の差。整数マイクロ秒への丸めだけを許す。 */
+const AUDIO_PLAYOUT_CONTIGUOUS_MICROSECONDS = 1 + 1e-6;
 /** 出力時計の観測ノイズを均す時定数。定常の小さなずれも残さない。 */
 export const AUDIO_CLOCK_SMOOTHING_MS = 100;
 export const AUDIO_CLOCK_MAX_CHANGE_MS = 80;
@@ -56,6 +58,8 @@ export interface AudioPlayoutCommit {
 interface PlayoutAnchor {
   time: number;
   timestampMicroseconds: number;
+  /** 直前に確定した音の媒体上の終端。次の音が連続しているかの判定に使う */
+  endTimestampMicroseconds: number;
 }
 interface PendingPlayout {
   decision: Extract<AudioPlayoutDecision, { kind: "play" }>;
@@ -69,6 +73,12 @@ interface PendingPlayout {
  * 時刻基準と到着基準は目標の作り方だけを変え、予約・上限・伸縮は同じ規則を使う。
  * schedule は計画を作るだけであり、PCM の投入に失敗しても補正を巻き戻す必要がない。
  * commit は投入済みの開始と長さを一度に受け取り、時計の対応と統計を同時に更新する。
+ *
+ * 時刻基準でも、媒体が連続していて予約が途切れていない間は、目標が後ろへ動いても
+ * 直前の音の終端へつなぐ。目標は揺らぎの推定、出力の先行量、基準の遅れ、A/V 同期の
+ * 補償で動く。動くたびに穴を空けると、欠けていない音に補間の継ぎ目が入り、数 ms の
+ * 位相の飛びとして聞こえる。足りない深さは時間伸長で戻す (NetEq の PreemptiveExpand と
+ * 同じ考え方)。穴を空けるのは、媒体が実際に欠けたときと、予約が尽きたときだけである。
  */
 export class AudioPlayoutScheduler {
   private anchor: PlayoutAnchor | null = null;
@@ -155,11 +165,21 @@ export class AudioPlayoutScheduler {
       }
       if (nowSeconds + this.minLeadSeconds - desired >= 0.01 - EPSILON_SECONDS) rebased = true;
     }
+    // 欠けていない媒体の続きを、まだ鳴り終えていない予約の終端へ書ける状態。
+    const continuous =
+      basis === "timestamp" &&
+      previousEnd !== null &&
+      previousEnd + EPSILON_SECONDS >= earliest &&
+      this.anchor !== null &&
+      timestampMicroseconds !== null &&
+      Math.abs(timestampMicroseconds - this.anchor.endTimestampMicroseconds) <=
+        AUDIO_PLAYOUT_CONTIGUOUS_MICROSECONDS;
     let startAt = Math.max(desired, earliest);
     if (
       previousEnd !== null &&
-      previousEnd >= nowSeconds &&
-      startAt - previousEnd <= AUDIO_PLAYOUT_SNAP_SECONDS + EPSILON_SECONDS
+      (continuous ||
+        (previousEnd >= nowSeconds &&
+          startAt - previousEnd <= AUDIO_PLAYOUT_SNAP_SECONDS + EPSILON_SECONDS))
     )
       startAt = previousEnd;
     // 音質判定で圧縮を断る場合も、未加工の終端が上限を越えない。
@@ -179,8 +199,9 @@ export class AudioPlayoutScheduler {
         ? Math.min(errorSeconds, durationSeconds / 2, slack)
         : 0;
     // 浅いキューは停止を挟まずに伸ばす。同じ誤差の符号で圧縮と伸長を排他的に選ぶ。
+    // 時刻基準では、穴を空けずに終端へつないだ音だけが目標より早くなる。
     const expandSeconds =
-      basis === "arrival" && -errorSeconds > deadband + EPSILON_SECONDS
+      (basis === "arrival" || continuous) && -errorSeconds > deadband + EPSILON_SECONDS
         ? Math.min(
             -errorSeconds,
             durationSeconds,
@@ -225,6 +246,8 @@ export class AudioPlayoutScheduler {
         : {
             time: this.lastEnd - pending.durationSeconds,
             timestampMicroseconds: pending.timestampMicroseconds,
+            endTimestampMicroseconds:
+              pending.timestampMicroseconds + pending.durationSeconds * 1_000_000,
           };
     this.compressedSeconds += Math.max(0, pending.durationSeconds - actual.playedSeconds);
     this.expandedSeconds += Math.max(0, actual.playedSeconds - pending.durationSeconds);

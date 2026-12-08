@@ -677,8 +677,9 @@ interface MediaPlayoutStats {
 各項目を `null` にする。`avSync.skewMs` は別々に採った直近の出力実績の差であり、
 短い欠落中は前の実音の値が残る場合がある。どちらも、スピーカーの音や画面の発光を測定した値ではない。
 
-`jitterMs` と `outputLeadMs` は観測が無ければ null であり、`targetMs` は実際に適用した
-自動予算である。音声だけの購読では `audio.minDelayMs` (既定 50 ms) にする。catalog の下限と同期の補償は別に
+`jitterMs`、`peakJitterMs`、`outputLeadMs` は観測が無ければ null であり、`targetMs` は実際に
+適用した自動予算である。A/V では `jitterMs` と `peakJitterMs` の大きい方に `outputLeadMs` を足す。
+`jitterMs` だけでは 100 ms を超えず、繰り返す遅着 (`peakJitterMs`) があるときだけ超える。音声だけの購読では `audio.minDelayMs` (既定 50 ms) にする。catalog の下限と同期の補償は別に
 `avSync.delays` で読み、実際の待ちとずれは `audio.timing` と併せて読む。
 
 ## 音声出力の準備

@@ -58,6 +58,7 @@ import {
   AudioClockBridge,
   AudioPlayoutScheduler,
 } from "./audioPlayout";
+import { AUDIO_JITTER_STEP_MS } from "./audioJitterEstimator";
 import { AudioPlayoutTimingStats } from "./audioPlayoutTimingStats";
 import {
   AUDIO_PLAYOUT_DELAY_FLOOR_MS,
@@ -491,23 +492,26 @@ test("TIMESTAMP が正しいときは、目標の時刻に従って鳴らし、�
       `出力のバッファ ${outputLeadMs} ms: 並べ直さないこと`,
     );
     // 目標の時刻は AudioClockBridge で実際に鳴る位置へ換算するため、出力のバッファの分は
-    // 到着からの時間に乗らない (予約できる最も早い時刻より前には鳴らせない)
-    assert.closeTo(
-      result.startDelayP50,
-      Math.max(TARGET_LATENCY_MS, AUDIO_PLAYOUT_MIN_LEAD_SECONDS * 1_000 + outputLeadMs),
-      1.5,
-      "表示の遅れどおりに鳴ること",
+    // 到着からの時間に乗らない (予約できる最も早い時刻より前には鳴らせない)。予約できる
+    // 最も早い時刻が targetLatency を超える出力では、その上に到着の揺らぎの分を 1 刻みだけ
+    // 持つ。この模擬の揺らぎは ±0.25 ms であり、刻み (`AUDIO_JITTER_STEP_MS`) へ切り上がる。
+    // 揺らぎの分が無いと、わずかに遅れた音がすべて予約の締切を過ぎる
+    const audioDelayMs = Math.max(
+      TARGET_LATENCY_MS,
+      AUDIO_PLAYOUT_MIN_LEAD_SECONDS * 1_000 + outputLeadMs + AUDIO_JITTER_STEP_MS,
     );
+    assert.closeTo(result.startDelayP50, audioDelayMs, 1.5, "表示の遅れどおりに鳴ること");
     assert.isAtLeast(result.startDelayP50, AUDIO_PLAYOUT_DELAY_FLOOR_MS, "下限を下回らないこと");
     assert.equal(result.missedFrames, 0);
     assert.equal(result.playoutRebases, 0, "並べ直さないこと");
     assert.equal(result.sharedBaseFrames, result.playedFrames, "基準を共有したままであること");
-    // 基準を共有する場合は、音声 40 ms と映像 13.4 ms の差をそのまま補償する。
+    // 基準を共有する場合は、音声 40 ms と映像 13.4 ms の差をそのまま補償する。音声の
+    // 表示の遅れが映像 (targetLatency) を超える出力では、その差も映像へ足して揃える
     assert.closeTo(
       result.videoSyncExtraMaxMs,
-      AUDIO_BASE_MS - VIDEO_BASE_MS,
+      AUDIO_BASE_MS - VIDEO_BASE_MS + (audioDelayMs - TARGET_LATENCY_MS),
       1.5,
-      "映像へ基準の差の分だけ遅延を足すこと",
+      "映像へ基準の差と表示の遅れの差の分だけ遅延を足すこと",
     );
     assert.isAtMost(result.steadyAvDifferenceP50Ms, 50, "A/V のずれが 50 ms 以内であること");
   }

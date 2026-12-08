@@ -509,9 +509,11 @@ test("setIntentionalDelayMs: 負の値はエラーになる", () => {
 });
 
 test("getStats: 未観測の揺らぎと出力時計は null、音声のみの予算は 50 ms である", () => {
+  // 揺らぎは直近 2 秒の百分位 (jitterMs) と、繰り返す遅着の推定 (peakJitterMs) の 2 つを返す
   const playout = createMediaPlayout({ audio: {} });
   assert.deepEqual(playout.getStats().audio?.delay, {
     jitterMs: null,
+    peakJitterMs: null,
     outputLeadMs: null,
     targetMs: 50,
   });

@@ -9,6 +9,10 @@
 import type { SectionHelp } from "./StatsView";
 import { LATENCY_SEGMENTS, type LatencySegment } from "../utils/latencyBreakdown";
 import {
+  AUDIO_JITTER_PEAK_INTERVAL_MS,
+  AUDIO_JITTER_STEP_MS,
+} from "../../../src/playout/audioJitterEstimator";
+import {
   AUDIO_PLAYOUT_DELAY_FLOOR_MS,
   AUDIO_PLAYOUT_ARRIVAL_DELAY_MS,
   PLAYOUT_BASE_DRIFT_CONFIRM_MS,
@@ -185,7 +189,7 @@ export const AV_SYNC_HELP: SectionHelp = {
     },
     {
       term: "jitterDelayMs",
-      description: `Jitter buffer delay of the track (ms). Audio uses recent arrival jitter plus measured output lead, within ${AUDIO_PLAYOUT_DELAY_FLOOR_MS}–${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS} ms. This is the timeline estimate; Audio Playback shows the budget applied to its scheduling mode. Video uses the recent jitter percentile that keeps late frames within the budget.`,
+      description: `Jitter buffer delay of the track (ms). Audio adds the measured output lead to the larger of two jitter estimates: the recent arrival jitter percentile, which alone never raises the delay above ${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS} ms, and the recurring late-arrival estimate (peakJitterMs), which can raise it further. The floor is ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms. This is the timeline estimate; Audio Playback shows the budget applied to its scheduling mode. Video uses the recent jitter percentile that keeps late frames within the budget.`,
     },
     {
       term: "syncExtraDelayMs",
@@ -452,8 +456,8 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
         "Result of the last drain, in ms: reserved sound played while waiting, sound remaining at the wait limit, time waited, and the requested wait limit. A repair without a confirmed acceptance is not counted as played or cut. drainCutMs matches the increase of missedByReason.stopped. - before the first stop.",
     },
     {
-      term: "targetMs / jitterMs / outputLeadMs",
-      description: `The configured buffering target for the current scheduling mode, recent arrival jitter and output-clock lead (ms). Shared audio uses ${AUDIO_PLAYOUT_DELAY_FLOOR_MS}–${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS} ms; audio-only playout uses ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms. A resynchronization can temporarily reduce actual depth while it recovers. This target does not report that transient depth. Output lead is unknown without a valid output timestamp. Total capture-to-output delay also includes delivery and queued audio.`,
+      term: "targetMs / jitterMs / peakJitterMs / outputLeadMs",
+      description: `The configured buffering target for the current scheduling mode, recent arrival jitter (percentile over the last 2 s), recurring late-arrival estimate and output-clock lead (ms). peakJitterMs is the 95th percentile of the largest lateness in each ${AUDIO_JITTER_PEAK_INTERVAL_MS} ms interval over roughly the last 30 s, rounded up to ${AUDIO_JITTER_STEP_MS} ms; it is measured from the level of the surrounding intervals, so a lasting shift of the path delay or of TIMESTAMP is not counted. Shared audio uses at least ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms and goes above ${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS} ms only when peakJitterMs plus the output lead requires it; audio-only playout uses ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms. A resynchronization can temporarily reduce actual depth while it recovers. This target does not report that transient depth. Output lead is unknown without a valid output timestamp. Total capture-to-output delay also includes delivery and queued audio.`,
     },
     {
       term: "stallCount / stallMs / overlappedArrivals",

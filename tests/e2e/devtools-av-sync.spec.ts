@@ -19,6 +19,7 @@ const AV_SYNC_ITEMS = {
   videoPresentation: "subscriber-av-sync-video-presentation",
   audioTarget: "subscriber-av-sync-audio-target",
   audioJitter: "subscriber-av-sync-audio-target-jitter",
+  audioPeakJitter: "subscriber-av-sync-audio-target-peak-jitter",
   audioOutputLead: "subscriber-av-sync-audio-output-lead",
   baseDifference: "subscriber-av-sync-base-difference",
   sharing: "subscriber-av-sync-sharing",
@@ -57,7 +58,7 @@ const EMPTY_DELAYS = {
   baseUnsharedReturnMs: null,
   presentationDelayCapMs: 0,
   // 到着と出力時計が未観測のため、予算は 50 ms、測定値は null とする
-  audioDelay: { targetMs: 50, jitterMs: null, outputLeadMs: null },
+  audioDelay: { targetMs: 50, jitterMs: null, peakJitterMs: null, outputLeadMs: null },
 } as const;
 
 test("window.moqtDevTools から同期の推定と遅延の内訳が読め、未購読では既定値になる", async ({
@@ -132,6 +133,7 @@ test("subscriber の画面に同期の推定と遅延の内訳を既定値で出
   // 到着と出力時計の観測が無いときの再生予算
   await expect(page.getByTestId(AV_SYNC_ITEMS.audioTarget)).toHaveText("50.0");
   await expect(page.getByTestId(AV_SYNC_ITEMS.audioJitter)).toHaveText("-");
+  await expect(page.getByTestId(AV_SYNC_ITEMS.audioPeakJitter)).toHaveText("-");
   await expect(page.getByTestId(AV_SYNC_ITEMS.audioOutputLead)).toHaveText("-");
   // 基準を共有できているかと、できていない理由
   await expect(page.getByTestId(AV_SYNC_ITEMS.baseDifference)).toHaveText("-");

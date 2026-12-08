@@ -64,6 +64,18 @@ test("出力の先行量と到着の揺らぎを足し、出力の都合で予�
   );
 });
 
+test("毎秒 1 回の遅着が続く経路では、遅着と出力の先行量の和を 100 ms で切らない", () => {
+  const timeline = timelineOf();
+  // 音声の 50 フレームに 1 つ (2 %) が 65 ms 遅れ、後続はその直後にまとめて届く。実会議で
+  // 補間と時間圧縮を繰り返していた到着の形である
+  drive(timeline, (stream, _mediaMs, index) => (stream === "audio" && index % 50 === 25 ? 65 : 0));
+  const delay = timeline.audioDelayStats();
+  assert.equal(delay.peakJitterMs, 70, "繰り返す遅着を 10 ms 刻みで覆うこと");
+  // 予約の締切は可聴時刻より出力の先行量 (43 ms) だけ手前にある。合計を 100 ms で切ると
+  // 遅着を吸収できる深さは 57 ms しか残らず、65 ms の遅着は毎回締切を過ぎて補間になる
+  assert.closeTo(delay.targetMs, 113, 0.01, "出力 43 ms を足し、100 ms を超えても確保すること");
+});
+
 test("一度の 180 ms の到着停滞を、回復後の恒常的な待ちへ移さない", () => {
   const timeline = timelineOf();
   drive(timeline, (_stream, mediaMs) => (mediaMs >= 3000 && mediaMs < 3180 ? 3180 - mediaMs : 0));

@@ -59,6 +59,7 @@ const AUDIO_PLAYBACK_ITEMS = {
   // 再生予算の目標・到着の揺らぎ・実出力の先行量
   targetMs: "subscriber-audio-playback-target-ms",
   jitterMs: "subscriber-audio-playback-jitter-ms",
+  peakJitterMs: "subscriber-audio-playback-peak-jitter-ms",
   outputLeadMs: "subscriber-audio-playback-output-lead-ms",
   // 受信側の追いつきの判定に使う値と、参考の生の遅れ
   decodeLagMs: "subscriber-audio-playback-catch-up-decode-lag",
@@ -157,6 +158,7 @@ test("subscriber の画面に音声の再生の観測を既定値で出す", asy
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.drainRequestedMs)).toHaveText("-");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.targetMs)).toHaveText("50.0");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.jitterMs)).toHaveText("-");
+  await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.peakJitterMs)).toHaveText("-");
   await expect(page.getByTestId(AUDIO_PLAYBACK_ITEMS.outputLeadMs)).toHaveText("-");
   // 追いつきの判定に使う遅れはまだ観測しておらず、上限は絶対値の下限 (60 ms) になる。
   // 生の遅れ (lagMs) は参考値として別に出す

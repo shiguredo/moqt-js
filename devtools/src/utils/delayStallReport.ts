@@ -109,6 +109,7 @@ export interface DelayStallStatsInput {
       /** 音声の再生予算の内訳 (jitter buffer の目標・揺らぎ・出力の先行量) */
       readonly audioDelay: {
         readonly jitterMs: number | null;
+        readonly peakJitterMs: number | null;
         readonly targetMs: number;
         readonly outputLeadMs: number | null;
       };
@@ -169,6 +170,7 @@ export interface DelayStallSample {
     readonly concealedMs: number;
     readonly targetDelayMs: number;
     readonly jitterMs: number | null;
+    readonly peakJitterMs: number | null;
     readonly outputLeadMs: number | null;
   } | null;
   readonly avSync: {
@@ -333,6 +335,7 @@ export function readDelayStallSample(stats: DelayStallStatsInput, tMs: number): 
             concealedMs: stats.audio.playoutConcealedMs,
             targetDelayMs: stats.avSync.delays.audioDelay.targetMs,
             jitterMs: stats.avSync.delays.audioDelay.jitterMs,
+            peakJitterMs: stats.avSync.delays.audioDelay.peakJitterMs,
             outputLeadMs: stats.avSync.delays.audioDelay.outputLeadMs,
           },
     avSync: {

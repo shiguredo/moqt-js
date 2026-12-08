@@ -70,7 +70,7 @@ const EMPTY_AV_SYNC: DelayStallStatsInput["avSync"] = {
   delays: {
     sharingBases: true,
     unsharedReason: "",
-    audioDelay: { jitterMs: null, targetMs: 100, outputLeadMs: null },
+    audioDelay: { jitterMs: null, peakJitterMs: null, targetMs: 100, outputLeadMs: null },
   },
 };
 
@@ -159,7 +159,7 @@ test("readDelayStallSample: 映像と音声の遅延と停止の値を取り出�
       presentationDelayMs: 70,
       delays: {
         ...EMPTY_AV_SYNC.delays,
-        audioDelay: { jitterMs: 20, targetMs: 100, outputLeadMs: 30 },
+        audioDelay: { jitterMs: 20, peakJitterMs: 70, targetMs: 100, outputLeadMs: 30 },
       },
     },
   });
@@ -200,6 +200,7 @@ test("readDelayStallSample: 映像と音声の遅延と停止の値を取り出�
   assert.equal(sample.audio?.skippedMs, 60);
   assert.equal(sample.audio?.rebases, 1);
   assert.equal(sample.audio?.targetDelayMs, 100);
+  assert.equal(sample.audio?.peakJitterMs, 70, "目標を決めた繰り返す遅着の推定も残すこと");
   assert.equal(sample.avSync.skewMs, -12);
   assert.equal(sample.avSync.presentationDelayMs, 70);
   assert.isTrue(sample.avSync.sharingBases);

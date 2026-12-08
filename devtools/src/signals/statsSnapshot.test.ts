@@ -193,7 +193,7 @@ test("buildSubscriberStats: 現在位置と照合時の根拠を区別して同�
       baseDriftLimitMs: 50,
       baseUnsharedReturnMs: 1_250,
       presentationDelayCapMs: 500,
-      audioDelay: { targetMs: 73, jitterMs: 30, outputLeadMs: 43 },
+      audioDelay: { targetMs: 73, jitterMs: 30, peakJitterMs: 30, outputLeadMs: 43 },
     },
   };
   assert.deepEqual(buildSubscriberStats(instance).avSync, instance.avSync.value);
@@ -348,6 +348,7 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
   instance.audioDelay.value = {
     ...EMPTY_AUDIO_DELAY,
     jitterMs: 30,
+    peakJitterMs: 30,
     outputLeadMs: 43,
     targetMs: 73,
   };
@@ -367,7 +368,12 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
     audio: {
       receiveDelayMs: number;
       maxReceiveDelayMs: number;
-      audioDelay: { targetMs: number; jitterMs: number | null; outputLeadMs: number | null };
+      audioDelay: {
+        targetMs: number;
+        jitterMs: number | null;
+        peakJitterMs: number | null;
+        outputLeadMs: number | null;
+      };
       playoutTiming: {
         gapCount: number;
         gapMs: number;
@@ -389,7 +395,12 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
   };
   assert.equal(json.audio.receiveDelayMs, 120.5);
   assert.equal(json.audio.maxReceiveDelayMs, 201.25);
-  assert.deepEqual(json.audio.audioDelay, { targetMs: 73, jitterMs: 30, outputLeadMs: 43 });
+  assert.deepEqual(json.audio.audioDelay, {
+    targetMs: 73,
+    jitterMs: 30,
+    peakJitterMs: 30,
+    outputLeadMs: 43,
+  });
   assert.deepEqual(json.audio.playoutTiming, {
     ...playoutTiming,
     // JSON へ直列化しても値は同じ (bigint などは無い)

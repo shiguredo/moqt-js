@@ -37,6 +37,7 @@ import { releaseSubscriberResources } from "../utils/subscriberResourceRelease";
 /** 音声の到着と出力時計がまだ観測されていないときの再生予算。 */
 export const EMPTY_AUDIO_DELAY: AudioPlayoutDelayStats = {
   jitterMs: null,
+  peakJitterMs: null,
   outputLeadMs: null,
   targetMs: AUDIO_PLAYOUT_DELAY_FLOOR_MS,
 };

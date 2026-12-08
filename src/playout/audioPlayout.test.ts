@@ -152,6 +152,25 @@ test("微小な目標移動は前の終端に接続し、大きな媒体の隙�
   assert.equal(next.totalGapSeconds, 0);
 });
 
+test("媒体が連続していれば目標が後ろへ動いても穴を作らず、足りない深さは伸長で戻す", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  const first = play(scheduler.schedule(0, 0, 0.02, target(0, 0.05)));
+  scheduler.commit(first, { startAt: first.startAt, playedSeconds: 0.02 });
+  // 目標が 30 ms 後ろへ動いた (揺らぎの推定や同期の補償が増えた) が、媒体は直前の音の続きで
+  // ある。目標の位置へ置くと、欠けていない音の間に 30 ms の穴ができて補間が入る
+  const next = play(scheduler.schedule(0.02, 20000, 0.02, target(0.02, 0.1)));
+  assert.closeTo(next.startAt, 0.07, EPSILON, "直前の音の終端へつなぐこと");
+  assert.equal(next.totalGapSeconds, 0, "穴を作らないこと");
+  assert.isAbove(next.expandSeconds, 0, "足りない深さは時間伸長で戻すこと");
+  scheduler.commit(next, { startAt: next.startAt, playedSeconds: 0.02 + next.expandSeconds });
+
+  // 媒体が実際に 1 フレーム欠けたときは、その長さの穴を残して目標の位置へ置く。つなぐと
+  // 欠けた分だけ再生位置が早まり、後から届いた音を差し込む場所も無くなる
+  const afterLoss = play(scheduler.schedule(0.06, 60000, 0.02, target(0.06, 0.14)));
+  assert.closeTo(afterLoss.startAt, 0.14, EPSILON, "欠けた後は目標の位置へ置くこと");
+  assert.isAbove(afterLoss.totalGapSeconds, 0, "欠けた媒体の分の穴を残すこと");
+});
+
 test("reset は未確定の計画を失効させるが累積実績を消さない", () => {
   const scheduler = new AudioPlayoutScheduler();
   const old = play(scheduler.schedule(0, 0, 0.02, target(0)));

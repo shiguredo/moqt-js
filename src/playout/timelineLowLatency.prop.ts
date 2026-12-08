@@ -1,6 +1,7 @@
 /** 遅延を増やす根拠を到着と実出力に限定し、入力の欠落や過去の待ちで積み上げない。 */
 import { assert } from "vite-plus/test";
 import { test, fc } from "@fast-check/vitest";
+import { AUDIO_JITTER_STEP_MS } from "./audioJitterEstimator";
 import { PlayoutTimeline } from "./timeline";
 
 test.prop([fc.array(fc.integer({ min: 0, max: 600 }), { minLength: 2, maxLength: 40 })])(
@@ -103,23 +104,37 @@ test.prop(
     ),
   ],
   { numRuns: 40 },
-)("出力時計と到着の任意の揺らぎでも、音声の予算は有限な 50〜100 ms に収まる", (arrivals) => {
-  const timeline = new PlayoutTimeline({ timeOriginMs: 0, maxQueuedFrames: 24 });
-  let previousArrivalMs = 0;
-  for (const [index, row] of arrivals.entries()) {
-    const timestampMs = 1000 + index * 20;
-    const arrivalMs = Math.max(previousArrivalMs + 0.1, timestampMs + row.jitterMs);
-    previousArrivalMs = arrivalMs;
-    timeline.observe("audio", arrivalMs, timestampMs * 1000);
-    timeline.observeAudioOutputLead(row.leadMs, arrivalMs);
-    const delay = timeline.audioDelayStats();
-    assert.isTrue(Number.isFinite(delay.targetMs));
-    assert.isAtLeast(delay.targetMs, 50);
-    assert.isAtMost(delay.targetMs, 100);
-    assert.isAtLeast(delay.outputLeadMs ?? -1, 0);
-    assert.isAtMost(delay.outputLeadMs ?? Infinity, 150);
-  }
-});
+)(
+  "出力時計と到着の任意の揺らぎでも、音声の予算は観測した揺らぎと出力先行量の和を超えない",
+  (arrivals) => {
+    const timeline = new PlayoutTimeline({ timeOriginMs: 0, maxQueuedFrames: 24 });
+    let previousArrivalMs = 0;
+    // ここまでに与えた「到着 - TIMESTAMP」の最小・最大と、出力先行量の最大
+    let minOffsetMs = Infinity;
+    let maxOffsetMs = -Infinity;
+    let maxLeadMs = 0;
+    for (const [index, row] of arrivals.entries()) {
+      const timestampMs = 1000 + index * 20;
+      const arrivalMs = Math.max(previousArrivalMs + 0.1, timestampMs + row.jitterMs);
+      previousArrivalMs = arrivalMs;
+      minOffsetMs = Math.min(minOffsetMs, arrivalMs - timestampMs);
+      maxOffsetMs = Math.max(maxOffsetMs, arrivalMs - timestampMs);
+      maxLeadMs = Math.max(maxLeadMs, row.leadMs);
+      timeline.observe("audio", arrivalMs, timestampMs * 1000);
+      timeline.observeAudioOutputLead(row.leadMs, arrivalMs);
+      const delay = timeline.audioDelayStats();
+      assert.isTrue(Number.isFinite(delay.targetMs));
+      assert.isAtLeast(delay.targetMs, 50);
+      // 繰り返す遅着の分は 100 ms を超えてよいが、与えた揺らぎの幅 (刻みへ切り上げ) と
+      // 出力先行量の和までである。直近 2 秒の百分位だけで決まる分は 100 ms を超えない
+      const observedJitterMs =
+        Math.ceil((maxOffsetMs - minOffsetMs) / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
+      assert.isAtMost(delay.targetMs, Math.max(100, observedJitterMs + maxLeadMs) + 1e-9);
+      assert.isAtLeast(delay.outputLeadMs ?? -1, 0);
+      assert.isAtMost(delay.outputLeadMs ?? Infinity, 150);
+    }
+  },
+);
 
 test.prop([fc.array(fc.boolean(), { minLength: 100, maxLength: 300 })], { numRuns: 40 })(
   "媒体が欠落しても正常な到着の予算と同期を変えない",
