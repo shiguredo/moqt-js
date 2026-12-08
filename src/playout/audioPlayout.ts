@@ -10,6 +10,21 @@ export const AUDIO_PLAYOUT_BACKLOG_SECONDS =
 export const AUDIO_PLAYOUT_MIN_LEAD_SECONDS = 0.01;
 export const AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS = 0.003;
 export const AUDIO_PLAYOUT_MAX_LATENESS_SECONDS = 0.5;
+/**
+ * 供給不足とみなす間隔 (秒)
+ *
+ * 予定を過ぎて届いた音で予約が尽きることが、この間隔のうちに 2 回起きたら供給不足とみなす。
+ * 予定を過ぎて届く音がこの秒数無ければ解除する。1 回だけの遅着 (停止の後にまとめて届く場合を
+ * 含む) は供給不足にしない。
+ */
+export const AUDIO_PLAYOUT_STARVATION_SECONDS = 1;
+/**
+ * 供給不足の間に予約が尽きたとき、次の音を書ける最も早い位置より深く置く長さ (秒)
+ *
+ * Opus の 1 フレーム分である。補間 1 回がこの分だけ長くなる代わりに、次に届くまでの不足を
+ * 覆える。時間伸長が成立しない音が続いても、届くたびに尽きることを防ぐ。
+ */
+export const AUDIO_PLAYOUT_STARVATION_RESUME_SECONDS = 0.02;
 export function arrivalPlayoutDelaySeconds(
   learnedDelaySeconds: number,
   minimumDelayMs = AUDIO_PLAYOUT_DELAY_FLOOR_MS,
@@ -67,6 +82,56 @@ interface PendingPlayout {
   durationSeconds: number;
   targetSeconds: number;
   rebased: boolean;
+  /** 計画を作った時刻。供給不足の判定は確定した計画の時刻だけで進める */
+  nowSeconds: number;
+  starvation: StarvationJudgement;
+}
+/** 1 つの音に対する供給不足の判定。確定するまで予約器の状態は変えない */
+interface StarvationJudgement {
+  /** 時刻基準の予定を過ぎて届いた音か */
+  late: boolean;
+  /** 予定を過ぎて届き、予約も尽きていた音か */
+  lateUnderrun: boolean;
+  /** この音を供給不足の状態として並べるか */
+  starving: boolean;
+}
+/** 伸縮の量を決める入力 (秒) */
+interface StretchInput {
+  /** 開始位置と合わせ先の差。正なら合わせ先より遅い */
+  errorSeconds: number;
+  /** この差までは波形を加工しない */
+  deadbandSeconds: number;
+  /** 加工する前の音の長さ */
+  durationSeconds: number;
+  /** 書ける最も早い位置より先に残っている予約の長さ。圧縮で削れる上限 */
+  slackSeconds: number;
+  /** 伸長しても予約の上限を越えない長さ */
+  roomSeconds: number;
+  /** 合わせ先より遅い音を圧縮してよいか */
+  mayCompress: boolean;
+  /** 合わせ先より早い音を伸長してよいか */
+  mayExpand: boolean;
+}
+
+/**
+ * 合わせ先との差から、圧縮と伸長の量を決める
+ *
+ * 同じ誤差の符号で圧縮と伸長を排他的に選ぶ。圧縮は音の半分と予約の余裕まで、伸長は音の
+ * 長さと予約の上限までに抑える。浅いキューは、停止を挟まずに伸長で深さを戻す。
+ */
+function planStretch(input: StretchInput): { compressSeconds: number; expandSeconds: number } {
+  const { errorSeconds, deadbandSeconds, durationSeconds, slackSeconds, roomSeconds } = input;
+  const compressSeconds =
+    input.mayCompress &&
+    errorSeconds + EPSILON_SECONDS >= deadbandSeconds &&
+    slackSeconds > EPSILON_SECONDS
+      ? Math.min(errorSeconds, durationSeconds / 2, slackSeconds)
+      : 0;
+  const expandSeconds =
+    input.mayExpand && -errorSeconds > deadbandSeconds + EPSILON_SECONDS
+      ? Math.min(-errorSeconds, durationSeconds, roomSeconds)
+      : 0;
+  return { compressSeconds, expandSeconds };
 }
 
 /**
@@ -79,6 +144,31 @@ interface PendingPlayout {
  * 補償で動く。動くたびに穴を空けると、欠けていない音に補間の継ぎ目が入り、数 ms の
  * 位相の飛びとして聞こえる。足りない深さは時間伸長で戻す (NetEq の PreemptiveExpand と
  * 同じ考え方)。穴を空けるのは、媒体が実際に欠けたときと、予約が尽きたときだけである。
+ *
+ * 時刻基準の予定を過ぎて届いた音は、書ける最も早い位置へ置き、溜まった続きを圧縮して予定へ
+ * 戻す。1 回の遅着や停止はこれで戻る。しかし到着が再生より遅い状態が続くと (実時間の
+ * 80〜90 % でしか届かない経路)、届くたびに予約が尽き、わずかに溜まった音も圧縮で削るため、
+ * 1 かたまりごとに補間が入る。予定は過去にあり、圧縮しても近づけない。
+ *
+ * この状態を供給不足として扱う (`AUDIO_PLAYOUT_STARVATION_SECONDS`)。供給不足の間は、伸縮の
+ * 合わせ先を「到着 + 予算」と時刻基準の予定の遅い方にする。予算は揺らぎを吸収するために
+ * 学習した深さであり、基準の遅れ (直近の最小値) が遅れに追い付くまでは、いま届いた音から
+ * 測らないと深さが残らない。合わせ先より浅い音は圧縮せず、時間伸長で深さを戻す。
+ * 合わせ先を超えて溜まった分だけを圧縮する。供給不足の間にまた尽きたときは、次の音を
+ * 1 フレーム分 (`AUDIO_PLAYOUT_STARVATION_RESUME_SECONDS`) だけ深く置く。時間伸長は周期が
+ * 確かな音でしか成立せず、伸長だけでは不足を覆えない音が続くためである。
+ *
+ * NetEq も、直近の到着に遅れがある間は加速しない。DecisionLogic::ExpectedPacketAvailable は
+ * 再生の遅れが「目標 + 直近 2 秒の到着の遅れの最大値 + 20 ms」以上のときだけ Accelerate を
+ * 選ぶ。根拠は WebRTC dd414f9a218bd7f19cdff8a594733cd190488fa2 の NetEq の DecisionLogic で
+ * あり、上流の移植ではない。次の 2 点は上流と異なる。
+ *
+ * - 到着からの深さへ時間伸長で戻す。上流の PreemptiveExpand は再生の遅れが目標より小さい
+ *   ときだけ働き、遅着が続く間は働かない。ここでは到着基準の並べ方と同じ規則を使う
+ * - 尽きた後に 1 フレーム分だけ待つ。上流の PostponeDecode は、Expand が長く続いて減衰した
+ *   ときだけ復号の再開を待ち、短い Expand の後はすぐに再開する。上流は Merge で位相を
+ *   合わせて戻すが、この実装の出力側は 2 ms のクロスフェードで戻すため、短い補間でも
+ *   1 回ごとに継ぎ目が残る。回数を減らす方を優先する
  */
 export class AudioPlayoutScheduler {
   private anchor: PlayoutAnchor | null = null;
@@ -91,6 +181,12 @@ export class AudioPlayoutScheduler {
   private concealedSeconds = 0;
   private concealCount = 0;
   private latenessSeconds = 0;
+  /** 予定を過ぎて届いた音で予約が尽きた、最後の時刻 */
+  private lastLateUnderrunAt: number | null = null;
+  /** 予定を過ぎて届いた音を確定した、最後の時刻 */
+  private lastLateAt: number | null = null;
+  private starving = false;
+  private starvationCount = 0;
   private readonly minLeadSeconds: number;
 
   constructor(options: AudioPlayoutOptions = {}) {
@@ -117,6 +213,10 @@ export class AudioPlayoutScheduler {
   get lateness(): number {
     return this.latenessSeconds;
   }
+  /** 供給不足とみなした回数。続いている間は 1 回と数える */
+  get starvations(): number {
+    return this.starvationCount;
+  }
 
   schedule(
     nowSeconds: number,
@@ -134,12 +234,19 @@ export class AudioPlayoutScheduler {
         : "arrival";
     let desired: number;
     let rebased = false;
+    // 時刻基準で並べない音は、供給不足の判定を進めも解除もしない。
+    let starvation: StarvationJudgement = {
+      late: false,
+      lateUnderrun: false,
+      starving: this.starving,
+    };
     let limit =
       (basis === "timestamp"
         ? Math.max(target.delaySeconds, target.presentationDelaySeconds)
         : target.arrivalDelaySeconds) + AUDIO_PLAYOUT_BACKLOG_SECONDS;
     if (basis === "timestamp") {
       desired = target.targetStartSeconds ?? arrivalTarget;
+      starvation = this.judgeStarvation(nowSeconds, desired, previousEnd);
       // 共有時刻が大きく外れ、出力も途切れていた場合だけ到着の基準を取り直す。
       if (
         earliest - desired > AUDIO_PLAYOUT_MAX_LATENESS_SECONDS &&
@@ -174,7 +281,18 @@ export class AudioPlayoutScheduler {
       timestampMicroseconds !== null &&
       Math.abs(timestampMicroseconds - this.anchor.endTimestampMicroseconds) <=
         AUDIO_PLAYOUT_CONTIGUOUS_MICROSECONDS;
-    let startAt = Math.max(desired, earliest);
+    // 供給不足の間は、時刻基準の予定が過去にあっても到着から予算の深さを保つ。
+    const protectsDepth = basis === "timestamp" && starvation.starving;
+    const depthTarget = target.arrivalSeconds + target.delaySeconds;
+    // 尽きることが続いている間は、深さ 0 から再開しない。予算の深さは超えない。
+    const resumeAt =
+      protectsDepth && starvation.lateUnderrun
+        ? Math.min(
+            nowSeconds + this.minLeadSeconds + AUDIO_PLAYOUT_STARVATION_RESUME_SECONDS,
+            depthTarget,
+          )
+        : -Infinity;
+    let startAt = Math.max(desired, earliest, resumeAt);
     if (
       previousEnd !== null &&
       (continuous ||
@@ -189,25 +307,18 @@ export class AudioPlayoutScheduler {
     }
     const totalGapSeconds = previousEnd === null ? 0 : Math.max(0, startAt - previousEnd);
     const targetSeconds = basis === "timestamp" ? desired : arrivalTarget;
-    const errorSeconds = startAt - targetSeconds;
-    const slack = Math.max(0, (previousEnd ?? -Infinity) - nowSeconds - this.minLeadSeconds);
-    const deadband = target.stretchMinSeconds ?? AUDIO_PLAYOUT_STRETCH_MIN_SECONDS;
-    const compressSeconds =
-      errorSeconds + EPSILON_SECONDS >= deadband &&
-      slack > EPSILON_SECONDS &&
-      (basis === "timestamp" || totalGapSeconds <= EPSILON_SECONDS)
-        ? Math.min(errorSeconds, durationSeconds / 2, slack)
-        : 0;
-    // 浅いキューは停止を挟まずに伸ばす。同じ誤差の符号で圧縮と伸長を排他的に選ぶ。
-    // 時刻基準では、穴を空けずに終端へつないだ音だけが目標より早くなる。
-    const expandSeconds =
-      (basis === "arrival" || continuous) && -errorSeconds > deadband + EPSILON_SECONDS
-        ? Math.min(
-            -errorSeconds,
-            durationSeconds,
-            Math.max(0, nowSeconds + limit - startAt - durationSeconds),
-          )
-        : 0;
+    const { compressSeconds, expandSeconds } = planStretch({
+      errorSeconds:
+        startAt - (protectsDepth ? Math.max(targetSeconds, depthTarget) : targetSeconds),
+      deadbandSeconds: target.stretchMinSeconds ?? AUDIO_PLAYOUT_STRETCH_MIN_SECONDS,
+      durationSeconds,
+      slackSeconds: Math.max(0, (previousEnd ?? -Infinity) - nowSeconds - this.minLeadSeconds),
+      roomSeconds: Math.max(0, nowSeconds + limit - startAt - durationSeconds),
+      mayCompress: basis === "timestamp" || totalGapSeconds <= EPSILON_SECONDS,
+      // 時刻基準では、穴を空けずに終端へつないだ音と、供給不足の間の音だけが合わせ先より
+      // 早くなる。
+      mayExpand: basis === "arrival" || continuous || protectsDepth,
+    });
     const decision: Extract<AudioPlayoutDecision, { kind: "play" }> = {
       kind: "play",
       startAt,
@@ -216,8 +327,41 @@ export class AudioPlayoutScheduler {
       expandSeconds,
       totalGapSeconds,
     };
-    this.pending = { decision, timestampMicroseconds, durationSeconds, targetSeconds, rebased };
+    this.pending = {
+      decision,
+      timestampMicroseconds,
+      durationSeconds,
+      targetSeconds,
+      rebased,
+      nowSeconds,
+      starvation,
+    };
     return decision;
+  }
+
+  /**
+   * 時刻基準の予定に対して、この音を供給不足の状態として並べるかを判定する
+   *
+   * 遅着で予約が尽きることが `AUDIO_PLAYOUT_STARVATION_SECONDS` のうちに続いたら始める。
+   * 予定を過ぎて届く音が続く間と、止んでから同じ秒数の間は保つ。
+   */
+  private judgeStarvation(
+    nowSeconds: number,
+    desired: number,
+    previousEnd: number | null,
+  ): StarvationJudgement {
+    const writable = nowSeconds + this.minLeadSeconds;
+    const late = writable > desired + EPSILON_SECONDS;
+    const lateUnderrun =
+      late &&
+      previousEnd !== null &&
+      writable - previousEnd > AUDIO_PLAYOUT_SNAP_SECONDS + EPSILON_SECONDS;
+    const recent = (atSeconds: number | null): boolean =>
+      atSeconds !== null && nowSeconds - atSeconds <= AUDIO_PLAYOUT_STARVATION_SECONDS;
+    const starving =
+      (lateUnderrun && recent(this.lastLateUnderrunAt)) ||
+      (this.starving && (late || recent(this.lastLateAt)));
+    return { late, lateUnderrun, starving };
   }
 
   commit(
@@ -253,6 +397,11 @@ export class AudioPlayoutScheduler {
     this.expandedSeconds += Math.max(0, actual.playedSeconds - pending.durationSeconds);
     this.latenessSeconds = Math.max(0, actual.startAt - pending.targetSeconds);
     if (pending.rebased) this.rebaseCount++;
+    const { late, lateUnderrun, starving } = pending.starvation;
+    if (lateUnderrun) this.lastLateUnderrunAt = pending.nowSeconds;
+    if (late) this.lastLateAt = pending.nowSeconds;
+    if (starving && !this.starving) this.starvationCount++;
+    this.starving = starving;
   }
 
   /** 出力側が描画した実績だけを数える。予定した補間量は持たない。 */
@@ -271,6 +420,9 @@ export class AudioPlayoutScheduler {
     this.lastEnd = null;
     this.pending = null;
     this.latenessSeconds = 0;
+    this.lastLateUnderrunAt = null;
+    this.lastLateAt = null;
+    this.starving = false;
   }
 }
 

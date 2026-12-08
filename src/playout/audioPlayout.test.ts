@@ -171,6 +171,140 @@ test("媒体が連続していれば目標が後ろへ動いても穴を作ら�
   assert.isAbove(afterLoss.totalGapSeconds, 0, "欠けた媒体の分の穴を残すこと");
 });
 
+/**
+ * 予算 200 ms の時刻基準の目標
+ *
+ * 到着は `now` と同じ時刻とする。到着から予算の深さを保つ位置は `now + 0.2` になる。
+ */
+function timedTarget(now: number, targetStartSeconds: number): AudioPlayoutTarget {
+  return {
+    arrivalSeconds: now,
+    targetStartSeconds,
+    enforceTarget: true,
+    delaySeconds: 0.2,
+    arrivalDelaySeconds: 0.1,
+    presentationDelaySeconds: 0.2,
+  };
+}
+
+/**
+ * 予定どおりの 1 フレームを鳴らした後、次のフレームが予定を約 300 ms 過ぎて届く状態を作る
+ *
+ * 媒体は 20 ms ごとに連続し、添字 i のフレームの予定は `1.2 + i * 0.02` 秒である。
+ * 戻り値の時点で、遅着で予約が尽きた回数は 1 回 (時刻 1.5 秒) である。
+ */
+function startWithOneLateUnderrun(scheduler: AudioPlayoutScheduler): void {
+  const first = play(scheduler.schedule(1, 0, 0.02, timedTarget(1, 1.2)));
+  scheduler.commit(first, { startAt: first.startAt, playedSeconds: 0.02 });
+  // 予定 (1.22 秒) を過ぎた 1.5 秒に届く。予約は 1.22 秒で尽きている
+  const late = play(scheduler.schedule(1.5, 20_000, 0.02, timedTarget(1.5, 1.22)));
+  assert.closeTo(late.startAt, 1.51, EPSILON, "尽きた後の音は書ける最も早い位置へ置くこと");
+  assert.equal(late.expandSeconds, 0, "1 回目の遅着では伸長しないこと");
+  scheduler.commit(late, { startAt: late.startAt, playedSeconds: 0.02 });
+}
+
+test("遅着で予約が尽きることが続く間は、圧縮を止めて到着から予算の深さへ戻す", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  startWithOneLateUnderrun(scheduler);
+  // 1 回目の遅着と一緒に届いた続きは、従来どおり予定へ戻すために圧縮を求める
+  const firstClump = play(scheduler.schedule(1.5, 40_000, 0.02, timedTarget(1.5, 1.24)));
+  assert.isAbove(firstClump.compressSeconds, 0, "1 回だけの遅着では予定へ戻すこと");
+  scheduler.commit(firstClump, { startAt: firstClump.startAt, playedSeconds: 0.02 });
+  assert.equal(scheduler.starvations, 0);
+
+  // 100 ms 後に再び予約が尽きてから届く。到着が再生に追い付いていない (供給不足)。
+  // 書ける最も早い位置 (1.61 秒) へ置くと、次に届くまでにまた尽きる
+  const second = play(scheduler.schedule(1.6, 60_000, 0.02, timedTarget(1.6, 1.26)));
+  assert.closeTo(second.startAt, 1.63, EPSILON, "1 フレーム分だけ深く置くこと");
+  assert.closeTo(second.totalGapSeconds, 0.08, EPSILON);
+  assert.equal(second.compressSeconds, 0);
+  assert.closeTo(second.expandSeconds, 0.02, EPSILON, "尽きた直後の音から伸長を求めること");
+  scheduler.commit(second, { startAt: second.startAt, playedSeconds: 0.025 });
+  assert.equal(scheduler.starvations, 1);
+
+  // 溜まっていた続きがまとめて届く。時刻基準の予定は過去にあるが、到着から予算の深さ
+  // (1.6 + 0.2 = 1.8 秒) に届くまでは圧縮せず、伸長を求める。伸長は成立しなかったとする
+  let compressedAt: number | null = null;
+  for (let index = 4; index < 16; index++) {
+    const decision = play(
+      scheduler.schedule(1.6, index * 20_000, 0.02, timedTarget(1.6, 1.2 + index * 0.02)),
+    );
+    assert.equal(decision.totalGapSeconds, 0, "連続する媒体の間に穴を作らないこと");
+    if (decision.startAt < 1.8 - 0.02 - 1e-6) {
+      assert.equal(decision.compressSeconds, 0, "深さが足りない間は圧縮しないこと");
+      assert.isAbove(decision.expandSeconds, 0, "深さが足りない間は伸長を求めること");
+    }
+    if (decision.compressSeconds > 0) compressedAt ??= decision.startAt;
+    scheduler.commit(decision, { startAt: decision.startAt, playedSeconds: 0.02 });
+  }
+  // 予算の深さ (1.8 秒) を不感帯 (20 ms) 以上超えた最初の音 (1.835 秒) から圧縮する
+  assert.closeTo(valueOf(compressedAt), 1.835, 1e-6, "予算を超えた分から圧縮を始めること");
+
+  // 供給不足の間にまた尽きた。予算が 25 ms しか無いときは、予算の深さ (1.9 + 0.025 秒) を
+  // 超えてまで深くは置かない
+  const shallow = play(
+    scheduler.schedule(1.9, 320_000, 0.02, { ...timedTarget(1.9, 1.52), delaySeconds: 0.025 }),
+  );
+  assert.closeTo(shallow.startAt, 1.925, EPSILON, "予算より深く置かないこと");
+  assert.equal(scheduler.starvations, 1, "続いている間は 1 回と数えること");
+});
+
+test("1 秒を超えて離れた遅着は供給不足とみなさない", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  startWithOneLateUnderrun(scheduler);
+  // 1.1 秒後に、媒体が飛んだ後の音が予定 (2.3 秒) を過ぎて届く。予約は尽きている
+  const second = play(scheduler.schedule(2.6, 1_100_000, 0.02, timedTarget(2.6, 2.3)));
+  assert.closeTo(second.startAt, 2.61, EPSILON);
+  assert.equal(second.expandSeconds, 0, "伸長を求めないこと");
+  scheduler.commit(second, { startAt: second.startAt, playedSeconds: 0.02 });
+  const clump = play(scheduler.schedule(2.6, 1_120_000, 0.02, timedTarget(2.6, 2.32)));
+  assert.isAbove(clump.compressSeconds, 0, "従来どおり圧縮で予定へ戻すこと");
+  assert.equal(scheduler.starvations, 0);
+});
+
+test("遅着が 1 秒無ければ供給不足を解除し、時刻基準の目標だけへ戻す", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  startWithOneLateUnderrun(scheduler);
+  const second = play(scheduler.schedule(1.6, 40_000, 0.02, timedTarget(1.6, 1.24)));
+  assert.isAbove(second.expandSeconds, 0);
+  scheduler.commit(second, { startAt: second.startAt, playedSeconds: 0.02 });
+
+  // 最後の遅着 (1.6 秒) から 0.8 秒後。予定には間に合っているが、到着からの深さは
+  // 50 ms しか無い。解除までは到着から予算の深さを保つ
+  const held = play(scheduler.schedule(2.4, 2_000_000, 0.02, timedTarget(2.4, 2.45)));
+  assert.closeTo(held.startAt, 2.45, EPSILON, "間に合った音は予定の位置へ置くこと");
+  assert.isAbove(held.expandSeconds, 0, "解除までは深さを戻すこと");
+  scheduler.commit(held, { startAt: held.startAt, playedSeconds: 0.02 });
+
+  // 最後の遅着から 1.1 秒後。同じ深さでも、時刻基準の目標どおりなら伸縮しない
+  const released = play(scheduler.schedule(2.7, 2_300_000, 0.02, timedTarget(2.7, 2.75)));
+  assert.closeTo(released.startAt, 2.75, EPSILON);
+  assert.equal(released.expandSeconds, 0, "解除後は時刻基準の目標だけを使うこと");
+  assert.equal(released.compressSeconds, 0);
+});
+
+test("投入に失敗した計画と reset の前の遅着は、供給不足の判定に数えない", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  const first = play(scheduler.schedule(1, 0, 0.02, timedTarget(1, 1.2)));
+  scheduler.commit(first, { startAt: first.startAt, playedSeconds: 0.02 });
+  // 遅着で予約が尽きた音の計画を作るが、投入に失敗して確定しない
+  play(scheduler.schedule(1.5, 20_000, 0.02, timedTarget(1.5, 1.22)));
+  // 同じ音を 100 ms 後に計画し直す。確定した遅着はまだ無いため、これが 1 回目である
+  const retried = play(scheduler.schedule(1.6, 20_000, 0.02, timedTarget(1.6, 1.22)));
+  assert.equal(retried.expandSeconds, 0, "確定していない遅着を数えないこと");
+  scheduler.commit(retried, { startAt: retried.startAt, playedSeconds: 0.02 });
+
+  // 出力を作り直す。作り直した後の最初の音は、前の予約が無いため尽きた扱いにならない
+  scheduler.reset();
+  const restarted = play(scheduler.schedule(1.7, 400_000, 0.02, timedTarget(1.7, 1.6)));
+  scheduler.commit(restarted, { startAt: restarted.startAt, playedSeconds: 0.02 });
+  // reset の前の遅着 (1.6 秒) から 1 秒以内に尽きても、作り直した後では 1 回目である
+  const afterReset = play(scheduler.schedule(1.9, 420_000, 0.02, timedTarget(1.9, 1.62)));
+  assert.closeTo(afterReset.startAt, 1.91, EPSILON);
+  assert.equal(afterReset.expandSeconds, 0, "reset の前の遅着を数えないこと");
+  assert.equal(scheduler.starvations, 0);
+});
+
 test("reset は未確定の計画を失効させるが累積実績を消さない", () => {
   const scheduler = new AudioPlayoutScheduler();
   const old = play(scheduler.schedule(0, 0, 0.02, target(0)));
