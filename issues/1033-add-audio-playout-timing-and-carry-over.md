@@ -3,7 +3,7 @@
 - Created: 2026-12-14
 - Completed: {YYYY-MM-DD}
 - Branch: feature/add-audio-playout-timing-and-carry-over
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-14
 
 ## 目的
 
@@ -40,7 +40,9 @@
 
 ### ドキュメントと検証
 
-- 高レベル API の統計の節に、注入した計器の所有権、`reset` の有無、購読を作り直したときの引継ぎ、`timing` と `playoutTiming` の違いを書く
+- 高レベル API のドキュメントのオプション節に `audio.timing` と `video.playoutTiming` を追加し、統計の節に注入した計器の所有権、`reset` の有無、購読を作り直したときの引継ぎ、`timing` と `playoutTiming` の違いを書く。`VideoReceiverStats.playoutTiming` の説明にある「`presented` / `presentFailed` は注入先へ渡らない」は `timing` の注入先についての記述であることを限定する
+- 再生のドキュメントの「映像の出し先と表示の周期」にある「`VideoPlayoutTimingStats` は内部でだけ使い、公開しない」という記述を撤回し、`VideoPlayoutTimingStats` を公開することと `VideoPlayoutTiming` との役割の違いを書く。「公開している型と値」の一覧に `VideoPlayoutTimingStats`、`AudioSubscribeOptions.timing`、`VideoSubscribeOptions.playoutTiming` を追加する
+- `AudioPlayoutTimingStats` と `VideoPlayoutTimingStats` の JSDoc の所有権と `reset` の説明を、注入したインスタンスは呼び出し側が所有しライブラリが `reset` を呼ばない契約に合わせる
 - 変更履歴はリポジトリの方針 (MOQT の RFC ドラフト中の特別ルール) により更新しない
 
 ## 完了条件
@@ -50,7 +52,7 @@
 - `timing` と `playoutTiming` に同じインスタンスを渡しても、捨てたフレームが二重に数えられない
 - 未指定のときに `getStats()` の値と既存の挙動が変わらない
 - 追加したテストと既存のテストがすべて通る
-- 公開ドキュメントが実装と一致する
+- 高レベル API のドキュメント (オプション節、統計の節、`VideoReceiverStats.playoutTiming` の説明) と再生のドキュメント (映像の出し先と表示の周期、公開している型と値) が実装と一致し、`AudioPlayoutTimingStats` と `VideoPlayoutTimingStats` の JSDoc が新しい契約と一致する
 
 ## 参照
 
