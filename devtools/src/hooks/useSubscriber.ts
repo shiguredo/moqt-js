@@ -139,6 +139,49 @@ import {
 import { useSignalEffect } from "@preact/signals";
 import type { RefObject } from "preact";
 
+// 通常は cache からの FETCH か配信の一時停止解除で届く。どちらも届かないときだけ、
+// 既定の取得期限 (5 秒) 内に新しい Group が届く余裕を残して 1 回要求する。
+const CATALOG_RECOVERY_DELAY_MS = 500;
+
+/** カタログの定期送信 (最大 30 秒後) を待たず、新しい Group の先頭のフルカタログを求める。 */
+export async function requestMissingCatalog(
+  instance: sub.SubscriberInstance,
+  signal: AbortSignal,
+): Promise<void> {
+  const subscriber = instance.catalogSubscriber.value;
+  // draft-ietf-moq-transport-23 §9.19.19: DYNAMIC_GROUPS=1 の広告が無い購読では
+  // REQUEST_UPDATE に NEW_GROUP_REQUEST を含めてはならない。
+  if (
+    signal.aborted ||
+    instance.catalog.value !== null ||
+    subscriber?.state !== "active" ||
+    subscriber.paused ||
+    !supportsDynamicGroups(subscriber.trackProperties)
+  ) {
+    return;
+  }
+  const newGroupRequest = resolveNewGroupRequestValue(
+    subscriber.largestReceivedLocation,
+    subscriber.largestLocation,
+  );
+  await subscriber.update({ newGroupRequest });
+}
+
+/** 最初のカタログの取得期限は、再送を要求しても延ばさない。 */
+async function waitForCatalog(catalog: Promise<Catalog>, timeoutMs: number): Promise<Catalog> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error(`catalog subscription did not complete within ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([catalog, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 /**
  * Catalog から購読する音声トラックを取り出す
  *
@@ -3489,9 +3532,9 @@ export function useSubscriber(
         // draft-ietf-moq-transport-23 に準拠した Catalog 購読:
         // 1. Next Object (Location Filter Type 0x05) の Location Filter で SUBSCRIBE し、
         //    live の Catalog 更新を受信
-        // 2. 独立した FETCH (フィルタなし) で過去の Catalog を取得
-        // FETCH が INVALID_RANGE で失敗する場合 (Catalog 未 publish) は
-        // live の SUBSCRIBE 経由で Catalog が届くのを待つ
+        // 2. 独立した FETCH で直近の Group の Catalog を取得
+        // 3. どちらも届かない場合、対応する配信者に新しい Group を要求する
+        let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
         const catalogPromise = new Promise<Catalog>((resolve, reject) => {
           // SUBSCRIBE と FETCH は独立したリクエストであり、古いフルカタログが
           // live の新しいフルカタログより後に届く可能性がある。instance.catalog を
@@ -3502,6 +3545,7 @@ export function useSubscriber(
           let lastCatalogLocation: { group: bigint; object: bigint } | null = null;
           // Catalog オブジェクトを処理する共通関数
           const processCatalogObject = (obj: MoqtObject, source: string) => {
+            if (signal.aborted) return;
             try {
               const message = decodeCatalogMessage(obj.payload);
               // draft-ietf-moq-msf-02 §5.1.6 wire format で deltaUpdate が array 形式の場合は
@@ -3575,6 +3619,19 @@ export function useSubscriber(
               return;
             }
             instance.catalogSubscriber.value = catalogSubscriberInstance;
+            // SUBSCRIBE_OK より先に live で受け取っていれば、既に取得を終えている。
+            // FETCH 自体の応答がない場合にも備えて、送信する前に予約する。
+            if (lastCatalogLocation === null) {
+              recoveryTimer = setTimeout(() => {
+                void requestMissingCatalog(instance, signal).catch((error: unknown) => {
+                  // 要求に失敗しても FETCH と live の受信は元の期限まで続ける。
+                  if (signal.aborted) return;
+                  addLog("warn", `[${subscriberId}] failed to request a new catalog group`, {
+                    message: error instanceof Error ? error.message : String(error),
+                  });
+                });
+              }, CATALOG_RECOVERY_DELAY_MS);
+            }
 
             // 過去の Catalog を FETCH で取得する。要求範囲は SUBSCRIBE_OK の
             // LARGEST_OBJECT が示す Group の先頭 Object から Largest Object まで
@@ -3670,22 +3727,15 @@ export function useSubscriber(
             .catch(reject);
         });
 
-        // Catalog 取得をタイムアウト付きで待機
-        const catalogTimeout = settings.catalogSubscriptionTimeout.value;
-        let timeoutId: ReturnType<typeof setTimeout> | undefined;
-        const timeoutPromise = new Promise<Catalog>((_, reject) => {
-          timeoutId = setTimeout(() => {
-            reject(new Error(`catalog subscription did not complete within ${catalogTimeout}ms`));
-          }, catalogTimeout);
-        });
-
         let receivedCatalog: Catalog;
         try {
-          receivedCatalog = await Promise.race([catalogPromise, timeoutPromise]);
+          receivedCatalog = await waitForCatalog(
+            catalogPromise,
+            settings.catalogSubscriptionTimeout.value,
+          );
         } finally {
-          // catalog 取得成功時もタイマーを解放する。タイムアウト発火後の
-          // clearTimeout は無害。
-          clearTimeout(timeoutId);
+          // 取得の成否にかかわらず、後から新しい Group の要求を送らない。
+          clearTimeout(recoveryTimer);
         }
 
         const tracks = resolveCatalogMediaTracks(receivedCatalog);

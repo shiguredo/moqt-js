@@ -1,4 +1,13 @@
 import { SubscriberImpl } from "../../../src/subscriber";
+import { ControlStreamReader } from "../../../src/controlStream";
+import { decodeRequestUpdatePayload } from "../../../src/message/subscribe";
+import { encodeRequestOkPayload } from "../../../src/message/session";
+import { MessageType } from "../../../src/message/types";
+import { TrackPropertyId } from "../../../src/properties";
+import { bidiSendRequestUpdate, handleRequestUpdateOkMessage } from "../../../src/session/bidi";
+import { extractNewGroupRequest } from "../../../src/session/params";
+import { createBidiSession } from "../../../src/testSupport/bidi";
+import { concatUint8Arrays } from "../../../src/testSupport/helpers";
 import { test, assert } from "vite-plus/test";
 import {
   LOC,
@@ -20,6 +29,7 @@ import {
   createAttemptGuard,
   closeSubscriberResources,
   recordVideoReceived,
+  requestMissingCatalog,
   resetSubscriberState,
   resetSubscriberStats,
   resolveAudioTrack,
@@ -491,6 +501,50 @@ test("recordVideoReceived: TIMESTAMP の無い Object は到着を記録せず�
 // 委譲する。判定は src/createMediaSubscriber.test.ts の resolveNewGroupRequestValue が
 // 固定し、devtools 側は Subscriber.largestReceivedLocation をそのまま渡す。
 // largestReceivedLocation が受信で進むことは src/subscriber.test.ts が固定する
+
+// 再購読で SUBSCRIBE_OK が返っても、FETCH と live のどちらからもカタログが届かない場合がある。
+// 実際に要求ストリームへ書かれた値で、既知の最新 Group より新しいものを要求したか確認する。
+test("カタログが未着なら、対応する配信者に最新 Group の次を要求する", async () => {
+  const { session, written } = createBidiSession();
+  const subscriber = new SubscriberImpl(["live"], "catalog", 0n, 1n, () => {});
+  session.subscribers.set(subscriber.getRequestId(), subscriber);
+  subscriber.onUpdate = (options) => bidiSendRequestUpdate(session, subscriber, options);
+  subscriber.setLargestLocation({ group: 45n, object: 0n });
+  const instance = createSubscriberInstance("catalog-recovery");
+  instance.catalogSubscriber.value = subscriber;
+  const controller = new AbortController();
+
+  // DYNAMIC_GROUPS が無ければ REQUEST_UPDATE に NEW_GROUP_REQUEST を載せてはならない。
+  await requestMissingCatalog(instance, controller.signal);
+  assert.isEmpty(written);
+  subscriber.setTrackProperties([{ id: TrackPropertyId.DYNAMIC_GROUPS, value: 1n }]);
+  subscriber.setPaused(true);
+  await requestMissingCatalog(instance, controller.signal);
+  assert.isEmpty(written);
+  subscriber.setPaused(false);
+  const sending = requestMissingCatalog(instance, controller.signal);
+  assert.isTrue(
+    handleRequestUpdateOkMessage(
+      session,
+      encodeRequestOkPayload({ type: MessageType.REQUEST_OK, parameters: [], trackProperties: [] }),
+      subscriber.getRequestId(),
+    ),
+  );
+  await sending;
+  const [request] = new ControlStreamReader().feed(concatUint8Arrays(written));
+  assert.isDefined(request);
+  assert.equal(request.type, MessageType.REQUEST_UPDATE);
+  assert.equal(extractNewGroupRequest(decodeRequestUpdatePayload(request.payload).parameters), 46n);
+
+  // 猶予中に取得できたときや、停止後に前の購読のタイマーが走ったときは要求しない。
+  const count = written.length;
+  instance.catalog.value = createCatalog([makeCatalogTrack()]);
+  await requestMissingCatalog(instance, controller.signal);
+  instance.catalog.value = null;
+  controller.abort();
+  await requestMissingCatalog(instance, controller.signal);
+  assert.lengthOf(written, count);
+});
 
 // ============================================================================
 // 購読開始時の統計リセット

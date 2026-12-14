@@ -2230,8 +2230,8 @@ export function usePublisher() {
 
   // Catalog を新しい Group で送り直す
   //
-  // 購読が paused でなくなったときと、catalog が relay の cache から落ちる前
-  // (scheduleCatalogRepublish の予約) に呼ぶ。
+  // 購読が paused でなくなったとき、新しい Group の要求を受けたとき、catalog が relay の
+  // cache から落ちる前 (scheduleCatalogRepublish の予約) に呼ぶ。
   // 同じ Location を 2 度送ると購読側で重複として扱われるため、送り直しは Group を
   // 進めて行う (draft-ietf-moq-msf-02 §6.1)。Object ID は Group の先頭 Object の
   // ため 0 にする (§6.2)。Catalog Publisher が active でなければ何もしない
@@ -2496,6 +2496,24 @@ export function usePublisher() {
       pub.pubStatus.value = "connected";
       pub.pubStatusMessage.value = "Connected, publishing catalog...";
 
+      // 同じ REQUEST_UPDATE に PAUSED の解除と NEW_GROUP_REQUEST があっても、
+      // フルカタログを 2 回送らない。停止中の要求には解除時の再送で応じる。
+      let catalogUpdatePending = false;
+      const requestCatalogUpdate = (): void => {
+        const publisher = pub.catalogPublisher.value;
+        if (!publisher || publisher.paused || catalogUpdatePending) return;
+        catalogUpdatePending = true;
+        queueMicrotask(() => {
+          catalogUpdatePending = false;
+          if (pub.catalogPublisher.value !== publisher || publisher.paused) return;
+          void sendCatalogUpdate().catch((error: unknown) => {
+            addLog("warn", "[publisher] failed to resend catalog", {
+              message: error instanceof Error ? error.message : String(error),
+            });
+          });
+        });
+      };
+
       // Catalog を publish
       const catalogPublisherInstance = await session.publish(
         namespaceArray,
@@ -2513,11 +2531,14 @@ export function usePublisher() {
           // として送り直す
           onPausedChange: (paused) => {
             if (!paused) {
-              void sendCatalogUpdate();
+              requestCatalogUpdate();
             }
           },
+          onNewGroupRequest: requestCatalogUpdate,
         },
         {
+          // 購読が paused にならないまま再購読され、cache にも無い場合に備える。
+          dynamicGroups: true,
           maxCacheDuration: BigInt(maxCacheDurationValue),
           // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
           ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
