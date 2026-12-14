@@ -91,6 +91,11 @@ export class AudioDrainFlush {
     return sequence;
   }
 
+  /** 復号へ渡したが、出力がまだ届いていない音の件数 (通し番号の対応が残っている数) */
+  get pendingOutputs(): number {
+    return this.sequences.length;
+  }
+
   /**
    * 復号の出力が 1 つ届いた
    *

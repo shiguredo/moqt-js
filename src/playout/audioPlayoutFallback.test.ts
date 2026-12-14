@@ -340,7 +340,7 @@ function runScenario(stepAtMs: number | null, options: ScenarioOptions): Scenari
       Math.max(
         timeline.playoutDelayMs ?? AUDIO_PLAYOUT_DELAY_FLOOR_MS,
         AUDIO_PLAYOUT_DELAY_FLOOR_MS,
-      ),
+      ) / 1_000,
     ) * 1_000;
   return {
     startDelayP50: snapshot.startDelayMs.p50,
@@ -420,11 +420,12 @@ test("TIMESTAMP が段差でずれても、到着基準の小さな目標で鳴�
 // 到着基準の目標を予約の軸 (`AudioContext.currentTime`) から数えていたため、実際に鳴るのは
 // 「到着 + 到着基準の遅れ + 出力のバッファの分」になり、実測では 195.5 ms だった
 // (100 ms + 95.5 ms)。AudioContext の時計が先に進んでいる分は、予約できる最も早い時刻
-// (今 + AUDIO_PLAYOUT_MIN_LEAD_SECONDS) までしか取り戻せない
+// (今 + AUDIO_PLAYOUT_MIN_LEAD_SECONDS) までしか取り戻せない。段差の直後の遷移は受け入れ条件
+// 1・2・4 が見るため、ここでは段差が最初から入った状態で到着基準の遅れだけを確かめる
 test("TIMESTAMP が段差でずれても、到着から鳴り始めるまでが到着基準の遅れになる", () => {
   for (const outputLeadMs of [0, LOCAL_CHROMIUM_OUTPUT_LEAD_MS, MEASURED_OUTPUT_LEAD_MS]) {
-    const result = runScenario(STEP_AT_MS, { outputLeadMs });
-    // 到着基準の遅れは、学習した値 (段差を揺らぎとして学習して膨らむ) を上限 100 ms で切った値
+    const result = runScenario(0, { outputLeadMs });
+    // 到着基準の遅れは、学習した揺らぎの予算を上限 100 ms で切った値である
     assert.isAtMost(result.audioArrivalDelayMs, 100, "到着基準の遅れが上限を超えないこと");
     // 鳴り始めるまで = max(到着基準の遅れ, 今 + 余裕 + 出力のバッファの分)。予約できる最も
     // 早い時刻より前には鳴らせない
@@ -480,14 +481,15 @@ test("TIMESTAMP が段差でずれても、A/V のずれが ±50 ms 以内にな
 
 // 受け入れ条件 (5): TIMESTAMP が正しいとき (正常時) の並べ方は変えない。目標の時刻に従って
 // 鳴らし、到着基準へ並べ直さない。遅れて届いた音も今 + 余裕で鳴らして詰める (既存の挙動)。
-// 映像へ足す遅延も 0 のままである。出力のバッファの分があっても、目標の時刻は
-// AudioClockBridge で実際に鳴る位置へ換算するため、鳴り始める時刻は変わらない
+// 映像へ足す遅延は、音声の出力の先行量が目標を超える場合だけになる。出力のバッファの分が
+// あっても、目標の時刻は AudioClockBridge で実際に鳴る位置へ換算するため、鳴り始める時刻は
+// 変わらない
 test("TIMESTAMP が正しいときは、目標の時刻に従って鳴らし、到着基準へ並べ直さない", () => {
   for (const outputLeadMs of [0, LOCAL_CHROMIUM_OUTPUT_LEAD_MS, MEASURED_OUTPUT_LEAD_MS]) {
     const result = runScenario(null, { outputLeadMs, videoJitterMs: 0 });
 
-    // 目標を守るときの遅れは、表示の遅れ (targetLatency 100 ms) と到着のずれで決まる。
-    // 到着基準へ並べ直した音は無い
+    // 目標を守るときの遅れは、エンコーダーからの総遅延 (targetLatency 100 ms) から音声の
+    // 基準 (40 ms) を引いた 60 ms と、到着のずれで決まる。到着基準へ並べ直した音は無い
     assert.equal(
       result.arrivalPlannedFrames,
       0,
@@ -499,7 +501,7 @@ test("TIMESTAMP が正しいときは、目標の時刻に従って鳴らし、�
     // この模擬の揺らぎは ±0.25 ms (幅 0.5 ms) であり、1 ms 単位へ切り上がる。刻み
     // (10 ms) へは切り上げない。揺らぎの分が無いと、わずかに遅れた音がすべて予約の締切を過ぎる
     const audioDelayMs = Math.max(
-      TARGET_LATENCY_MS,
+      TARGET_LATENCY_MS - AUDIO_BASE_MS,
       AUDIO_PLAYOUT_MIN_LEAD_SECONDS * 1_000 + outputLeadMs + ARRIVAL_JITTER_BUDGET_MS,
     );
     assert.closeTo(result.startDelayP50, audioDelayMs, 1.5, "表示の遅れどおりに鳴ること");
@@ -507,13 +509,20 @@ test("TIMESTAMP が正しいときは、目標の時刻に従って鳴らし、�
     assert.equal(result.missedFrames, 0);
     assert.equal(result.playoutRebases, 0, "並べ直さないこと");
     assert.equal(result.sharedBaseFrames, result.playedFrames, "基準を共有したままであること");
-    // 基準を共有する場合は、音声 40 ms と映像 13.4 ms の差をそのまま補償する。音声の
-    // 表示の遅れが映像 (targetLatency) を超える出力では、その差も映像へ足して揃える
+    // targetLatency はエンコーダーからの総遅延であるため、基準の遅れが違っても目標の
+    // 時刻は同じになる。音声 40 ms と映像 13.4 ms の基準の差は、目標から基準を引いた
+    // 待ちの差で吸収される。音声の出力バッファ (出力の先行量) が目標を超える場合だけ、
+    // その分を映像へ足して A/V の表示時刻を揃える
+    const videoNaturalTotalMs = Math.max(
+      VIDEO_BASE_MS + Math.max(0, TARGET_LATENCY_MS - VIDEO_BASE_MS),
+      TARGET_LATENCY_MS,
+    );
+    const audioNaturalTotalMs = Math.max(AUDIO_BASE_MS + audioDelayMs, TARGET_LATENCY_MS);
     assert.closeTo(
       result.videoSyncExtraMaxMs,
-      AUDIO_BASE_MS - VIDEO_BASE_MS + (audioDelayMs - TARGET_LATENCY_MS),
+      Math.max(0, audioNaturalTotalMs - videoNaturalTotalMs),
       1.5,
-      "映像へ基準の差と表示の遅れの差の分だけ遅延を足すこと",
+      "音声の総遅延が映像より大きいときだけ、映像を音声へ揃えること",
     );
     assert.isAtMost(result.steadyAvDifferenceP50Ms, 50, "A/V のずれが 50 ms 以内であること");
   }

@@ -24,6 +24,10 @@ import {
 export { resolveAuthorizationToken };
 import { PublishedTrackHandoff } from "./mediaSubscriber/publishedTrackHandoff";
 import { AudioConfigLocation } from "./mediaSubscriber/audioConfigLocation";
+import {
+  AUDIO_DECODER_RECOVERY_MAX_ATTEMPTS,
+  AudioDecoderRecovery,
+} from "./mediaSubscriber/audioDecoderRecovery";
 import type { AudioDecodeOrder } from "./mediaSubscriber/audioDecodeOrder";
 import { createLocAudioDecodeOrder } from "./mediaSubscriber/audioPlayoutDeadline";
 import { RecentObjectLocations } from "./mediaSubscriber/recentObjectLocations";
@@ -786,6 +790,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private lastAppliedAudioConfig: Uint8Array | null = null;
   private readonly audioConfigLocation = new AudioConfigLocation();
   private audioConfigChange: symbol | null = null;
+  // 音声の復号器のエラー後の復帰 (作り直しの世代・再試行・打ち切り)
+  private readonly audioDecoderRecovery = new AudioDecoderRecovery();
+  // 進行中の復号器の作り直し。追いつきと復帰で共有し、非同期の reset を重ねない
+  private audioDecoderReset: Promise<void> | null = null;
 
   // draft-ietf-moq-loc-05 Table 1: VIDEO_CONFIG / AUDIO_CONFIG は Track Property でも届く。
   // これを初期 configure に反映するまでの間、届いた Object を到着順に保留する (保留中は
@@ -1299,6 +1307,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.audioDecodeStopped = false;
     this.capturingAudioDrainFlush = false;
     this.audioDrain.reset();
+    // 前の購読で打ち切った復帰の状態を持ち越さない
+    this.audioDecoderRecovery.reset();
+    this.audioDecoderReset = null;
     this.pendingDrainMaxMs = null;
 
     // 失敗時に戻す遷移前の state
@@ -1785,6 +1796,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
     // ここから先は flush 分も復号しない (復号前の段の onDue も decodeAudioObject も止まる)
     this.audioDecodeStopped = true;
+    // 進行中の復帰を作り直しの結果ごと無効にする (以下で復号器を閉じる)。drain の前は
+    // 無効にしない (flush した音を復号する必要がある)
+    this.audioDecoderRecovery.close();
+    this.audioDecoderReset = null;
     this.audioDecodeOrder?.reset();
     this.audioDecodeOrder = null;
     this.audioConfigChange = null;
@@ -3226,6 +3241,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // drain の終了後は復号しない。drain の間は、閉じた (closed) 購読でも flush した
     // Object を復号して予約する必要があるため、closed ではなくこのフラグで止める
     if (this.audioDecodeStopped || this.audioInitialConfigPending || !this.audioDecoder) return;
+    // 復号器の復帰中・再試行待ちは入力を渡さない。待機中の再試行は Object の到着で始める
+    if (!this.audioDecoderRecovery.acceptsInput) {
+      const generation = this.audioDecoderRecovery.beginAfterInput(performance.now());
+      if (generation !== null) void this.recoverAudioDecoder(generation);
+      return;
+    }
     if (this.audioConfigChange !== null) {
       if (!this.audioReceiveStopped)
         this.holdPendingObject("audio", obj, delivery, arrivalWallClockMs, configurationOnly);
@@ -3855,6 +3876,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     data: audioData,
     timestampMicroseconds,
   }: DecodedAudioOutput): void {
+    // 復帰中の出力は、作り直す前の復号器の音であるため再生へ渡さない (AudioData の
+    // 所有権だけ手放す)。drain の対応も、作り直しの前後で捨ててある
+    if (!this.audioDecoderRecovery.acceptsInput) {
+      audioData.close();
+      return;
+    }
     // 停止時の flush で復号へ流した Object の出力が届いた。drain はこの数が 0 になるまで待つ。
     this.audioDrain.noteOutput();
     // drain が終わった後 (recordStopped の後) に届いた復号の出力は予約しない。ここで渡すと、
@@ -3923,13 +3950,72 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     if (decoder === null || this.audioConfigChange !== null || this.audioInitialConfigPending) {
       return;
     }
-    // 復号器の reset は未処理の投入と未到着の出力を捨てる。投入順の対応をそのままに
-    // すると、捨てた出力の分だけ以後の対応がずれるため、ここで捨てる
-    this.discardPendingAudioDecodes();
+    // エラー後の復帰が作り直しを所有している間は、reset を重ねない (後勝ちで片方が
+    // reject し、復帰の失敗を誤って通知する)。復帰の経路が入力の遮断も行う
+    if (!this.audioDecoderRecovery.acceptsInput) {
+      this.discardPendingAudioDecodes();
+      return;
+    }
     try {
-      await decoder.reset();
+      await this.resetAudioDecoderOnce();
     } catch (error) {
+      // 復帰の経路が作り直しを引き継いだ場合は、そちらが失敗を通知する
+      if (this.audioDecoder !== decoder || !this.audioDecoderRecovery.acceptsInput) return;
+      // 追いつきの作り直しに失敗した復号器は構成済みとして扱わない。同じ失敗を
+      // 繰り返さないよう、復帰の経路 (間隔を置いた再試行と打ち切り) へ渡す
+      this.audioDecoderConfigured = false;
+      const generation = this.audioDecoderRecovery.beginAfterError(performance.now());
+      if (generation === null) {
+        this.notifyErrorSafely(error);
+        return;
+      }
+      void this.recoverAudioDecoder(generation);
+    }
+  }
+
+  /**
+   * 音声の復号器を作り直す (追いつきとエラー後の復帰で共有する)
+   *
+   * 進行中の作り直しがあれば、その Promise を共有して重ねない。Worker の交換は
+   * 非同期であり、並行した reset は後勝ちで先行の Promise を reject させるため、
+   * 復帰の失敗を誤って通知してしまう。
+   *
+   * 復号器の reset は未処理の投入と未到着の出力を捨てる。投入順の対応をそのままに
+   * すると、捨てた出力の分だけ以後の対応がずれるため、前後で捨てる。await の間に
+   * 旧復号器 (Worker) へ渡った入力の出力は届かないため、完了後にもう一度捨てる。
+   *
+   * @returns 作り直しの完了。失敗は呼び出し側が扱う
+   */
+  private resetAudioDecoderOnce(): Promise<void> {
+    const inFlight = this.audioDecoderReset;
+    if (inFlight !== null) return inFlight;
+    const decoder = this.audioDecoder;
+    if (decoder === null) return Promise.resolve();
+    const reset = (async () => {
+      this.discardPendingAudioDecodes();
+      try {
+        await decoder.reset();
+      } finally {
+        // 解除後に始まった新しい購読の未出力分は捨てない
+        if (this.audioDecoder === decoder) this.discardPendingAudioDecodes();
+      }
+    })();
+    this.audioDecoderReset = reset;
+    // 完了したら進行中の参照を外す。finally は reject した Promise を複製して未処理の
+    // rejection を残すため、then の 2 引数で受ける
+    const clear = () => {
+      if (this.audioDecoderReset === reset) this.audioDecoderReset = null;
+    };
+    void reset.then(clear, clear);
+    return reset;
+  }
+
+  /** onError へ失敗を通知する。通知自体の失敗を伝える経路が他に無いため握り潰す */
+  private notifyErrorSafely(error: unknown): void {
+    try {
       this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      // 通知の失敗を伝える経路がこれ以上無い
     }
   }
 
@@ -3956,23 +4042,90 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /**
-   * 音声デコーダーのエラーを受けて、復号前の段を破棄する
+   * 音声デコーダーのエラーを受けて、復号前の段を破棄し復号器を作り直す
    *
-   * 復号器が壊れた状態で古い入力を渡すと、同じエラーを繰り返す。復号器そのものの作り直しは
-   * 追いつきの経路が持つため、ここでは段と投入順の対応を捨てて通知だけを行う。壊れた
-   * 復号器へ渡したまま出力が来ない音の対応を残すと、購読中に増え続ける。
+   * WebCodecs の `AudioDecoder` はエラーで `closed` になり、以後の `decode()` を復号しない。
+   * そのままでは正常な Object を渡しても復号出力が 0 件のままになるため、同じ設定で
+   * 作り直して復帰する (`recoverAudioDecoder`)。復帰の間は入力と出力を通さない。
+   *
+   * 復号器が壊れた状態で古い入力を渡すと、同じエラーを繰り返す。復号前の段と投入順の
+   * 対応を捨てる。壊れた復号器へ渡したまま出力が来ない音の対応を残すと、購読中に
+   * 増え続ける。
+   *
+   * 構成の切り替え中は、その configure が新しい復号器を作るため作り直しを重ねない
+   * (失敗はその経路が通知する)。購読の終了後は作り直さない。
    *
    * @param error - 通知する失敗
    */
   private handleAudioDecoderError(error: Error): void {
+    // 壊れた復号器へ渡したまま出力が来ない音の対応と、復号前の段・順序待ちを捨てる
     this.discardPendingAudioDecodes();
     this.audioPreDecodeStage?.stop();
     this.audioDecodeOrder?.discardPending();
-    try {
-      this.callbacks.onError?.(error);
-    } catch {
-      // 通知の失敗を伝える経路がこれ以上無い
+    this.notifyErrorSafely(error);
+    // 閉じた後・停止後は作り直さない (解放が復号器を閉じる)
+    if (this.closed || this.activeDisposals > 0 || this.audioDecodeStopped) return;
+    // 構成の切り替え中は、その configure が新しい復号器を作るため作り直しを重ねない
+    if (this.audioConfigChange !== null || this.audioInitialConfigPending) return;
+    const generation = this.audioDecoderRecovery.beginAfterError(performance.now());
+    if (generation === null) return;
+    void this.recoverAudioDecoder(generation);
+  }
+
+  /**
+   * 復号器のエラー後、同じ設定で音声の復号器を作り直して復帰する
+   *
+   * 作り直しの完了までは `audioDecoderConfigured` を false にして、新しい入力を
+   * 復号器へ渡さない。失敗は間隔を置いて再試行し、上限に達したら打ち切る
+   * (判断は `AudioDecoderRecovery` が持つ)。購読の終了や新しい復号器への差し替えで
+   * 追い越された場合は、古い結果で状態を戻さない。
+   *
+   * @param generation - 復帰を開始したときの世代番号
+   */
+  private async recoverAudioDecoder(generation: number): Promise<void> {
+    const decoder = this.audioDecoder;
+    if (decoder === null) {
+      this.audioDecoderRecovery.succeeded(generation);
+      return;
     }
+    // 作り直しの間は、壊れた復号器へ新しい入力を渡さない
+    this.audioDecoderConfigured = false;
+    try {
+      await this.resetAudioDecoderOnce();
+    } catch (error) {
+      const failure = this.audioDecoderRecovery.failed(generation, performance.now());
+      if (failure === "stale") return;
+      const cause = error instanceof Error ? error.message : String(error);
+      if (failure === "exhausted") {
+        this.notifyErrorSafely(
+          new Error(
+            `audio decoder recovery gave up after ${AUDIO_DECODER_RECOVERY_MAX_ATTEMPTS} attempts: ${cause}`,
+          ),
+        );
+        return;
+      }
+      this.notifyErrorSafely(
+        new Error(
+          `audio decoder recovery attempt ${this.audioDecoderRecovery.attemptCount} failed: ${cause}`,
+        ),
+      );
+      return;
+    }
+    if (!this.audioDecoderRecovery.succeeded(generation)) return;
+    // 解放が進んでいたら、作り直した復号器を構成済みとして扱わない
+    if (
+      this.closed ||
+      this.activeDisposals > 0 ||
+      this.audioDecodeStopped ||
+      this.audioDecoder !== decoder
+    ) {
+      return;
+    }
+    // 作り直しは最後の設定で構成済みになっている。途中で構成の切り替えが始まっていた
+    // 場合も、その configure は同じ復号器を新しい設定で構成し直すため、ここで入力を
+    // 再開してよい (失敗はその経路が通知する)
+    this.discardPendingAudioDecodes();
+    this.audioDecoderConfigured = true;
   }
 
   /**

@@ -32,10 +32,16 @@ export class AudioDecoderWrapper {
   private callbacks: AudioDecoderWrapperCallbacks;
   private configured = false;
   private timestamps = new AudioDecoderTimestamps(false);
-  // 直近に configure() へ渡した設定。追いつきの作り直し (reset) で使い回す
+  // 直近に configure() へ渡した設定。追いつきと復帰の作り直し (reset) で使い回す
   private lastConfig: AudioDecoderConfig | null = null;
   // configure() 発行ごとの世代管理 (並行 configure の所有権分離用)
   private readonly generationTracker = new ConfigureGenerationTracker();
+  // configure / reset の発行ごとの世代。await を挟んだ完了が新しい構成を上書きしない
+  private configureGeneration = 0;
+  // 直接復号の復号器インスタンスの世代。差し替え後の旧世代の出力とエラーを捨てる
+  private decoderGeneration = 0;
+  // 作り直しの進行中。構成済みでない間の decode() を、設定漏れの警告なしで捨てる
+  private reconfiguring = false;
 
   constructor(useWorker: boolean, callbacks: AudioDecoderWrapperCallbacks) {
     this.useWorker = useWorker;
@@ -57,12 +63,17 @@ export class AudioDecoderWrapper {
     const config = getAudioDecoderConfig(codec, sampleRate, channels, description);
 
     this.lastConfig = config;
+    const generation = ++this.configureGeneration;
+    this.reconfiguring = false;
     if (this.useWorker) {
       await this.configureWorker(config);
     } else {
       this.configureDirect(config);
     }
-    this.configured = true;
+    // await の間に閉じた / 新しい構成に追い越された場合は、古い完了で状態を戻さない
+    if (generation === this.configureGeneration) {
+      this.configured = true;
+    }
   }
 
   /**
@@ -78,21 +89,38 @@ export class AudioDecoderWrapper {
    * 負荷の間 145 ms から 2788 ms へ伸び続け、負荷をやめても 23 秒間戻らなかった。
    * 追いつき (1 秒ごとに作り直す) を重ねると、負荷が去った後に遅れは 24.9 ms へ戻った。
    *
+   * 復号器のエラー後の復帰でも使う。WebCodecs の `AudioDecoder` はエラーで `closed` に
+   * なり、以後の `decode()` を復号しないため、同じ設定で作り直すまで音は戻らない。
+   *
    * 設定は `configure()` に渡されたものを使い回す (`configure()` が毎回新しい設定で
    * 呼ばれるため、最後の設定が使いたい設定である)。まだ構成していなければ何もしない。
-   * 作り直しに失敗した場合は throw する (呼び出し側が onError やログへ流す)。
+   *
+   * 作り直しの間は `configured` を false にして、構成済みとして入力を渡さない。成功した
+   * ときだけ true に戻す。失敗時は throw する (呼び出し側が onError やログへ流す)。await の
+   * 間に閉じた / 新しい構成に追い越された場合は、古い完了で状態を戻さない。
    */
   async reset(): Promise<void> {
     const config = this.lastConfig;
     if (config === null) {
       return;
     }
-    if (this.useWorker) {
-      await this.configureWorker(config);
-    } else {
-      this.configureDirect(config);
+    const generation = ++this.configureGeneration;
+    this.configured = false;
+    this.reconfiguring = true;
+    try {
+      if (this.useWorker) {
+        await this.configureWorker(config);
+      } else {
+        this.configureDirect(config);
+      }
+    } finally {
+      if (generation === this.configureGeneration) {
+        this.reconfiguring = false;
+      }
     }
-    this.configured = true;
+    if (generation === this.configureGeneration) {
+      this.configured = true;
+    }
   }
 
   private async configureWorker(config: AudioDecoderConfig): Promise<void> {
@@ -123,10 +151,17 @@ export class AudioDecoderWrapper {
     // 旧世代の出力が新世代の入力記録を消費しないよう、callback は同じ記録を捕捉する。
     const timestamps = audioDecoderTimestampsForConfig(config);
     this.timestamps = timestamps;
+    // 差し替え後に旧世代の callback が遅れて呼ばれても、新しい世代の状態を壊さない
+    const generation = ++this.decoderGeneration;
     this.decoder = replaceCodec(
       this.decoder,
       new AudioDecoder({
         output: (audioData: AudioData) => {
+          // 差し替え後の旧世代の出力は再生へ渡さず、AudioData の所有権だけ手放す
+          if (generation !== this.decoderGeneration) {
+            audioData.close();
+            return;
+          }
           // 波形は複製せず、復号器の timestamp も書き換えない。入力の媒体時刻は
           // 付加値として別に渡す
           this.callbacks.output({
@@ -135,6 +170,10 @@ export class AudioDecoderWrapper {
           });
         },
         error: (error: DOMException) => {
+          // 差し替え後の旧世代のエラーは、新しい世代の障害として通知しない
+          if (generation !== this.decoderGeneration) {
+            return;
+          }
           this.callbacks.error(new Error(error.message));
         },
       }),
@@ -160,6 +199,10 @@ export class AudioDecoderWrapper {
    * (同 9.2.3 Attributes)。どちらの仕様も草案であり将来変更され得る。
    */
   decode(data: Uint8Array, type: "key" | "delta", timestamp: number | null): void {
+    // 作り直しの間に届いた入力は、どの復号器にも渡さず捨てる (設定漏れではない)
+    if (this.reconfiguring) {
+      return;
+    }
     if (!this.configured) {
       warnCodecNotConfigured("AudioDecoderWrapper");
       return;
@@ -200,8 +243,15 @@ export class AudioDecoderWrapper {
    */
   close(): void {
     // 待機中の configure 世代を無効化する。
-    // 遅延成功した旧世代は破棄・reject される (中断扱い)。
+    // 遅延成功した旧世代は破棄・reject される (中断扱い)。configureGeneration も進め、
+    // 進行中の reset の完了で configured を戻さない
     this.generationTracker.invalidateAll();
+    this.configureGeneration += 1;
+    this.reconfiguring = false;
+    // 閉じた後に届いた旧世代の出力とエラーも捨てる
+    this.decoderGeneration += 1;
+    // 閉じた後に作り直さない (reset が最後の設定で復号器を再生成しない)
+    this.lastConfig = null;
     if (this.useWorker && this.worker) {
       const closing = this.worker;
       this.worker = null;

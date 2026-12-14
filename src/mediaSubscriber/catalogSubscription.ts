@@ -135,7 +135,7 @@ interface CatalogSubscriptionDependencies {
   readonly resolvePublishDoneError: (publishDone: PublishDoneInfo) => Error | null;
   /** 解放が先行していないかの検査 (start の開始時に捕捉した世代番号を渡す) */
   readonly assertStartNotDisposed: (startGeneration: number) => void;
-  /** 解決した targetLatency を再生の入口へ渡す */
+  /** 解決した targetLatency (エンコーダーからの総遅延の目標) を再生の入口へ渡す */
   readonly applyTargetLatencyMs: (latencyMs: number | null) => void;
   /** 受信した catalog オブジェクトの適用 (MediaSubscriberImpl.handleCatalogObject) */
   readonly applyObject: (obj: MoqtObject) => void;
@@ -555,7 +555,8 @@ export class CatalogSubscription {
    * Catalog からトラック情報を取得する
    *
    * 要求した音声・映像のトラックを解決して保持し、解決した track から
-   * targetLatency を決めて再生の入口へ渡す (draft-ietf-moq-msf-02 §5.2.9)。
+   * targetLatency (エンコーダーからの総遅延の目標) を決めて再生の入口へ渡す
+   * (draft-ietf-moq-msf-02 §5.2.9)。
    */
   extractTrackInfo(): void {
     const catalog = this.state.receivedCatalog;

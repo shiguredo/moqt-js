@@ -321,14 +321,14 @@ export function detectSubscriberWarnings(
   // 足した分を戻すため、上限に留まらない)
   // 同期本体と同じ符号付きの予算を使う。基準の差を相殺するバッファ差は加算しない。
   const capMs = delays.presentationDelayCapMs;
-  const audioOwnMs = Math.min(
-    capMs,
-    Math.max(delays.audio.jitterDelayMs ?? 0, snapshot.targetLatencyMs ?? 0),
-  );
-  const videoOwnMs = Math.min(
-    capMs,
-    Math.max(delays.video.jitterDelayMs ?? 0, snapshot.targetLatencyMs ?? 0),
-  );
+  // 総遅延の目標に含まれる基準の遅れは、再生側の待ちにもう一度足さない。
+  const ownDelayMs = (track: typeof delays.audio) => {
+    const targetMs = (snapshot.targetLatencyMs ?? 0) - snapshot.targetLatencyLimitedMs;
+    const remainingMs = targetMs - Math.max(0, track.baseDelayMs ?? 0);
+    return Math.min(capMs, Math.max(track.jitterDelayMs ?? 0, remainingMs));
+  };
+  const audioOwnMs = ownDelayMs(delays.audio);
+  const videoOwnMs = ownDelayMs(delays.video);
   const bufferDifferenceMs = audioOwnMs + delays.audioPlayoutCorrectionMs - videoOwnMs;
   const differenceMs = (delays.baseDifferenceMs ?? 0) + bufferDifferenceMs;
   const leading = differenceMs >= 0 ? "video" : "audio";

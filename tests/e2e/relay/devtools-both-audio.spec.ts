@@ -502,16 +502,24 @@ async function waitForBaseSharing(page: Page, label: string): Promise<DevtoolsSu
   return latest;
 }
 
+// 停止しても前の統計は残り、次の購読の確立時に 0 に戻る。停止直前に届いた Object を
+// 再購読後の受信と取り違えないよう、接続済みの購読の中だけで判定する。
+function hasDecodedAudio(stats: DevtoolsSubscriberStats): boolean {
+  return (
+    stats.status === "connected" &&
+    stats.audio.playbackEnabled &&
+    stats.audio.objectsReceived > 0 &&
+    stats.audio.chunksDecoded > 10
+  );
+}
+
 /** 音声が届いて鳴るまで待つ */
 async function waitForAudio(page: Page): Promise<void> {
   await expect
-    .poll(
-      async () => {
-        const stats = await readSubscriber(page);
-        return stats.audio.playbackEnabled && stats.audio.chunksDecoded > 10;
-      },
-      { message: "購読側が音声を復号して鳴らし始めるのを待つ", timeout: AUDIO_ARRIVAL_TIMEOUT_MS },
-    )
+    .poll(async () => hasDecodedAudio(await readSubscriber(page)), {
+      message: "購読側が音声を復号して鳴らし始めるのを待つ",
+      timeout: AUDIO_ARRIVAL_TIMEOUT_MS,
+    })
     .toBe(true);
 }
 
@@ -787,18 +795,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
   await page.getByTestId("subscriber-subscribe-button").click();
   await ensureAudioPlaybackEnabled(page);
 
-  await expect
-    .poll(
-      async () => {
-        const stats = await readSubscriber(page);
-        return stats.audio.objectsReceived > before.audio.objectsReceived;
-      },
-      {
-        message: "購読のやり直しの後、音声の Object が届き始めるのを待つ",
-        timeout: AUDIO_ARRIVAL_TIMEOUT_MS,
-      },
-    )
-    .toBe(true);
+  await waitForAudio(page);
   await page.waitForTimeout(MEASURE_MS);
 
   const after = await readSubscriber(page);
@@ -822,7 +819,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
   ).toBe(false);
   // 飛ばす量は cache の分まで
   expect(
-    after.audio.playoutCatchUp.skippedMs - before.audio.playoutCatchUp.skippedMs,
+    after.audio.playoutCatchUp.skippedMs,
     `やり直しの後の追いつきが飛ばした音が多すぎる (${summarizeSubscriber(after)})`,
   ).toBeLessThan(10_000);
   // A/V の基準が共有されている。解除の原因が去れば解除されるため、待ってから確かめる
@@ -898,7 +895,6 @@ test("購読のやり直しを繰り返しても、毎回 live の音声へ戻�
   // 途中で replay が止まる、音が戻らない、live へ戻らない状態が出ないかを見る
   const report: string[] = [];
   for (let cycle = 1; cycle <= RESTART_CYCLES; cycle++) {
-    const before = await readSubscriber(page);
     await page.getByTestId("subscriber-stop-button").click();
     // 切っている長さを回ごとに変える (1 秒 / 3 秒)。cache に溜まる量を変える
     await page.waitForTimeout(cycle % 2 === 1 ? 1_000 : 3_000);
@@ -911,7 +907,7 @@ test("購読のやり直しを繰り返しても、毎回 live の音声へ戻�
     while (Date.now() - resumeStartedMs < RESTART_RECOVERY_TIMEOUT_MS) {
       const stats = await readSubscriber(page);
       if (
-        stats.audio.objectsReceived > before.audio.objectsReceived &&
+        hasDecodedAudio(stats) &&
         (stats.audio.peakDbfs ?? -100) > AUDIBLE_PEAK_DBFS &&
         judgeLiveAudio([liveSampleOf(stats)]).live
       ) {
@@ -923,7 +919,7 @@ test("購読のやり直しを繰り返しても、毎回 live の音声へ戻�
     const after = recovered ?? (await readSubscriber(page));
     report.push(
       `回${cycle} (${Date.now() - resumeStartedMs} ms で復帰): ` +
-        `objects=${after.audio.objectsReceived - before.audio.objectsReceived}, ` +
+        `objects=${after.audio.objectsReceived}, ` +
         `peakDbfs=${after.audio.peakDbfs === null ? "-" : after.audio.peakDbfs.toFixed(1)}, ` +
         `receiveDelayMs=${formatNullableMs(after.audio.receiveDelayMs)}, ` +
         `maxReceiveDelayMs=${formatNullableMs(after.audio.maxReceiveDelayMs)}, ` +

@@ -35,6 +35,47 @@ for (const sampleRate of [16000, 44100, 48000]) {
   });
 }
 
+test("次の出力を準備しても現在の出力の未再生予約を失わない", async ({ page }) => {
+  await openPlayoutPage(page);
+  const result = await evaluatePlayout(page, async ({ moduleUrl }) => {
+    const { createMediaPlayout } = await import(moduleUrl);
+    const context = new AudioContext({ sampleRate: 48_000 });
+    const next = new AudioContext({ sampleRate: 48_000 });
+    const playout = createMediaPlayout({ audio: { context, destination: context.destination } });
+    try {
+      await Promise.all([context.resume(), next.resume()]);
+      await playout.prepareAudio();
+      // 準備にかかった時間を予約の消費と混同しないよう、現在の出力の時計を止める。
+      await context.suspend();
+      const data = new AudioData({
+        format: "f32-planar",
+        sampleRate: 48_000,
+        numberOfFrames: 960,
+        numberOfChannels: 1,
+        timestamp: 0,
+        data: Float32Array.from(
+          { length: 960 },
+          (_, index) => 0.2 * Math.sin((index * Math.PI) / 120),
+        ),
+      });
+      try {
+        const { status } = playout.pushAudio(data);
+        await playout.prepareAudio({ context: next, destination: next.destination });
+        const drain = await playout.drainAudio({ maxWaitMs: 0 });
+        return { status, drain };
+      } finally {
+        data.close();
+      }
+    } finally {
+      playout.clearAll();
+      await Promise.all([context.close(), next.close()]);
+    }
+  });
+  assert.equal(result.status, "played");
+  assert.ok(result.drain.pendingMsAtStart > 19.9, "切替前の実音が全長残ること");
+  assert.equal(result.drain.cutMs, result.drain.pendingMsAtStart);
+});
+
 // DevTools の UI 変換を通るサーバーでも、SDK の Worklet を独立して実行する。
 // 最小ページだけでは Prefresh の混入による登録失敗を検出できない。
 test("DevTools でも再生の入口を準備できる", async ({ page }) => {

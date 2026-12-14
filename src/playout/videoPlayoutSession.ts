@@ -496,7 +496,7 @@ export class VideoPlayoutSession {
       Math.max(MAX_PRESENTATION_LAG_MS, this.refreshMs) +
       this.output.presentationLatencyTicks * this.refreshMs;
     const toleranceMs = this.refreshMs / 2;
-    // 明示された下限がある場合は、直接出力でも共有の目標から選ぶ。
+    // 明示された総遅延の目標がある場合は、直接出力でも共有の目標から選ぶ。
     const audioPosition =
       this.timeline.targetLatencyMs === null
         ? this.audioOutputPositionAt?.(targetMs, this.now())

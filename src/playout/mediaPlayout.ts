@@ -197,13 +197,14 @@ export interface MediaPlayoutOptions {
    */
   readonly jitterBuffer?: boolean;
   /**
-   * catalog から解決した表示の遅れの目標 (ミリ秒)。既定は null
+   * catalog から解決した総遅延の目標 (ミリ秒)。既定は null
    *
-   * `draft-ietf-moq-msf-02 §5.2.9` の `targetLatency`。MUST は同じ render group と
-   * alternate group の track が同じ値を持つことであり、音声と映像で同じ値を使うこと自体は
-   * MUST ではない。この入口は 1 つの値しか持てないため、呼び出し側が同じ group の track に
-   * 同じ値を載せて渡す (ライブラリは catalog から解決した 1 値を渡す)。購読の途中で
-   * 変わったときは `setTargetLatencyMs` で変える。
+   * `draft-ietf-moq-msf-02 §5.2.9` の `targetLatency` であり、エンコーダーに入った時刻から
+   * 表示するまでの総遅延である。基準の遅れ (TIMESTAMP から復号の出力まで) を差し引いた分を
+   * 待つ。MUST は同じ render group と alternate group の track が同じ値を持つことであり、
+   * 音声と映像で同じ値を使うこと自体は MUST ではない。この入口は 1 つの値しか持てないため、
+   * 呼び出し側が同じ group の track に同じ値を載せて渡す (ライブラリは catalog から解決した
+   * 1 値を渡す)。購読の途中で変わったときは `setTargetLatencyMs` で変える。
    */
   readonly targetLatencyMs?: number | null;
   /**
@@ -791,11 +792,11 @@ export class MediaPlayout {
   }
 
   /**
-   * 表示の遅れの目標を変える
+   * 総遅延の目標を変える
    *
    * 購読の途中で catalog の `targetLatency` が変わったときに呼ぶ。
    *
-   * @param value - 目標 (ミリ秒)。null で目標を使わない
+   * @param value - 総遅延の目標 (ミリ秒)。null で目標を使わない
    */
   setTargetLatencyMs(value: number | null): void {
     if (value !== null) {

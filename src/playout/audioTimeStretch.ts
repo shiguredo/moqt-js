@@ -93,7 +93,7 @@ const DOWNSAMPLE_FILTERS: ReadonlyMap<number, DownsampleFilter> = new Map([
  * 時間圧縮と補間を使えるサンプルレートか
  *
  * ピッチの周期は 4 kHz へ間引いた信号から求めるため、間引きのフィルタの表 (8 / 16 / 32 /
- * 48 kHz。NetEq と同じ) に加え、44.1 kHz は解析用の信号だけを 48 kHz へ換算する。
+ * 48 kHz。NetEq と同じ) に加え、24 / 44.1 kHz は解析用の信号だけを 48 kHz へ換算する。
  * 元の音声はリサンプルせず、求めた周期を元のレートへ戻して操作する。それ以外の
  * レートでは操作しないため、先にこの関数で確かめて計器へ出す
  * (src/playout/audioPlayoutTimingStats.ts の `stretchUnavailableFrames`)
@@ -102,7 +102,11 @@ export function isTimeStretchAvailable(sampleRate: number): boolean {
   if (!(sampleRate > 0)) {
     return false;
   }
-  return sampleRate === 44_100 || DOWNSAMPLE_FILTERS.has(Math.round(sampleRate / 4_000) * 4_000);
+  return (
+    sampleRate === 24_000 ||
+    sampleRate === 44_100 ||
+    DOWNSAMPLE_FILTERS.has(Math.round(sampleRate / 4_000) * 4_000)
+  );
 }
 
 /**
@@ -133,12 +137,13 @@ interface PitchPeriod {
 
 /** 4 kHz へ間引く (NetEq の `DspHelper::DownsampleTo4kHz` と同じ係数と遅延補正) */
 function downsampleTo4kHz(signal: AudioSamples, samplesPer4kHzSample: number): AudioSamples {
-  if (samplesPer4kHzSample === 44_100 / 4_000) {
-    // 非整数比の入力は解析用だけ 48 kHz の格子へ移す。その後も既存の低域フィルタを
+  if (samplesPer4kHzSample === 24_000 / 4_000 || samplesPer4kHzSample === 44_100 / 4_000) {
+    // 係数表にない入力は解析用だけ 48 kHz の格子へ移す。その後も既存の低域フィルタを
     // 通す。再生する音のサンプルは変更せず、周期の推定だけを共通化する。
+    const sampleRate = samplesPer4kHzSample * 4_000;
     const resampled = Float32Array.from(
-      { length: Math.floor((signal.length * 48_000) / 44_100) },
-      (_, index) => sampleAt(signal, (index * 44_100) / 48_000),
+      { length: Math.floor((signal.length * 48_000) / sampleRate) },
+      (_, index) => sampleAt(signal, (index * sampleRate) / 48_000),
     );
     return downsampleTo4kHz(resampled, 12);
   }
@@ -620,6 +625,40 @@ export function preemptivelyExpandSamples(
     }),
     lengthChangeSamples: period,
   };
+}
+
+/**
+ * 予約器が許した範囲で実音の長さを変える。音高を保てる周期単位の伸縮を優先する。
+ * 雑音や非対応レートで伸縮できない音が続いても、予約の終端に音をつなぐだけでは、
+ * 目標が動いた分だけ同期がずれ続ける。連続した実音だけを最大 2.5 % ずつ伸縮する
+ * (20 ms の音で最大 0.5 ms)。このときだけ音高も変わる。前後との段差を増やさない
+ * よう両端を固定し、全チャンネルを同じ位置で読む。不感帯の内側では何もしない。
+ */
+export function stretchForPlayout(
+  channels: AudioSamples[],
+  sampleRate: number,
+  plan: { compressSeconds: number; expandSeconds: number },
+  history: readonly AudioSamples[],
+): AudioSamples[] {
+  const compress = plan.compressSeconds > 0;
+  const limit = Math.floor((compress ? plan.compressSeconds : plan.expandSeconds) * sampleRate);
+  if (limit < 1 || !Number.isFinite(limit)) return channels;
+  const result = compress
+    ? compressSamples(channels, sampleRate, limit, history)
+    : preemptivelyExpandSamples(channels, sampleRate, limit, history);
+  if (result.lengthChangeSamples !== 0) return result.channels;
+  if (history.length !== channels.length) return channels;
+  const length = channels[0]?.length ?? 0;
+  const change = Math.min(limit, Math.floor(length * 0.025));
+  if (change === 0) return channels;
+  const frames = length + (compress ? -change : change);
+  return channels.map((channel) => {
+    const output = new Float32Array(frames);
+    for (let index = 0; index < frames; index++) {
+      output[index] = sampleAt(channel, (index * (length - 1)) / (frames - 1));
+    }
+    return output;
+  });
 }
 
 /** 履歴は解析用の範囲に切り、現在の音と同じ連続したサンプル列にする。 */
