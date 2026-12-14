@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 20
     env:
       # shaka-player の固定 commit。checkout とキャッシュのキーで共用する。
-      SHAKA_COMMIT: ef7e1bf63845df228665af0f93a77667fb84f8b0
+      SHAKA_COMMIT: 8977120326a36c5751e244a4e80b2ad977e5a249
       # ビルド環境やコピーするファイルを変えたら上げる。古い成果物を復元しない。
       SHAKA_CACHE_VERSION: v1
       # devtools/scripts/vendor-shaka.mjs がコピーするファイル、checkout の path、
