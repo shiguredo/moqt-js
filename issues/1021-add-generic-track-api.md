@@ -25,13 +25,13 @@
 
 - 任意の Track は、音声と映像の有無にかかわらず扱えるようにする。`createMediaPublisher` / `createMediaSubscriber` の audio / video 必須の検証を外し、どちらも未指定でも生成できるようにする
 - 任意の Track は publisher / subscriber の Track Namespace に属するものとする。別の namespace の Track を扱う場合は、その namespace の publisher / subscriber を作るか低レベル API を使う
-- 任意の Track は catalog に載せない。catalog への掲載は issue 1022 の範囲とする
+- `publishTrack` は任意の Track を catalog に自動で追加しない。catalog に宣言する場合は issue 1022 の `catalogTracks` で別に行う
 
 ### 公開側
 
 - `MediaPublisher.publishTrack(options)` を追加し、任意の Track の PUBLISH を始めて `GenericTrackPublisher` を返す。`publishTrack` は `MediaPublisher` が `"publishing"` か `"paused"` の間に呼べ、PUBLISH_OK で解決する `Promise<GenericTrackPublisher>` を返す。それ以外の state と、`stop()` / `close()` / ピア起点の close による解放が進行している間は入口で reject し、入口の拒否では `onError` を通知しない
 - `GenericTrackPublishOptions` は次のフィールドを持つ
-  - `name: string`。既存の音声、映像、catalog の Track Name と、公開済みの任意 Track の名前とは重複できない。重複は `publishTrack` の入口で拒否する
+  - `name: string`。音声、映像、catalog の Track Name と、公開済みの任意 Track の名前とは重複できない。重複は `publishTrack` の入口で拒否する。`catalogTracks` で宣言された Track の名前は拒否しない (issue 1022 の宣言と同じ Track を指す)
   - `initialGroupId?: bigint`。既存の `MediaPublisherOptions.initialGroupId` と同じ型とし、0 以上 `Number.MAX_SAFE_INTEGER` 以下の整数だけを受け付ける。省略時は壁時計由来の値に単調ガードを掛ける (既存の `allocateInitialGroupId` と同じ規則)
   - `publisherPriority?: number`。0〜255 の整数、既定 128。PUBLISH の Publisher Priority と各 Object の Priority の両方に使う
   - `republishIntervalMs?: number`。省略時は再送しない。指定時は 1,000〜30,000 ms の整数とし、範囲外は `publishTrack` の入口で拒否する (既存の catalog の送り直しの下限と上限に合わせる)
@@ -67,12 +67,12 @@
 - `startNewGroup()` の後の `send()` が新しい Group の Object ID 0 で送られ、そのとき前の Subgroup が閉じる
 - `end()` で PUBLISH_DONE が送られ、購読側の `onEnd` が呼ばれる。`end()` のあとの `send()` は rejected Promise を返し、`startNewGroup()` は throw する。`END_OF_GROUP` / `END_OF_TRACK` Status の Object は送られず、開いていた Subgroup は `done()` が閉じる (全 Object を配送し切った場合は FIN、未送信の Object がある場合は RESET)
 - `republishIntervalMs` を指定したときだけ、最後の payload が新しい Group として送り直される。指定しないときは送り直されない
-- `publishTrack` の名前の重複、`publisherPriority` の範囲外、`republishIntervalMs` の範囲外、`"publishing"` / `"paused"` 以外の state での呼び出しが入口で拒否される
+- `publishTrack` の名前が音声、映像、catalog、公開済みの任意 Track と重複する場合、`publisherPriority` の範囲外、`republishIntervalMs` の範囲外、`"publishing"` / `"paused"` 以外の state での呼び出しが入口で拒否される。`catalogTracks` で宣言された名前は拒否しない
 - 任意の Track だけを購読する `MediaSubscriber` が catalog を購読せず (`catalog` が null、`mediaStream` はトラック 0 本)、`start()` が通り、`subscribeTrack()` が動く
 - `MediaSubscriber` の `stop()` / `close()` で任意の Track の購読が閉じ、再 `start()` では自動で再開しない
 - 任意 Track の PUBLISH に `Session.setupAuthorizationToken` が付き、SUBSCRIBE には `authorizationToken` があればそれ、無ければ `Session.setupAuthorizationToken` が付く
 - `pause()` / `resume()` が任意 Track の `send()` と Subgroup に影響せず、`pause()` で任意 Track の Subgroup が閉じない
-- 任意の Track を catalog に載せない (catalog の `tracks` は音声と映像だけ)。音声と映像が無い publisher は空の `tracks` の catalog を publish する
+- `publishTrack` は任意の Track を catalog に自動で追加しない (catalog への宣言は issue 1022 の `catalogTracks` で別に行う)。音声と映像が無い publisher は空の `tracks` の catalog を publish する
 - 公開ドキュメントに型、状態、採番、終端、再送の間隔と範囲、認可、`pause()` / `resume()` との関係、catalog との関係、任意 Track だけの購読の契約を書く
 - 型検査、lint、単体テストが通る
 
