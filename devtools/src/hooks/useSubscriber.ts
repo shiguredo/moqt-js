@@ -102,6 +102,7 @@ import {
 } from "../utils/eventTimeline";
 import {
   EMPTY_PLAYOUT_TIMING,
+  PLAYOUT_TIMING_PUBLISH_INTERVAL_MS,
   PLAYOUT_TIMING_WINDOW_MS,
   PlayoutTimingStats,
   formatPublishDoneStatusCode,
@@ -866,15 +867,6 @@ const MAX_PENDING_FRAMES = 12;
  * 描画と再生をしてしまう (そこまで溜まるのは復号が追いつかない場合である)
  */
 const MAX_TRACKED_DECODE_INPUTS = 8192;
-// fill が届かない場合に、ライブの Object を持ち続けないためのブラウザー側の期限。
-
-/**
- * 受信から表示までの時間の統計を signal へ反映する間隔 (ミリ秒)
- *
- * 記録はフレームごとに行うが、signal への反映をフレームごとにすると再描画が
- * 表示の負荷になり、測る対象 (表示の止まり) を自分で悪化させる。
- */
-const PLAYOUT_TIMING_PUBLISH_INTERVAL_MS = 500;
 
 /**
  * Catalog の `videoTrack` から `VideoDecoderConfig` を組み立てる。
@@ -1999,12 +1991,14 @@ export function useSubscriber(
       if (!instance) return;
       // 入口の統計は 1 回だけ読み、この周期で写す値へ配る (組み立てを繰り返さない)
       const stats = mediaPlayoutRef.current?.getStats() ?? null;
+      const currentMs = nowMs();
+      const avSync = stats?.avSync ?? sub.EMPTY_AV_SYNC;
+      playoutTimingRef.current.recordBaseSharing(currentMs, avSync.delays.sharingBases);
       playoutTimingRef.current.recordPlayoutDelay(stats?.video?.playoutDelayMs ?? null);
-      instance.playoutTiming.value = playoutTimingRef.current.snapshot(performance.now());
+      instance.playoutTiming.value = playoutTimingRef.current.snapshot(currentMs);
       // 同期の推定も同じ周期で反映する (フレームごとに反映すると再描画が表示の負荷になる)。
       // jitter buffer が無効のときは入口が avSync を null で返すため既定値に落とす。
       // 内訳の変化 (基準を共有できているか) はログへも残す
-      const avSync = stats?.avSync ?? sub.EMPTY_AV_SYNC;
       instance.avSync.value = avSync;
       logAvSyncTransition(avSync);
     }, PLAYOUT_TIMING_PUBLISH_INTERVAL_MS);
@@ -3001,6 +2995,7 @@ export function useSubscriber(
     if (decision.live) {
       if (decision.boundaryReached && location !== null) {
         // 境界を越えた最初のフレーム。ここから live の表示になる
+        playoutTimingRef.current.recordVideoCaughtUp(nowMs());
         addLog("info", `[${subscriberId}] catch up complete, presenting live video frames`, {
           groupId: location.group.toString(),
           objectId: location.object.toString(),
@@ -3434,6 +3429,8 @@ export function useSubscriber(
       preDecodeDelayRef.current?.clearVideo();
       mediaPlayoutRef.current?.clearVideoQueue();
       videoCatchUpGateRef.current.reset();
+      // 再配信は新しい Group から引き継ぎ、旧購読の境界を待たない。
+      playoutTimingRef.current.recordVideoCaughtUp(nowMs());
       refreshCatchUpPending(instance);
       if (!ownsVideoDecoder(instance, signal, decoder)) return;
 
@@ -4016,7 +4013,9 @@ export function useSubscriber(
       // SUBSCRIBE_OK の LARGEST_OBJECT を、relay の cache から追いつく途中かどうかの境界に
       // する。この位置以前のフレームは復号しても描かない (src/catchUpGate.ts)
       videoCatchUpGateRef.current.setBoundary(largestLocation ?? null);
-      if (largestLocation !== undefined && largestLocation !== null) {
+      if (largestLocation === undefined || largestLocation === null) {
+        playoutTimingRef.current.recordVideoCaughtUp(nowMs());
+      } else {
         addLog("info", `[${subscriberId}] video catch up boundary set`, {
           groupId: largestLocation.group.toString(),
           objectId: largestLocation.object.toString(),

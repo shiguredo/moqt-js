@@ -1194,6 +1194,21 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
           />
           <StatList
             items={[
+              ...(
+                [
+                  "firstObjectAtMs",
+                  "firstOutputAtMs",
+                  "caughtUpAtMs",
+                  "firstDisplayAtMs",
+                  "firstSharedAtMs",
+                  "sharingSinceMs",
+                  "sampledAtMs",
+                ] as const
+              ).map((label) => ({
+                label,
+                value: formatMs(stats.playoutTiming.startup[label]),
+                testId: `subscriber-startup-${label}`,
+              })),
               {
                 label: "displayFps",
                 value: stats.playoutTiming.displayFps,

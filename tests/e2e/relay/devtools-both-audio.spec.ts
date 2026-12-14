@@ -292,7 +292,7 @@ function summarizeSubscriber(stats: DevtoolsSubscriberStats): string {
     `maxReceiveDelayMs=${formatNullableMs(audio.maxReceiveDelayMs)}`,
     `startDelayMs=${audio.playoutTiming.startDelayMs?.p50 === null ? "-" : (audio.playoutTiming.startDelayMs?.p50 ?? "-")}`,
     `videoFrames=${stats.framesDecoded}`,
-    `videoCatchUpPending=${stats.catchUpPending}`,
+    `trackCatchUpPending=${stats.catchUpPending}`,
     `sharingBases=${avSync.delays.sharingBases}`,
     `unsharedReason=${avSync.delays.unsharedReason}`,
     `warnings=${stats.warnings.length}`,
@@ -370,6 +370,8 @@ interface AudioQualitySample {
   readonly catchUpStarts: number;
   readonly receiveDelayMs: number | null;
   readonly playedMs: number;
+  readonly warnings: DevtoolsSubscriberStats["warnings"];
+  readonly startup: DevtoolsSubscriberStats["playoutTiming"]["startup"];
 }
 
 /**
@@ -398,6 +400,8 @@ async function monitorAudio(
       catchUpStarts: stats.audio.playoutCatchUp.catchUpStarts,
       receiveDelayMs: stats.audio.receiveDelayMs,
       playedMs: stats.audio.playoutTiming.playedMs,
+      warnings: stats.warnings,
+      startup: stats.playoutTiming.startup,
     });
     await page.waitForTimeout(intervalMs);
   }
@@ -483,6 +487,98 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
 /** A/V の基準の共有が戻るのを待つ上限 (ミリ秒)。解除の条件が続けば 2 秒で解除される */
 const BASE_SHARING_TIMEOUT_MS = 15_000;
 
+// 音声の観測開始後、定期キーフレーム (既定 10 秒) を丸ごと待つ退行を許さない。
+// FILL の実装の期限を延ばしても、低遅延起動の要求は変えない。
+const VIDEO_START_TIMEOUT_MS = 6_000;
+const SHARING_POLL_MS = 500;
+const SHARING_STABLE_MS = 1_000;
+
+/**
+ * 音声の観測開始から初回表示に許す時間を、基準の共有を待つ時間と分ける。
+ * 波形の観測中に期限を過ぎてから描けても、実際に描いた時刻で判定するので成功にしない。
+ */
+async function expectVideoAndSharing(
+  page: Page,
+  audioAtMs: number,
+  baseline: DevtoolsSubscriberStats,
+  samples: readonly AudioQualitySample[],
+): Promise<void> {
+  const initial = await readSubscriber(page);
+  const { startup } = initial.playoutTiming;
+  const videoDeadlineMs = audioAtMs + VIDEO_START_TIMEOUT_MS;
+  const progress =
+    `音声の観測開始=${audioAtMs}, 映像の開始期限=${videoDeadlineMs}, ` +
+    `映像の各段階=${JSON.stringify(startup)}, ${summarizeSubscriber(initial)}`;
+  console.log(`映像の開始: ${progress}`);
+  expect(startup.firstObjectAtMs, `映像が未着 (${progress})`).not.toBeNull();
+  expect(startup.firstOutputAtMs, `映像の復号出力が無い (${progress})`).not.toBeNull();
+  expect(startup.caughtUpAtMs, `映像がライブに追いつかない (${progress})`).not.toBeNull();
+  const displayedAtMs = startup.firstDisplayAtMs;
+  if (displayedAtMs === null) throw new Error(`映像が描画されない (${progress})`);
+  expect(displayedAtMs, `映像の開始が遅い (${progress})`).toBeLessThanOrEqual(videoDeadlineMs);
+
+  // 音声と映像が揃ってからの期限に、波形を調べていた時間も含める。過去の一瞬の共有や、
+  // 停止後に残った統計を読んだだけではなく、共有中に音声と映像の両方が進むことを確かめる。
+  const bothAtMs = Math.max(audioAtMs, displayedAtMs);
+  const deadlineMs = bothAtMs + BASE_SHARING_TIMEOUT_MS;
+  // 一度共有した後に解除された場合、波形を測り終えるまでに復帰しても見逃さない。
+  const observed = [
+    baseline.playoutTiming.startup,
+    ...samples.map((sample) => sample.startup),
+    startup,
+  ];
+  const firstShared = observed.find(
+    (sample) => sample.firstDisplayAtMs !== null && sample.sharingSinceMs !== null,
+  );
+  expect(
+    samples.flatMap((sample) => sample.warnings),
+    "波形の観測中に警告が出ている",
+  ).toEqual([]);
+  let sharedSince = firstShared?.sharingSinceMs ?? null;
+  let latest = initial;
+  expect(initial.warnings, "波形の観測後に警告が出ている").toEqual([]);
+  while ((await page.evaluate(() => performance.now())) < deadlineMs) {
+    const previous = latest;
+    await page.waitForTimeout(SHARING_POLL_MS);
+    latest = await readSubscriber(page);
+    expect(latest.warnings, "共有の観測中に警告が出ている").toEqual([]);
+    const { sharingSinceMs, sampledAtMs } = latest.playoutTiming.startup;
+    sharedSince ??= sharingSinceMs;
+    expect(sharingSinceMs, `初回表示後に共有が途切れた (${summarizeBaseSharing(latest)})`).toBe(
+      sharedSince,
+    );
+
+    // 古い統計の再読を数えない。期限をまたぐ最後の観測では期限までの共有時間だけを数える。
+    const previousAtMs = previous.playoutTiming.startup.sampledAtMs;
+    const stable =
+      sampledAtMs !== null &&
+      previousAtMs !== null &&
+      sampledAtMs > previousAtMs &&
+      sharingSinceMs !== null &&
+      sharingSinceMs <= previousAtMs &&
+      Math.min(sampledAtMs, deadlineMs) - Math.max(bothAtMs, sharingSinceMs) >= SHARING_STABLE_MS;
+    const playing =
+      latest.framesDecoded > previous.framesDecoded &&
+      latest.audio.playoutTiming.playedMs > previous.audio.playoutTiming.playedMs;
+    if (
+      stable &&
+      playing &&
+      latest.status === "connected" &&
+      !latest.catchUpPending &&
+      latest.avSync.delays.sharingBases
+    ) {
+      console.log(
+        `映像開始後の共有を確認: ${JSON.stringify(latest.playoutTiming.startup)}, ${summarizeBaseSharing(latest)}`,
+      );
+      return;
+    }
+  }
+  throw new Error(
+    `映像開始後に A/V の基準の継続した共有と再生を確認できない (期限=${deadlineMs}, ` +
+      `${JSON.stringify(latest.playoutTiming.startup)}, ${summarizeSubscriber(latest)}, ${summarizeBaseSharing(latest)})`,
+  );
+}
+
 /**
  * A/V の基準の共有が戻るのを待つ
  *
@@ -546,6 +642,7 @@ test("配信した音声が、レベルと波形を保ったまま購読側で�
   const namespace = formatTrackNamespace(createTestNamespace());
   await startBoth(page, moqtUri, namespace);
   await waitForAudio(page);
+  const audioAtMs = await page.evaluate(() => performance.now());
   await page.waitForTimeout(MEASURE_MS);
 
   const publisher = await readPublisher(page);
@@ -627,13 +724,9 @@ test("配信した音声が、レベルと波形を保ったまま購読側で�
     subscriber.audio.playoutCatchUp.skippedMs,
     `受信側の追いつきが音を飛ばしている (${summarizeSubscriber(subscriber)})`,
   ).toBeLessThan(500);
-  // A/V の基準が共有されている
-  expect(
-    subscriber.avSync.delays.sharingBases,
-    `A/V の基準が共有されていない (${summarizeSubscriber(subscriber)})`,
-  ).toBe(true);
   // 前提から外れた状態が無い
   expect(subscriber.warnings.length, `警告が出ている (${summarizeSubscriber(subscriber)})`).toBe(0);
+  await expectVideoAndSharing(page, audioAtMs, subscriber, baselineQuality);
   // 鳴っているのは live の音 (キャッシュや溜まった分ではない)
   await expectLive(page, "定常");
 
@@ -846,7 +939,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
     shareSeries.push(
       (stats.avSync.delays.sharingBases ? "shared" : stats.avSync.delays.unsharedReason) +
         `/diff=${stats.avSync.delays.baseDifferenceMs === null ? "-" : stats.avSync.delays.baseDifferenceMs.toFixed(0)}` +
-        `/videoCatchUp=${stats.catchUpPending ? "yes" : "no"}` +
+        `/trackCatchUp=${stats.catchUpPending ? "yes" : "no"}` +
         `/videoSkipped=${stats.catchUpFramesSkipped}` +
         `/rebases=${stats.audio.playoutRebases}` +
         `/receiveDelay=${formatNullableMs(stats.audio.receiveDelayMs)}`,

@@ -1,5 +1,5 @@
 /**
- * 受信した映像の到着・復号・表示の時間の統計
+ * 受信した映像の到着・復号・表示と A/V の基準共有の統計
  *
  * 受信側の映像がかくつくとき、原因は到着の揺らぎ、送信から受信までの遅延、復号の
  * 遅れ、表示の止まり、表示キューのあふれのいずれか (または組み合わせ) である。
@@ -27,6 +27,9 @@ import { summarizeTimings, type TimingSummary } from "../../../src/playout/timin
 
 /** 分布を求める直近の窓 (ミリ秒) */
 export const PLAYOUT_TIMING_WINDOW_MS = 10_000;
+
+/** フレームごとの再描画で測定対象の表示を遅らせないよう、統計をまとめて反映する周期 (ミリ秒) */
+export const PLAYOUT_TIMING_PUBLISH_INTERVAL_MS = 500;
 
 /** 表示 fps を数える窓 (ミリ秒) */
 export const DISPLAY_FPS_WINDOW_MS = 1_000;
@@ -80,8 +83,23 @@ export type LossEvent =
   | { readonly kind: "streamReset"; readonly event: StreamResetEvent }
   | { readonly kind: "lossStall"; readonly event: StallEvent };
 
+// 購読ごとの開始時刻を同じページの performance.now() で記録する。表示と違い、
+// 基準の共有は統計を発行した時点の観測であり、実際に遷移した時刻ではない。
+interface PlayoutStartup {
+  firstObjectAtMs: number | null;
+  firstOutputAtMs: number | null;
+  caughtUpAtMs: number | null;
+  firstDisplayAtMs: number | null;
+  firstSharedAtMs: number | null;
+  sharingSinceMs: number | null;
+  /** 最後に共有の有無を観測した時刻。統計を読み出すだけでは更新しない。 */
+  sampledAtMs: number | null;
+}
+
 /** 統計の値 */
 export interface PlayoutTimingSnapshot {
+  /** 映像の開始と A/V の基準共有。分布の窓を過ぎても購読中は残す。 */
+  readonly startup: Readonly<PlayoutStartup>;
   /**
    * 到着の揺らぎ。到着時刻 - メディア時刻 (LOC TIMESTAMP) の、窓の中の最小値からの差。
    * 送信側と受信側の時計のずれに依らない。relay の cache replay で描かないフレームも
@@ -167,6 +185,15 @@ function emptyLatencyBreakdown(): Record<LatencySegment, TimingSummary | null> {
 
 /** 何も記録していないときの統計 */
 export const EMPTY_PLAYOUT_TIMING: PlayoutTimingSnapshot = {
+  startup: {
+    firstObjectAtMs: null,
+    firstOutputAtMs: null,
+    caughtUpAtMs: null,
+    firstDisplayAtMs: null,
+    firstSharedAtMs: null,
+    sharingSinceMs: null,
+    sampledAtMs: null,
+  },
   arrivalJitterMs: null,
   latencyMs: null,
   decodeTimeMs: null,
@@ -267,9 +294,10 @@ export function formatLossEvent(lossEvent: LossEvent): string {
 }
 
 /**
- * 受信した映像の到着・復号・表示の時間を記録し、統計を求める
+ * 映像の到着・復号・表示と A/V の基準共有の時刻を記録し、統計を求める
  */
 export class PlayoutTimingStats {
+  private startup: PlayoutStartup = { ...EMPTY_PLAYOUT_TIMING.startup };
   private readonly windowMs: number;
   private readonly timeOriginMs: number;
   // 到着時刻 - メディア時刻 (ミリ秒)
@@ -356,6 +384,11 @@ export class PlayoutTimingStats {
     receivedAtMs: number,
     recordedAtMs = receivedAtMs,
   ): void {
+    // 引き継ぎでは先着した差分がキーより後に記録されることがある。
+    this.startup.firstObjectAtMs = Math.min(
+      this.startup.firstObjectAtMs ?? receivedAtMs,
+      receivedAtMs,
+    );
     this.stalls.recordReceived(position, subgroupId, timestampMicros, receivedAtMs, recordedAtMs);
   }
 
@@ -434,6 +467,7 @@ export class PlayoutTimingStats {
    * decoder がフレームを出力したことを記録する。同じ timestamp の開始との差を復号時間にする
    */
   recordDecodeOutput(nowMs: number, timestampMicros: number): void {
+    this.startup.firstOutputAtMs ??= nowMs;
     this.stalls.recordDecodeOutput(timestampMicros, nowMs);
     this.breakdown.recordDecodeOutput(timestampMicros, nowMs);
     const startMs = this.decodeStarts.get(timestampMicros);
@@ -442,6 +476,22 @@ export class PlayoutTimingStats {
     }
     this.decodeStarts.delete(timestampMicros);
     this.decodeTimes.push(nowMs, nowMs - startMs);
+  }
+
+  /** 映像がライブの境界を越えた、または境界が無いと確定した時刻。音声の境界とは別に扱う。 */
+  recordVideoCaughtUp(nowMs: number): void {
+    this.startup.caughtUpAtMs ??= nowMs;
+  }
+
+  /** 基準を初めて共有した時刻と、現在の連続した共有が始まった時刻を分ける。 */
+  recordBaseSharing(nowMs: number, sharing: boolean): void {
+    this.startup.sampledAtMs = nowMs;
+    if (sharing) {
+      this.startup.firstSharedAtMs ??= nowMs;
+      this.startup.sharingSinceMs ??= nowMs;
+    } else {
+      this.startup.sharingSinceMs = null;
+    }
   }
 
   /**
@@ -460,6 +510,7 @@ export class PlayoutTimingStats {
     timestampMicros: number,
     presentationMs: number | null = null,
   ): StallEvent | null {
+    this.startup.firstDisplayAtMs ??= nowMs;
     this.stalls.recordDisplayed(timestampMicros, presentationMs);
     this.breakdown.recordDisplayed(timestampMicros, nowMs);
     const previous = this.lastDisplay;
@@ -532,6 +583,7 @@ export class PlayoutTimingStats {
       latencyBreakdown[segment] = summarizeTimings(breakdownValues[segment]);
     }
     return {
+      startup: { ...this.startup },
       arrivalJitterMs: summarizeTimings(lateness.map((value) => value - earliest)),
       latencyMs: summarizeTimings(this.latency.current()),
       decodeTimeMs: summarizeTimings(this.decodeTimes.current()),
@@ -556,6 +608,7 @@ export class PlayoutTimingStats {
 
   /** 記録をすべて捨てて初期状態に戻す */
   reset(): void {
+    this.startup = { ...EMPTY_PLAYOUT_TIMING.startup };
     this.lateness.clear();
     this.latency.clear();
     this.decodeTimes.clear();
