@@ -82,6 +82,84 @@ test("共有の初回と直近の継続を分け、統計を読み直すだけ�
   assert.deepEqual(stats.snapshot(9_001).startup, EMPTY_PLAYOUT_TIMING.startup);
 });
 
+// ============================================================================
+// 音声の切り替えをまたいだ映像の連続性
+// ============================================================================
+
+test("直前の観測をまたぐ到着間隔と、まだ終わっていない描画停止を区別する", () => {
+  const stats = new PlayoutTimingStats();
+  const receive = (id: bigint, atMs: number, recordedMs = atMs) =>
+    stats.recordObjectReceived(
+      { groupId: 1n, objectId: id, priorObjectIdGap: 0n },
+      0n,
+      null,
+      atMs,
+      recordedMs,
+    );
+  receive(0n, 0);
+  stats.recordDisplay(10, 0);
+  stats.snapshot(100);
+  // 先着分を後から引き継いでも、0 → 400 でなく、0 → 150 → 400 として測る。
+  receive(1n, 400);
+  receive(2n, 150, 410);
+  receive(3n, 420);
+  const progress = stats.videoContinuity(100, 550);
+  assert.deepEqual(progress.arrival, { count: 3, maxGapMs: 250, maxGapEndMs: 400, pendingMs: 130 });
+  assert.deepEqual(progress.display, {
+    count: 0,
+    maxGapMs: null,
+    maxGapEndMs: null,
+    pendingMs: 540,
+  });
+  stats.recordDisplay(600, FRAME_MICROS);
+  const resumed = stats.videoContinuity(550, 620);
+  assert.equal(resumed.display.maxGapMs, 590);
+  assert.equal(resumed.display.pendingMs, 20);
+  assert.isNull(resumed.arrival.maxGapMs);
+  assert.equal(resumed.arrival.pendingMs, 200);
+});
+
+test("保持窓を超えた読み出しでは開始を切り詰め、同時刻の到着と描画も 1 件ずつ数える", () => {
+  const stats = new PlayoutTimingStats(100);
+  for (const [index, atMs] of [0, 50, 150, 150].entries()) {
+    stats.recordObjectReceived(
+      { groupId: 1n, objectId: BigInt(index), priorObjectIdGap: 0n },
+      0n,
+      null,
+      atMs,
+    );
+    stats.recordDisplay(atMs, index * FRAME_MICROS);
+  }
+  // 到着の窓から 0 と 50 が外れても、150 までの間隔は直前の 50 から測る。
+  // 表示 fps は分布の窓が短くても 1 秒分を数える。
+  assert.equal(stats.snapshot(200).displayFps, 4);
+  const progress = stats.videoContinuity(10, 200);
+  assert.equal(progress.fromMs, 100);
+  const expected = { count: 2, maxGapMs: 100, maxGapEndMs: 150, pendingMs: 50 };
+  assert.deepEqual(progress.arrival, expected);
+  assert.deepEqual(progress.display, expected);
+  // 境界と同時刻の 2 件は前の観測に含み、次の観測で重複して数えない。
+  const next = stats.snapshot(250).continuity;
+  assert.equal(next.arrival.count, 0);
+  assert.equal(next.display.count, 0);
+  assert.equal(next.display.pendingMs, 100);
+  assert.equal(stats.snapshot(1_150).displayFps, 0);
+});
+
+test("窓の外で始まった停止の長さを保持し、終端が窓の外へ出たら最大間隔から除く", () => {
+  const stats = new PlayoutTimingStats(100);
+  stats.recordDisplay(0, 0);
+  assert.equal(stats.snapshot(500).continuity.display.pendingMs, 500);
+  stats.recordDisplay(510, FRAME_MICROS);
+  assert.equal(stats.snapshot(600).continuity.display.maxGapMs, 510);
+  const expired = stats.snapshot(610).continuity;
+  assert.isNull(expired.display.maxGapMs);
+  assert.equal(expired.display.pendingMs, 100);
+  assert.isNull(expired.arrival.pendingMs);
+  stats.reset();
+  assert.isNull(stats.snapshot(700).continuity.display.pendingMs);
+});
+
 // 止まりは UTC の時刻、原因、長さ、位置、TIMESTAMP の差を 1 行に並べる。位置の記録が
 // 無ければ position=- にする
 test("formatStallEvent: 止まりを時刻、原因、長さ、位置、TIMESTAMP の差の 1 行にする", () => {

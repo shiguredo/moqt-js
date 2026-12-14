@@ -9,6 +9,7 @@
  * (`performance.now()` と `performance.timeOrigin + performance.now()`)。
  *
  * - 分布 (p50 / p95 / max) は直近の窓 (既定 10 秒) の値から求める
+ * - 到着と描画は、窓内に終わった最長の間隔と最後の更新からの経過を別々に求める
  * - 止まりの回数と時間、表示キューのあふれは購読の開始 (reset) からの累積である
  * - 止まりごとに原因を 1 つ決め (stallAnalysis.ts)、原因ごとの回数と時間、直近の止まりを
  *   残す。原因ごとの回数と時間の和は、止まりの回数と時間に一致する
@@ -96,10 +97,75 @@ interface PlayoutStartup {
   sampledAtMs: number | null;
 }
 
+/** 観測区間内に終わった最長の間隔と、最後の更新からの経過時間を分ける。 */
+interface FrameProgress {
+  /** 同じ時刻でも別の Object / 描画ならそれぞれ数える。 */
+  readonly count: number;
+  readonly maxGapMs: number | null;
+  /** 最長の間隔が終わったページ上の時刻。同じ長さなら最初の終端を返す。 */
+  readonly maxGapEndMs: number | null;
+  readonly pendingMs: number | null;
+}
+
+/** 同じページの時計で、到着と描画を同じ区間 (fromMs, atMs] に揃える。 */
+export interface VideoContinuity {
+  readonly fromMs: number;
+  readonly atMs: number;
+  readonly arrival: FrameProgress;
+  readonly display: FrameProgress;
+}
+
+/**
+ * 単調増加する時刻の分布を扱う TimedValues と違い、逆順の到着も挿入する。
+ * 窓の直前の 1 件も保持し、観測区間をまたぐ停止を途中から数えない。
+ */
+class FrameTimes {
+  private readonly times: number[] = [];
+
+  record(atMs: number): void {
+    // 再配信の引き継ぎで受信順が戻る場合だけ挿入位置を遡る。描画は常に末尾に並ぶ。
+    let index = this.times.length;
+    while (index > 0 && (this.times[index - 1] ?? atMs) > atMs) index--;
+    if (index === this.times.length) this.times.push(atMs);
+    else this.times.splice(index, 0, atMs);
+  }
+
+  prune(fromMs: number): void {
+    let index = 0;
+    while (index + 1 < this.times.length && (this.times[index + 1] ?? Infinity) <= fromMs) index++;
+    if (index > 0) this.times.splice(0, index);
+  }
+
+  measure(fromMs: number, atMs: number): FrameProgress {
+    let count = 0;
+    let previous: number | null = null;
+    let maxGapMs: number | null = null;
+    let maxGapEndMs: number | null = null;
+    for (const time of this.times) {
+      if (time > atMs) break;
+      if (time > fromMs) {
+        count++;
+        if (previous !== null && (maxGapMs === null || time - previous > maxGapMs)) {
+          maxGapMs = time - previous;
+          maxGapEndMs = time;
+        }
+      }
+      previous = time;
+    }
+    return { count, maxGapMs, maxGapEndMs, pendingMs: previous === null ? null : atMs - previous };
+  }
+
+  clear(): void {
+    this.times.length = 0;
+  }
+}
+
 /** 統計の値 */
 export interface PlayoutTimingSnapshot {
   /** 映像の開始と A/V の基準共有。分布の窓を過ぎても購読中は残す。 */
   readonly startup: Readonly<PlayoutStartup>;
+  /** 直近の窓での映像の到着と描画の連続性 */
+  readonly continuity: VideoContinuity;
   /**
    * 到着の揺らぎ。到着時刻 - メディア時刻 (LOC TIMESTAMP) の、窓の中の最小値からの差。
    * 送信側と受信側の時計のずれに依らない。relay の cache replay で描かないフレームも
@@ -185,6 +251,12 @@ function emptyLatencyBreakdown(): Record<LatencySegment, TimingSummary | null> {
 
 /** 何も記録していないときの統計 */
 export const EMPTY_PLAYOUT_TIMING: PlayoutTimingSnapshot = {
+  continuity: {
+    fromMs: 0,
+    atMs: 0,
+    arrival: { count: 0, maxGapMs: null, maxGapEndMs: null, pendingMs: null },
+    display: { count: 0, maxGapMs: null, maxGapEndMs: null, pendingMs: null },
+  },
   startup: {
     firstObjectAtMs: null,
     firstOutputAtMs: null,
@@ -311,8 +383,8 @@ export class PlayoutTimingStats {
   private readonly displayIntervals = new TimedValues();
   // 続けて描いたフレームのメディア時刻の差 (ミリ秒)。フレーム間隔を求めるために使う
   private readonly frameSteps = new TimedValues();
-  // 描いた時刻 (表示 fps を数えるために使う。値は使わない)
-  private readonly displays = new TimedValues();
+  private readonly arrivals = new FrameTimes();
+  private readonly displays = new FrameTimes();
   private lastDisplay: { nowMs: number; timestampMicros: number } | null = null;
   private displayStalls = 0;
   private displayStallMs = 0;
@@ -389,6 +461,7 @@ export class PlayoutTimingStats {
       this.startup.firstObjectAtMs ?? receivedAtMs,
       receivedAtMs,
     );
+    this.arrivals.record(receivedAtMs);
     this.stalls.recordReceived(position, subgroupId, timestampMicros, receivedAtMs, recordedAtMs);
   }
 
@@ -531,7 +604,7 @@ export class PlayoutTimingStats {
         this.frameSteps.push(nowMs, stepMs);
       }
     }
-    this.displays.push(nowMs, 0);
+    this.displays.record(nowMs);
     this.lastDisplay = { nowMs, timestampMicros };
     return stall;
   }
@@ -557,10 +630,21 @@ export class PlayoutTimingStats {
     this.playoutDelayMs = delayMs;
   }
 
+  /** 統計の発行を待たずに指定区間を読む。保持期間を超えた場合は実際の開始時刻を返す。 */
+  videoContinuity(sinceMs: number, atMs: number): VideoContinuity {
+    const fromMs = Math.max(0, atMs - this.windowMs, sinceMs);
+    return {
+      fromMs,
+      atMs,
+      arrival: this.arrivals.measure(fromMs, atMs),
+      display: this.displays.measure(fromMs, atMs),
+    };
+  }
+
   /**
    * 統計を求める
    *
-   * @param nowMs - 求める時刻 (`performance.now()`)。窓はこの時刻から遡る
+   * @param nowMs - 最後の記録以降の現在時刻 (`performance.now()`)。窓はこの時刻から遡る
    */
   snapshot(nowMs: number): PlayoutTimingSnapshot {
     const gaps = this.stalls.receptionGaps();
@@ -571,10 +655,13 @@ export class PlayoutTimingStats {
       this.decodeTimes,
       this.displayIntervals,
       this.frameSteps,
-      this.displays,
+      this.arrivals,
     ]) {
       series.prune(minAtMs);
     }
+    // 連続性の窓を短くしても、表示 fps の 1 秒分は残す。
+    const fpsFromMs = nowMs - DISPLAY_FPS_WINDOW_MS;
+    this.displays.prune(Math.min(minAtMs, fpsFromMs));
     const lateness = this.lateness.current();
     const earliest = Math.min(...lateness);
     const breakdownValues = this.breakdown.current(nowMs);
@@ -584,11 +671,15 @@ export class PlayoutTimingStats {
     }
     return {
       startup: { ...this.startup },
+      continuity:
+        this.startup.firstObjectAtMs === null && this.startup.firstDisplayAtMs === null
+          ? EMPTY_PLAYOUT_TIMING.continuity
+          : this.videoContinuity(minAtMs, nowMs),
       arrivalJitterMs: summarizeTimings(lateness.map((value) => value - earliest)),
       latencyMs: summarizeTimings(this.latency.current()),
       decodeTimeMs: summarizeTimings(this.decodeTimes.current()),
       displayIntervalMs: summarizeTimings(this.displayIntervals.current()),
-      displayFps: this.displays.countAfter(nowMs - DISPLAY_FPS_WINDOW_MS),
+      displayFps: this.displays.measure(fpsFromMs, nowMs).count,
       displayStalls: this.displayStalls,
       displayStallMs: this.displayStallMs,
       displayQueueDrops: this.displayQueueDrops,
@@ -615,6 +706,7 @@ export class PlayoutTimingStats {
     this.decodeStarts = new Map();
     this.displayIntervals.clear();
     this.frameSteps.clear();
+    this.arrivals.clear();
     this.displays.clear();
     this.lastDisplay = null;
     this.displayStalls = 0;

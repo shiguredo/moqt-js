@@ -298,6 +298,9 @@ export function createTracksSubscriptionCallbacks(
   ): SubscribedTrackEntry | undefined =>
     subscribedByKey.get(fullTrackNameKey([...namespacePrefix, ...namespaceSuffix], trackName));
 
+  // Group 配送の onObject は引き継ぎ時に受信時刻を渡さない。採用された映像だけを
+  // 元の到着時刻で測れるよう、待機中の Object と同じ寿命で時刻を持つ。
+  const standbyVideoArrival = new WeakMap<MoqtObject, number>();
   const handoffs = {
     video: new PublishedTrackHandoff({
       requireNewGroup: true,
@@ -312,9 +315,12 @@ export function createTracksSubscriptionCallbacks(
         instance.publishedVideoResume?.();
         refreshTrackEndStatus(instance);
       },
+      onStandbyObject: (object, receivedAtMs) => {
+        standbyVideoArrival.set(object, receivedAtMs);
+      },
       onObject: (object, _delivery, receivedAtMs) => {
         instance.publishedObjectsReceived.value += 1;
-        instance.publishedVideoHandler?.(object, receivedAtMs);
+        instance.publishedVideoHandler?.(object, receivedAtMs ?? standbyVideoArrival.get(object));
       },
       ...(options.playoutTiming === undefined
         ? {}
@@ -1986,6 +1992,10 @@ export function useSubscriber(
       targetLatencyMs: resolveTargetLatencyMs(tracks),
     });
     if (signal.aborted || mediaPlayoutRef.current !== playout) return false;
+    const subscriber = sub.getSubscriber(subscriberId);
+    if (!subscriber) return false;
+    const timing = playoutTimingRef.current;
+    subscriber.readVideoContinuity = (sinceMs, atMs) => timing.videoContinuity(sinceMs, atMs);
     playoutTimingTimerRef.current = setInterval(() => {
       const instance = sub.getSubscriber(subscriberId);
       if (!instance) return;
@@ -2010,6 +2020,8 @@ export function useSubscriber(
    * (他の統計と同じく、停止後も直前の購読の値を表示し、次の購読開始で初期化する)
    */
   function stopPlayoutTiming(): void {
+    const subscriber = sub.getSubscriber(subscriberId);
+    if (subscriber) subscriber.readVideoContinuity = null;
     if (playoutTimingTimerRef.current !== null) {
       clearInterval(playoutTimingTimerRef.current);
       playoutTimingTimerRef.current = null;
@@ -3882,13 +3894,10 @@ export function useSubscriber(
           enqueueVideoObjects([received]);
           return;
         }
+        // Group の保留期限は従来どおりこの経路に入った時点から測る。再配信候補として
+        // 待っていた時間は到着の統計には含めるが、保留期限からは差し引かない。
         enqueueVideoObjects(
-          videoGroupGateRef.current.push(
-            received,
-            obj.groupId,
-            obj.subgroupId,
-            received.receivedAtMs,
-          ),
+          videoGroupGateRef.current.push(received, obj.groupId, obj.subgroupId, recordedAtMs),
         );
       };
 

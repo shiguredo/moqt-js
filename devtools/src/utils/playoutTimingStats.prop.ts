@@ -4,6 +4,7 @@
  * 到着・復号・表示の記録を任意の時刻の列として生成し、統計が満たすべき性質を確かめる。
  *
  * - 分布は窓の中の値だけから求める (実装と独立したモデルと比べる)
+ * - 到着順の逆転や窓の整理があっても、最大間隔と未更新時間は全履歴から求めた値に一致する
  * - 到着の揺らぎは送信側と受信側の時計のずれに依らない
  * - 累積の値 (止まりの回数と時間、表示キューのあふれ) は減らない
  * - 表示間隔がフレーム間隔どおりなら止まりは 0 である
@@ -99,6 +100,74 @@ test("snapshot: 到着の揺らぎは送信側と受信側の時計のずれに�
         );
       },
     ),
+  );
+});
+
+/** 窓外も含む全履歴を並べ、隣り合う時刻の差を求めてから終端で絞る。 */
+function modelProgress(times: readonly number[], fromMs: number, nowMs: number) {
+  const sorted = [...times].sort((a, b) => a - b);
+  const gaps = sorted
+    .slice(1)
+    .map((end, index) => ({ end, gap: end - (sorted[index] ?? end) }))
+    .filter(({ end }) => end > fromMs)
+    .sort((a, b) => b.gap - a.gap);
+  const last = sorted.at(-1);
+  return {
+    count: sorted.filter((time) => time > fromMs).length,
+    maxGapMs: gaps[0]?.gap ?? null,
+    maxGapEndMs: gaps[0]?.end ?? null,
+    pendingMs: last === undefined ? null : nowMs - last,
+  };
+}
+
+test("videoContinuity: 窓の整理の前後で到着と描画の連続性が全履歴からの計算に一致する", () => {
+  const events = fc.array(
+    fc.record({
+      elapsed: fc.integer({ min: 0, max: 8 }),
+      held: fc.integer({ min: 0, max: 20 }),
+      draw: fc.boolean(),
+    }),
+    { minLength: 1, maxLength: 40 },
+  );
+  fc.assert(
+    fc.property(events, fc.integer({ min: 1, max: 15 }), (records, span) => {
+      const stats = new PlayoutTimingStats(1_000);
+      const arrivals: number[] = [];
+      const displays: number[] = [];
+      let now = 0;
+      for (const [index, event] of records.entries()) {
+        // 時刻を 100 ms 刻みにして、境界ちょうどの記録と同着を作る。到着は後から判明し得る。
+        now += event.elapsed * 100;
+        const arrival = Math.max(0, now - event.held * 100);
+        arrivals.push(arrival);
+        stats.recordObjectReceived(
+          { groupId: 1n, objectId: BigInt(index), priorObjectIdGap: 0n },
+          0n,
+          null,
+          arrival,
+          now,
+        );
+        if (event.draw) {
+          displays.push(now);
+          stats.recordDisplay(now, index * 33_333);
+        }
+        const since = now - span * 100;
+        const fpsFromMs = now - 1_000;
+        const from = Math.max(0, fpsFromMs, since);
+        const expected = {
+          fromMs: from,
+          atMs: now,
+          arrival: modelProgress(arrivals, from, now),
+          display: modelProgress(displays, from, now),
+        };
+        assert.deepEqual(stats.videoContinuity(since, now), expected);
+        assert.equal(
+          stats.snapshot(now).displayFps,
+          displays.filter((time) => time > fpsFromMs).length,
+        );
+        assert.deepEqual(stats.videoContinuity(since, now), expected);
+      }
+    }),
   );
 });
 
