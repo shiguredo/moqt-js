@@ -52,6 +52,7 @@ import {
   DISPLAY_STALL_FACTOR,
   MAX_RECENT_LOSS_EVENTS,
   MAX_RECENT_STALLS,
+  PLAYOUT_TIMING_PUBLISH_INTERVAL_MS,
   PLAYOUT_TIMING_WINDOW_MS,
 } from "../utils/playoutTimingStats";
 import { PUBLISH_TIMING_WINDOW_MS } from "../utils/publishTimingStats";
@@ -307,7 +308,7 @@ export const PUBLISHER_WARNINGS_HELP: SectionHelp = {
 
 /** subscriber の Playback Timing */
 export const PLAYOUT_TIMING_HELP: SectionHelp = {
-  summary: `Timing of received and rendered video frames. Distributions are p50 / p95 / max over the last ${PLAYOUT_WINDOW_SECONDS} s (ms). Counters are cumulative since subscribing started.`,
+  summary: `Video frame timing and A/V startup. Distributions are p50 / p95 / max over the last ${PLAYOUT_WINDOW_SECONDS} s (ms). Counters are cumulative since subscribing started.`,
   items: [
     {
       term: "arrivalJitter",
@@ -329,6 +330,15 @@ export const PLAYOUT_TIMING_HELP: SectionHelp = {
       description: "Passed to the decoder to decoder output.",
     },
     { term: "displayInterval", description: "Interval between rendered frames." },
+    {
+      term: "firstObjectAtMs / firstOutputAtMs / caughtUpAtMs / firstDisplayAtMs",
+      description:
+        "First video Object, decoder output, live boundary crossed (or no boundary), and canvas draw. Times are ms since page time origin, not durations. A dash means not observed.",
+    },
+    {
+      term: "firstSharedAtMs / sharingSinceMs / sampledAtMs",
+      description: `First shared audio and video bases, start of the current run of shared samples, and latest observation (shared or not). All are ms since page time origin, sampled every ${PLAYOUT_TIMING_PUBLISH_INTERVAL_MS} ms.`,
+    },
     {
       term: "displayFps",
       description: `Frames rendered in the last ${DISPLAY_FPS_WINDOW_MS / 1_000} s.`,

@@ -17,6 +17,71 @@ import {
 // 30 fps のフレーム間隔 (マイクロ秒)
 const FRAME_MICROS = 33_333;
 
+// ============================================================================
+// 購読開始から音声と映像の基準共有まで
+// ============================================================================
+
+// 音声だけ先に鳴ったとき、映像が未着なのか、復号後にまだ描けないのかを区別する。
+// 出力の時刻は復号開始の記録が無くても取れ、最初の値は統計の窓を過ぎても変わらない。
+test("映像の初回受信、復号出力、追いつき、描画を別々に保持し、再購読で消す", () => {
+  const stats = new PlayoutTimingStats(100);
+  stats.recordObjectReceived({ groupId: 1n, objectId: 0n, priorObjectIdGap: 0n }, 0n, null, 0, 5);
+  stats.recordDecodeOutput(20, 0);
+  const early = stats.snapshot(25).startup;
+  assert.equal(early.firstObjectAtMs, 0);
+  assert.equal(early.firstOutputAtMs, 20);
+  assert.isNull(early.caughtUpAtMs);
+  assert.isNull(early.firstDisplayAtMs);
+  stats.recordVideoCaughtUp(30);
+  stats.recordDisplay(50, 0);
+  stats.recordObjectReceived(
+    { groupId: 1n, objectId: 1n, priorObjectIdGap: 0n },
+    0n,
+    FRAME_MICROS,
+    60,
+  );
+  stats.recordDecodeOutput(70, FRAME_MICROS);
+  stats.recordVideoCaughtUp(75);
+  stats.recordDisplay(85, FRAME_MICROS);
+  assert.deepEqual(stats.snapshot(500).startup, {
+    ...EMPTY_PLAYOUT_TIMING.startup,
+    firstObjectAtMs: 0,
+    firstOutputAtMs: 20,
+    caughtUpAtMs: 30,
+    firstDisplayAtMs: 50,
+  });
+  assert.isNull(early.firstDisplayAtMs);
+  stats.reset();
+  assert.isTrue(Object.values(stats.snapshot(501).startup).every((value) => value === null));
+});
+
+// 再配信の引き継ぎでは、先に届いた差分がキーの後ろに解放される。
+test("初回受信は引き継ぎの順序でなく最も早く届いた Object の時刻にする", () => {
+  const stats = new PlayoutTimingStats();
+  stats.recordObjectReceived({ groupId: 1n, objectId: 0n, priorObjectIdGap: 0n }, 0n, null, 30, 40);
+  stats.recordObjectReceived({ groupId: 1n, objectId: 1n, priorObjectIdGap: 0n }, 0n, null, 10, 41);
+  assert.equal(stats.snapshot(50).startup.firstObjectAtMs, 10);
+});
+
+// 最初の共有が一瞬で失われた場合、その時刻を現在の継続時間の起点にしてはいけない。
+test("共有の初回と直近の継続を分け、統計を読み直すだけでは継続時間を増やさない", () => {
+  const stats = new PlayoutTimingStats();
+  stats.recordBaseSharing(500, true);
+  stats.recordBaseSharing(1_000, false);
+  const lost = stats.snapshot(1_000).startup;
+  assert.equal(lost.firstSharedAtMs, 500);
+  assert.equal(lost.sampledAtMs, 1_000);
+  assert.isNull(lost.sharingSinceMs);
+  stats.recordBaseSharing(1_500, true);
+  stats.recordBaseSharing(2_000, true);
+  const restored = stats.snapshot(9_000).startup;
+  assert.equal(restored.firstSharedAtMs, 500);
+  assert.equal(restored.sharingSinceMs, 1_500);
+  assert.equal(restored.sampledAtMs, 2_000);
+  stats.reset();
+  assert.deepEqual(stats.snapshot(9_001).startup, EMPTY_PLAYOUT_TIMING.startup);
+});
+
 // 止まりは UTC の時刻、原因、長さ、位置、TIMESTAMP の差を 1 行に並べる。位置の記録が
 // 無ければ position=- にする
 test("formatStallEvent: 止まりを時刻、原因、長さ、位置、TIMESTAMP の差の 1 行にする", () => {
