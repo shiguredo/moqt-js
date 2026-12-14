@@ -1912,8 +1912,10 @@ test("createTracksSubscriptionCallbacks: 一致する PUBLISH は duplicate と�
 test("createTracksSubscriptionCallbacks: catalog の映像購読が終了したら PUBLISH の Object を再生へ流す", async () => {
   const instance = createSubscriberInstance("tracks-playback-1");
   const forwarded: { groupId: bigint; objectId: bigint }[] = [];
+  const receiptTimes: Array<number | undefined> = [];
   let resumed = 0;
-  instance.publishedVideoHandler = (object) => {
+  instance.publishedVideoHandler = (object, receivedAtMs) => {
+    receiptTimes.push(receivedAtMs);
     forwarded.push({ groupId: object.groupId, objectId: object.objectId });
   };
   instance.publishedVideoResume = () => {
@@ -1936,6 +1938,7 @@ test("createTracksSubscriptionCallbacks: catalog の映像購読が終了した�
   callbacks.onPublishEstablished?.([], "video", replacement, published);
   published.object({ groupId: 3n, objectId: 1n, status: 0, payload: Uint8Array.of(1) });
   assert.isEmpty(forwarded);
+  const beforeHandoffMs = performance.now();
 
   // PUBLISH と先頭 Object が先着しても、旧購読の drain 後にキーフレームから再生する。
   handleTrackEnd(
@@ -1949,6 +1952,11 @@ test("createTracksSubscriptionCallbacks: catalog の映像購読が終了した�
     { groupId: 3n, objectId: 0n },
     { groupId: 3n, objectId: 1n },
   ]);
+  const [firstMs = Infinity, secondMs = Infinity] = receiptTimes;
+  assert.isTrue(
+    firstMs <= secondMs && secondMs <= beforeHandoffMs,
+    "Group 配送でも待機中に届いた時刻を渡すこと",
+  );
   assert.equal(instance.subscriber.value, replacement);
   assert.isNull(instance.videoTrackEnd.value);
   assert.equal(resumed, 1);

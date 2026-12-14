@@ -431,7 +431,8 @@ export interface SubscriberStats {
   decoderState: string;
   decoderConfigured: boolean;
   /**
-   * 受信と表示の時間の統計 (utils/playoutTimingStats.ts)。分布は直近 10 秒、
+   * 受信と表示の時間の統計 (utils/playoutTimingStats.ts)。到着と描画の連続性は
+   * 直近 10 秒に終わった最長間隔と最後の更新からの経過を示す。分布は直近 10 秒、
    * 止まりと表示キューのあふれは購読開始からの累積。latencyMs は到着した全フレーム
    * (relay の cache replay を含む) の遅延であり、latencyBreakdown.displayLatency は
    * 実際に描いたフレームの遅延である。latencyMs は送信側の壁時計の LOC TIMESTAMP を

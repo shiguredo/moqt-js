@@ -25,7 +25,11 @@ import {
   type AudioReceiveCatchUpStats,
 } from "../../../src/playout/audioReceiveCatchUp.ts";
 import { EMPTY_HOST_DELAY, type HostDelaySnapshot } from "../utils/hostDelayTracker.ts";
-import { EMPTY_PLAYOUT_TIMING, type PlayoutTimingSnapshot } from "../utils/playoutTimingStats";
+import {
+  EMPTY_PLAYOUT_TIMING,
+  type PlayoutTimingSnapshot,
+  type VideoContinuity,
+} from "../utils/playoutTimingStats";
 import { type AudioPlayoutDelayStats } from "../../../src/playout/timeline.ts";
 import { AUDIO_PLAYOUT_DELAY_FLOOR_MS } from "../../../src/playout/timeline.ts";
 import type { PreconditionWarning } from "../utils/preconditionWarnings.ts";
@@ -205,9 +209,11 @@ export interface SubscriberInstance {
   staleFramesDropped: Signal<number>;
   missingReferenceFramesDropped: Signal<number>;
   decodeErrors: Signal<number>;
-  // 受信から表示までの時間の統計 (到着の揺らぎ・遅延・復号時間・表示間隔の分布と、
+  // 受信から表示までの時間の統計 (到着と描画の連続性、遅延などの分布、
   // 表示の止まり・表示キューのあふれの累積)。useSubscriber が一定間隔で更新する
   playoutTiming: Signal<PlayoutTimingSnapshot>;
+  // 統計の発行周期と異なる観測区間で、実際の到着と描画の間隔を読む。購読中だけ有効。
+  readVideoContinuity: ((sinceMs: number, atMs: number) => VideoContinuity) | null;
   // 音声と映像の同期の推定値 (同期ずれ・表示の遅れ・目標遅延・切り下げた分・時計の代用)。
   // 映像の購読を始めたときから useSubscriber が一定間隔で更新する。片方しか購読して
   // いない、または jitter buffer が無効なときは既定値のまま
@@ -393,6 +399,7 @@ export function createSubscriberInstance(id: string): SubscriberInstance {
     missingReferenceFramesDropped: signal(0),
     decodeErrors: signal(0),
     playoutTiming: signal<PlayoutTimingSnapshot>(EMPTY_PLAYOUT_TIMING),
+    readVideoContinuity: null,
     avSync: signal<AvSyncStats>(EMPTY_AV_SYNC),
     preconditionWarnings: signal<readonly PreconditionWarning[]>([]),
     decoderState: signal("unconfigured"),

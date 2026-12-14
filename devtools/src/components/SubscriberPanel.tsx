@@ -1209,6 +1209,18 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
                 value: formatMs(stats.playoutTiming.startup[label]),
                 testId: `subscriber-startup-${label}`,
               })),
+              ...(["arrival", "display"] as const).flatMap((stage) => [
+                {
+                  label: `${stage}MaxGapMs`,
+                  value: formatMs(stats.playoutTiming.continuity[stage].maxGapMs),
+                  testId: `subscriber-${stage}-max-gap`,
+                },
+                {
+                  label: `${stage}PendingMs`,
+                  value: formatMs(stats.playoutTiming.continuity[stage].pendingMs),
+                  testId: `subscriber-${stage}-pending`,
+                },
+              ]),
               {
                 label: "displayFps",
                 value: stats.playoutTiming.displayFps,

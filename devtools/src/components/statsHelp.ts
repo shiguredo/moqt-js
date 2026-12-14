@@ -308,7 +308,7 @@ export const PUBLISHER_WARNINGS_HELP: SectionHelp = {
 
 /** subscriber の Playback Timing */
 export const PLAYOUT_TIMING_HELP: SectionHelp = {
-  summary: `Video frame timing and A/V startup. Distributions are p50 / p95 / max over the last ${PLAYOUT_WINDOW_SECONDS} s (ms). Counters are cumulative since subscribing started.`,
+  summary: `Video frame timing and A/V startup. Distributions are p50 / p95 / max over the last ${PLAYOUT_WINDOW_SECONDS} s (ms). Max gaps end in this window but may start earlier. Pending time measures a gap still in progress. Counters are cumulative since subscribing started.`,
   items: [
     {
       term: "arrivalJitter",
@@ -338,6 +338,16 @@ export const PLAYOUT_TIMING_HELP: SectionHelp = {
     {
       term: "firstSharedAtMs / sharingSinceMs / sampledAtMs",
       description: `First shared audio and video bases, start of the current run of shared samples, and latest observation (shared or not). All are ms since page time origin, sampled every ${PLAYOUT_TIMING_PUBLISH_INTERVAL_MS} ms.`,
+    },
+    {
+      term: "arrivalMaxGapMs / arrivalPendingMs",
+      description:
+        "Longest completed gap between video Object arrivals before ordering, including relay cache replay, and time since the last arrival (ms). A dash means no completed gap in the window or no arrival yet, respectively.",
+    },
+    {
+      term: "displayMaxGapMs / displayPendingMs",
+      description:
+        "Longest completed gap between canvas draws and time since the last draw (ms). A dash means no completed gap in the window or no draw yet, respectively.",
     },
     {
       term: "displayFps",

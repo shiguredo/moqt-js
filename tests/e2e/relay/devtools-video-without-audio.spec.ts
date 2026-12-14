@@ -1,5 +1,6 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 import { DEVTOOLS_URL } from "../urls";
 import { createTestNamespace, setMoqtUri, requireRelayUri, RELAY_TEST_TIMEOUT_MS } from "./support";
@@ -11,9 +12,9 @@ import type { SubscriberInstance } from "../../../devtools/src/signals/subscribe
 // API は置き換えず、音声トラックの enabled / stop を操作して無音と途絶を作る。
 test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] } });
 
-/** 配信・受信・表示と画素の更新を同時に読み、止まった段を区別する。 */
-async function readProgress(page: Page) {
-  return page.evaluate(() => {
+/** 同じタスクで配信から描画までを読む。atMs は画素を走査する直前の区間終端。 */
+async function readProgress(page: Page, sinceMs?: number) {
+  return page.evaluate((fromMs) => {
     const api = (window as unknown as { moqtDevTools: MoqtDevToolsApi }).moqtDevTools;
     const publisher = api.getPublisher();
     const subscriber = api.getSubscribers()[0];
@@ -24,6 +25,10 @@ async function readProgress(page: Page) {
     if (subscriber === undefined || canvas === null || !context) {
       throw new Error("映像の観測が利用できない");
     }
+    // 500 ms ごとの画面用の発行を待たず、カウンターと同じタスクで区間を閉じる。
+    // 初回だけ直近の窓を取得し、以後は直前の読み出しからの区間に限定する。
+    const continuity = api.getVideoContinuity(subscriber.id, fromMs ?? 0);
+    const atMs = continuity?.atMs ?? performance.now();
     // 全画素を保存せず、実際に描かれた映像の変化をハッシュで観測する。
     const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
     let hash = 2166136261;
@@ -31,10 +36,12 @@ async function readProgress(page: Page) {
       hash = Math.imul(hash ^ (pixels[index] ?? 0), 16777619);
     }
     return {
-      atMs: performance.now(),
+      atMs,
+      continuity,
       visible: document.visibilityState,
       videoSent: publisher.objectsSent,
-      videoReceived: subscriber.objectsReceived,
+      // continuity.arrival.count は保留前の到着数。従来の受信数は保留後の処理と順序器での破棄を含む。
+      videoReceivedAfterOrdering: subscriber.objectsReceived,
       videoDecodeCalls: subscriber.chunksDecoded,
       videoDisplayed: subscriber.framesDecoded,
       audioReceived: subscriber.audio.objectsReceived,
@@ -45,41 +52,73 @@ async function readProgress(page: Page) {
       decodeErrors: subscriber.decodeErrors,
       hash,
     };
-  });
+  }, sinceMs);
+}
+
+type Progress = Awaited<ReturnType<typeof readProgress>>;
+const PROGRESS_INTERVAL_MS = 500;
+
+async function sampleProgress(page: Page, rows: Progress[]) {
+  await page.waitForTimeout(PROGRESS_INTERVAL_MS);
+  rows.push(await readProgress(page, rows.at(-1)?.atMs));
+}
+
+/** 失敗区間の後に追いついたかも確認できるよう、観測と判定を分ける。 */
+async function collectProgress(page: Page, rows: Progress[]) {
+  for (let index = 0; index < 12; index++) await sampleProgress(page, rows);
+}
+
+/** relay は trace を保存しないため、本文添付ではなく CI が回収する出力先へ直接残す。 */
+async function saveProgress(name: string, data: unknown) {
+  await writeFile(test.info().outputPath(`${name}.json`), JSON.stringify(data, null, 2));
 }
 
 /** 短い一時停止も累積値に隠れないよう、各 500 ms の進行を検査する。 */
-async function measureProgress(page: Page, name: string) {
-  const rows = [await readProgress(page)];
-  for (let index = 0; index < 12; index++) {
-    await page.waitForTimeout(500);
-    rows.push(await readProgress(page));
-  }
-  await test.info().attach(`${name}.json`, {
-    body: JSON.stringify(rows, null, 2),
-    contentType: "application/json",
-  });
+function checkProgress(name: string, rows: readonly Progress[], toggleAtMs?: number) {
   for (let index = 1; index < rows.length; index++) {
     const previous = rows[index - 1];
     const current = rows[index];
     assert.ok(previous && current);
     const seconds = (current.atMs - previous.atMs) / 1000;
+    const detail = JSON.stringify({ toggleAtMs, previous, current, next: rows[index + 1] });
     assert.equal(current.visible, "visible", "前面のページで表示を計測すること");
+    if (toggleAtMs !== undefined) {
+      const { continuity } = current;
+      assert.ok(continuity, `購読中に映像の連続性を読めること: ${detail}`);
+      assert.equal(continuity.fromMs, previous.atMs, `観測が保持期間を超えた: ${detail}`);
+      // 区間の描画枚数が足りても、境界をまたぐ 1 区間分の停止は失敗とする。
+      const { display } = continuity;
+      assert.ok(
+        display.pendingMs !== null &&
+          Math.max(display.maxGapMs ?? 0, display.pendingMs) < PROGRESS_INTERVAL_MS,
+        `映像の表示が止まった: ${detail}`,
+      );
+    }
     for (const key of [
       "videoSent",
-      "videoReceived",
+      "videoReceivedAfterOrdering",
       "videoDecodeCalls",
       "videoDisplayed",
     ] as const) {
       assert.ok(
         (current[key] - previous[key]) / seconds >= 15,
-        `${name}: ${key} が無音でも進むこと: ${JSON.stringify({ previous, current })}`,
+        `${name}: ${key} が無音でも毎秒 15 枚以上進むこと: ${detail}`,
       );
     }
-    assert.notEqual(current.hash, previous.hash, `${name}: 映像の画素も更新されること`);
+    assert.notEqual(current.hash, previous.hash, `${name}: 映像の画素も更新されること: ${detail}`);
     assert.equal(current.decodeErrors, 0, `${name}: 復号エラーがないこと`);
   }
-  return rows;
+}
+
+async function measureProgress(page: Page, name: string) {
+  const rows = [await readProgress(page)];
+  try {
+    await collectProgress(page, rows);
+    checkProgress(name, rows);
+    return rows;
+  } finally {
+    await saveProgress(name, rows);
+  }
 }
 
 /** DevTools 自身の配信と購読を開始し、立ち上がりの cache 追いつきを除外する。 */
@@ -210,15 +249,94 @@ for (const phase of ["starting", "playing"] as const) {
 test("音声トラックなしでも音声再生の ON / OFF に依存せず映像を表示する", async ({ page }) => {
   test.setTimeout(90000);
   if (!(await startBoth(page, "none"))) return;
+  const rows: Progress[] = [];
+  let toggleAtMs: number | null = null;
   try {
-    await measureProgress(page, "video-only-playback-off");
-    await page.getByTestId("subscriber-audio-playback-toggle").click();
-    const rows = await measureProgress(page, "video-only-playback-on");
-    assert.ok(rows.every((row) => row.audioReceived === 0 && row.audioDecoded === 0));
+    const toggle = page.getByTestId("subscriber-audio-playback-toggle");
+    await toggle.evaluate((button) =>
+      button.addEventListener(
+        "click",
+        () => {
+          performance.mark("video-only-audio-toggle");
+        },
+        { once: true, capture: true },
+      ),
+    );
+    rows.push(await readProgress(page));
+    await collectProgress(page, rows);
+    const before = rows.at(-1);
+    // click 自体の待ちと AudioContext の準備中も採取する。即座に切り替わった場合も
+    // 短すぎる区間を作らず、最後の OFF 標本から 500 ms ごとの検査を続ける。
+    const observation = new AbortController();
+    const enable = async () => {
+      try {
+        await toggle.click({ timeout: 5_000 });
+        toggleAtMs = await page.evaluate(
+          () =>
+            performance.getEntriesByName("video-only-audio-toggle", "mark")[0]?.startTime ?? null,
+        );
+        await page.waitForFunction(
+          () => window.moqtDevTools.getSubscribers()[0]?.audio.playbackEnabled,
+          undefined,
+          { timeout: 5_000 },
+        );
+      } finally {
+        observation.abort();
+      }
+    };
+    const observe = async () => {
+      do {
+        await sampleProgress(page, rows);
+      } while (!observation.signal.aborted);
+    };
+    // 失敗時も採取を終えてから保存し、停止後のページにはアクセスしない。
+    const results = await Promise.allSettled([enable(), observe()]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    // OFF の読み出しとその結果が届く間に有効化が完了した場合は、次の標本から ON を測る。
+    if (!rows.at(-1)?.playbackEnabled) await sampleProgress(page, rows);
+    const after = rows.at(-1);
+    await collectProgress(page, rows);
+    assert.ok(
+      before &&
+        after &&
+        toggleAtMs !== null &&
+        Number.isFinite(toggleAtMs) &&
+        before.atMs <= toggleAtMs &&
+        toggleAtMs <= after.atMs,
+      "切り替えの前後を観測すること",
+    );
+    const firstOn = rows.findIndex((row) => row.playbackEnabled);
+    assert.ok(
+      firstOn > rows.indexOf(before) &&
+        after.playbackEnabled &&
+        rows.slice(firstOn).every((row) => row.playbackEnabled),
+      "音声再生が無効から有効に切り替わること",
+    );
+    assert.ok(
+      rows.every((row) => row.audioReceived === 0 && row.audioDecoded === 0),
+      "音声トラックがないこと",
+    );
+    checkProgress("video-only", rows, toggleAtMs);
+  } catch (error) {
+    // 最終区間で失敗した場合も、その後に届いたかを診断できるよう次の 1 行を残す。
+    await sampleProgress(page, rows).catch(() => {});
+    throw error;
   } finally {
+    await saveProgress("video-only-progress", { toggleAtMs, rows });
     await page.getByTestId("subscriber-stop-button").click();
     await page.getByTestId("publisher-stop-button").click();
   }
+  // 購読中の即時読み出しは停止時に解除する。画面用に残った最後の統計とは区別する。
+  await expect(page.getByTestId("subscriber-subscribe-button")).toBeEnabled();
+  const stopped = await page.evaluate(() => {
+    const api = window.moqtDevTools;
+    const subscriber = api.getSubscribers()[0];
+    if (!subscriber) throw new Error("停止した購読のパネルがない");
+    return api.getVideoContinuity(subscriber.id, 0);
+  });
+  assert.equal(stopped, null, "購読を停止した後は直前の購読から読み出せないこと");
 });
 
 test("音声を無音化・復帰・停止しても映像の配信と表示を継続する", async ({ page }) => {
