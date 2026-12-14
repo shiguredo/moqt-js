@@ -1370,10 +1370,12 @@ export const CATALOG_SUBSCRIPTION_TIMEOUTS = [3000, 5000, 10000, 30000, 60000, 1
 /**
  * 目標遅延の選択肢 (ミリ秒)
  *
- * ここで選んだ値は catalog に載る宣言であり、購読側が表示の遅れにそのまま使うとは限らない。
- * 購読側は `MAX_PLAYOUT_DELAY_MS` (500 ms) と、表示待ちのキューが吸収できる長さ
- * ((キューの上限 - `PLAYOUT_QUEUE_HEADROOM_FRAMES` (4 枚)) × フレーム間隔) の小さい方へ
- * 切り下げる (`src/playout/timeline.ts` の `presentationDelayCapMs` / `playoutQueueCapMs`)。
+ * ここで選んだ値は catalog に載る宣言であり、エンコーダーに入った時刻から表示するまでの
+ * 総遅延である。購読側は基準の遅れ (TIMESTAMP から復号の出力までの遅れ) を差し引いた
+ * 待ちに、`MAX_PLAYOUT_DELAY_MS` (500 ms) と、表示待ちのキューが吸収できる長さ
+ * ((キューの上限 - `PLAYOUT_QUEUE_HEADROOM_FRAMES` (4 枚)) × フレーム間隔) の小さい方を
+ * 掛ける (`src/playout/timeline.ts` の `presentationDelayCapMs` / `playoutQueueCapMs`)。
+ * したがって実際の総遅延は「基準の遅れ + 上限」で切り下げられる。
  *
  * - ライブラリの購読はキューが `JITTER_BUFFER_MAX_QUEUED_FRAMES` (24 枚) 固定で 20 枚分に
  *   なるため、30 fps (約 33 ms 間隔) では 20 枚分が約 667 ms になり 500 ms がそのまま

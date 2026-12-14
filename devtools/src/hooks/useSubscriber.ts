@@ -1566,7 +1566,7 @@ export function useSubscriber(
    *
    * @param options.video - 映像の表示を含めるか
    * @param options.jitterBuffer - jitter buffer (共有の時間軸) を使うか
-   * @param options.targetLatencyMs - catalog から解決した表示の遅れの目標 (ミリ秒)
+   * @param options.targetLatencyMs - catalog から解決した総遅延の目標 (ミリ秒)
    */
   async function createSubscriberMediaPlayout(options: {
     video: boolean;

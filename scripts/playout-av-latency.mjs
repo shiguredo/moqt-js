@@ -31,6 +31,42 @@ function distribution(values) {
   };
 }
 
+/**
+ * 実音と実表示の記録から、同じ媒体時刻の組を求める。
+ *
+ * 実音は復号した 1 フレーム分 (`FRAME / RATE`) だけ鳴っている。映像の時刻がその区間の
+ * 外にあるとき (音声を欠落させた区間) は組にせず、欠測として数える。
+ *
+ * @param audio - 鳴らした実音の記録。`timestamp` は媒体時刻 (マイクロ秒)
+ * @param video - 表示した映像の記録。`timestamp` は媒体時刻 (マイクロ秒)
+ * @param originMs - 測定を始めた `performance.now()` の時刻 (ミリ秒)
+ * @param epochMicros - 測定の媒体時刻 0 に対応する Unix epoch マイクロ秒
+ * @returns 同じ媒体時刻の組 (媒体時刻と遅延の差) と、実音の区間が無かった映像の数
+ */
+export function pairAvLatencyPresentations(audio, video, originMs, epochMicros) {
+  const age = (row, atMs) => atMs - originMs - (row.timestamp - epochMicros) / 1000;
+  const { pairs, uncoveredVideoCount } = pairPresentationDelays(
+    audio.map((row) => ({
+      timestampMs: row.timestamp / 1000,
+      durationMs: (FRAME / RATE) * 1000,
+      atMs: row.receivedMs,
+      delayMs: age(row, row.startMs),
+    })),
+    video.map((row) => ({
+      timestampMs: row.timestamp / 1000,
+      atMs: row.presentedMs,
+      delayMs: age(row, row.presentedMs),
+    })),
+  );
+  return {
+    pairs: pairs.map((row) => ({
+      mediaMs: (row.timestampMs * 1000 - epochMicros) / 1000,
+      skewMs: row.delayMs,
+    })),
+    uncoveredVideoCount,
+  };
+}
+
 export async function measure(caseName, { seconds, arrivalTrace }) {
   const [, name, pattern] = caseName.split("|");
   const count = Math.round(seconds * 50);
@@ -204,23 +240,16 @@ export async function measure(caseName, { seconds, arrivalTrace }) {
       captureErrors,
     } = state;
     const stats = playout.getStats();
-    const activeAudio = audio.filter((row) => row.status === "played" && row.mediaMs >= 1000);
+    const playedAudio = audio.filter((row) => row.status === "played");
+    const activeAudio = playedAudio.filter((row) => row.mediaMs >= 1000);
     const activeVideo = video.filter((row) => row.timestamp - epoch >= 1000000);
     const age = (row, at) => at - originMs - (row.timestamp - epoch) / 1000;
-    const pairs = pairPresentationDelays(
-      audio
-        .filter((row) => row.status === "played")
-        .map((row) => ({
-          timestampMs: row.timestamp / 1000,
-          atMs: row.receivedMs,
-          delayMs: age(row, row.startMs),
-        })),
-      activeVideo.map((row) => ({
-        timestampMs: row.timestamp / 1000,
-        atMs: row.presentedMs,
-        delayMs: age(row, row.presentedMs),
-      })),
-    ).map((row) => ({ mediaMs: (row.timestampMs * 1000 - epoch) / 1000, skewMs: row.delayMs }));
+    const { pairs: paired, uncoveredVideoCount } = pairAvLatencyPresentations(
+      playedAudio,
+      activeVideo,
+      originMs,
+      epoch,
+    );
     const { samples, stepMax, missingMs, discontinuities, gaps } = joinCaptureBlocks(blocks, RATE);
     return {
       caseName,
@@ -232,7 +261,7 @@ export async function measure(caseName, { seconds, arrivalTrace }) {
           capturedSamples: samples.length,
           audioCount: activeAudio.length,
           videoCount: activeVideo.length,
-          pairCount: pairs.filter((row) => Number.isFinite(row.skewMs)).length,
+          pairCount: paired.filter((row) => Number.isFinite(row.skewMs)).length,
           captureErrors,
         }),
       seconds,
@@ -254,8 +283,10 @@ export async function measure(caseName, { seconds, arrivalTrace }) {
       injectedAudioLoss,
       audioAgeMs: distribution(activeAudio.map((row) => age(row, row.startMs))),
       videoAgeMs: distribution(activeVideo.map((row) => age(row, row.presentedMs))),
-      pairedSkewMs: distribution(pairs.map((row) => row.skewMs)),
-      pairedAbsoluteSkewMs: distribution(pairs.map((row) => Math.abs(row.skewMs))),
+      pairedSkewMs: distribution(paired.map((row) => row.skewMs)),
+      pairedAbsoluteSkewMs: distribution(paired.map((row) => Math.abs(row.skewMs))),
+      // 音声を欠落させた区間の映像は同期の組にしない。組にできなかった数を残す。
+      uncoveredVideoCount,
       finalAudioAgeMs: distribution(
         activeAudio
           .filter((row) => row.mediaMs >= seconds * 1000 - 2000)
@@ -277,7 +308,7 @@ export async function measure(caseName, { seconds, arrivalTrace }) {
       audio,
       video,
       arrivals,
-      pairs,
+      pairs: paired,
       recordings: [
         {
           name: `av-${name}-${pattern}`,

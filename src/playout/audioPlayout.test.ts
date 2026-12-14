@@ -249,6 +249,19 @@ test("遅着で予約が尽きることが続く間は、圧縮を止めて到�
   assert.equal(scheduler.starvations, 1, "続いている間は 1 回と数えること");
 });
 
+test("遅着直後に予約の先行量だけが少し不足しても、供給不足にしない", () => {
+  const scheduler = new AudioPlayoutScheduler();
+  startWithOneLateUnderrun(scheduler);
+  // 前回の音は 1.53 秒まで残っている。書き込みの先行量には 1 ms 足りないが、
+  // ここで再び尽きたとみなすと、20 ms の補間と伸長を自ら作ってしまう。
+  const next = play(scheduler.schedule(1.521, 40_000, 0.02, timedTarget(1.521, 1.24)));
+  assert.closeTo(next.startAt, 1.531, EPSILON);
+  assert.closeTo(next.totalGapSeconds, 0.001, EPSILON);
+  assert.equal(next.expandSeconds, 0);
+  scheduler.commit(next, { startAt: next.startAt, playedSeconds: 0.02 });
+  assert.equal(scheduler.starvations, 0);
+});
+
 test("1 秒を超えて離れた遅着は供給不足とみなさない", () => {
   const scheduler = new AudioPlayoutScheduler();
   startWithOneLateUnderrun(scheduler);

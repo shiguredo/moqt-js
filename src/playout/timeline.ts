@@ -28,7 +28,11 @@
  *   段差を揺らぎとして学習した音声の遅延へ映像を合わせて 600 ms 足し、映像が 500 ms
  *   遅れたまま数十秒戻らなかった)。現在の到着の分布と音声の予約から毎回引き直し、
  *   過去の同期の待ちを、次の自動予算の下限として保持しない
- * - `targetLatency` は 2 つのトラックの表示の遅れの下限になり、同期の制御の分はその上に乗る
+ * - `targetLatency` はエンコーダーに入った時刻から表示するまでの総遅延であり
+ *   (draft-ietf-moq-msf-02 §5.2.9。壁時計は §11.6 の Unix epoch ミリ秒)、基準の遅れを
+ *   差し引いた分が 2 つのトラックの表示の遅れの下限になる。基準の遅れが負のときは総遅延と
+ *   して解釈できないため、従来どおり TIMESTAMP からの相対の下限として扱う。同期の制御の
+ *   分はその上に乗る
  * - 表示の遅れの上限: `MAX_PLAYOUT_DELAY_MS` と、表示待ちのキューが吸収できる長さの
  *   小さい方を表示の遅れに掛ける。基準の遅れは送受信の時計のずれでありキューを消費しない
  *   ため、上限は掛けない
@@ -416,7 +420,8 @@ export type PlayoutUnsharedReason =
  * トラックごとの表示時刻の内訳 (遅延の解析に使う)
  *
  * 表示時刻 = TIMESTAMP + 基準の遅れ + 表示の遅れ であり、表示の遅れは jitter buffer の
- * 遅延と `targetLatency` の大きい方に、同期の制御が足した分を加えて上限で切った値である。
+ * 遅延と、`targetLatency` を総遅延として満たすために必要な待ち (`targetLatency -
+ * 基準の遅れ`) の大きい方に、同期の制御が足した分を加えて上限で切った値である。
  * どこで遅れが生じているかを分けるために、この 3 つを別々に出す。
  */
 export interface PlayoutTrackBreakdown {
@@ -886,11 +891,14 @@ export class PlayoutTimeline {
    *
    * 同じ render group の track は同じ値でなければならない (draft-ietf-moq-msf-02 §5.2.9)
    * ため、音声と映像で 1 つの値を使う。解決の規則は呼び出し側が持ち、ここへは確定した
-   * 値だけを渡す。値は同期の基準の遅延になり、2 つのトラックの表示の遅れの下限になる。
+   * 値だけを渡す。値はエンコーダーに入った時刻から表示するまでの総遅延であり、基準の
+   * 遅れを差し引いた分が 2 つのトラックの表示の遅れの下限になる。基準の遅れが負のときは
+   * 総遅延として解釈できないため、TIMESTAMP からの相対の下限として扱う
+   * (`naturalDelayMsOf`)。
    */
   setTargetLatencyMs(value: number | null): void {
     this.targetLatencyValue = value;
-    // 基準の遅延は 2 つのトラックの表示の遅れの下限になる。片方だけがこの下限に当たる
+    // 総遅延の目標は 2 つのトラックの表示の遅れの下限になる。片方だけがこの下限に当たる
     // ことがあるため、差が開いていればその場で合わせ直す (次の観測を待つと、その間だけ
     // 表示時刻の差が開いたままになる)。過去の補償を保持せず、現在の必要量を計算する
     const naturalMs =
@@ -935,8 +943,9 @@ export class PlayoutTimeline {
   }
 
   /**
-   * 音声の表示の遅れのうち、基準の遅れを除いた分 (ミリ秒)。自分の揺らぎと `targetLatency` の
-   * 大きい方に同期の制御が足した分を加えた値であり、上限で切る。まだ観測していなければ null
+   * 音声の表示の遅れのうち、基準の遅れを除いた分 (ミリ秒)。自分の揺らぎと、`targetLatency`
+   * を総遅延として満たすために必要な待ちの大きい方に同期の制御が足した分を加えた値であり、
+   * 上限で切る。まだ観測していなければ null
    *
    * 音声の並べすぎの上限は、この値と揺らぎから求めた値の大きい方から決める
    */
@@ -1564,17 +1573,16 @@ export class PlayoutTimeline {
   }
 
   private syncObservationsFresh(): boolean {
-    const nowMs = this.syncInputClockMs;
-    const audio = this.streams.audio.syncObservation;
-    const video = this.streams.video.syncObservation;
+    return this.syncObservationFresh("audio") && this.syncObservationFresh("video");
+  }
+
+  private syncObservationFresh(stream: PlayoutStream): boolean {
+    const observation = this.streams[stream].syncObservation;
     return (
-      nowMs !== null &&
-      audio !== null &&
-      video !== null &&
-      !audio.recovering &&
-      !video.recovering &&
-      nowMs < audio.expiresAtMs &&
-      nowMs < video.expiresAtMs
+      this.syncInputClockMs !== null &&
+      observation !== null &&
+      !observation.recovering &&
+      this.syncInputClockMs < observation.expiresAtMs
     );
   }
 
@@ -1783,9 +1791,9 @@ export class PlayoutTimeline {
   }
 
   /**
-   * トラックの jitter buffer の遅延 (ミリ秒)。自分の揺らぎから求めた値と `targetLatency` の
-   * 大きい方に、同期の制御が足した分を加えた値であり、上限 (`presentationDelayCapMs`) で
-   * 切る。映像をまだ観測していなければ null
+   * トラックの jitter buffer の遅延 (ミリ秒)。自分の揺らぎから求めた値と、`targetLatency`
+   * を総遅延として満たすために必要な待ちの大きい方に、同期の制御が足した分を加えた値で
+   * あり、上限 (`presentationDelayCapMs`) で切る。映像をまだ観測していなければ null
    */
   private delayMsOf(stream: PlayoutStream): number | null {
     const uncappedMs = this.uncappedDelayMsOf(stream);
@@ -1994,7 +2002,7 @@ export class PlayoutTimeline {
    * 同期の制御に使う、トラックごとの「同期が足した分を除いた表示の遅れ」(ミリ秒)
    *
    * 基準の遅れと、同期が足した分を除いた表示の遅れ (自分の jitter buffer の遅延と
-   * `targetLatency` の大きい方) の和である。2 つのトラックのこの値の差が、同期で
+   * 総遅延の目標までの残りの大きい方) の和である。2 つのトラックのこの値の差が、同期で
    * 合わせる対象になる。呼び出し側が基準の信頼性を確かめる。どちらかの有効な観測が無ければ null
    */
   private syncNaturalPresentationMs(): Record<PlayoutStream, number> | null {
@@ -2027,24 +2035,65 @@ export class PlayoutTimeline {
   /**
    * 同期が足した分を含まない、トラックの表示の遅れの下限 (ミリ秒)
    *
-   * 自分の jitter buffer の遅延と `targetLatency` の大きい方である。観測が無ければ null
+   * 自分の jitter buffer の遅延と、`targetLatency` を総遅延として満たすために必要な待ちの
+   * 大きい方である。`targetLatency` はエンコーダーに入った時刻から表示するまでの壁時計の
+   * 差であり (draft-ietf-moq-msf-02 §5.2.9)、基準の遅れ (TIMESTAMP から復号の出力までの
+   * 最小の遅れ) はその中に含まれる。したがって必要とする待ちは
+   * `targetLatency - 基準の遅れ` になる。
+   *
+   * 基準の遅れが負のとき (TIMESTAMP が受信側の壁時計より未来) は、送受信の時計の対応が
+   * 総遅延の定義に使えない。そのときは従来どおり、`targetLatency` を TIMESTAMP からの
+   * 相対の下限として扱う。基準の遅れが目標以上に大きいとき (UNIX 時刻と相対時刻の混同や、
+   * 経路が目標より遅い場合) は目標の時刻を既に過ぎているため、負の待ちを作らず、
+   * 自分の jitter buffer の遅延だけを使う。
+   *
+   * 観測が無ければ null
    */
   private naturalDelayMsOf(stream: PlayoutStream): number | null {
     const ownDelayMs = this.streams[stream].delayMs;
     if (ownDelayMs === null) {
       return null;
     }
-    return Math.max(ownDelayMs, Math.max(0, this.targetLatencyValue ?? 0));
+    const targetLatencyMs = this.targetLatencyValue;
+    if (targetLatencyMs === null) {
+      return ownDelayMs;
+    }
+    const baseMs = this.streams[stream].baseMs;
+    if (baseMs === null) {
+      return ownDelayMs;
+    }
+    // 早く届く側のキューだけが上限に当たると、別々に切り下げた分がそのまま同期ずれになる。
+    // 両方を観測している間は、両方のキューに収まる総遅延を共通の目標とする。
+    const targetMs = this.syncObservationsFresh()
+      ? Math.min(targetLatencyMs, this.targetLatencyCapMs())
+      : targetLatencyMs;
+    return Math.max(ownDelayMs, targetMs - Math.max(0, baseMs));
   }
 
-  /** 上限に収まらず切り下げた分を更新する */
+  /** 最も早く届くトラックの待ちが最長になる。未観測、停止中のトラックは除く。 */
+  private targetLatencyCapMs(): number {
+    const audioMs = this.syncObservationFresh("audio") ? this.streams.audio.baseMs : null;
+    const videoMs = this.syncObservationFresh("video") ? this.streams.video.baseMs : null;
+    const earliestMs = Math.min(audioMs ?? videoMs ?? 0, videoMs ?? audioMs ?? 0);
+    return Math.max(0, earliestMs) + this.presentationDelayCapMs();
+  }
+
+  /**
+   * 上限に収まらず切り下げた分を更新する
+   *
+   * `targetLatency` は基準の遅れを含む総遅延であるため、切り下げた分は
+   * `targetLatency - (基準の遅れ + 上限)` になる。基準の遅れの分を二重に数えない。
+   * 総遅延として解釈できるトラックが無いとき (未観測、または基準の遅れが負) は、従来どおり
+   * 基準の遅れを 0 として上限との差を出す。
+   */
   private updateLimitedMs(): void {
-    if (this.targetLatencyValue === null) {
+    const targetLatencyMs = this.targetLatencyValue;
+    if (targetLatencyMs === null) {
       // targetLatency を使っていないときは切り下げも起きない
       this.limitedValue = 0;
       return;
     }
-    this.limitedValue = Math.max(0, this.targetLatencyValue - this.presentationDelayCapMs());
+    this.limitedValue = Math.max(0, targetLatencyMs - this.targetLatencyCapMs());
   }
 
   /** 表示の遅れの上限 (ミリ秒) */

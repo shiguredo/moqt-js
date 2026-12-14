@@ -30,7 +30,7 @@
  *   飛び移るため、刻みの境界をまたぐ 2 つの値の間を往復すると、目標と再生位置
  *   (時間圧縮と時間伸長) も往復する。上げる向きは待たない
  *
- * 上流と違う点が 2 つある。
+ * 上流と違う点は次のとおりである。
  *
  * - 遅れは、直前と当該の 2 区間の最小値から測る (上流は直近 2 秒の最小値)。一時的な
  *   遅着は、遅れた音の後に溜まった音がまとめて届き、同じ区間の中で元の水準へ戻る。
@@ -41,6 +41,8 @@
  * - 記録が約 30 秒分に満たない間は、足りない分を遅れ 0 の標本として数える。分位を
  *   動かすには常に重みの 5 % (新しい標本で 3〜4 つ) が必要になり、起動直後の 1 回の
  *   停滞や、上の 2 つの標本だけで目標が跳ねない
+ * - 直近 4 秒で 3 区間に現れた遅着は、減衰で分位にわずかに届かなくても覆う。逆に通常の
+ *   出力が 32 秒分続いて一度も現れない大きさは、古い経路の遅れとして忘れる
  *
  * ブラウザ API に依存せず、時刻は引数で受ける。
  */
@@ -63,9 +65,13 @@ const FULL_WEIGHT = 1 / (1 - AUDIO_JITTER_FORGET_FACTOR);
 /** 重みがこれを下回った標本は分位へ影響しないため捨てる (約 270 区間後) */
 const MIN_PEAK_WEIGHT = 0.01;
 
+/** 直近の繰り返しと、経路が改善したことを確認する有効区間数 */
+const REPEAT_INTERVALS = 4_000 / AUDIO_JITTER_PEAK_INTERVAL_MS;
+const RECOVERY_INTERVALS = 32_000 / AUDIO_JITTER_PEAK_INTERVAL_MS;
+
 /** 確定した区間の最大の遅れ */
 interface Peak {
-  readonly jitterMs: number;
+  jitterMs: number;
   /** 分位での重み。確定した直後が 1 で、区間が進むたびに減衰する */
   weight: number;
 }
@@ -83,6 +89,10 @@ export class AudioJitterEstimator {
   private readonly maxJitterMs: number;
   // 確定した区間の標本。古い順に並ぶ
   private readonly peaks: Peak[] = [];
+  // 進行中の区間が加わる前に、直近の確定済みの分布を一度だけ評価する
+  private closedQuantileMs = 0;
+  private repeatedMs = 0;
+  private secondLargestMs = 0;
   private open: OpenInterval | null = null;
   // 直前の区間の最小値 (ミリ秒)。区間が連続していなければ null
   private previousMinOffsetMs: number | null = null;
@@ -139,13 +149,20 @@ export class AudioJitterEstimator {
   targetMs(): number | null {
     const openJitterMs = this.open === null ? null : this.jitterOf(this.open);
     if (this.peaks.length === 0 && openJitterMs === null) return null;
-    let quantileMs = weightedQuantile(this.peaks, AUDIO_JITTER_QUANTILE);
+    let quantileMs = this.closedQuantileMs;
     if (openJitterMs !== null && openJitterMs > quantileMs) {
       quantileMs = weightedQuantile(
         [...this.peaks, { jitterMs: openJitterMs, weight: 1 }],
         AUDIO_JITTER_QUANTILE,
       );
     }
+    // 水準の段差が作る大きな標本は最大 2 つ。3 つ目を受けて初めて、3 つに共通する
+    // 遅れまで広げる。進行中の標本が小さい間は確定済みの目標を維持する。
+    quantileMs = Math.max(
+      quantileMs,
+      this.repeatedMs,
+      Math.min(this.secondLargestMs, openJitterMs ?? 0),
+    );
     const steppedMs = Math.ceil(quantileMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
     // 刻み 1 つ以下の揺らぎへ、刻み 1 つ分の待ちを足さない
     let targetMs = quantileMs <= AUDIO_JITTER_STEP_MS ? Math.ceil(quantileMs) : steppedMs;
@@ -169,6 +186,9 @@ export class AudioJitterEstimator {
   /** 記録をすべて消す (基準の取り直し、購読のやり直し) */
   reset(): void {
     this.peaks.length = 0;
+    this.closedQuantileMs = 0;
+    this.repeatedMs = 0;
+    this.secondLargestMs = 0;
     this.open = null;
     this.previousMinOffsetMs = null;
     this.lastTargetMs = null;
@@ -199,6 +219,25 @@ export class AudioJitterEstimator {
     for (const peak of this.peaks) peak.weight *= AUDIO_JITTER_FORGET_FACTOR;
     while ((this.peaks[0]?.weight ?? 1) < MIN_PEAK_WEIGHT) this.peaks.shift();
     this.peaks.push({ jitterMs, weight: 1 });
+
+    // 減衰だけでは、すべての区間で遅れていた経路が改善しても約 90 秒待たされる。
+    // 分位の結果だけを制限すると単発の遅着で古い分布が復活するため、標本自体を抑える。
+    // 10 秒おきの遅着など、続いている遅れの重みはそのまま残す。
+    const firstRecent = this.peaks.length - RECOVERY_INTERVALS;
+    if (firstRecent > 0) {
+      let recentMaxMs = 0;
+      for (const peak of this.peaks.slice(firstRecent)) {
+        recentMaxMs = Math.max(recentMaxMs, peak.jitterMs);
+      }
+      for (const peak of this.peaks.slice(0, firstRecent)) {
+        peak.jitterMs = Math.min(peak.jitterMs, recentMaxMs);
+      }
+    }
+    this.closedQuantileMs = weightedQuantile(this.peaks, AUDIO_JITTER_QUANTILE);
+    const recent = this.peaks.slice(-REPEAT_INTERVALS).map((peak) => peak.jitterMs);
+    this.repeatedMs = recent.toSorted((left, right) => right - left)[2] ?? 0;
+    this.secondLargestMs =
+      recent.slice(1 - REPEAT_INTERVALS).sort((left, right) => right - left)[1] ?? 0;
   }
 }
 

@@ -411,6 +411,14 @@ test("presentationWallClockMicros: 同じ媒体時刻の目標表示時刻を揃
 // targetLatency の適用と上限
 // ============================================================================
 
+// targetLatency は「エンコーダーに入った時刻から表示するまでの壁時計の差」である
+// (draft-ietf-moq-msf-02 §5.2.9。壁時計は §11.6 の Unix epoch ミリ秒)。したがって表示時刻は
+// TIMESTAMP + targetLatency であり、基準の遅れ (TIMESTAMP から復号の出力までの最小の遅れ) は
+// targetLatency に含まれる。基準の遅れを足すと、総遅延が「基準の遅れ + targetLatency」になる。
+// 総遅延は、目標を満たすために必要な待ちと、揺らぎの吸収に必要な待ちの大きい方であり、
+// 表示待ちの上限で切る。送受信の時計が合っておらず基準の遅れが負のときは総遅延として
+// 解釈できないため、TIMESTAMP からの相対の下限として扱う。
+
 // targetLatency が無いときは 2 つのトラックそれぞれの再生遅延だけを使う
 test("setTargetLatencyMs: targetLatency が無いときはトラックごとの再生遅延を使う", () => {
   const timeline = createTimeline();
@@ -432,10 +440,140 @@ test("setTargetLatencyMs: targetLatency が無いときはトラックごとの�
   assert.closeTo(timeline.playoutDelayMs ?? 0, AUDIO_PLAYOUT_DELAY_FLOOR_MS, TOLERANCE_MS);
 });
 
-// targetLatency は 2 つのトラックの表示の遅れの下限になる (libwebrtc の
-// SetTargetBufferingDelay と同じ)。小さい方を選ぶと表示時刻が期限より前になり、フレームを
-// 捨て続けることになる
-test("setTargetLatencyMs: targetLatency と再生遅延の大きい方を使う", () => {
+// 送受信の時計が合っている (UTC に同期している) ときの回帰。targetLatency 200 ms、経路と
+// 復号の最小の遅れ 80 ms、揺らぎ 0 ms では、表示は TIMESTAMP + 200 ms になる。
+// 基準の遅れを足して 280 ms にしない
+test("setTargetLatencyMs: 時計が合っているときはエンコーダーからの総遅延として使う", () => {
+  const timeline = createTimeline();
+  const baseMs = 80;
+  // 音声と映像の復号の出力が、どちらも TIMESTAMP の 80 ms 後に出る
+  for (let index = 0; index < 200; index++) {
+    const mediaMs = index * 20;
+    timeline.observe("audio", EPOCH_MS + mediaMs + baseMs, timestampOf(mediaMs));
+    timeline.observe("video", EPOCH_MS + mediaMs + baseMs, timestampOf(mediaMs));
+  }
+  timeline.setTargetLatencyMs(200);
+
+  // 表示の遅れは総遅延の 200 ms であり、基準の遅れを除いた待ちは 120 ms になる
+  assert.closeTo(timeline.presentationDelayMs ?? 0, 200, TOLERANCE_MS);
+  assert.closeTo(timeline.presentationExtraDelayMs ?? 0, 200 - baseMs, TOLERANCE_MS);
+  assert.closeTo(timeline.videoDelayMs ?? 0, 200 - baseMs, TOLERANCE_MS);
+  assert.equal(timeline.targetLatencyLimitedMs, 0, "上限に収まるため切り下げないこと");
+  // 同じ TIMESTAMP の音声と映像は、同じ壁時計の時刻に表示する
+  assert.closeTo(wallClockMsOf(timeline, "video", 3_000), EPOCH_MS + 3_200, TOLERANCE_MS);
+  assert.closeTo(wallClockMsOf(timeline, "audio", 3_000), EPOCH_MS + 3_200, TOLERANCE_MS);
+});
+
+// 目標が経路と復号の最小の遅れより小さいときは、復号の出力を巻き戻せないため自然な遅れで
+// 表示する。負の待ちや、目標のための取りこぼしを作らない
+test("setTargetLatencyMs: 経路が目標より遅いときは自然な遅れを短くしない", () => {
+  const timeline = createTimeline();
+  const baseMs = 300;
+  for (let index = 0; index < 30; index++) {
+    const mediaMs = index * FRAME_MS;
+    timeline.observe("video", EPOCH_MS + mediaMs + baseMs, timestampOf(mediaMs));
+  }
+  timeline.setTargetLatencyMs(200);
+
+  // 映像の揺らぎは 0 ms であるため、表示の遅れは基準の遅れ 300 ms のままである
+  assert.closeTo(timeline.videoDelayMs ?? 0, 0, TOLERANCE_MS);
+  assert.closeTo(timeline.presentationDelayMs ?? 0, baseMs, TOLERANCE_MS);
+  assert.equal(timeline.targetLatencyLimitedMs, 0, "遅い経路は切り下げではないこと");
+});
+
+// 受信側の壁時計が送信側より遅れていると、基準の遅れが負になり、総遅延の定義に使えない。
+// そのずれを待ち時間として足さず、TIMESTAMP からの相対の下限として安全にフォールバックする
+test("setTargetLatencyMs: 基準の遅れが負のときは総遅延として使わない", () => {
+  const timeline = createTimeline();
+  const clockAheadMs = 500;
+  for (let index = 0; index < 30; index++) {
+    const mediaMs = index * FRAME_MS;
+    // TIMESTAMP が受信側の壁時計より 500 ms 未来 (送受信で時計が合っていない)
+    timeline.observe("video", EPOCH_MS + mediaMs, timestampOf(mediaMs + clockAheadMs));
+  }
+  timeline.setTargetLatencyMs(200);
+
+  // 相対の下限として扱うため、到着から 200 ms 後に表示する。総遅延として解釈すると、
+  // 時計のずれ 500 ms を上乗せして到着から 700 ms になってしまう
+  assert.closeTo(timeline.videoDelayMs ?? 0, 200, TOLERANCE_MS);
+  assert.closeTo(timeline.presentationDelayMs ?? 0, -clockAheadMs + 200, TOLERANCE_MS);
+  assert.closeTo(wallClockMsOf(timeline, "video", clockAheadMs), EPOCH_MS + 200, TOLERANCE_MS);
+});
+
+// TIMESTAMP が UNIX epoch でない (0 起点の相対時刻である)、秒とミリ秒を取り違えた、
+// 受信側の時計が送信側より秒単位で進んでいる、などで基準の遅れが目標より巨大になるときは、
+// 総遅延の目標の時刻を既に過ぎている。目標を上乗せせず、負の待ちも作らず、自然な遅れで
+// 表示する (目標の時刻を過ぎた分は待てない)
+test("setTargetLatencyMs: 基準の遅れが目標より巨大なときは自然な遅れで表示する", () => {
+  for (const mode of ["relative", "seconds", "clock-offset"] as const) {
+    const timeline = createTimeline();
+    for (let index = 0; index < 30; index++) {
+      const mediaMs = index * FRAME_MS;
+      if (mode === "relative") {
+        // 配信開始からの相対時刻 (ミリ秒) を送る。受信側の壁時計は EPOCH_MS
+        timeline.observe("video", EPOCH_MS + mediaMs, Math.round(mediaMs * 1_000));
+      } else if (mode === "seconds") {
+        // 秒単位の UNIX 時刻をマイクロ秒として解釈した場合 (約 1,790 秒)
+        timeline.observe("video", EPOCH_MS + mediaMs, Math.round(EPOCH_MS / 1_000));
+      } else {
+        // 受信側の時計が送信側より 5 秒進んでいる (基準の遅れが 5,000 ms)
+        timeline.observe("video", EPOCH_MS + mediaMs + 5_000, timestampOf(mediaMs));
+      }
+    }
+    timeline.setTargetLatencyMs(200);
+
+    // 目標の時刻は過ぎているため、揺らぎの 0 ms だけを待つ。目標を足して基準の遅れを
+    // 総遅延として扱わない
+    assert.closeTo(timeline.videoDelayMs ?? 0, 0, TOLERANCE_MS, `${mode}: 目標を足さないこと`);
+    assert.equal(timeline.targetLatencyLimitedMs, 0, `${mode}: 切り下げとして数えないこと`);
+    // 表示の遅れ (TIMESTAMP から表示時刻までの差) は基準の遅れそのものである
+    assert.isAbove(
+      timeline.presentationDelayMs ?? -Infinity,
+      1_000,
+      `${mode}: 基準の遅れを表示の遅れとして返すこと`,
+    );
+  }
+});
+
+// 音声と映像の基準の遅れが違っても、総遅延の目標は同じ壁時計の時刻を指す。2 つのトラックは
+// 自分の基準の分だけ待ちを変え、同期の制御は何も足さない
+test("setTargetLatencyMs: 基準の遅れが違っても同じ壁時計の時刻に表示する", () => {
+  const timeline = createTimeline();
+  for (let index = 0; index < 200; index++) {
+    const mediaMs = index * 20;
+    timeline.observe("audio", EPOCH_MS + mediaMs + 20, timestampOf(mediaMs));
+    timeline.observe("video", EPOCH_MS + mediaMs + 80, timestampOf(mediaMs));
+  }
+  timeline.setTargetLatencyMs(200);
+
+  assert.closeTo(wallClockMsOf(timeline, "audio", 3_000), EPOCH_MS + 3_200, TOLERANCE_MS);
+  assert.closeTo(wallClockMsOf(timeline, "video", 3_000), EPOCH_MS + 3_200, TOLERANCE_MS);
+  assert.closeTo(timeline.delayBreakdown.audio.syncExtraDelayMs, 0, TOLERANCE_MS);
+  assert.closeTo(timeline.delayBreakdown.video.syncExtraDelayMs, 0, TOLERANCE_MS);
+});
+
+// 揺らぎの吸収に必要な待ちが目標より大きいときは、目標を守るために待ちを削らない
+test("setTargetLatencyMs: 揺らぎの吸収に必要な待ちを目標のために削らない", () => {
+  const timeline = createTimeline();
+  // 映像は 5 枚に 1 枚 100 ms 遅れて届く。基準の遅れは 0 ms、揺らぎの遅れは 100 ms
+  for (let index = 0; index < 120; index++) {
+    const mediaMs = index * FRAME_MS;
+    timeline.observe(
+      "video",
+      EPOCH_MS + mediaMs + (index % 5 === 4 ? 100 : 0),
+      timestampOf(mediaMs),
+    );
+  }
+  timeline.setTargetLatencyMs(50);
+
+  // 目標 50 ms より、揺らぎの吸収に必要な 100 ms を優先する
+  assert.closeTo(timeline.videoDelayMs ?? 0, 100, TOLERANCE_MS);
+  assert.closeTo(timeline.presentationDelayMs ?? 0, 100, TOLERANCE_MS);
+});
+
+// 基準の遅れが 0 ms のときは総遅延 = targetLatency である。揺らぎの吸収に必要な待ちとの
+// 大きい方を使い、小さい方を選ぶと表示時刻が期限より前になってフレームを捨て続ける
+test("setTargetLatencyMs: 基準が 0 のときは揺らぎの待ちと targetLatency の大きい方を使う", () => {
   // targetLatency を先に決めてから観測する。両方のトラックが同じ下限になるため、
   // 同期の制御は何も足さない
   const timeline = createTimeline();
@@ -521,6 +659,32 @@ test("setTargetLatencyMs: キュー由来の上限で切り下げ、切り下げ
   );
 });
 
+test("setTargetLatencyMs: 経路差があるときは両方のキューに収まる同じ時刻へ切り下げる", () => {
+  // 目標 570 ms は 80 ms の経路だけなら届くが、20 ms の経路のキューは 500 ms まで。
+  // 別々に切り下げると、どちらの経路も安定しているのに 50 ms のずれを生む。
+  for (const audioFirst of [true, false]) {
+    const timeline = createTimeline();
+    timeline.setTargetLatencyMs(570);
+    for (let index = 0; index < 60; index++) {
+      const mediaMs = index * FRAME_MS;
+      timeline.observe("audio", EPOCH_MS + mediaMs + (audioFirst ? 20 : 80), timestampOf(mediaMs));
+      timeline.observe("video", EPOCH_MS + mediaMs + (audioFirst ? 80 : 20), timestampOf(mediaMs));
+    }
+    assert.closeTo(wallClockMsOf(timeline, "audio", 0), EPOCH_MS + 520, TOLERANCE_MS);
+    assert.closeTo(wallClockMsOf(timeline, "video", 0), EPOCH_MS + 520, TOLERANCE_MS);
+    assert.closeTo(timeline.targetLatencyLimitedMs, 50, TOLERANCE_MS);
+
+    // 先に届く側が停止したら、もう片方の再生と統計のどちらにも制約を残さない。
+    const remaining = audioFirst ? "video" : "audio";
+    for (let index = 60; index < 180; index++) {
+      const mediaMs = index * FRAME_MS;
+      timeline.observe(remaining, EPOCH_MS + mediaMs + 80, timestampOf(mediaMs));
+    }
+    assert.closeTo(wallClockMsOf(timeline, remaining, 0), EPOCH_MS + 570, TOLERANCE_MS);
+    assert.equal(timeline.targetLatencyLimitedMs, 0);
+  }
+});
+
 // 上限が MAX_PLAYOUT_DELAY_MS のときはその値で切り下げる (フレーム間隔を覚えていない間は
 // キュー由来の上限が MAX_PLAYOUT_DELAY_MS になる)
 test("setTargetLatencyMs: 上限が MAX_PLAYOUT_DELAY_MS のときはその値で切り下げる", () => {
@@ -529,6 +693,27 @@ test("setTargetLatencyMs: 上限が MAX_PLAYOUT_DELAY_MS のときはその値�
   timeline.setTargetLatencyMs(5_000);
   assert.closeTo(timeline.presentationDelayMs ?? 0, MAX_PLAYOUT_DELAY_MS, TOLERANCE_MS);
   assert.closeTo(timeline.targetLatencyLimitedMs, 5_000 - MAX_PLAYOUT_DELAY_MS, TOLERANCE_MS);
+});
+
+// 上限は基準の遅れを除いた待ちに掛かる。基準の遅れがあるときは、切り下げた分から基準の
+// 遅れを差し引く (基準の遅れは表示待ちのキューが保持する時間ではない)
+test("setTargetLatencyMs: 上限で切り下げた分から基準の遅れを差し引く", () => {
+  const timeline = createTimeline();
+  const baseMs = 80;
+  for (let index = 0; index < 30; index++) {
+    const mediaMs = index * FRAME_MS;
+    timeline.observe("video", EPOCH_MS + mediaMs + baseMs, timestampOf(mediaMs));
+  }
+  timeline.setTargetLatencyMs(5_000);
+
+  // 30 fps のキューは 666 ms を吸収できるが、上限は MAX_PLAYOUT_DELAY_MS の 500 ms である。
+  // 表示の遅れは基準の 80 ms と上限の 500 ms の和になり、目標との差は 4,420 ms である
+  assert.closeTo(timeline.presentationDelayMs ?? 0, baseMs + MAX_PLAYOUT_DELAY_MS, TOLERANCE_MS);
+  assert.closeTo(
+    timeline.targetLatencyLimitedMs,
+    5_000 - baseMs - MAX_PLAYOUT_DELAY_MS,
+    TOLERANCE_MS,
+  );
 });
 
 // 基準の遅れは受信側と送信側の時計のずれを含むため負にもなる。TIMESTAMP が受信側の壁時計より
@@ -587,7 +772,8 @@ test("sharingBases: 閾値の内側なら共有し、表示の遅れが上がる
   const limitMs = MAX_PLAYOUT_DELAY_MS - AUDIO_PLAYOUT_DELAY_FLOOR_MS;
   assert.isAtMost(differenceMs, limitMs, "差が閾値の内側であること");
   assert.isTrue(timeline.sharingBases);
-  // max(targetLatency, 再生遅延) が上がると閾値が下がり、同じ差でも共有しなくなる
+  // targetLatency を上げると映像の表示の遅れが上がり、閾値が下がるため、同じ差でも
+  // 共有しなくなる
   timeline.setTargetLatencyMs(400);
   assert.isFalse(timeline.sharingBases);
 });
@@ -1026,12 +1212,12 @@ test("delayBreakdown: 表示の遅れを基準と jitter buffer と同期の制�
     const jitterDelayMs = track.jitterDelayMs;
     assert.isNotNull(baseDelayMs, `${name}: 基準の遅れが決まること`);
     assert.isNotNull(jitterDelayMs, `${name}: jitter buffer の遅延が決まること`);
-    // 表示の遅れ = 基準の遅れ + max(jitter buffer の遅延, targetLatency) + 同期の制御が足した分
+    // このテストは targetLatency を使わないため、表示の遅れ = 基準の遅れ + jitter buffer の
+    // 遅延 + 同期の制御が足した分である (targetLatency があるときの総遅延の式は
+    // setTargetLatencyMs のテストが固定する)
     assert.closeTo(
       track.presentationDelayMs ?? 0,
-      (baseDelayMs ?? 0) +
-        Math.max(jitterDelayMs ?? 0, timeline.targetLatencyMs ?? 0) +
-        track.syncExtraDelayMs,
+      (baseDelayMs ?? 0) + (jitterDelayMs ?? 0) + track.syncExtraDelayMs,
       TOLERANCE_MS,
       `${name}: 表示の遅れが内訳の合計と一致すること`,
     );

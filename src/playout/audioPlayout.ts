@@ -155,8 +155,8 @@ function planStretch(input: StretchInput): { compressSeconds: number; expandSeco
  * 学習した深さであり、基準の遅れ (直近の最小値) が遅れに追い付くまでは、いま届いた音から
  * 測らないと深さが残らない。合わせ先より浅い音は圧縮せず、時間伸長で深さを戻す。
  * 合わせ先を超えて溜まった分だけを圧縮する。供給不足の間にまた尽きたときは、次の音を
- * 1 フレーム分 (`AUDIO_PLAYOUT_STARVATION_RESUME_SECONDS`) だけ深く置く。時間伸長は周期が
- * 確かな音でしか成立せず、伸長だけでは不足を覆えない音が続くためである。
+ * 1 フレーム分 (`AUDIO_PLAYOUT_STARVATION_RESUME_SECONDS`) だけ深く置く。周期のない音に
+ * 適用できる速度補正は小さく、伸長だけでは供給不足を覆えないためである。
  *
  * NetEq も、直近の到着に遅れがある間は加速しない。DecisionLogic::ExpectedPacketAvailable は
  * 再生の遅れが「目標 + 直近 2 秒の到着の遅れの最大値 + 20 ms」以上のときだけ Accelerate を
@@ -352,10 +352,16 @@ export class AudioPlayoutScheduler {
   ): StarvationJudgement {
     const writable = nowSeconds + this.minLeadSeconds;
     const late = writable > desired + EPSILON_SECONDS;
+    // 予約の先行量が少し足りなくても、まだ鳴っている間は供給不足に数えない。
+    // 遅着の直後は書き込める最も早い時刻に並ぶため、描画量子の端数だけで
+    // 再び尽きたと判定すると、不要な 1 フレーム分の待ちと伸長が入る。
+    // 既に供給不足なら、小さな隙間も繰り返さないよう先行量の不足時点で深さを戻す。
     const lateUnderrun =
       late &&
       previousEnd !== null &&
-      writable - previousEnd > AUDIO_PLAYOUT_SNAP_SECONDS + EPSILON_SECONDS;
+      (this.starving
+        ? writable - previousEnd > AUDIO_PLAYOUT_SNAP_SECONDS + EPSILON_SECONDS
+        : nowSeconds >= previousEnd - EPSILON_SECONDS);
     const recent = (atSeconds: number | null): boolean =>
       atSeconds !== null && nowSeconds - atSeconds <= AUDIO_PLAYOUT_STARVATION_SECONDS;
     const starving =

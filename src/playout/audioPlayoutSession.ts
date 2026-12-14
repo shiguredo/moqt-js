@@ -32,7 +32,7 @@ import {
   type AudioPlayoutDecision,
 } from "./audioPlayout";
 import { smoothSpliceHead } from "../audioSpliceFade";
-import { isTimeStretchAvailable } from "./audioTimeStretch";
+import { isTimeStretchAvailable, stretchForPlayout, type AudioSamples } from "./audioTimeStretch";
 import type {
   AudioPlayoutTimingStats,
   MediaPlayoutDrainOptions,
@@ -45,7 +45,6 @@ import {
   AudioOutputSync,
   type AudioOutputMediaPosition,
 } from "./audioOutputSync";
-import { compressSamples, preemptivelyExpandSamples, type AudioSamples } from "./audioTimeStretch";
 import type { AudioRenderPresentation } from "./audioRenderQueue";
 import {
   AudioReservationOrder,
@@ -451,9 +450,7 @@ export class AudioPlayoutSession {
         this.timing.recordSampleRate(context.sampleRate, sampleRate);
       }
       const durationSeconds = numberOfFrames / sampleRate;
-      // 時間圧縮と補間を使えないサンプルレートでは、遅れが目標へ
-      // 戻らず、欠落した区間も補間されない。落ちずに「操作しない」を返すため区別できないので、
-      // 計器に数えて気付けるようにする (src/playout/audioTimeStretch.ts)
+      // 周期に基づく伸縮を使えない復号レートを数える。微小な速度補正と出力側の補間は別に行う。
       if (!isTimeStretchAvailable(sampleRate)) {
         this.timing.recordStretchUnavailable();
       }
@@ -876,28 +873,7 @@ export class AudioPlayoutSession {
       this.stretchHistory.length === channels.length
         ? this.stretchHistory
         : [];
-    // 目標を過ぎて届いた分は、波形の周期を使って詰める (NetEq の accelerate)。遅れて
-    // 届いた音を捨てると音が途切れるため、鳴らす時刻をずらした分だけ詰めて目標へ戻す
-    // 詰めてよい長さは、目標に対して遅れている分までにする (削りすぎて「早すぎる」側へ
-    // 振れ、詰める操作が往復するのを防ぐ。src/playout/audioTimeStretch.ts の compressSamples)
-    const compressedChannels =
-      decision.compressSeconds > 0
-        ? compressSamples(
-            channels,
-            sampleRate,
-            Math.round(decision.compressSeconds * sampleRate),
-            history,
-          ).channels
-        : channels;
-    const stretchedChannels =
-      decision.expandSeconds > 0
-        ? preemptivelyExpandSamples(
-            compressedChannels,
-            sampleRate,
-            Math.floor(decision.expandSeconds * sampleRate),
-            history,
-          ).channels
-        : compressedChannels;
+    const stretchedChannels = stretchForPlayout(channels, sampleRate, decision, history);
 
     // 欠落は出力側が判断する。未着に備えた補間を毎フレーム作らず、実音の予約を先に済ませる。
     // 媒体が飛んでも予約に穴が無い場合は、その波形の非連続だけを短く接続する。
@@ -946,18 +922,31 @@ export class AudioPlayoutSession {
   }
 
   /** 最初の音から出力側の補間を使うため、非同期のモジュール準備を待つ。 */
-  prepareOutput(output: AudioPlayoutOutput): Promise<void> {
-    return this.getRenderer(output).prepare();
+  async prepareOutput(output: AudioPlayoutOutput): Promise<void> {
+    if (this.renderer === null || this.usesOutput(output)) {
+      await this.getRenderer(output).prepare();
+      return;
+    }
+    // 切替候補の準備は現在の graph、予約、描画位置に影響させない。登録済みの Worklet は
+    // Context 単位で再利用されるので、実際に切り替えたときは同期的に graph を作れる。
+    const candidate = new AudioOutputRenderer(output, () => {});
+    try {
+      await candidate.prepare();
+    } finally {
+      candidate.dispose(output.context.currentTime);
+    }
+  }
+
+  private usesOutput(output: AudioPlayoutOutput): boolean {
+    return (
+      this.renderer?.output.context === output.context &&
+      this.renderer.output.destination === output.destination
+    );
   }
 
   /** 出力 graph を 1 つだけ所有し、Context の変更では旧 graph を実音の終端で閉じる。 */
   private getRenderer(output: AudioPlayoutOutput): AudioOutputRenderer {
-    if (
-      this.renderer !== null &&
-      this.renderer.output.context === output.context &&
-      this.renderer.output.destination === output.destination
-    )
-      return this.renderer;
+    if (this.renderer !== null && this.usesOutput(output)) return this.renderer;
     if (this.renderer !== null) {
       this.renderer.dispose(
         Math.max(this.renderer.output.context.currentTime, this.lastRenderEndSeconds),

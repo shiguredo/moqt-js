@@ -155,12 +155,16 @@ interface MediaPublisherOptions {
 `renderGroup` は同じ group の track を同時に描画する表明であり、音声と映像の両方を配信する
 ときに意味を持つ (片方だけ配信するときは、同時に描画する相手が居ない)。`targetLatency` は
 音声と映像で同じ値にするための宣言 (draft-ietf-moq-msf-02 §5.2.9 の MUST) であり、片方だけ
-配信するときも同じフィールドを宣言できる。音声だけを再生するときの実装は到着基準の
-50 ms の予算を優先する。A/V と映像の再生では下限として使われ、0 ms を宣言しても、購読側は
-`max(targetLatency, 揺らぎから求めた再生遅延)` を使うため、音声には下限 (実リレーの実測で
+配信するときも同じフィールドを宣言できる。値はエンコーダーに入った時刻から表示するまでの
+総遅延である (§5.2.9、壁時計は §11.6)。音声だけを再生するときの実装は到着基準の
+50 ms の予算を優先する。A/V と映像の再生では、購読側は基準の遅れ (TIMESTAMP から復号の
+出力までの最小の遅れ) を差し引いた分を下限にし、`max(targetLatency - 基準の遅れ,
+揺らぎから求めた再生遅延)` を使う。0 ms を宣言しても、音声には下限 (実リレーの実測で
 決めた 50 ms) がある。音声の自動予算は到着の揺らぎと出力時計の先行量から決める。
-下限は 50 ms であり、繰り返す遅着がある経路では 100 ms を超える。`targetLatency` はこの予算と別の明示下限であり、経路の遅れや同期の
-補償を含めた実遅延の上限を保証する値ではない。publisher は `targetLatency` が有限数で
+下限は 50 ms であり、繰り返す遅着がある経路では 100 ms を超える。`targetLatency` はこの
+予算とは別の総遅延の目標であり、経路の遅れや同期の補償を含めた実遅延の上限を保証する値
+ではない。経路が目標より遅いときや、送受信の時計が合っていないときは、目標を満たせず
+自然な遅れで表示する。publisher は `targetLatency` が有限数で
 あることと `renderGroup` が有限の整数であることを検証する (非有限値は JSON で null になり
 購読側が復号できなくなる)。それ以外の範囲は呼び出し側の責任になる。節番号は
 draft-ietf-moq-msf-02 由来であり、将来の draft 改版で変わる可能性がある。
@@ -735,7 +739,8 @@ interface MediaSubscriberOptions {
   // 受信した Object を復号へ渡すまでの追加遅延 (ms)。default: 0
   // 2 秒以上も指定できる。上限は MAX_PRE_DECODE_DELAY_MS (30 秒)
   // 実際の表示遅延は、この値に経路、復号、jitter buffer の遅れが加わる。
-  // catalog の targetLatency とは加算される
+  // catalog の targetLatency は総遅延の目標であり、この遅延は基準の遅れとして
+  // 目標から差し引かれる。この遅延が目標を超える分だけ、実際の総遅延が目標を超える
   preDecodeDelayMs?: number;
   // 各 SUBSCRIBE に載せる RENDEZVOUS_TIMEOUT (ms、default: 未指定でパラメータを載せない)
   // draft-ietf-moq-transport-23 §9.19.6: relay が publisher の出現を待つ上限。
@@ -794,8 +799,10 @@ MediaPublisherOptions も `audio` / `video` / `useWorker` / `serverCertificateHa
 `pendingSubgroup`、`pendingObjectQueue` とは独立している。受信バッファはメモリ保護の上限で
 あり、値を大きくしても再生タイミングは変わらない。jitter buffer の遅延の上限
 (`MAX_PLAYOUT_DELAY_MS` = 500 ms) も `preDecodeDelayMs` には掛からない。catalog の
-`targetLatency` とは加算されるが、`targetLatency` 側は `MAX_PLAYOUT_DELAY_MS` と表示待ちの
-キューの上限で切り下げられ、切り下げた分は `avSync.targetLatencyLimitedMs` に出る。実際の表示遅延は
+`targetLatency` はエンコーダー入力から表示までの総遅延の目標であり、`preDecodeDelayMs` は
+基準の遅れとして目標から差し引かれる。この遅延が目標を超える分だけ、実際の総遅延が目標を
+超える。目標を `MAX_PLAYOUT_DELAY_MS` と表示待ちのキューの上限で切り下げた分は
+`avSync.targetLatencyLimitedMs` に出る。実際の表示遅延は
 `avSync.presentationDelayMs` などで確認すること。値は生成時に固定し、購読中の変更 API は
 高レベル API には無い。moqt-devtools は共有の復号前の遅延の段 (`PreDecodeDelayStage` /
 `SubscriberPreDecodeDelay`) を使い、接続中に Playback Delay を変更できる。詳細は
@@ -1241,8 +1248,8 @@ interface AvSyncStats {
   // 表示の遅れ (ms)。TIMESTAMP から表示時刻までの差。基準が未確立なら null。
   // preDecodeDelayMs を指定した場合は、その分を含む
   presentationDelayMs: number | null;
-  // catalog から解決した目標遅延 (ms)。無い、または使えないときは null。
-  // 実際に表示の遅れに使う値は、上限に収まらない分を切り下げた値になる
+  // catalog から解決した目標遅延 (ms)。エンコーダー入力から表示までの総遅延である。
+  // 無い、または使えないときは null。実際の総遅延は、上限に収まらない分を切り下げた値になる
   targetLatencyMs: number | null;
   // 表示の遅れの上限に収まらず切り下げた分 (ms)
   targetLatencyLimitedMs: number;
@@ -1315,8 +1322,9 @@ interface AudioPlayoutDelayStats {
 
 音声と映像の表示時刻は 1 つの式で決める。LOC の TIMESTAMP (TIMESCALE が無ければ Unix
 epoch マイクロ秒の壁時計) に、基準の遅れ (送受信の時計のずれと、経路と復号の最小遅延) と
-jitter buffer の遅れ (`catalog の targetLatency` を下限とする) を足した時刻が目標になる
-(draft-ietf-moq-msf-02 Section 5.2.9 / Section 5.2.12)。`isLive` が false の track の
+jitter buffer の遅れを足した時刻が目標になる (draft-ietf-moq-msf-02 Section 5.2.9 /
+Section 5.2.12)。jitter buffer の遅れは、`catalog の targetLatency` をエンコーダー入力から
+の総遅延として、基準の遅れを差し引いた分を下限にする。`isLive` が false の track の
 `targetLatency` は無視する (Section 5.2.9 の MUST)。
 
 遅延の内訳 (`delays`) の各値の根拠 (何を測ってその値にしたか) と、どうなったら見直すかは

@@ -4,6 +4,7 @@ import { createMediaSubscriber } from "../src/createMediaSubscriber.ts";
 import { loadSpeech } from "./playout-audio-input.mjs";
 
 import { hasAvCoverage, watchProcessorErrors } from "./playout-measurement-guards.mjs";
+import { pairPresentationDelays } from "./devtools-latency-trace.mjs";
 
 const RATE = 48000;
 const sleep = (ms) =>
@@ -22,6 +23,59 @@ function distribution(values) {
     p50: percentile(0.5),
     p95: percentile(0.95),
     max: sorted.at(-1) ?? null,
+  };
+}
+
+/**
+ * 実音の記録に使う媒体時刻を決める。
+ *
+ * 復号器が付けた `AudioData.timestamp` は、パケットの欠落や順序の逆転のあとに元の
+ * 媒体時刻からずれる (`src/codec/AudioDecoder.ts`)。復号層は波形を複製せず対応表から
+ * 戻した元の媒体時刻を `pushAudio` の第 2 引数で返すため、その値があれば優先する。
+ * 媒体時刻 0 は有効な値であり、省略 (`undefined`) と区別する。
+ *
+ * @param decoderTimestampMicros - 復号器が付けた時刻 (マイクロ秒)
+ * @param restoredTimestampMicros - 復号層が復元した元の媒体時刻。無いときは undefined
+ * @returns 照合と再投入に使う媒体時刻 (マイクロ秒)
+ */
+export function playedAudioTimestampMicros(decoderTimestampMicros, restoredTimestampMicros) {
+  return restoredTimestampMicros ?? decoderTimestampMicros;
+}
+
+/**
+ * 実音と実表示の記録から、同じ媒体時刻の組を求める。
+ *
+ * 実音は復号層が復元した媒体時刻 (`playedAudioTimestampMicros`) から実音の長さの間だけ
+ * 鳴っている。映像の時刻がその区間の外にあるとき (音声が欠落した区間) は組にせず、
+ * 欠測として数える。
+ *
+ * @param audio - 実音の記録。`timestamp` は媒体時刻 (マイクロ秒)、`durationMs` は実音の長さ
+ * @param video - 実表示の記録。`timestamp` は媒体時刻 (マイクロ秒)
+ * @param timeOriginMs - `performance.timeOrigin` (ミリ秒)
+ * @returns 同じ媒体時刻の組と、実音の区間が無かった映像の数
+ */
+export function pairRelayPresentations(audio, video, timeOriginMs) {
+  const age = (row, atMs) => timeOriginMs + atMs - row.timestamp / 1000;
+  const { pairs, uncoveredVideoCount } = pairPresentationDelays(
+    audio.map((row) => ({
+      timestampMs: row.timestamp / 1000,
+      durationMs: row.durationMs,
+      atMs: row.receivedMs,
+      delayMs: age(row, row.startMs),
+    })),
+    video.map((row) => ({
+      timestampMs: row.timestamp / 1000,
+      atMs: row.presentedMs,
+      delayMs: age(row, row.presentedMs),
+    })),
+  );
+  return {
+    pairs: pairs.map((row) => ({
+      timestamp: Math.round(row.timestampMs * 1000),
+      distanceMicros: Math.round((row.timestampMs - row.audioTimestampMs) * 1000),
+      skewMs: row.delayMs,
+    })),
+    uncoveredVideoCount,
   };
 }
 
@@ -191,21 +245,25 @@ export async function measure(caseName, { seconds, relayUrl, certificateHash }) 
   const pushAudio = subscriber.playout.pushAudio.bind(subscriber.playout);
   // 実 API の前後を記録するだけで、復号、予約、所有権の処理を置き換えない。
   subscriber.playout.pushAudio = (data, ...args) => {
+    // 復号器の時刻は欠落のあとに元の媒体時刻からずれるため、復号層が復元した時刻を使う。
+    const timestampMicros = playedAudioTimestampMicros(data.timestamp, args[0]);
+    // 実音の長さは、復号した音が媒体として占める長さである (時間伸縮の出力の長さではない)。
+    const durationMs = (data.numberOfFrames / data.sampleRate) * 1000;
     const samples = new Float32Array(data.numberOfFrames);
     data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
     for (let index = 1; index < samples.length; index++)
       inputStepMax = Math.max(inputStepMax, Math.abs(samples[index] - samples[index - 1]));
     // フレーム内部だけでなく、欠落の無い入力境界も比較元へ含める。
-    if (previousInput !== null && Math.abs(data.timestamp - previousInput.endTimestamp) <= 1)
+    if (previousInput !== null && Math.abs(timestampMicros - previousInput.endTimestamp) <= 1)
       inputStepMax = Math.max(inputStepMax, Math.abs(samples[0] - previousInput.tail));
     previousInput = {
-      endTimestamp: data.timestamp + (data.numberOfFrames / data.sampleRate) * 1000000,
+      endTimestamp: timestampMicros + durationMs * 1000,
       tail: samples.at(-1),
     };
     const receivedMs = performance.now();
     decodedArrivals.push({
       stream: "audio",
-      timestampMs: data.timestamp / 1000,
+      timestampMs: timestampMicros / 1000,
       wallClockMs: performance.timeOrigin + receivedMs,
     });
     const playoutBeforeMs = performance.now();
@@ -213,7 +271,8 @@ export async function measure(caseName, { seconds, relayUrl, certificateHash }) 
     const playoutHandlingMs = performance.now() - playoutBeforeMs;
     const timing = subscriber.playout.getStats().audio.timing;
     audio.push({
-      timestamp: data.timestamp,
+      timestamp: timestampMicros,
+      durationMs,
       receivedMs,
       status: result.status,
       startMs: timing.lastStartMs,
@@ -314,29 +373,16 @@ export async function measure(caseName, { seconds, relayUrl, certificateHash }) 
     await sleep(50);
     const { samples, stepMax, captureMissingMs, captureMaxGapMs, captureFrames } =
       summarizeCapture(capture);
-    const activeAudio = audio.filter(
-      (row) => row.status === "played" && row.receivedMs >= startedMs + 1000,
-    );
+    const playedAudio = audio.filter((row) => row.status === "played");
+    const activeAudio = playedAudio.filter((row) => row.receivedMs >= startedMs + 1000);
     const activeVideo = video.filter((row) => row.presentedMs >= startedMs + 1000);
-    // 異なる周期の capture では同じ TIMESTAMP が無い。隣接する音声予約から、
-    // 映像の媒体時刻に相当する音声の時刻を換算する。実スピーカーの観測とは区別する。
-    const orderedAudio = activeAudio.toSorted((left, right) => left.timestamp - right.timestamp);
-    const pairs = [];
-    let audioIndex = 0;
-    for (const row of activeVideo) {
-      while (
-        audioIndex + 1 < orderedAudio.length &&
-        orderedAudio[audioIndex + 1].timestamp <= row.timestamp
-      )
-        audioIndex++;
-      const matching = orderedAudio[audioIndex];
-      if (!matching || Math.abs(row.timestamp - matching.timestamp) > 20000) continue;
-      pairs.push({
-        timestamp: row.timestamp,
-        distanceMicros: row.timestamp - matching.timestamp,
-        skewMs: row.presentedMs - (matching.startMs + (row.timestamp - matching.timestamp) / 1000),
-      });
-    }
+    // 映像は表示時刻で集計を開始する。その時点で鳴る音は集計開始前に届いていることが
+    // あるため、照合には受信時刻で切る前の実音を使う。
+    const { pairs, uncoveredVideoCount } = pairRelayPresentations(
+      playedAudio,
+      activeVideo,
+      performance.timeOrigin,
+    );
     const enoughOutput = hasAvCoverage({
       seconds,
       capturedSamples: samples.length,
@@ -358,6 +404,8 @@ export async function measure(caseName, { seconds, relayUrl, certificateHash }) 
       audioAgeMs: distribution(activeAudio.map((row) => age(row, row.startMs))),
       videoAgeMs: distribution(activeVideo.map((row) => age(row, row.presentedMs))),
       estimatedAbsoluteSkewMs: distribution(pairs.map((row) => Math.abs(row.skewMs))),
+      // 実音が欠落した区間の映像は同期の組にしない。組にできなかった数を残す。
+      uncoveredVideoCount,
       captureMethod: "audio-worklet-native-context",
       capturedSeconds: samples.length / RATE,
       captureMissingMs,

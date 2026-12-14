@@ -183,11 +183,12 @@ export interface AvSyncStats {
   // 表示の遅れ (ms)。TIMESTAMP から表示時刻までの差で、時計のずれの分だけ負にもなる。
   // 基準が未確立なら null
   presentationDelayMs: number | null;
-  // catalog から解決した目標遅延 (ms)。無い、または使えないときは null。
-  // 実際に表示の遅れに使う値は、上限に収まらない分 (targetLatencyLimitedMs) を
-  // 切り下げた値になる
+  // catalog から解決した目標遅延 (ms)。エンコーダーに入った時刻から表示するまでの
+  // 総遅延であり、無い、または使えないときは null。実際の総遅延は、上限に収まらない分
+  // (targetLatencyLimitedMs) を切り下げた値になる
   targetLatencyMs: number | null;
-  // 表示の遅れの上限に収まらず切り下げた分 (ms)
+  // 総遅延の目標のうち、表示の遅れの上限に収まらず切り下げた分 (ms)。基準の遅れ
+  // (復号の出力までの遅れ) は目標に含まれるため、二重に数えない
   targetLatencyLimitedMs: number;
   // AudioContext.getOutputTimestamp() を使えず currentTime で代用しているか
   audioClockFallback: boolean;
@@ -513,7 +514,8 @@ export interface MediaSubscriberOptions {
   // 受信した Object を復号へ渡すまでの追加遅延 (ms)。既定 0
   // 2 秒以上の遅延も指定できる。上限は MAX_PRE_DECODE_DELAY_MS
   // 実際の表示遅延は、この値に経路・復号・jitter buffer の遅れが加わる。
-  // catalog の targetLatency とは加算される。受信バッファの上限
+  // catalog の targetLatency は総遅延の目標であり、この遅延は基準の遅れとして目標から
+  // 差し引かれる。この遅延が目標を超える分だけ、実際の表示遅延が目標を超える。受信バッファの上限
   // (ConnectOptions.dataStreamMaxBufferBytes) とは無関係であり、その値は変えない
   preDecodeDelayMs?: number;
   // SUBSCRIBE に載せる RENDEZVOUS_TIMEOUT (ms、default: 未指定でパラメータを載せない)

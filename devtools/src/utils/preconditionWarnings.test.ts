@@ -49,18 +49,24 @@ function avSyncWith(options: {
   presentationDelayCapMs?: number;
   audioJitterMs?: number;
   videoJitterMs?: number;
+  audioBaseMs?: number;
+  videoBaseMs?: number;
+  targetLatencyMs?: number;
 }): AvSyncStats {
   return {
     ...EMPTY_AV_SYNC,
+    targetLatencyMs: options.targetLatencyMs ?? null,
     delays: {
       ...EMPTY_AV_SYNC.delays,
       audio: {
         ...EMPTY_AV_SYNC.delays.audio,
+        baseDelayMs: options.audioBaseMs ?? null,
         syncExtraDelayMs: options.audioExtraMs ?? 0,
         jitterDelayMs: options.audioJitterMs ?? null,
       },
       video: {
         ...EMPTY_AV_SYNC.delays.video,
+        baseDelayMs: options.videoBaseMs ?? null,
         syncExtraDelayMs: options.videoExtraMs ?? 0,
         jitterDelayMs: options.videoJitterMs ?? null,
       },
@@ -182,6 +188,22 @@ test("detectSubscriberWarnings: 表示の上限が未観測なら張り付きと
   const start = detectSubscriberWarnings(null, snapshot, 0);
   const after = detectSubscriberWarnings(start.state, snapshot, SYNC_PINNED_MIN_MS);
   assert.deepEqual(after.warnings, []);
+});
+
+test("detectSubscriberWarnings: 総遅延の目標で吸収した経路差を補償不足と誤認しない", () => {
+  // 目標が 260 ms なら音声の自然な提示は 300 ms、映像は 260 ms。経路差 230 ms の
+  // うち残るのは 40 ms だけなので、以前の補償量が残っていても上限不足ではない。
+  const snapshot = avSyncWith({
+    audioBaseMs: 250,
+    videoBaseMs: 20,
+    baseDifferenceMs: 230,
+    audioJitterMs: 50,
+    videoJitterMs: 0,
+    targetLatencyMs: 260,
+    videoExtraMs: PINNED_EXTRA_MS,
+  });
+  const first = detectSubscriberWarnings(null, snapshot, 0);
+  assert.isEmpty(detectSubscriberWarnings(first.state, snapshot, SYNC_PINNED_MIN_MS).warnings);
 });
 
 test("detectSubscriberWarnings: 上限に張り付いたままの時間が境目を超えたら警告を出す", () => {

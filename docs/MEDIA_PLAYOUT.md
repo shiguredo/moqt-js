@@ -198,7 +198,8 @@ interface MediaPlayoutOptions {
   // false のときは TIMESTAMP の対応付けと表示時刻の決定をせず、届いた順に鳴らし / 表示する
   // (音声は到着基準の 50 ms の予算で鳴らす。admit 用の入力記録と予約の計器は動く)
   jitterBuffer?: boolean;
-  // catalog から解決した表示の遅れの目標 (ミリ秒)。既定は null。
+  // catalog から解決した総遅延の目標 (エンコーダー入力から表示まで、ミリ秒)。既定は null。
+  // 基準の遅れ (TIMESTAMP から復号の出力まで) を差し引いた分を待つ。
   // 購読の途中で変わったときは setTargetLatencyMs で変える。有限数で 0 以上
   targetLatencyMs?: number | null;
   // 映像の表示待ちのキューの上限 (枚)。既定は JITTER_BUFFER_MAX_QUEUED_FRAMES (24)。
@@ -257,7 +258,9 @@ resume の Promise が解決しても実出力時計がまだ止まっている�
 予約終端の描画も待つ。待機の上限はこの場合にも適用する。
 
 `targetLatencyMs` の既定は null であり、catalog の `targetLatency`
-(draft-ietf-moq-msf-02 §5.2.9) を解決した値を渡す。同じ render group と alternate group の
+(draft-ietf-moq-msf-02 §5.2.9) を解決した値を渡す。値はエンコーダーに入った時刻から表示
+するまでの総遅延であり、基準の遅れ (TIMESTAMP から復号の出力までの最小の遅れ) はこの値に
+含まれる。同じ render group と alternate group の
 track が同じ値を持つことは MUST だが、音声と映像で同じ値を使うこと自体は MUST ではない。
 この入口は 1 つの値しか持てないため、呼び出し側が同じ group の track に同じ値を載せて渡す
 (ライブラリは catalog から解決した 1 値を渡す)。catalog の `targetLatency` が負や非有限の
@@ -756,7 +759,7 @@ CSP でスクリプトの実行を制限する場合は、AudioWorklet のモジ
   復号済みの表示待ちと時間軸は維持する。次の入力を渡す前に呼ぶ
 - `clearAudioDecodeInputs()` — decoder が捨てた未出力の音声入力の対応だけを消す。予約済みの
   PCM と時間軸は維持する。復号器を作り直した場合に、次の入力を渡す前に呼ぶ
-- `setTargetLatencyMs(value)` — 表示の遅れの目標を変える (catalog の `targetLatency` が
+- `setTargetLatencyMs(value)` — 総遅延の目標を変える (catalog の `targetLatency` が
   更新されたとき)。0 以上の有限数だけを受け付け、範囲外は throw する。null で目標を
   使わない。catalog の負の値はライブラリが null に正規化してから渡す
 - `setIntentionalDelayMs(value)` — 復号の出力で入力が引けなかったときに使う、意図した復号

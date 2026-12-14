@@ -83,6 +83,24 @@ test("flush 分を復号へ渡したら未提出が減り、出力が投入順�
   assert.equal(drain.remainingFlushedObjects, 0);
 });
 
+test("復号器を作り直したら、未出力の通番を捨てて数え直す", () => {
+  const drain = new AudioDrainFlush();
+  // 復号器へ渡したが、出力が届いていない音の通番が残っている
+  drain.noteSubmit(false);
+  drain.noteSubmit(false);
+  assert.equal(drain.pendingOutputs, 2);
+
+  // 復号器を作り直すと、作り直す前の出力は届かない
+  drain.discardOutputs();
+  assert.equal(drain.pendingOutputs, 0);
+
+  // 作り直した復号器へ渡した音は、新しい通番として数え直す
+  drain.noteSubmit(false);
+  assert.equal(drain.pendingOutputs, 1);
+  drain.noteOutput();
+  assert.equal(drain.pendingOutputs, 0);
+});
+
 test("復号器が未到着の出力を捨てたら、待ちを外して未復号の flush 分に数える", () => {
   const drain = new AudioDrainFlush();
   drain.beginStop();

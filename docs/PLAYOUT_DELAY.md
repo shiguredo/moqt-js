@@ -10,15 +10,15 @@
 
 ## 用語
 
-| 名前                            | 何を決めるか                                        | 遅延を指定できるか       |
-| ------------------------------- | --------------------------------------------------- | ------------------------ |
-| `dataStreamMaxBufferBytes`      | 未完成の Object を保持してよいバイト数 (メモリ保護) | できない                 |
-| `dataStreamMaxTotalBufferBytes` | 全データストリームの合計バイト数 (メモリ保護)       | できない                 |
-| `pendingSubgroup`               | Track Alias 解決待ちの一時バッファ                  | できない                 |
-| `pendingObjectQueue`            | 初期 configure 待ちの Object の上限                 | できない                 |
-| `targetLatency`                 | catalog が宣言する表示遅延の下限                    | publisher が宣言する     |
-| jitter buffer                   | 経路の揺らぎを吸収する適応的な再生遅延              | 間接的にだけ影響する     |
-| `preDecodeDelayMs`              | 受信から復号までの追加遅延                          | 購読側が時間で指定できる |
+| 名前                            | 何を決めるか                                             | 遅延を指定できるか       |
+| ------------------------------- | -------------------------------------------------------- | ------------------------ |
+| `dataStreamMaxBufferBytes`      | 未完成の Object を保持してよいバイト数 (メモリ保護)      | できない                 |
+| `dataStreamMaxTotalBufferBytes` | 全データストリームの合計バイト数 (メモリ保護)            | できない                 |
+| `pendingSubgroup`               | Track Alias 解決待ちの一時バッファ                       | できない                 |
+| `pendingObjectQueue`            | 初期 configure 待ちの Object の上限                      | できない                 |
+| `targetLatency`                 | catalog が宣言する、エンコーダー入力から表示までの総遅延 | publisher が宣言する     |
+| jitter buffer                   | 経路の揺らぎを吸収する適応的な再生遅延                   | 間接的にだけ影響する     |
+| `preDecodeDelayMs`              | 受信から復号までの追加遅延                               | 購読側が時間で指定できる |
 
 ## 受信バッファサイズではない理由
 
@@ -78,7 +78,9 @@ import { MAX_PRE_DECODE_DELAY_MS } from "moqt-js";
    「復号の出力の時刻 - TIMESTAMP」の最小値から基準の遅れを学習するため、`preDecodeDelayMs`
    は基準の遅れに含まれる。
 4. 表示時刻は `TIMESTAMP + 基準の遅れ + 再生遅延` のままである。実際の表示遅延は、
-   `preDecodeDelayMs` に経路と復号の遅れ、jitter buffer の遅延を加えた値になる。
+   `preDecodeDelayMs` に経路と復号の遅れ、jitter buffer の遅延を加えた値になる。catalog の
+   `targetLatency` があるときは、この遅延は総遅延の目標の内側に入る (`targetLatency` を
+   超える分だけ上乗せされる)。
 
 遅延の起点は、初期 configure と Group の切り替えの保留を抜けて、復号へ渡せる状態になった
 時点である。初期 configure が長引いた場合は、実際の遅延が指定値より長くなる。
@@ -115,12 +117,28 @@ Object」の期限にだけ効く。既に保持している Object の期限は
 復号へ渡す順序は積んだ順を守る。短縮で後から積んだ Object の期限が先に来ても、先頭の Object が
 未期限の間は取り出さない。順序を入れ替えると音声の時刻が往復し、映像が欠落扱いになるためである。
 
-`targetLatency` とは加算される。catalog が 100 ms を宣言しているときに 2,000 ms を指定すると、
-表示遅延は約 2,100 ms 以上になる。総遅延を厳密に指定する値ではない。publisher の
-`targetLatency` を変えられない場合、その分は上乗せされる。ただし `targetLatency` 側は jitter
-buffer の遅延として `MAX_PLAYOUT_DELAY_MS` (500 ms) と表示待ちのキューの上限で切り下げられ、
-切り下げた分は `avSync.targetLatencyLimitedMs` に出る。`preDecodeDelayMs` 側にはこの上限は
-掛からない。
+`targetLatency` はエンコーダーに入った時刻から表示するまでの総遅延の目標である
+(draft-ietf-moq-msf-02 §5.2.9、壁時計は §11.6)。送受信の時計が UTC に同期しているとき、
+購読側は基準の遅れ (TIMESTAMP から復号の出力までの最小の遅れ) を差し引いた残りだけを待つ。
+catalog が 200 ms を宣言し、基準の遅れが 80 ms なら、復号の出力から 120 ms 待って表示する
+(総遅延は 200 ms)。`preDecodeDelayMs` は復号の出力を後ろへずらして基準の遅れを増やすため、
+目標から差し引かれる。`preDecodeDelayMs` が目標を超える分だけ、実際の総遅延が目標を超える。
+経路が目標より遅い (基準の遅れが目標以上) ときは目標の時刻を既に過ぎているため、復号の
+出力を巻き戻さず、自然な遅れ (jitter buffer の遅延) で表示する。目標を満たすために揺らぎの
+吸収に必要な待ちは削らない。
+
+総遅延として解釈できない場合は、宣言を書き換えずに安全な待ちへフォールバックする。
+
+- 基準の遅れが負のとき (TIMESTAMP が受信側の壁時計より未来) は、送受信の時計が合っておらず
+  総遅延の定義に使えないため、従来どおり TIMESTAMP からの相対の下限として扱う
+- UNIX epoch でない相対時刻の TIMESTAMP、秒とミリ秒の取り違え、受信側の時計が秒単位で
+  ずれている場合など、基準の遅れが目標より巨大になるときは、目標の時刻を既に過ぎている。
+  自然な遅れ (jitter buffer の遅延) で表示する
+- いずれも、表示の遅れに掛ける待ちは `MAX_PLAYOUT_DELAY_MS` (500 ms) と表示待ちのキューの
+  上限の内側に収まる。目標を `MAX_PLAYOUT_DELAY_MS` とキューの上限で切り下げた分は
+  `avSync.targetLatencyLimitedMs` に出る (総遅延の目標から「基準の遅れ + 上限」を引いた値)。
+  音声と映像をともに観測している間は、早く届く側のキューに収まる総遅延に両方をそろえる。
+  `preDecodeDelayMs` 側にはこの上限は掛からない
 
 音声の受信側追いつき (内部実装の `AudioReceiveCatchUp`) は、復号の出力の遅れから入力の遅れを
 引いた「復号が足している遅れ」で判定する。意図した遅延をそのまま渡すと、復号器に 2 秒分が溜まって
@@ -207,7 +225,8 @@ moqt-devtools の Subscriber の設定画面に `Playback Delay (Audio + Video)`
   受信からは測れない
 - 映像の Object の受信から表示予定時刻まで: `video.output` を指定したときの `present` の
   第 2 引数 `presentationMs` と第 3 引数 `VideoPlayoutPresentation.arrivalMs` の差。意図した
-  再生の遅延 (`targetLatency` / jitter buffer)、復号前の遅延、復号を含む。`arrivalMs` は受信の
+  再生の遅延 (総遅延の目標から基準の遅れを引いた待ち、または jitter buffer の遅延)、
+  復号前の遅延、復号を含む。`arrivalMs` は受信の
   コールバックが呼ばれた時刻であり、メインスレッドの
   遅れを含む。回線上の到着時刻ではない。実際の描画はこの後であり、この値は描画時刻を
   保証しない。`presentationMs` が null のフレームは測れない。表示を渡した数と捨てた数は
@@ -229,16 +248,20 @@ moqt-devtools の Subscriber の設定画面に `Playback Delay (Audio + Video)`
 - **復号済みフレームのキューを増やす**: 映像 2 秒分の `VideoFrame` のメモリが大きすぎる。
 - **ストリームの読み取りを止める**: QUIC のフロー制御と relay の cache に依存し、遅延を時間で
   安定して制御できない。
-- **`targetLatency` を購読側で上書きする**: `targetLatency` は catalog の宣言であり、総遅延を
-  指定する値ではない。既存の A/V 同期と音声の再生予算の意味を変えずに、加算する遅延として
-  分けた。
+- **`targetLatency` を購読側で書き換える**: `targetLatency` は catalog の宣言であり、購読側で
+  上書きしない。総遅延の目標として解釈し、基準の遅れを差し引いた待ちとして使う。宣言を
+  満たせないとき (経路が遅い、時計が合っていない) は自然な遅れで表示する。
+- **`preDecodeDelayMs` を `targetLatency` に加算する**: 復号前の遅延は総遅延の内側に入る。
+  加算すると、目標を守っているのに遅延が指定値より長くなる。
 
 ## 制限と再考の条件
 
 - 遅延の上限は 30 秒、保持上限はトラックごとに 64 MiB / 8,192 件である。これを超える用途は
   対象外とする。
+- `targetLatency` が基準の遅れ (経路と復号の最小の遅れ、`preDecodeDelayMs` を含む) より
+  小さい場合、その分を待ち時間では削れない。実際の総遅延は基準の遅れ以上になる。
 - 高レベル API の遅延は生成時に固定する。接続中の変更は moqt-devtools だけで扱う。
 - moqt-devtools の設定は選択肢から選ぶ方式であり、任意のミリ秒を入力する UI は無い。
-- 指定値と実際の表示遅延の差を実リレーで測ったら、この文書に追記する。
+- `targetLatency` と実際の総遅延の差を実リレーで測ったら、この文書に追記する。
 - 保持上限に張り付く、またはタイマーの抑制が実用上問題になったら、上限とタイマーの扱いを
   見直す。

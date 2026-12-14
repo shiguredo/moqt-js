@@ -518,6 +518,21 @@ test("compressSamples: 格子に乗らない F0 も真の周期の ±1 サンプ
   }
 });
 
+test("24 kHz の周期音は元の音高を保って圧縮・伸長する", () => {
+  const samples = voicedSamples(200, 24_000, 480);
+  const compressed = compressSamples([samples], 24_000, 120, [samples]);
+  const expanded = preemptivelyExpandSamples([samples], 24_000, 120, [samples]);
+  assert.equal(compressed.lengthChangeSamples, -120);
+  assert.equal(expanded.lengthChangeSamples, 120);
+  for (const result of [compressed, expanded]) {
+    const output = result.channels[0];
+    assert.isDefined(output);
+    assert.isTrue(
+      output.every((value, index) => Math.abs(value - (samples[index % 120] ?? Number.NaN)) < 1e-6),
+    );
+  }
+});
+
 /**
  * 44.1 kHz は解析用の信号だけを 48 kHz へ換算し、求めたラグに 11.025 を掛けて元のサンプル
  * レートへ戻す。300 Hz の真の周期は 147 サンプルで、4 kHz の格子では 13.333 ラグになる

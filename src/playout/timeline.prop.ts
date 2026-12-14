@@ -458,6 +458,34 @@ test("PlayoutTimeline: 表示時刻は TIMESTAMP + 基準の遅れ + 表示の�
           MAX_PLAYOUT_DELAY_MS,
           "jitter buffer の遅延が公開している最大値を超えないこと",
         );
+        // targetLatency はエンコーダーに入った時刻から表示するまでの総遅延である
+        // (draft-ietf-moq-msf-02 §5.2.9)。送受信の時計が合っている (基準の遅れが 0 以上)
+        // ときの表示の遅れは、目標と自分の揺らぎの大きい方に同期の制御を足し、上限で切った
+        // 値になる。基準の遅れを目標へ上乗せすると総遅延が目標を超えるため、ここで固定する
+        const targetLatencyMs = timeline.targetLatencyMs;
+        if (targetLatencyMs !== null && ownerBaseMs >= 0) {
+          const breakdown = timeline.delayBreakdown;
+          const track = breakdown[stream];
+          const capMs = Math.min(MAX_PLAYOUT_DELAY_MS, queueCapWithRoundingMs);
+          // 両方の観測が有効な間は、早く届く側のキューに収まる総遅延を使う。
+          // 一方が途切れたら、残った側だけで目標を決められる。
+          const earliestMs =
+            breakdown.baseDifferenceMs === null
+              ? ownerBaseMs
+              : Math.max(0, Math.min(...audioOffsets, ...videoOffsets));
+          const attainableMs = Math.min(targetLatencyMs, earliestMs + capMs);
+          const expectedPresentationDelayMs = Math.min(
+            Math.max(ownerBaseMs + (track.jitterDelayMs ?? 0), attainableMs) +
+              track.syncExtraDelayMs,
+            ownerBaseMs + capMs,
+          );
+          assert.closeTo(
+            presentationDelayMs ?? 0,
+            expectedPresentationDelayMs,
+            ALLOWANCE_MS,
+            "targetLatency をエンコーダーからの総遅延として使うこと",
+          );
+        }
       },
     ),
     { numRuns: 50 },

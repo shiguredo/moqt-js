@@ -37,9 +37,44 @@ test("遅着が止まっても約 30 秒は覚えており、十分に経てば�
   index = feed(estimator, index, 30, 0);
   assert.equal(estimator.targetMs(), 60, "30 秒後もまだ覚えていること");
 
-  // 遅着の重みが全体の 5 % を下回れば目標から外れる (すべての区間が遅れていた場合で約 90 秒)
-  feed(estimator, index, 90, 0);
-  assert.equal(estimator.targetMs(), 0, "十分に経てば待ちを戻すこと");
+  // すべての区間が遅れていた場合、減衰だけでは約 90 秒かかる。通常の到着が
+  // 約 30 秒続いた後は、古い経路の遅着が再生位置を押し続けないようにする。
+  index = feed(estimator, index, 3, 0);
+  assert.equal(estimator.targetMs(), 0, "通常の到着だけが続いたら待ちを戻すこと");
+  feed(estimator, index, 0.5, 60);
+  assert.equal(estimator.targetMs(), 0, "単発の遅着で以前の経路の分布を復活させないこと");
+});
+
+test("通常の出力が無い区間は経路の改善に数えない", () => {
+  const estimator = new AudioJitterEstimator(500);
+  const index = feed(estimator, 0, 60, 120);
+  for (let offset = 0; offset < 100_000; offset += FRAME_MS) {
+    estimator.observe(index * FRAME_MS + offset + LEVEL_MS, LEVEL_MS, false);
+  }
+  assert.equal(estimator.targetMs(), 120);
+});
+
+test("10 秒ごとに続く遅着を短い窓で忘れない", () => {
+  const estimator = new AudioJitterEstimator(500);
+  let index = 0;
+  for (let count = 0; count < 18; count++) {
+    index = feed(estimator, index, 0.5, 60);
+    index = feed(estimator, index, 9.5, 0);
+  }
+  index = feed(estimator, index, 0.5, 60);
+  assert.equal(estimator.targetMs(), 60);
+  feed(estimator, index, 3, 0);
+  assert.equal(estimator.targetMs(), 60);
+});
+
+test("短時間に繰り返す遅着は 3 回目の予約から覆う", () => {
+  const estimator = new AudioJitterEstimator(500);
+  let index = feed(estimator, 0, 10, 0);
+  for (let count = 1; count <= 3; count++) {
+    index = feed(estimator, index, 0.5, 120);
+    assert.equal(estimator.targetMs(), count < 3 ? 0 : 120);
+    index = feed(estimator, index, 1, 0);
+  }
 });
 
 test("下げるときは、分位が刻みの半分を下回るまで 1 つ上の刻みに留まる", () => {

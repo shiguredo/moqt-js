@@ -236,12 +236,12 @@ export const AV_SYNC_HELP: SectionHelp = {
     {
       term: "targetLatencyMs",
       description:
-        "targetLatency resolved from the catalog (ms). Unset or unusable when -. The jitter buffer delay of both tracks never goes below it.",
+        "targetLatency resolved from the catalog (ms). Total latency target from when the content entered the encoder to display. Unset or unusable when -. The base delay (from TIMESTAMP to the decoded output) is subtracted from it.",
     },
     {
       term: "targetLatencyLimitedMs",
       description:
-        "Amount of targetLatency that did not fit in the delay cap (ms). The effective lower bound is targetLatencyMs - targetLatencyLimitedMs.",
+        "Amount of targetLatency that did not fit in the delay cap (ms). The target that remains after the cap is targetLatencyMs - targetLatencyLimitedMs; the actual total latency is larger when the jitter buffer delay or the base delay is larger. The base delay (from TIMESTAMP to the decoded output) is already included in targetLatencyMs.",
     },
     {
       term: "audioClockFallback",

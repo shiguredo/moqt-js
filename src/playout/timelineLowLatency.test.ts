@@ -163,10 +163,13 @@ test("音声が止まっても映像に明示した待ちは保持し、復帰�
     observeAudio(atMs, atMs - 80);
     observeVideo(atMs);
   }
-  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 80);
-  // 期限後の 1 秒分だけ減らす。利用者が指定した 90 ms は同期用の余分な待ちではない。
+  // 音声の基準は 80 ms であるため、総遅延 90 ms を満たす待ちは 10 ms であり、揺らぎの
+  // 下限 50 ms が勝って音声の総遅延は 130 ms になる。映像の総遅延 90 ms を音声へ揃える
+  // ため、映像へ 40 ms を足している
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 40);
+  // 期限後の 1 秒分だけ減らす。利用者が指定した総遅延 90 ms は同期用の余分な待ちではない。
   for (let atMs = 1020; atMs <= 2500; atMs += 20) observeVideo(atMs);
-  assert.closeTo(timeline.delayBreakdown.video.syncExtraDelayMs, 60, 1e-9);
+  assert.closeTo(timeline.delayBreakdown.video.syncExtraDelayMs, 20, 1e-9);
   assert.isFalse(timeline.sharingBases);
   for (let atMs = 2520; atMs <= 5500; atMs += 20) observeVideo(atMs);
   observeVideo(5510);
@@ -188,7 +191,9 @@ test("音声が止まっても映像に明示した待ちは保持し、復帰�
   assert.equal(timeline.videoDelayMs, 90);
   observeAudio(5540, 5460);
   assert.isTrue(timeline.sharingBases, "復帰後の通常の到着で基準を共有すること");
-  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 80);
+  // 復帰した音声の基準は 80 ms であり、総遅延 90 ms を満たす待ちは 10 ms になる。揺らぎの
+  // 下限 50 ms が勝って音声の総遅延は 130 ms になり、映像をそれへ揃えるため 40 ms を足す
+  assert.equal(timeline.delayBreakdown.video.syncExtraDelayMs, 40);
 });
 
 test("映像の周期が長い場合は数周期を許し、長い無着の許容には上限を置く", () => {

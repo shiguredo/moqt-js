@@ -207,10 +207,10 @@ export interface AudioPlayoutTimingSnapshot {
   /** 直近に鳴らさなかった音 (古い順、最大 `MAX_RECENT_AUDIO_MISSES` 件) */
   readonly recentMisses: readonly AudioMissEvent[];
   /**
-   * 時間圧縮と補間を使えないサンプルレートで鳴らした音の数 (累積)
+   * 周期に基づく時間伸縮を使えないサンプルレートで鳴らした音の数 (累積)
    *
-   * フィルタの表 (8 / 16 / 32 / 48 kHz) と解析信号の変換 (44.1 kHz) のどちらにも
-   * 対応しない復号レート (96 kHz など) では、時間圧縮を適用しない。
+   * フィルタの表 (8 / 16 / 32 / 48 kHz) と解析信号の変換 (24 / 44.1 kHz) のどちらにも
+   * 対応しない復号レート (96 kHz など) でも、連続する音の微小な速度補正は行う。
    * 補間はレート変換後の出力側で別に判断するため、この値だけで補間の可否は決めない
    * (`src/playout/audioTimeStretch.ts` の `isTimeStretchAvailable`)
    */

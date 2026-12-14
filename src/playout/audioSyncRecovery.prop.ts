@@ -7,8 +7,66 @@ import {
 } from "./audioPlayout";
 import { AudioReceiveCatchUp } from "./audioReceiveCatchUp";
 import { AudioPlayoutTimingStats } from "./audioPlayoutTimingStats";
-import { compressSamples } from "./audioTimeStretch";
+import { compressSamples, stretchForPlayout } from "./audioTimeStretch";
 import { PlayoutTimeline } from "./timeline";
+
+test("周期のない音でも、連続した予約を途切れさせずに目標の増減に追従する", () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom(24_000, 44_100, 48_000, 96_000),
+      fc.integer({ min: 40, max: 70 }),
+      fc.integer(),
+      (rate, stepMs, seed) => {
+        const scheduler = new AudioPlayoutScheduler();
+        const length = rate / 50;
+        let state = seed;
+        const nextSample = () => {
+          state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+          return state / 2 ** 32 - 0.5;
+        };
+        let previousEnd = 0;
+        let history: Float32Array<ArrayBuffer>[] = [];
+        // 最初は 50 ms、続いて映像の分だけ目標を遅らせ、最後に元の遅延へ戻す。
+        for (let index = 0; index <= 300; index++) {
+          const now = index / 50;
+          const delay = index > 0 && index <= 150 ? 0.05 + stepMs / 1000 : 0.05;
+          const decision = scheduler.schedule(now, index * 20_000, 0.02, {
+            targetStartSeconds: now + delay,
+            enforceTarget: true,
+            stretchMinSeconds: 0.005,
+            arrivalSeconds: now,
+            delaySeconds: 0.05,
+            arrivalDelaySeconds: 0.05,
+            presentationDelaySeconds: delay,
+          });
+          assert.equal(decision.kind, "play");
+          if (decision.kind !== "play") return;
+          if (index > 0) assert.closeTo(decision.startAt, previousEnd, 1e-9);
+          const left = Float32Array.from({ length }, nextSample);
+          const input = [left, left.map((value) => -value)];
+          const output = stretchForPlayout(input, rate, decision, history);
+          history = input;
+          const [first, second] = output;
+          assert.isDefined(first);
+          assert.isDefined(second);
+          assert.isAtMost(Math.abs(first.length - length), length * 0.025);
+          assert.equal(first[0], left[0]);
+          assert.equal(first.at(-1), left.at(-1));
+          assert.equal(first.length, second.length);
+          assert.isTrue(first.every((value, at) => value === -(second[at] ?? Number.NaN)));
+          const playedSeconds = first.length / rate;
+          scheduler.commit(decision, { startAt: decision.startAt, playedSeconds });
+          previousEnd = decision.startAt + playedSeconds;
+          const error = previousEnd - (now + delay + 0.02);
+          if (index <= 150) assert.isAtMost(error, 1e-9);
+          else assert.isAtLeast(error, -1e-9);
+          if (index === 150 || index === 300) assert.closeTo(error, 0, 0.005 + 1e-9);
+        }
+      },
+    ),
+    { numRuns: 12 },
+  );
+});
 
 // 実 PCM と各制御クラスを Session と同じ順で結ぶ。圧縮要求が成功したことにはせず、
 // 波形処理が実際に削った長さだけを返す。ネットワークだけの停滞は decoder の再作成で
