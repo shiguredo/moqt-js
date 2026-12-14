@@ -3,7 +3,7 @@
 - Created: 2026-12-14
 - Completed: {YYYY-MM-DD}
 - Branch: feature/add-audio-playout-delay-stats
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-14
 
 ## 目的
 
@@ -32,7 +32,7 @@
 - 音声を構成していない購読では `getStats().audio` が null のため値も無い、という既存の契約を変えない
 - 再生の入口の値をそのまま載せ、購読側で計算し直さない。`MediaPlayout.getStats()` の値を 1 回だけ取得して写す経路にする
 - `targetMs` に catalog の明示下限 (`targetLatency`) と同期の補償は含めない。実際の待ちは `playoutTiming` と `avSync.delays` を併せて読む、という既存の案内を維持する
-- `playoutTiming` (分布と累積)、`playoutLatenessMs` (最後の並べ直しの遅れ)、`playoutDelay` (今適用している予算と直近の窓の観測) の違いを JSDoc に書く。同じ値を 2 つの意味で読ませない
+- `playoutTiming` (分布と累積)、`playoutLatenessMs` (最後に並べた音の目標からの遅れ)、`playoutDelay` (今適用している予算と直近の窓の観測) の違いを JSDoc に書く。同じ値を 2 つの意味で読ませない。`playoutLatenessMs` を基準の取り直し (リベース) の遅れと混同しない
 - 公開ドキュメントの購読側の統計情報の説明を更新し、音声だけの購読では `getStats().audio.playoutDelay` を読むこと、`avSync` が null でも読めることを書く
 
 ## 完了条件
