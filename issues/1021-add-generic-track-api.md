@@ -4,6 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/add-generic-track-api
 - Polished: 2026-12-14
+- Deps-Open: 1037
 
 ## 目的
 
@@ -54,8 +55,10 @@
   - `onDatagram?: (object: MoqtObject) => void`。Datagram で届いた Object を同じ形で渡す
   - `onEnd?: (done: PublishDoneInfo) => void`。PUBLISH_DONE で購読が終わったときに呼ぶ
   - `onError?: (error: Error) => void`。購読の失敗で呼ぶ
+  - `onLatestObjectEnd?: (location: Location | null) => void` と `onLatestObjectError?: (error: Error) => void`。`latestObject` (issue 1037) の取得の正常終了と失敗・タイムアウトを、低レベルの `SubscribeCallbacks.latestObjectEnd` / `latestObjectError` から転送する
 - `GenericTrackSubscription` は `state` (`"active"` / `"closed"`) と `close(): Promise<void>` を持つ。`close()` は SUBSCRIBE を解除して後始末をする。`close()` は冪等で、`close()` のあとはコールバックを呼ばない
 - `subscribeTrack()` の SUBSCRIBE の失敗は Promise の reject で返し、`MediaSubscriberCallbacks.onError` にも同じ値を 1 回通知する (start() の失敗と同じ扱い)
+- `latestObject` の取得の失敗とタイムアウトは購読の失敗にしない (issue 1037)。`onError` は呼ばず、`onLatestObjectError` を 1 回呼ぶ。`onLatestObjectEnd` は取得が正常に終わったときと `LARGEST_OBJECT` が無いときに 1 回呼ぶ
 - 任意 Track の SUBSCRIBE には、`GenericTrackSubscribeOptions.authorizationToken` があればそれを使い、無ければ `Session.setupAuthorizationToken` を使う。`getAuthorizationToken` は catalog の `authInfo` 用なので使わない
 - `MediaSubscriber.start()` は、`audio` か `video` のどちらかが指定されているときだけ catalog を購読する。どちらも指定されていない場合は catalog を購読せず、接続だけを行う。この場合 `catalog` は null、`mediaStream` はトラック 0 本の `MediaStream`、`getStats()` の `audio` / `video` / `avSync` は null になる
 - `MediaSubscriber.stop()` / `close()` は、開いている任意の Track の購読も閉じる。`stop()` からの再 `start()` では任意の Track の購読を自動で再開しない (アプリが再び `subscribeTrack()` を呼ぶ)
@@ -74,6 +77,7 @@
 - `pause()` / `resume()` が任意 Track の `send()` と Subgroup に影響せず、`pause()` で任意 Track の Subgroup が閉じない
 - `publishTrack` は任意の Track を catalog に自動で追加しない (catalog への宣言は issue 1022 の `catalogTracks` で別に行う)。音声と映像が無い publisher は空の `tracks` の catalog を publish する
 - 公開ドキュメントに型、状態、採番、終端、再送の間隔と範囲、認可、`pause()` / `resume()` との関係、catalog との関係、任意 Track だけの購読の契約を書く
+- `latestObject` を指定した購読で、取得の正常終了と失敗・タイムアウトが `onLatestObjectEnd` / `onLatestObjectError` に届き、`onError` には届かない
 - 型検査、lint、単体テストが通る
 
 変更履歴は MOQT RFC ドラフト中のため更新しない。
