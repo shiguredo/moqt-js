@@ -10,18 +10,20 @@
  */
 
 import { test, assert } from "vite-plus/test";
+import { CatchUpGate } from "../catchUpGate";
 import { videoPlayoutFrameInputMapOf } from "../testSupport/mediaPlayoutInternals";
 import {
   estimateRefreshMs,
   VideoDecodeInputs,
   VideoPlayoutSession,
+  type VideoDecodeInput,
   type VideoPlayoutOutput,
   type VideoPlayoutPresentation,
   type VideoPlayoutResult,
   type VideoPlayoutTiming,
 } from "./videoPlayoutSession";
 import { JITTER_BUFFER_MAX_QUEUED_FRAMES } from "./buffer";
-import { PlayoutTimeline } from "./timeline";
+import { MAX_PLAYOUT_DELAY_MS, PlayoutTimeline } from "./timeline";
 
 /**
  * 時間軸の基準にする時刻 (ミリ秒)
@@ -468,6 +470,129 @@ test("VideoDecodeInputs: clear() ですべて忘れる", () => {
   inputs.remember(1_000, { timestampKind: "wallClock", location: { group: 1n, object: 1n } });
   inputs.clear();
   assert.equal(inputs.size, 0);
+});
+
+test("VideoDecodeInputs: 長い履歴の復号中に滞留したライブ映像を最初の表示基準にしない", () => {
+  // 同じ Group の途中で購読し、30 fps で 7 秒分の履歴を参照のために復号する。
+  // その間にも 1.2 秒分のライブ映像が復号器へ入る。送受の時計の同期は仮定しない。
+  const gate = new CatchUpGate();
+  const inputs = new VideoDecodeInputs(256);
+  const admit = (input: VideoDecodeInput | null) => gate.evaluate(input?.location ?? null);
+  const timestamp = (index: number) => 1_700_000_000_000_000 + Math.round((index * 1_000_000) / 30);
+  const remember = (index: number) => {
+    inputs.remember(timestamp(index), {
+      timestampKind: "wallClock",
+      location: { group: 1n, object: BigInt(index) },
+    });
+  };
+  gate.setBoundary({ group: 1n, object: 209n });
+  for (let index = 0; index <= 246; index++) remember(index);
+  for (let index = 0; index < 210; index++) {
+    assert.equal(inputs.takeForPlayout(timestamp(index), admit).status, "notAdmitted");
+  }
+  assert.isFalse(gate.catchUpCompleted);
+
+  // 境界を越えたら履歴の計数を終え、時間軸に載せられない古い映像は別に数える。
+  // 復号と同じ速さで新しい入力が来ても、目標を先へ動かし続けない。
+  const earliest = timestamp(246) - MAX_PLAYOUT_DELAY_MS * 1_000;
+  for (let index = 210; index <= 246; index++) {
+    const result = inputs.takeForPlayout(timestamp(index), admit);
+    assert.isTrue(gate.catchUpCompleted);
+    assert.equal(result.status, timestamp(index) < earliest ? "late" : "admitted", `位置 ${index}`);
+    remember(index + 37);
+  }
+  assert.equal(inputs.size, 37);
+});
+
+test("VideoDecodeInputs: 境界が無い購読と従来の選別は滞留量によらず通常どおり通す", () => {
+  const gate = new CatchUpGate();
+  const inputs = new VideoDecodeInputs(4);
+  const admit = (input: VideoDecodeInput | null) => gate.evaluate(input?.location ?? null);
+  gate.setBoundary(null);
+  for (let index = 0; index < 4; index++) {
+    inputs.remember(index * 1_000_000, {
+      timestampKind: "wallClock",
+      location: { group: 1n, object: BigInt(index) },
+    });
+  }
+  assert.equal(inputs.takeForPlayout(0, admit).status, "admitted");
+  assert.equal(inputs.takeForPlayout(1_000_000, (input) => admit(input).live).status, "admitted");
+  gate.setBoundary({ group: 1n, object: 2n });
+  assert.equal(
+    inputs.takeForPlayout(2_000_000, (input) => admit(input).live).status,
+    "notAdmitted",
+  );
+  // 低 fps で後続入力が無いまま送信が終わっても、最後の 1 枚は表示できる。
+  assert.equal(inputs.takeForPlayout(3_000_000, admit).status, "admitted");
+});
+
+test("VideoDecodeInputs: 復号出力が前後しても、履歴の時刻や他の時計を初期の目標にしない", () => {
+  const gate = new CatchUpGate();
+  const inputs = new VideoDecodeInputs(8);
+  const admit = (input: VideoDecodeInput | null) => gate.evaluate(input?.location ?? null);
+  const location = (object: bigint) => ({ group: 1n, object });
+  gate.setBoundary(location(0n));
+  // 履歴が後から出力され、しかもライブ映像より大きな時刻を持つ。
+  inputs.remember(9_000_000, { timestampKind: "wallClock", location: location(0n) });
+  inputs.remember(0, { timestampKind: "wallClock", location: location(1n) });
+  inputs.remember(1_000_000, { timestampKind: "wallClock", location: location(2n) });
+  inputs.remember(8_000_000, { timestampKind: "mediaTime", location: location(3n) });
+  const synthetic = inputs.remember(undefined, { timestampKind: "none", location: location(4n) });
+  assert.equal(inputs.takeForPlayout(0, admit).status, "late");
+  assert.equal(inputs.takeForPlayout(9_000_000, admit).status, "notAdmitted");
+  assert.equal(inputs.takeForPlayout(synthetic, admit).status, "admitted");
+  assert.equal(inputs.takeForPlayout(1_000_000, admit).status, "admitted");
+  assert.equal(inputs.takeForPlayout(8_000_000, admit).status, "admitted");
+});
+
+test("VideoDecodeInputs: 同じ時刻の履歴とライブを分け、表示遅延の上限ちょうどの出力を残す", () => {
+  const gate = new CatchUpGate();
+  const inputs = new VideoDecodeInputs(4);
+  const admit = (input: VideoDecodeInput | null) => gate.evaluate(input?.location ?? null);
+  gate.waitForBoundary();
+  // 位置を確認できない出力では境界を確定させない。
+  assert.equal(inputs.takeForPlayout(0, admit).status, "notAdmitted");
+  assert.isFalse(gate.catchUpCompleted);
+  gate.setBoundary({ group: 1n, object: 0n });
+  const last = 1 + MAX_PLAYOUT_DELAY_MS * 1_000;
+  for (const [index, timestamp] of [0, 0, 1, last].entries()) {
+    inputs.remember(timestamp, {
+      timestampKind: "wallClock",
+      location: { group: 1n, object: BigInt(index) },
+    });
+  }
+  assert.equal(inputs.takeForPlayout(0, admit).status, "notAdmitted");
+  assert.equal(inputs.takeForPlayout(0, admit).status, "late");
+  assert.equal(inputs.takeForPlayout(1, admit).status, "admitted");
+  assert.equal(inputs.takeForPlayout(last, admit).status, "admitted");
+});
+
+test("VideoDecodeInputs: 初回の選別を定常時や、同じ位置からの再購読に持ち越さない", () => {
+  const gate = new CatchUpGate();
+  const inputs = new VideoDecodeInputs(4);
+  const admit = (input: VideoDecodeInput | null) => gate.evaluate(input?.location ?? null);
+  const remember = (timestamp: number, object: bigint) => {
+    inputs.remember(timestamp, { timestampKind: "wallClock", location: { group: 1n, object } });
+  };
+  for (const end of [1_000_000, 2_000_000]) {
+    gate.setBoundary({ group: 1n, object: 0n });
+    remember(0, 1n);
+    remember(end, 2n);
+    assert.equal(inputs.takeForPlayout(0, admit).status, "late");
+    if (end === 1_000_000) {
+      // 初回の復号器が出力を残したまま終わり、次の購読は境界無しで始まる。
+      inputs.clear();
+      gate.reset();
+      remember(1, 1n);
+      assert.equal(inputs.takeForPlayout(1, admit).status, "admitted");
+    } else {
+      assert.equal(inputs.takeForPlayout(end, admit).status, "admitted");
+      // 定常時の時計の巻き戻りは時間軸の補正に任せる。
+      remember(2, 3n);
+      remember(end + 1, 4n);
+      assert.equal(inputs.takeForPlayout(2, admit).status, "admitted");
+    }
+  }
 });
 
 // ============================================================================

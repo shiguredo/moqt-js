@@ -23,9 +23,11 @@
  * 参照。
  */
 
+import type { CatchUpDecision } from "../catchUpGate";
 import type { Location } from "../message";
+import { compareLocations } from "../session/params";
 import type { PlayoutTimestampKind } from "./decodeInputTimestamps";
-import type { PlayoutTimeline } from "./timeline";
+import { MAX_PLAYOUT_DELAY_MS, type PlayoutTimeline } from "./timeline";
 import { videoSelectionTargetMs, type AudioOutputMediaPosition } from "./audioOutputSync";
 import { JITTER_BUFFER_MAX_QUEUED_FRAMES, MAX_PRESENTATION_LAG_MS, PlayoutBuffer } from "./buffer";
 
@@ -69,6 +71,21 @@ export type VideoDecodeInputArgs =
     ]
   | [timestampMicros: undefined, input: VideoDecodeInput & { readonly timestampKind: "none" }];
 
+/** 位置を確認できなかった復号出力では入力を null として選別する。 */
+export type VideoPlayoutAdmission = (input: VideoDecodeInput | null) => boolean | CatchUpDecision;
+
+/** 履歴を表示しなかった枚数に、復号中に古くなったライブ映像を混ぜない。 */
+export type VideoPlayoutSelection =
+  | { status: "admitted"; input: VideoDecodeInput | undefined }
+  | { status: "notAdmitted" }
+  | { status: "late" };
+
+interface TrackedVideoDecodeInput {
+  readonly timestamp: number;
+  readonly input: VideoDecodeInput;
+  late: boolean;
+}
+
 /**
  * 復号へ渡した Object の情報を、復号の出力で引けるように覚えておく対応表
  *
@@ -80,7 +97,7 @@ export type VideoDecodeInputArgs =
  * 停止するとき (`MediaPlayout.clearAll`) に `clear()` して再利用する。
  */
 export class VideoDecodeInputs {
-  private inputs: { timestamp: number; input: VideoDecodeInput }[] = [];
+  private inputs: TrackedVideoDecodeInput[] = [];
   private nextSyntheticTimestamp = Number.MIN_SAFE_INTEGER;
   private readonly maxTracked: number;
 
@@ -108,7 +125,7 @@ export class VideoDecodeInputs {
       );
     }
     const decodeTimestamp = timestamp ?? this.nextSyntheticTimestamp++;
-    this.inputs.push({ timestamp: decodeTimestamp, input });
+    this.inputs.push({ timestamp: decodeTimestamp, input, late: false });
     while (this.inputs.length > this.maxTracked) this.inputs.shift();
     return decodeTimestamp;
   }
@@ -120,8 +137,56 @@ export class VideoDecodeInputs {
 
   /** 同じ timestamp の先頭の入力だけを取り出す。 */
   take(timestamp: number): VideoDecodeInput | undefined {
+    return this.takeEntry(timestamp)?.input;
+  }
+
+  /** 復号出力に対応する入力を取り出し、表示待ちへ渡すかを決める。 */
+  takeForPlayout(timestamp: number, admit: VideoPlayoutAdmission | null): VideoPlayoutSelection {
+    const entry = this.takeEntry(timestamp);
+    const input = entry?.input;
+    const decision = admit === null ? true : admit(input ?? null);
+    // 境界以前の出力が後から来ても、遅着ではなく必ず履歴に数える。
+    if (typeof decision === "boolean" ? !decision : !decision.live) {
+      return { status: "notAdmitted" };
+    }
+    if (typeof decision !== "boolean" && entry !== undefined) {
+      if (decision.boundaryReached && entry.input.timestampKind === "wallClock") {
+        this.markInitialBacklog(entry);
+      }
+      if (entry.late) return { status: "late" };
+    }
+    return { status: "admitted", input };
+  }
+
+  private takeEntry(timestamp: number): TrackedVideoDecodeInput | undefined {
     const index = this.inputs.findIndex((entry) => entry.timestamp === timestamp);
-    return index === -1 ? undefined : this.inputs.splice(index, 1)[0]?.input;
+    return index === -1 ? undefined : this.inputs.splice(index, 1)[0];
+  }
+
+  /**
+   * 長い履歴を復号する間にライブ映像も復号器にたまる。最初に境界を越えた出力をそのまま
+   * 表示の基準にすると、復号待ちの分だけ遅れた映像から再生が始まる。
+   *
+   * 送受の時計のずれや意図した復号前の待ちを遅れに数えないよう、同じ Track の壁時計の
+   * TIMESTAMP 同士を比べる。履歴の時刻を目標にしないため、位置が最も先の入力を使う。
+   * この時点で復号器に渡してある入力だけに印を付ける。後から来た入力で目標が動かず、
+   * 低 fps や配信終了で次の入力が無くても末尾は必ず残る。
+   */
+  private markInitialBacklog(first: TrackedVideoDecodeInput): void {
+    let latest = first;
+    for (const entry of this.inputs) {
+      if (
+        entry.input.timestampKind === "wallClock" &&
+        compareLocations(entry.input.location, latest.input.location) > 0
+      ) {
+        latest = entry;
+      }
+    }
+    const earliestMicros = latest.timestamp - MAX_PLAYOUT_DELAY_MS * 1_000;
+    first.late = first.timestamp < earliestMicros;
+    for (const entry of this.inputs) {
+      entry.late = entry.input.timestampKind === "wallClock" && entry.timestamp < earliestMicros;
+    }
   }
 
   /** 購読を終えるときは全件を解放する。 */
@@ -155,12 +220,13 @@ export interface VideoPlayoutTiming {
   /**
    * 提示しなかったフレーム
    *
-   * 表示時刻を過ぎたフレームと、同じ表示周期に重なって提示できなかったフレームを含む。
+   * 履歴の復号中に古くなったライブ映像、表示時刻を過ぎたフレーム、同じ表示周期に
+   * 重なって提示できなかったフレームを含む。
    *
    * この関数は throw しないこと。throw してもフレームは閉じ、表示周期は続ける。
    *
    * @param presentationMs - このフレームの表示時刻。決められないときは同期補正前の
-   *   選択の目標時刻
+   *   選択の目標時刻。表示待ちに入れる前の遅着は復号出力を受け取った時刻
    */
   recordLateDrop(timestamp: number, presentationMs: number): void;
 }
@@ -454,6 +520,22 @@ export class VideoPlayoutSession {
     return { status: "queued", wallClockTimestamp };
   }
 
+  /** 時間軸に載せる前に古くなったフレームも、表示待ちの遅着と同じ計器に記録する。 */
+  dropLate(frame: VideoFrame, targetMs?: number): void {
+    try {
+      this.timing?.recordLateDrop(
+        frame.timestamp,
+        targetMs === undefined
+          ? this.now()
+          : (this.playout.presentationTimeMs(frame.timestamp) ?? targetMs),
+      );
+    } catch {
+      // 記録の失敗でフレームを閉じ損ねない。
+    }
+    this.inputsByFrame.delete(frame);
+    frame.close();
+  }
+
   /**
    * 予約を取り消し、表示待ちのフレームを捨てる
    *
@@ -515,16 +597,7 @@ export class VideoPlayoutSession {
     for (const dropped of selection.dropped) {
       // 提示しなかったフレームの表示時刻は、止まりの原因 (間に合わなかった段) を決めるのに
       // 使う。表示時刻は選択と同じ基準で求まる
-      try {
-        this.timing?.recordLateDrop(
-          dropped.timestamp,
-          this.playout.presentationTimeMs(dropped.timestamp) ?? targetMs,
-        );
-      } catch {
-        // 記録の失敗でフレームを閉じ損ねない
-      }
-      this.inputsByFrame.delete(dropped);
-      dropped.close();
+      this.dropLate(dropped, targetMs);
     }
     const draw = selection.draw;
     if (draw === null) {

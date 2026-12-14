@@ -25,6 +25,7 @@ import {
   priorObjectIdGapOf,
   GroupSwitchGate,
   CatchUpGate,
+  type CatchUpDecision,
   createMediaPlayout,
   type MediaPlayout,
   type MediaPlayoutAudioDecodeInput,
@@ -1590,7 +1591,7 @@ export function useSubscriber(
   }
 
   /** 位置を確認できたライブ映像だけを、追いつき中の再生へ渡す。 */
-  function admitVideoPlayout(input: MediaPlayoutVideoDecodeInput | null): boolean {
+  function admitVideoPlayout(input: MediaPlayoutVideoDecodeInput | null): false | CatchUpDecision {
     const instance = sub.getSubscriber(subscriberId);
     return instance !== undefined && admitPresentFrame(instance, input?.location ?? null);
   }
@@ -3002,22 +3003,23 @@ export function useSubscriber(
    *
    * 境界以前の位置のフレームは参照のために復号し、表示はライブの位置まで待つ。
    */
-  function admitPresentFrame(instance: sub.SubscriberInstance, location: Location | null): boolean {
+  function admitPresentFrame(
+    instance: sub.SubscriberInstance,
+    location: Location | null,
+  ): CatchUpDecision {
     const decision = videoCatchUpGateRef.current.evaluate(location);
-    if (decision.live) {
-      if (decision.boundaryReached && location !== null) {
-        // 境界を越えた最初のフレーム。ここから live の表示になる
-        playoutTimingRef.current.recordVideoCaughtUp(nowMs());
-        addLog("info", `[${subscriberId}] catch up complete, presenting live video frames`, {
-          groupId: location.group.toString(),
-          objectId: location.object.toString(),
-          skippedFrames: instance.catchUpFramesSkipped.value,
-        });
-        refreshCatchUpPending(instance);
-      }
-      return true;
+    if (decision.boundaryReached && location !== null) {
+      // 位置が境界を越えた時刻と最初の表示は別に記録する。履歴の復号中に古くなった
+      // ライブ映像は再生の入口が遅着として扱い、履歴の枚数には含めない。
+      playoutTimingRef.current.recordVideoCaughtUp(nowMs());
+      addLog("info", `[${subscriberId}] catch up complete, reached live video`, {
+        groupId: location.group.toString(),
+        objectId: location.object.toString(),
+        skippedFrames: instance.catchUpFramesSkipped.value,
+      });
+      refreshCatchUpPending(instance);
     }
-    return false;
+    return decision;
   }
 
   /**

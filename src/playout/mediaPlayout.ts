@@ -63,7 +63,9 @@ import {
   VideoPlayoutSession,
   type VideoDecodeInput,
   type VideoDecodeInputArgs,
+  type VideoPlayoutAdmission,
   type VideoPlayoutOutput,
+  type VideoPlayoutSelection,
   type VideoPlayoutSessionOptions,
   type VideoPlayoutTiming,
 } from "./videoPlayoutSession";
@@ -168,11 +170,14 @@ export interface MediaPlayoutVideoOptions {
    *
    * 引数は記録した入力の情報で、記録から引けなかったときは null である。false を返すと
    * そのフレームは表示せずに閉じ、`pushVideo` は `status: "notAdmitted"` を返す。
-   * moqt-devtools が、relay の cache から追いつく途中のフレームを描かないために使う。
+   * `CatchUpGate.evaluate()` の結果も返せる。`live: false` のときは false と同じ扱いにする。
+   * `boundaryReached: true` のときは、履歴の復号中にたまったライブ映像のうち表示遅延の
+   * 上限より古い分を遅着として閉じ、`status: "skipped"` を返す。判定には復号器へ渡した
+   * 入力の壁時計の TIMESTAMP 同士の差を使う。boolean だけを返すときはこの選別をしない。
    * このコールバック (および `output.isAvailable`) は throw しないこと。throw した場合は
    * フレームを閉じて `status: "skipped"` を返す (表示しない扱いにする)。
    */
-  readonly admit?: (input: MediaPlayoutVideoDecodeInput | null) => boolean;
+  readonly admit?: VideoPlayoutAdmission;
 }
 
 export type { MediaPlayoutDrainOptions, MediaPlayoutDrainStats } from "./audioPlayoutTimingStats";
@@ -261,7 +266,7 @@ export type MediaPlayoutVideoResult =
     }
   | {
       /**
-       * `MediaPlayoutVideoOptions.admit` が false を返したため表示しなかった
+       * `MediaPlayoutVideoOptions.admit` が false または `live: false` を返したため表示しなかった
        *
        * フレームは閉じてある。数えるかどうかは呼び出し側が決める。
        */
@@ -271,8 +276,8 @@ export type MediaPlayoutVideoResult =
       /**
        * 表示しなかった (フレームは閉じてある)
        *
-       * 出し先が無い、映像を構成していない、または選別 (`admit` / `output.isAvailable`) が
-       * throw したときである。
+       * 履歴の復号中に古くなったライブ映像、出し先が無い、映像を構成していない、または
+       * 選別 (`admit` / `output.isAvailable`) が throw したときである。
        */
       readonly status: "skipped";
     };
@@ -404,7 +409,7 @@ export class MediaPlayout {
   // 映像の表示 (映像を構成していないときは null)
   private readonly video: {
     readonly session: VideoPlayoutSession;
-    readonly admit: ((input: MediaPlayoutVideoDecodeInput | null) => boolean) | null;
+    readonly admit: VideoPlayoutAdmission | null;
   } | null;
 
   constructor(options: MediaPlayoutOptions) {
@@ -716,23 +721,23 @@ export class MediaPlayout {
       return { status: "skipped" };
     }
     const session = video.session;
-    const input = this.videoInputs.take(frame.timestamp);
-    if (video.admit !== null) {
-      // 記録から引けなかったフレームは、位置を確認できなかったことを null で伝える。
-      let admitted: boolean;
-      try {
-        admitted = video.admit(input ?? null);
-      } catch {
-        // コールバックは throw しない契約である。それでも状態を壊さず、フレームを閉じて
-        // 表示しなかった (skipped) として返す
-        frame.close();
-        return { status: "skipped" };
-      }
-      if (!admitted) {
-        frame.close();
-        return { status: "notAdmitted" };
-      }
+    let selection: VideoPlayoutSelection;
+    try {
+      selection = this.videoInputs.takeForPlayout(frame.timestamp, video.admit);
+    } catch {
+      // 選別が throw しても状態を壊さず、フレームを閉じる。
+      frame.close();
+      return { status: "skipped" };
     }
+    if (selection.status === "notAdmitted") {
+      frame.close();
+      return selection;
+    }
+    if (selection.status === "late") {
+      session.dropLate(frame);
+      return { status: "skipped" };
+    }
+    const { input } = selection;
     let outputFrame = frame;
     if (this.videoInputs.isSyntheticTimestamp(frame.timestamp)) {
       // 対応付け専用の値を出力へ渡さず、LOC の時刻が無い場合の 0 に戻す。

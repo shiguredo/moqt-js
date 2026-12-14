@@ -41,7 +41,8 @@ export interface VideoPlayoutTimingSnapshot {
   /**
    * 提示しなかったフレーム数 (累積)
    *
-   * 表示時刻を過ぎたフレームと、同じ表示周期に重なって提示できなかったフレームを含む
+   * 履歴の復号中に古くなったライブ映像、表示時刻を過ぎたフレーム、同じ表示周期に
+   * 重なって提示できなかったフレームを含む
    * (`VideoPlayoutTiming.recordLateDrop` が呼ばれた数)。
    */
   readonly lateDropped: number;

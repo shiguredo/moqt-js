@@ -1010,7 +1010,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
             timing: this.createVideoPlayoutTiming(),
             ...(this.options.video.initialFill
               ? {
-                  admit: (input) => this.videoCatchUpGate.evaluate(input?.location ?? null).live,
+                  admit: (input) => this.videoCatchUpGate.evaluate(input?.location ?? null),
                 }
               : {}),
           }
