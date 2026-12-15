@@ -33,6 +33,7 @@ import {
   isVideoSourceType,
   jitterBufferEnabled,
   keyframeInterval,
+  matchShakaPlayerPreset,
   PRE_DECODE_DELAY_OPTIONS,
   preDecodeDelayMs,
   mode,
@@ -54,6 +55,7 @@ import {
   SHAKA_PLAYER_LOCMAF_AV1_PRESET,
   SHAKA_PLAYER_LOCMAF_H265_PRESET,
   SHAKA_PLAYER_LOCMAF_VP9_PRESET,
+  SHAKA_PLAYER_PRESETS,
   connectTargetProblem,
   moqtUriDisplayValue,
   serverUrlCandidates,
@@ -684,6 +686,39 @@ test("applyPublisherPreset: applies the Shaka Player presets without changing ot
     audioRedundancy.value = original.audioRedundancy;
     keyframeInterval.value = original.keyframeInterval;
   }
+});
+
+test("matchShakaPlayerPreset: 現在の設定に一致する preset を返し、一致しなければ null を返す", () => {
+  // 一覧のどの preset も、その 4 項目と同じ値なら一致する。UI の select はこの結果で
+  // 適用中の preset を表示する
+  for (const option of SHAKA_PLAYER_PRESETS) {
+    assert.equal(
+      matchShakaPlayerPreset({
+        packaging: option.preset.packaging,
+        videoCodec: option.preset.videoCodec,
+        audioCodec: option.preset.audioCodec,
+        audioDelivery: option.preset.audioDelivery,
+      })?.id,
+      option.id,
+    );
+  }
+
+  const base = {
+    packaging: "locmaf",
+    videoCodec: "av1",
+    audioCodec: "opus",
+    audioDelivery: "subgroup",
+  } as const;
+  assert.equal(matchShakaPlayerPreset(base)?.id, "locmaf-av1");
+  // packaging と映像 codec を変えると、別の preset に一致する
+  assert.equal(matchShakaPlayerPreset({ ...base, packaging: "loc" })?.id, "loc");
+  assert.equal(matchShakaPlayerPreset({ ...base, videoCodec: "vp9" })?.id, "locmaf");
+  // preset が指定する 4 項目のうち 1 つでも合わなければ Custom (null) にする。
+  // LOC / VP9 のような preset に無い組み合わせも Custom になる
+  assert.isNull(matchShakaPlayerPreset({ ...base, packaging: "loc", videoCodec: "vp9" }));
+  assert.isNull(matchShakaPlayerPreset({ ...base, videoCodec: "h264" }));
+  assert.isNull(matchShakaPlayerPreset({ ...base, audioCodec: "aac" }));
+  assert.isNull(matchShakaPlayerPreset({ ...base, audioDelivery: "datagram" }));
 });
 
 // Stop Publish の止め方。既定の PUBLISH_DONE を送る止め方は URL に載せず、他の 2 つだけ

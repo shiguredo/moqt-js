@@ -1468,6 +1468,19 @@ export interface PublisherPreset {
   readonly audioDelivery: AudioDelivery;
 }
 
+/** UI の preset 選択肢を識別する id。select の値として使う */
+export type ShakaPlayerPresetId = "locmaf" | "locmaf-av1" | "locmaf-h265" | "loc";
+
+/** UI に並べる Shaka Player preset の 1 項目 */
+export interface ShakaPlayerPresetOption {
+  /** select の値 */
+  readonly id: ShakaPlayerPresetId;
+  /** select に表示する名前 */
+  readonly label: string;
+  /** 選択したときに適用する設定 */
+  readonly preset: PublisherPreset;
+}
+
 /**
  * Shaka Player 向けの LOCMAF VP9 preset
  *
@@ -1520,6 +1533,38 @@ export const SHAKA_PLAYER_LOC_PRESET: PublisherPreset = {
   audioCodec: "opus",
   audioDelivery: "subgroup",
 };
+
+/**
+ * UI に並べる Shaka Player preset の一覧
+ *
+ * preset の定義と UI の選択肢を 1 か所にまとめる。select の値は id とし、表示名だけを
+ * 変えても設定の適用順やテストが壊れないようにする。
+ */
+export const SHAKA_PLAYER_PRESETS: readonly ShakaPlayerPresetOption[] = [
+  { id: "locmaf", label: "LOCMAF / VP9", preset: SHAKA_PLAYER_LOCMAF_VP9_PRESET },
+  { id: "locmaf-av1", label: "LOCMAF / AV1", preset: SHAKA_PLAYER_LOCMAF_AV1_PRESET },
+  { id: "locmaf-h265", label: "LOCMAF / H.265", preset: SHAKA_PLAYER_LOCMAF_H265_PRESET },
+  { id: "loc", label: "LOC / AV1", preset: SHAKA_PLAYER_LOC_PRESET },
+];
+
+/**
+ * 現在の設定に一致する Shaka Player preset を返す
+ *
+ * UI の select に現在の状態を表示するために使う。preset が指定する 4 項目
+ * (packaging / 映像 codec / 音声 codec / 音声配送) のどれかが違えば null を返し、
+ * UI は Custom を表示する。
+ */
+export function matchShakaPlayerPreset(values: PublisherPreset): ShakaPlayerPresetOption | null {
+  return (
+    SHAKA_PLAYER_PRESETS.find(
+      (option) =>
+        option.preset.packaging === values.packaging &&
+        option.preset.videoCodec === values.videoCodec &&
+        option.preset.audioCodec === values.audioCodec &&
+        option.preset.audioDelivery === values.audioDelivery,
+    ) ?? null
+  );
+}
 
 /**
  * Publisher の preset を設定へ適用する

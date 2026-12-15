@@ -135,3 +135,25 @@ test("広告しないトラックの宣言を出さず、event timeline の depe
   await expect(page.getByTestId("event-track-declaration")).toBeVisible();
   await expect(page.getByTestId("event-track-depends")).toHaveText("[]");
 });
+
+// LOCMAF の track 宣言は catalog のキーをそのまま出すため、最長の packagingMetadata が
+// キー列からはみ出すと値と重なる。キー列の幅が実際の文字幅を収めていることを確かめる
+test("LOCMAF の track 宣言で packagingMetadata のキーが値と重ならない", async ({ page }) => {
+  await page.goto(DEVTOOLS_URL);
+  await page.getByTestId("shaka-player-preset").selectOption("locmaf");
+  await expect(page.getByTestId("video-track-packaging")).toHaveText("locmaf");
+
+  for (const prefix of ["audio", "video"] as const) {
+    const fits = await page.getByTestId(`${prefix}-track-declaration`).evaluate((declaration) => {
+      const row = Array.from(declaration.children).find(
+        (child) => child.children[0]?.textContent === "packagingMetadata",
+      );
+      if (row === undefined) return null;
+      const key = row.children[0];
+      return key instanceof HTMLElement
+        ? key.scrollWidth <= key.getBoundingClientRect().width
+        : null;
+    });
+    expect(fits, `${prefix} の packagingMetadata がキー列からはみ出している`).toBe(true);
+  }
+});

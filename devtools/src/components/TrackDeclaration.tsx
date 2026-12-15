@@ -40,9 +40,10 @@ export function TrackDeclaration({ track, controlKeys, testIdPrefix }: TrackDecl
       {entries.map(([key, value]) => (
         <div key={key} class="flex gap-2 text-xs">
           {/* 値が変わっても位置が動かないよう、キーの幅は接続設定の他の行と同じ幅に固定する。
-              単位は付けず catalog の生の値を出す。長い値 (depends / authInfo) は折り返す。
-              data-testid は値を持つ要素に付ける (Advertised の行と同じ扱い) */}
-          <span class="w-24 shrink-0 text-slate-500">{key}</span>
+              最長の packagingMetadata (実測 119px) が収まる幅にする。単位は付けず catalog の
+              生の値を出す。長い値 (depends / authInfo) は折り返す。data-testid は値を持つ
+              要素に付ける (Advertised の行と同じ扱い) */}
+          <span class="w-32 shrink-0 text-slate-500">{key}</span>
           <span class="text-slate-700 break-all" data-testid={`${testIdPrefix}-${key}`}>
             {formatCatalogValue(key, value)}
           </span>
