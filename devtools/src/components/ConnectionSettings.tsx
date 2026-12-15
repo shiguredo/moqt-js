@@ -606,8 +606,98 @@ function RoleSettings({
 }
 
 /** 役割のまとまりの中の小見出し */
-function SettingsSubsection({ title }: { title: string }) {
-  return <h4 class="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">{title}</h4>;
+function SettingsSubsection({
+  title,
+  children,
+}: {
+  title: string;
+  /** 見出しの右側に置く操作要素 */
+  children?: ComponentChildren;
+}) {
+  return (
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <h4 class="text-xs font-semibold uppercase tracking-wide text-slate-500">{title}</h4>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * 現在の設定に一致する Shaka Player preset を返す
+ *
+ * select の表示と H.265 の注意表示で同じ判定を使う。
+ */
+function resolveActiveShakaPlayerPreset(): settings.ShakaPlayerPresetOption | null {
+  return settings.matchShakaPlayerPreset({
+    packaging: settings.packaging.value,
+    videoCodec: settings.codec.value,
+    audioCodec: settings.audioCodec.value,
+    audioDelivery: settings.audioDelivery.value,
+  });
+}
+
+/**
+ * Tracks 見出しに置く Shaka Player preset の select
+ *
+ * 現在の設定に一致する preset を表示し、一致しなければ Custom を表示する。preset を
+ * 選ぶと packaging / 映像 codec / 音声 codec / 音声配送を一度に適用する。
+ */
+function ShakaPlayerPresetSelect() {
+  const activePreset = resolveActiveShakaPlayerPreset();
+  return (
+    <div class="flex flex-wrap items-center gap-2">
+      <label for="shakaPlayerPreset" class="text-xs text-slate-500">
+        Shaka Player preset
+      </label>
+      <select
+        id="shakaPlayerPreset"
+        data-testid="shaka-player-preset"
+        value={activePreset?.id ?? "custom"}
+        aria-describedby="shakaPlayerPresetHelp"
+        onChange={(e) => {
+          const selectedId = e.currentTarget.value;
+          const option = settings.SHAKA_PLAYER_PRESETS.find(
+            (candidate) => candidate.id === selectedId,
+          );
+          if (option !== undefined) {
+            settings.applyPublisherPreset(option.preset);
+          }
+        }}
+        disabled={settings.settingsDisabled.value}
+        title="Sets packaging, video codec, Opus audio, and Subgroup delivery. Other settings are preserved."
+        class="w-48 px-2.5 py-1.5 text-sm border border-slate-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+      >
+        {/* 現在の設定がどの preset とも一致しない状態。個別に変更するとここに戻る。
+            選ぶ対象ではないため disabled にする */}
+        <option value="custom" disabled>
+          Custom
+        </option>
+        {settings.SHAKA_PLAYER_PRESETS.map((option) => (
+          <option key={option.id} value={option.id}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+/**
+ * Shaka Player preset の説明と、選択中の preset に応じた注意
+ */
+function ShakaPlayerPresetHelp() {
+  const activePreset = resolveActiveShakaPlayerPreset();
+  return (
+    <div id="shakaPlayerPresetHelp" class="mb-4 space-y-1 text-xs text-slate-500">
+      <p>
+        Presets set packaging, video codec, Opus audio, and Subgroup delivery. Other settings are
+        preserved.
+      </p>
+      {activePreset?.id === "locmaf-h265" && (
+        <p class="text-amber-600">H.265 requires WebCodecs HEVC encoder support.</p>
+      )}
+    </div>
+  );
 }
 
 /** 役割のまとまりの中の 1 節。背景と余白で隣の節と分ける */
@@ -1136,96 +1226,43 @@ export function ConnectionSettings() {
           <RoleSettings title="Publisher" tone="publisher">
             <div class="space-y-4">
               <SettingsCard>
-                <SettingsSubsection title="Tracks" />
+                <SettingsSubsection title="Tracks">
+                  <ShakaPlayerPresetSelect />
+                </SettingsSubsection>
+                <ShakaPlayerPresetHelp />
                 {/* Publisher がメディアトラックを送るときの Object packaging
                     (draft-ietf-moq-msf-02 §5.2.4)。LOCMAF は
                     draft-einarsson-moq-locmaf-02 §5 が CMSF catalog 向けに追加した値。
                     音声と映像の両方に効く設定なので、Tracks カードの先頭に置く */}
-                <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
-                  <div>
-                    <label for="packaging" class="block text-xs text-slate-500 mb-1">
-                      Packaging
-                    </label>
-                    <select
-                      id="packaging"
-                      data-testid="packaging"
-                      value={settings.packaging.value}
-                      onChange={(e) => {
-                        const value = e.currentTarget.value;
-                        if (settings.isPublisherPackaging(value)) {
-                          settings.packaging.value = value;
-                        }
-                      }}
-                      disabled={settings.settingsDisabled.value}
-                      class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
-                    >
-                      {settings.PUBLISHER_PACKAGINGS.map((value) => (
-                        <option key={value} value={value}>
-                          {PUBLISHER_PACKAGING_LABELS[value]}
-                        </option>
-                      ))}
-                    </select>
-                    {settings.packaging.value === "locmaf" && (
-                      <p class="mt-1 text-xs text-slate-500">
-                        Supports VP9, AV1, and H.265 video and Opus / AAC audio. Audio is sent on a
-                        subgroup stream.
-                      </p>
-                    )}
-                  </div>
-                  <div>
-                    <span class="block text-xs text-slate-500 mb-1">Shaka Player preset</span>
-                    <div class="flex flex-col gap-2">
-                      <button
-                        type="button"
-                        data-testid="shaka-player-locmaf-preset"
-                        onClick={() =>
-                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOCMAF_VP9_PRESET)
-                        }
-                        disabled={settings.settingsDisabled.value}
-                        title="Apply Shaka Player LOCMAF preset (VP9, Opus, subgroup)"
-                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
-                      >
-                        LOCMAF / VP9
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="shaka-player-locmaf-av1-preset"
-                        onClick={() =>
-                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOCMAF_AV1_PRESET)
-                        }
-                        disabled={settings.settingsDisabled.value}
-                        title="Apply Shaka Player LOCMAF preset (AV1, Opus, subgroup)"
-                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
-                      >
-                        LOCMAF / AV1
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="shaka-player-locmaf-h265-preset"
-                        onClick={() =>
-                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOCMAF_H265_PRESET)
-                        }
-                        disabled={settings.settingsDisabled.value}
-                        title="Apply Shaka Player LOCMAF preset (H.265, Opus, subgroup)"
-                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
-                      >
-                        LOCMAF / H.265
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="shaka-player-loc-preset"
-                        onClick={() =>
-                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOC_PRESET)
-                        }
-                        disabled={settings.settingsDisabled.value}
-                        title="Apply Shaka Player LOC preset (AV1, Opus, subgroup)"
-                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
-                      >
-                        LOC / AV1
-                      </button>
-                    </div>
-                    <p class="mt-1 text-xs text-slate-500">Audio: Opus, subgroup.</p>
-                  </div>
+                <div class="mb-4 max-w-sm">
+                  <label for="packaging" class="block text-xs text-slate-500 mb-1">
+                    Packaging
+                  </label>
+                  <select
+                    id="packaging"
+                    data-testid="packaging"
+                    value={settings.packaging.value}
+                    onChange={(e) => {
+                      const value = e.currentTarget.value;
+                      if (settings.isPublisherPackaging(value)) {
+                        settings.packaging.value = value;
+                      }
+                    }}
+                    disabled={settings.settingsDisabled.value}
+                    class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                  >
+                    {settings.PUBLISHER_PACKAGINGS.map((value) => (
+                      <option key={value} value={value}>
+                        {PUBLISHER_PACKAGING_LABELS[value]}
+                      </option>
+                    ))}
+                  </select>
+                  {settings.packaging.value === "locmaf" && (
+                    <p class="mt-1 text-xs text-slate-500">
+                      Supports VP9, AV1, and H.265 video and Opus / AAC audio. Audio is sent on a
+                      subgroup stream.
+                    </p>
+                  )}
                 </div>
                 {/* 配信するトラックの一覧。トラック名とコーデックは catalog のトラックの宣言で
                     あり、符号化の設定 (Video / Audio カード) とは分ける。Advertised は catalog に
@@ -1238,13 +1275,13 @@ export function ConnectionSettings() {
                   <div class="rounded border border-slate-200 px-3 py-3">
                     <h5 class="text-xs font-semibold text-slate-600 mb-2">Audio</h5>
                     <div class="flex gap-2 text-xs mb-1">
-                      <span class="w-24 shrink-0 text-slate-500">Advertised</span>
+                      <span class="w-32 shrink-0 text-slate-500">Advertised</span>
                       <span class="font-medium text-slate-700" data-testid="audio-track-advertised">
                         {audioAdvertisementText}
                       </span>
                     </div>
                     <div class="flex gap-2 text-xs mb-3">
-                      <span class="w-24 shrink-0 text-slate-500">Role</span>
+                      <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">audio</span>
                     </div>
                     <label for="audioTrackName" class="block text-xs text-slate-500 mb-1">
@@ -1309,13 +1346,13 @@ export function ConnectionSettings() {
                   <div class="rounded border border-slate-200 px-3 py-3">
                     <h5 class="text-xs font-semibold text-slate-600 mb-2">Video</h5>
                     <div class="flex gap-2 text-xs mb-1">
-                      <span class="w-24 shrink-0 text-slate-500">Advertised</span>
+                      <span class="w-32 shrink-0 text-slate-500">Advertised</span>
                       <span class="font-medium text-slate-700" data-testid="video-track-advertised">
                         {videoAdvertisementText}
                       </span>
                     </div>
                     <div class="flex gap-2 text-xs mb-3">
-                      <span class="w-24 shrink-0 text-slate-500">Role</span>
+                      <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">video</span>
                     </div>
                     <label for="videoTrackName" class="block text-xs text-slate-500 mb-1">
@@ -1368,13 +1405,13 @@ export function ConnectionSettings() {
                   <div class="rounded border border-slate-200 px-3 py-3">
                     <h5 class="text-xs font-semibold text-slate-600 mb-2">Event</h5>
                     <div class="flex gap-2 text-xs mb-1">
-                      <span class="w-24 shrink-0 text-slate-500">Advertised</span>
+                      <span class="w-32 shrink-0 text-slate-500">Advertised</span>
                       <span class="font-medium text-slate-700" data-testid="event-track-advertised">
                         Yes
                       </span>
                     </div>
                     <div class="flex gap-2 text-xs mb-3">
-                      <span class="w-24 shrink-0 text-slate-500">Role</span>
+                      <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">eventtimeline</span>
                     </div>
                     <div class="block text-xs text-slate-500 mb-1">Track Name</div>
