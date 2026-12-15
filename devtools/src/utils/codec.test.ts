@@ -35,19 +35,24 @@ test("getEncoderConfig returns the encoder config for every codec", () => {
     codec: "av01.0.04M.08",
     ...shared,
   });
-  // H.264 / H.265 は annexB 形式を指定する。この指定を落とすと WebCodecs が
+  // LOC の H.264 / H.265 は annexB 形式を指定する。この指定を落とすと WebCodecs が
   // description (avcC / hvcC) を要求する形式になり、Catalog に載せられない。
   assert.deepEqual(getEncoderConfig("h264", 320, 240, 500_000, 30), {
     codec: "avc1.42001f",
     ...shared,
     avc: { format: "annexb" },
   });
-  // hevc プロパティは Chrome 独自拡張で、TypeScript の組み込み型には無い
-  // (src/types.d.ts で宣言している)。
   assert.deepEqual(getEncoderConfig("h265", 320, 240, 500_000, 30), {
     codec: "hvc1.1.6.L93.B0",
     ...shared,
     hevc: { format: "annexb" },
+  });
+  // LOCMAF の H.265 は parameter set を最初のキーフレームの description (hvcC) で
+  // 受け取るため、長さ前置の hevc format を使う。
+  assert.deepEqual(getEncoderConfig("h265", 320, 240, 500_000, 30, "hevc"), {
+    codec: "hvc1.1.6.L93.B0",
+    ...shared,
+    hevc: { format: "hevc" },
   });
 });
 

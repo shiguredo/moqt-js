@@ -16,6 +16,12 @@ export type AudioSourceType = "none" | "dummy" | "microphone";
 // datagram は draft-ietf-moq-transport-23 §11.2 で、reliable-only (WT-H2) では使えない
 export type AudioDelivery = "subgroup" | "datagram";
 
+// Publisher が配信するメディアトラックの Object packaging。catalog の packaging
+// (draft-ietf-moq-msf-02 §5.2.4) に載る。"loc" は LOC、"locmaf" は LOCMAF
+// (draft-einarsson-moq-locmaf-02 §5 が CMSF catalog 向けに追加した値)。draft のため
+// 改版で値や規則が変わる可能性がある
+export type PublisherPackaging = "loc" | "locmaf";
+
 // Stop Publish の止め方。publisher の止め方によって購読者に届く終了通知が変わるため、
 // 切り分けのために選べるようにする
 // - "publish-done": 各トラックに PUBLISH_DONE (TRACK_ENDED) を送ってからセッションを閉じる (既定)

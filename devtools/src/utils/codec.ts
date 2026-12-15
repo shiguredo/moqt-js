@@ -6,6 +6,7 @@ export function getEncoderConfig(
   height: number,
   bitrate: number,
   framerate: number,
+  hevcFormat: "annexb" | "hevc" = "annexb",
 ): VideoEncoderConfig {
   switch (codec) {
     case "vp8":
@@ -24,14 +25,16 @@ export function getEncoderConfig(
         avc: { format: "annexb" },
       };
     case "h265":
-      // hevc プロパティは Chrome 独自拡張で TypeScript の型定義に含まれない
+      // hevc プロパティは WebCodecs の HEVC registration で定義される。
+      // LOCMAF の H.265 は parameter set を hvcC として最初の出力で受け取るため、
+      // hevcFormat に "hevc" を指定する。
       return {
         codec: "hvc1.1.6.L93.B0",
         width,
         height,
         bitrate,
         framerate,
-        hevc: { format: "annexb" },
+        hevc: { format: hevcFormat },
       };
     default:
       return { codec: "vp8", width, height, bitrate, framerate };

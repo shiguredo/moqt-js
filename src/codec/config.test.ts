@@ -59,6 +59,11 @@ test("getVideoEncoderConfig: vp8 / vp9 / av1 / h264 / h265 の codec 文字列�
   const h265 = getVideoEncoderConfig("h265", 640, 480, 1_000_000, 30);
   assert.equal(h265.codec, "hvc1.1.6.L93.B0");
   assert.deepEqual((h265 as { hevc?: unknown }).hevc, { format: "annexb" });
+
+  // LOCMAF の H.265 は parameter set を hvcC として最初の出力で受け取るため、
+  // 長さ前置の hevc format を指定できる。LOC の H.265 は既定の annexb のままである。
+  const h265Hevc = getVideoEncoderConfig("h265", 640, 480, 1_000_000, 30, "hevc");
+  assert.deepEqual((h265Hevc as { hevc?: unknown }).hevc, { format: "hevc" });
 });
 
 test("getVideoEncoderConfig: width / height / bitrate / framerate が引数どおりに反映される", () => {

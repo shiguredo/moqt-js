@@ -1,0 +1,253 @@
+/**
+ * エンコード済みサンプルから LOCMAF chunk を作るテスト
+ *
+ * track timescale を 1,000,000 にすると、WebCodecs のマイクロ秒の timestamp と
+ * duration をそのまま渡せる。映像ではキーフレームと差分フレームの sample flags を
+ * 変え、B-frame の presentation 順と decode 順の差を composition time offset にする。
+ */
+
+import { test, assert } from "vite-plus/test";
+import {
+  GroupState,
+  buildLocmafChunkFromSample,
+  createLocmafSampleTimingState,
+  decodeObject,
+  encodeDeltaObject,
+  encodeFullObject,
+  encodeObject,
+  type CmafTrackInfo,
+  type LocmafSampleInput,
+} from "./index";
+
+/** 映像の CMAF Header から来る想定の track 情報 */
+function videoTrackInfo(): CmafTrackInfo {
+  return {
+    trackId: 1,
+    timescale: 1_000_000,
+    isVideo: true,
+    hasEditList: false,
+    trex: {
+      defaultSampleDescriptionIndex: 1,
+      defaultSampleDuration: 0,
+      defaultSampleSize: 0,
+      defaultSampleFlags: 0,
+    },
+  };
+}
+
+/** 音声の CMAF Header から来る想定の track 情報 */
+function audioTrackInfo(): CmafTrackInfo {
+  return {
+    trackId: 1,
+    timescale: 1_000_000,
+    isVideo: false,
+    hasEditList: false,
+    trex: {
+      defaultSampleDescriptionIndex: 1,
+      defaultSampleDuration: 0,
+      defaultSampleSize: 0,
+      defaultSampleFlags: 0,
+    },
+  };
+}
+
+/** テスト用の 1 sample を作る */
+function sample(
+  type: "key" | "delta",
+  timestamp: number,
+  duration: number | null,
+): LocmafSampleInput {
+  return {
+    data: new Uint8Array([0xaa, 0xbb, 0xcc]),
+    type,
+    timestamp,
+    duration,
+  };
+}
+
+test("buildLocmafChunkFromSample makes the first video sample a sync sample", () => {
+  const state = createLocmafSampleTimingState();
+  const result = buildLocmafChunkFromSample(sample("key", 1_000, 33_333), state, {
+    trackInfo: videoTrackInfo(),
+    defaultDuration: 33_333,
+  });
+  assert.equal(result.chunk.sampleCount, 1);
+  assert.equal(result.chunk.baseMediaDecodeTime, 0n);
+  assert.equal(result.chunk.sequenceNumber, 0);
+  assert.equal(result.chunk.sampleDescriptionIndex, 1);
+  assert.deepEqual(result.chunk.sampleDurations, [33_333]);
+  assert.deepEqual(result.chunk.sampleSizes, [3]);
+  // sample_depends_on=2 (独立), sample_is_non_sync_sample=false
+  assert.deepEqual(result.chunk.sampleFlags, [0x0200_0000]);
+  assert.deepEqual(result.chunk.compositionTimeOffsets, [0]);
+  assert.deepEqual(Array.from(result.chunk.mdatPayload), [0xaa, 0xbb, 0xcc]);
+
+  // 元の状態は変更せず、次の状態を返す
+  assert.equal(state.originTimestamp, null);
+  assert.equal(state.nextDecodeTime, 0);
+  assert.equal(state.sequenceNumber, 0);
+  assert.equal(result.nextState.originTimestamp, 1_000);
+  assert.equal(result.nextState.nextDecodeTime, 33_333);
+  assert.equal(result.nextState.sequenceNumber, 1);
+});
+
+test("buildLocmafChunkFromSample derives signed composition offsets for B-frames", () => {
+  // 出力順は decode 順。presentation timestamp は 0, 66666, 33333 の順に並ぶ。
+  // decode time は 0, 33333, 66666 なので、2 番目は +33333、3 番目は -33333 の CTO になる。
+  let state = createLocmafSampleTimingState();
+  const first = buildLocmafChunkFromSample(sample("key", 0, 33_333), state, {
+    trackInfo: videoTrackInfo(),
+    defaultDuration: 33_333,
+  });
+  state = first.nextState;
+  const second = buildLocmafChunkFromSample(sample("delta", 66_666, 33_333), state, {
+    trackInfo: videoTrackInfo(),
+    defaultDuration: 33_333,
+  });
+  state = second.nextState;
+  const third = buildLocmafChunkFromSample(sample("delta", 33_333, 33_333), state, {
+    trackInfo: videoTrackInfo(),
+    defaultDuration: 33_333,
+  });
+
+  assert.deepEqual(second.chunk.sampleFlags, [0x0101_0000]);
+  assert.equal(second.chunk.baseMediaDecodeTime, 33_333n);
+  assert.deepEqual(second.chunk.compositionTimeOffsets, [33_333]);
+  assert.equal(second.chunk.sequenceNumber, 1);
+  assert.deepEqual(third.chunk.sampleFlags, [0x0101_0000]);
+  assert.equal(third.chunk.baseMediaDecodeTime, 66_666n);
+  assert.deepEqual(third.chunk.compositionTimeOffsets, [-33_333]);
+  assert.equal(third.chunk.sequenceNumber, 2);
+});
+
+test("buildLocmafChunkFromSample uses the fallback duration for audio", () => {
+  const result = buildLocmafChunkFromSample(
+    sample("key", 48_000, null),
+    createLocmafSampleTimingState(5),
+    {
+      trackInfo: audioTrackInfo(),
+      defaultDuration: 20_000,
+    },
+  );
+  assert.deepEqual(result.chunk.sampleDurations, [20_000]);
+  // 音声は sync sample の概念を持たないため sample flags は 0
+  assert.deepEqual(result.chunk.sampleFlags, [0]);
+  assert.equal(result.chunk.sequenceNumber, 5);
+  assert.equal(result.nextState.sequenceNumber, 6);
+  assert.equal(result.nextState.nextDecodeTime, 20_000);
+});
+
+test("buildLocmafChunkFromSample wraps the sequence number at 32 bits", () => {
+  const result = buildLocmafChunkFromSample(
+    sample("key", 0, 1_000),
+    createLocmafSampleTimingState(0xffff_ffff),
+    {
+      trackInfo: audioTrackInfo(),
+      defaultDuration: 1_000,
+    },
+  );
+  assert.equal(result.chunk.sequenceNumber, 0xffff_ffff);
+  assert.equal(result.nextState.sequenceNumber, 0);
+});
+
+test("buildLocmafChunkFromSample rejects invalid timing values", () => {
+  const validState = createLocmafSampleTimingState();
+  const options = {
+    trackInfo: videoTrackInfo(),
+    defaultDuration: 33_333,
+  };
+  // duration が負
+  assert.throws(
+    () => buildLocmafChunkFromSample(sample("delta", 0, -1), validState, options),
+    /invalid LOCMAF sample duration: expected an integer in 0-4294967295, got -1/,
+  );
+  // timestamp が整数でない
+  assert.throws(
+    () => buildLocmafChunkFromSample(sample("delta", 1.5, 33_333), validState, options),
+    /timestamp must be a safe integer/,
+  );
+  // decode time が負
+  assert.throws(
+    () =>
+      buildLocmafChunkFromSample(
+        sample("delta", 0, 1),
+        {
+          originTimestamp: null,
+          nextDecodeTime: -1,
+          sequenceNumber: 0,
+        },
+        options,
+      ),
+    /nextDecodeTime must be a non-negative safe integer/,
+  );
+  // sequence number が u32 を超える
+  assert.throws(
+    () =>
+      buildLocmafChunkFromSample(
+        sample("delta", 0, 1),
+        { originTimestamp: null, nextDecodeTime: 0, sequenceNumber: 0x1_0000_0000 },
+        options,
+      ),
+    /sequenceNumber: expected an integer in 0-4294967295/,
+  );
+  // CTO が int32 を超える
+  assert.throws(
+    () =>
+      buildLocmafChunkFromSample(
+        sample("delta", 3_000_000_000, 1),
+        {
+          originTimestamp: 0,
+          nextDecodeTime: 0,
+          sequenceNumber: 0,
+        },
+        options,
+      ),
+    /compositionTimeOffset 3000000000 does not fit in int32/,
+  );
+  // CmafTrackInfo が不正
+  assert.throws(
+    () =>
+      buildLocmafChunkFromSample(sample("delta", 0, 1), validState, {
+        trackInfo: { ...videoTrackInfo(), timescale: 0 },
+        defaultDuration: 1,
+      }),
+    /invalid CmafTrackInfo: timescale/,
+  );
+});
+
+test("sample chunks can be encoded as full and delta LOCMAF objects", () => {
+  const trackInfo = videoTrackInfo();
+  const options = { trackInfo, defaultDuration: 33_333 };
+  let timing = createLocmafSampleTimingState();
+  let encoderState = new GroupState();
+
+  const key = buildLocmafChunkFromSample(sample("key", 0, 33_333), timing, options);
+  timing = key.nextState;
+  const full = encodeFullObject(key.chunk, encoderState, trackInfo);
+  encoderState = full.nextState;
+
+  const delta1 = buildLocmafChunkFromSample(sample("delta", 66_666, 33_333), timing, options);
+  timing = delta1.nextState;
+  const deltaObject1 = encodeDeltaObject(delta1.chunk, encoderState, trackInfo);
+  encoderState = deltaObject1.nextState;
+
+  const delta2 = buildLocmafChunkFromSample(sample("delta", 33_333, 33_333), timing, options);
+  const deltaObject2 = encodeDeltaObject(delta2.chunk, encoderState, trackInfo);
+
+  // full -> delta -> delta を decode し直し、B-frame の CTO を含む effective 値が戻る。
+  const decodedFull = decodeObject(encodeObject(full.object), new GroupState(), trackInfo);
+  const decodedDelta1 = decodeObject(
+    encodeObject(deltaObject1.object),
+    decodedFull.nextState,
+    trackInfo,
+  );
+  const decodedDelta2 = decodeObject(
+    encodeObject(deltaObject2.object),
+    decodedDelta1.nextState,
+    trackInfo,
+  );
+  assert.deepEqual(decodedDelta1.chunk?.compositionTimeOffsets, [33_333]);
+  assert.deepEqual(decodedDelta2.chunk?.compositionTimeOffsets, [-33_333]);
+  assert.equal(decodedDelta2.chunk?.baseMediaDecodeTime, 66_666n);
+  assert.equal(decodedDelta2.chunk?.sequenceNumber, 2);
+});

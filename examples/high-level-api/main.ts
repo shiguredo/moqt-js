@@ -11,7 +11,7 @@ import {
   type MediaSubscriber,
   type AudioCodecType,
   type VideoCodecType,
-  type Catalog,
+  type MediaPublisherCatalog,
 } from "moqt-js";
 
 // DOM 要素
@@ -84,7 +84,7 @@ function formatBitrate(bps: number): string {
 }
 
 // Catalog を見やすくフォーマット
-function formatCatalog(catalog: Catalog): string {
+function formatCatalog(catalog: MediaPublisherCatalog): string {
   const lines: string[] = [];
   lines.push(`version: ${catalog.version}`);
   if (catalog.generatedAt) {

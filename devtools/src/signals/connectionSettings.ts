@@ -14,6 +14,7 @@ import type {
   MicrophoneDevice,
   CameraDevice,
   CodecType,
+  PublisherPackaging,
   PublishStopMode,
   VideoSourceType,
 } from "../types";
@@ -296,6 +297,8 @@ export const audioTrackName = signal(DEFAULT_AUDIO_TRACK_NAME);
 export const eventTimelineCompression = signal(true);
 // 映像トラックのコーデック。音声は audioCodec
 export const codec = signal<CodecType>("vp9");
+// Publisher がメディアトラックを送るときの Object packaging。既定は LOC
+export const packaging = signal<PublisherPackaging>("loc");
 
 // 自己署名証明書用の証明書ハッシュ (Base64 でエンコードした SHA-256 ハッシュ)
 export const certificateHash = signal("");
@@ -1152,6 +1155,10 @@ function buildQueryParams(targetMode: DevtoolsMode): URLSearchParams {
   if (codec.value) {
     params.set("codec", codec.value);
   }
+  // 既定は LOC のため、LOCMAF のときだけ載せる
+  if (packaging.value !== "loc") {
+    params.set("packaging", packaging.value);
+  }
   if (certificateHash.value) {
     params.set("certificateHash", certificateHash.value);
   }
@@ -1315,6 +1322,9 @@ export const AUDIO_SOURCES: readonly AudioSourceType[] = ["none", "dummy", "micr
 /** 音声 Object の送り方。既定は datagram で、subgroup のときだけ URL に載せる */
 export const AUDIO_DELIVERIES: readonly AudioDelivery[] = ["subgroup", "datagram"];
 
+/** Publisher の Object packaging の選択肢。既定は LOC で、LOCMAF のときだけ URL に載せる */
+export const PUBLISHER_PACKAGINGS: readonly PublisherPackaging[] = ["loc", "locmaf"];
+
 /** Stop Publish の止め方の選択肢。既定は PUBLISH_DONE を送る止め方 */
 export const PUBLISH_STOP_MODES: readonly PublishStopMode[] = [
   "publish-done",
@@ -1423,6 +1433,11 @@ export function isAudioDelivery(value: string): value is AudioDelivery {
   return AUDIO_DELIVERIES.some((delivery) => delivery === value);
 }
 
+/** Publisher の Object packaging として受理できる値かを判定する */
+export function isPublisherPackaging(value: string): value is PublisherPackaging {
+  return PUBLISHER_PACKAGINGS.some((packagingValue) => packagingValue === value);
+}
+
 /** Stop Publish の止め方として受理できる値かを判定する */
 export function isPublishStopMode(value: string): value is PublishStopMode {
   return PUBLISH_STOP_MODES.some((mode) => mode === value);
@@ -1433,6 +1448,89 @@ export function isPublishStopMode(value: string): value is PublishStopMode {
  */
 export function isAudioCodecType(value: string): value is AudioCodecType {
   return AUDIO_CODECS.some((codec) => codec === value);
+}
+
+/**
+ * Publisher の preset
+ *
+ * packaging と映像 codec の組み合わせを一括で適用する。音声は Opus、配送は
+ * Subgroup に固定する。relay、namespace、入力元、ビットレート、キーフレーム間隔は
+ * preset の対象外であり、適用後も各設定は個別に変更できる。
+ */
+export interface PublisherPreset {
+  /** 送信する Object の packaging */
+  readonly packaging: PublisherPackaging;
+  /** 映像 codec */
+  readonly videoCodec: CodecType;
+  /** 音声 codec */
+  readonly audioCodec: AudioCodecType;
+  /** 音声の配送方式 */
+  readonly audioDelivery: AudioDelivery;
+}
+
+/**
+ * Shaka Player 向けの LOCMAF VP9 preset
+ *
+ * LOCMAF は VP9 + Opus + Subgroup の組み合わせが実機 E2E で Shaka Player に
+ * 再生されることを確認済みである。
+ */
+export const SHAKA_PLAYER_LOCMAF_VP9_PRESET: PublisherPreset = {
+  packaging: "locmaf",
+  videoCodec: "vp9",
+  audioCodec: "opus",
+  audioDelivery: "subgroup",
+};
+
+/**
+ * Shaka Player 向けの LOCMAF AV1 preset
+ *
+ * LOCMAF の AV1 + Opus + Subgroup は実機 E2E で Shaka Player に再生されることを
+ * 確認済みである。
+ */
+export const SHAKA_PLAYER_LOCMAF_AV1_PRESET: PublisherPreset = {
+  packaging: "locmaf",
+  videoCodec: "av1",
+  audioCodec: "opus",
+  audioDelivery: "subgroup",
+};
+
+/**
+ * Shaka Player 向けの LOCMAF H.265 preset
+ *
+ * LOCMAF の H.265 は、WebCodecs の HEVC encoder が出力する最初のキーフレームの
+ * hvcC を CMAF Header に使う。HEVC encoder を持たないブラウザでは配信できない。
+ */
+export const SHAKA_PLAYER_LOCMAF_H265_PRESET: PublisherPreset = {
+  packaging: "locmaf",
+  videoCodec: "h265",
+  audioCodec: "opus",
+  audioDelivery: "subgroup",
+};
+
+/**
+ * Shaka Player 向けの LOC preset
+ *
+ * LOC の VP9 は Shaka Player の LocTransmuxer が扱わないため、映像は AV1 を使う。
+ * LOC の AV1 + Opus + Subgroup は実機 E2E で Shaka Player に再生されることを
+ * 確認済みである。
+ */
+export const SHAKA_PLAYER_LOC_PRESET: PublisherPreset = {
+  packaging: "loc",
+  videoCodec: "av1",
+  audioCodec: "opus",
+  audioDelivery: "subgroup",
+};
+
+/**
+ * Publisher の preset を設定へ適用する
+ *
+ * preset が指定する packaging、映像 codec、音声 codec、音声配送だけを変更する。
+ */
+export function applyPublisherPreset(preset: PublisherPreset): void {
+  packaging.value = preset.packaging;
+  codec.value = preset.videoCodec;
+  audioCodec.value = preset.audioCodec;
+  audioDelivery.value = preset.audioDelivery;
 }
 
 /**
@@ -1488,6 +1586,19 @@ function applyPlayAudioFromUrl(params: URLSearchParams): void {
   const playAudioParam = params.get("playAudio");
   if (playAudioParam === "0" || playAudioParam === "1") {
     playAudioEnabled.value = playAudioParam === "1";
+  }
+}
+
+/**
+ * Publisher の packaging を URL クエリから反映する
+ *
+ * 既定 (LOC) は URL に載せない扱いで、値があるときだけ反映する。許可リストに無い値は
+ * 既定の LOC に戻し、表示と実際の設定が食い違わないようにする。
+ */
+function applyPackagingFromUrl(params: URLSearchParams): void {
+  const packagingParam = params.get("packaging");
+  if (packagingParam !== null) {
+    packaging.value = isPublisherPackaging(packagingParam) ? packagingParam : "loc";
   }
 }
 
@@ -1708,6 +1819,10 @@ export function initFromUrl(search: string): void {
   if (codecParam && ["vp8", "vp9", "av1", "h264", "h265"].includes(codecParam)) {
     codec.value = codecParam as CodecType;
   }
+
+  // Publisher の Object packaging。既定の LOC は URL に載せないため、値があるときだけ
+  // 反映する。許可リストに無い値は既定の LOC に戻す (applyPackagingFromUrl)
+  applyPackagingFromUrl(params);
 
   const certificateHashParam = params.get("certificateHash");
   if (certificateHashParam) {

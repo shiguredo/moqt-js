@@ -5,6 +5,20 @@
  */
 
 import { connectMediaSession, type MediaConnectSettings } from "./createMedia/connect";
+import { encodeMediaPublisherCatalog } from "./createMedia/catalog";
+import {
+  LOCMAF_EMPTY_PROPERTIES,
+  LOCMAF_INIT_AUDIO,
+  LOCMAF_INIT_VIDEO,
+  LOCMAF_PACKAGING_METADATA,
+  assertLocmafMediaCodecSupport,
+  createLocmafCatalog,
+  encodeLocmafTrackSample,
+  resolveLocmafTimelineTimestamp,
+  type LocmafVideoInit,
+  type LocmafPublishState,
+} from "./createMedia/locmaf";
+import { deriveHevcCodecString } from "./cmaf";
 import { matchNamespacePrefix } from "./session/params";
 import type { SubscribeTracksHandler } from "./session/publicTypes";
 import type { NamespacePublication, PublishOptions, Session } from "./session";
@@ -24,13 +38,13 @@ import {
   createCatalog,
   compressGzip,
   createInitialGroupId,
-  encodeCatalog,
   type Catalog,
   type CatalogTrack,
   type InitDataEntry,
 } from "./msf";
+import type { CmsfCatalog, CmsfCatalogTrack, CmsfPackagingType } from "./cmsf";
 import { AudioEncoderWrapper } from "./codec/AudioEncoder";
-import type { AudioEncodedChunkData } from "./codec/types";
+import type { AudioEncodedChunkData, EncodedChunkData } from "./codec/types";
 import { VideoEncoderWrapper } from "./codec/VideoEncoder";
 import {
   DEFAULT_KEYFRAME_INTERVAL_SECONDS,
@@ -50,8 +64,10 @@ import type {
   AudioPublishOptions,
   AudioStats,
   MediaPublisher,
+  MediaPublisherCatalog,
   MediaPublisherCallbacks,
   MediaPublisherOptions,
+  MediaPublisherPackaging,
   MediaPublisherState,
   MediaStats,
   VideoPublishOptions,
@@ -773,6 +789,25 @@ export function assertCatalogLatencyOptions(options: {
 const START_ABORTED_DISPOSED = "start aborted: resources were disposed during start";
 
 /**
+ * LOCMAF H.265 の最初のキーフレームを待つ間の状態
+ *
+ * WebCodecs の H.265 encoder を `hevc` format で構成した場合、parameter set と hvcC は
+ * 最初の出力の `decoderConfig.description` にしか現れない。catalog と CMAF Header を
+ * 送る前に hvcC を得る必要があるため、最初のキーフレームが届くまで映像の出力を
+ * chunks に保持し、届いた時点で promise を resolve する。catalog を送った後で
+ * chunks を順に送信する。
+ */
+interface LocmafHevcInitState {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+  readonly chunks: EncodedChunkData[];
+  description: Uint8Array | null;
+  codecString: string | null;
+  error: Error | null;
+}
+
+/**
  * MediaPublisher の実装クラス
  *
  * 単体テストから処理ループを駆動するため export する
@@ -795,6 +830,22 @@ export class MediaPublisherImpl implements MediaPublisher {
   private userDisposalCount = 0;
   private readonly url: string;
   private readonly options: MediaPublisherOptions;
+  // Media Object の packaging。既定は LOC で、コンストラクタで 1 度だけ決める
+  private readonly packaging: MediaPublisherPackaging;
+  // LOCMAF 配信の track ごとの encoder 状態 (GroupState と sample 時刻状態)。
+  // LOC の配信と開始前は null。catalog を組み立てる start のたびに作り直し、
+  // 解放で切り離す (停止後の再 start へ古い状態を持ち越さない)
+  private locmafState: LocmafPublishState | null = null;
+  // LOCMAF の音声と映像が共有するタイムラインの原点 (Unix epoch マイクロ秒)。
+  // 配信の開始時に決めて、壁時計の sample 時刻から引いた値を LOCMAF chunk の
+  // presentation time として使う。start のたびに作り直す
+  private locmafTimelineOriginMicros: bigint | null = null;
+  // LOCMAF H.265 の hvcC を最初のキーフレームから得るまで catalog を遅らせる間の状態。
+  // H.265 以外の配信と開始前は null。解放で必ず消す
+  private locmafHevcInit: LocmafHevcInitState | null = null;
+  // LOCMAF で音声の配送設定が datagram のときに、Subgroup へ切り替えた警告を
+  // 配信ごとに 1 回だけ出すための記録
+  private locmafAudioSubgroupWarned = false;
   // Catalog とエンコーダーで同じ値を使うための解決済み設定 (start() で 1 度だけ解決する)
   private resolvedAudio: ResolvedAudioPublishSettings | null = null;
 
@@ -970,7 +1021,7 @@ export class MediaPublisherImpl implements MediaPublisher {
   private readonly videoEncodeGenerations: EncodeGenerationRecords = new Map();
 
   // 現在の Catalog
-  private currentCatalog: Catalog | null = null;
+  private currentCatalog: MediaPublisherCatalog | null = null;
 
   constructor(
     url: string,
@@ -980,6 +1031,7 @@ export class MediaPublisherImpl implements MediaPublisher {
     this.url = url;
     this.options = options;
     this.callbacks = callbacks;
+    this.packaging = options.packaging ?? "loc";
 
     // 音声の追いつき方は options で選ぶ (省略した場合は "drop"。audioPublishCatchUp.ts)
     this.audioCatchUp = new AudioPublishCatchUp({ policy: options.audioCatchUp ?? "drop" });
@@ -1084,11 +1136,26 @@ export class MediaPublisherImpl implements MediaPublisher {
         ? resolveVideoPublishSettings(this.options.video, mediaVideoTrack)
         : null;
 
+    // LOCMAF は CMAF Header を track ごとに作るため、対応する codec を接続の前に検証する。
+    // 接続してから失敗すると relay に中途半端な publish を作ることになる。LOC は従来どおり
+    // codec を制限しない。検証は設定の解決後・接続前に置き、宣言した track を送る前に失敗させる
+    if (this.packaging === "locmaf") {
+      assertLocmafMediaCodecSupport({
+        videoCodec: resolvedVideo?.codec ?? null,
+        audioCodec: resolvedAudio?.codec ?? null,
+      });
+    }
+
     this.resolvedAudio = resolvedAudio;
     this.resolvedVideo = resolvedVideo;
     this.mediaAudioTrack = mediaAudioTrack;
     this.mediaVideoTrack = mediaVideoTrack;
     this.mediaStream = stream;
+    // LOCMAF の encoder 状態とタイムラインの原点は配信ごとに作り直す
+    this.locmafState = null;
+    this.locmafTimelineOriginMicros = null;
+    this.locmafHevcInit = null;
+    this.locmafAudioSubgroupWarned = false;
 
     // 実行中に解放が先行したか (ピア起点の close / 利用者の close) を判定するために
     // 捕捉する。各段階の await の直後の検査 (assertStartNotDisposed) がこの値を基準にする
@@ -1121,31 +1188,71 @@ export class MediaPublisherImpl implements MediaPublisher {
       await this.announceNamespace(startGeneration);
       this.assertStartNotDisposed(startGeneration);
 
+      // LOCMAF の音声と映像が共有するタイムラインの原点を、フレームの取り出し経路を
+      // 作る前に決める。取り出し経路より前に原点を置くことで、最初の sample が原点より
+      // 前に出ないようにする (connect と PUBLISH の往復時間はタイムラインに含めない)
+      if (this.packaging === "locmaf") {
+        this.locmafTimelineOriginMicros = BigInt(
+          Math.round((performance.timeOrigin + performance.now()) * 1_000),
+        );
+      }
+
       // 音声の取り出し経路を作り、Catalog とエンコーダーが使う形式を確定する。
       // PUBLISH の往復より後に作る。経路は読まれるまで `AudioData` を溜め続けるため
       // (Web Audio 経路)、先に作ると往復の分が遅れとして捨てられる (audioPublishCatchUp)
       await this.prepareAudioFrameSource(this.mediaAudioTrack);
       this.assertStartNotDisposed(startGeneration);
 
-      // Catalog を publish (取り出した形式を載せる)。draft-ietf-moq-msf-02 §11.3 は
-      // media track の Object より前に catalog の Object を publish する MUST を定めるため、
-      // 処理ループの起動より前に行う
-      await this.publishCatalog();
-      this.assertStartNotDisposed(startGeneration);
+      if (this.needsLocmafHevcInit()) {
+        // LOCMAF H.265 は parameter set と hvcC が最初のキーフレームの description にしか
+        // 現れない。catalog と CMAF Header を送る前に hvcC を得るため、エンコーダーを先に
+        // 設定して映像の処理を始め、最初のキーフレームが届くまで映像の出力を保持する。
+        await this.setupEncoders();
+        this.assertStartNotDisposed(startGeneration);
+        const hevcInit = this.beginLocmafHevcInit();
+        this.processingActive = true;
+        this.lastKeyFrameTimestampUs = null;
+        if (this.videoFrameReader === null || this.videoEncoder === null) {
+          throw new Error("LOCMAF H.265 publishing requires a video frame source");
+        }
+        void this.processVideoFrames();
+        await this.waitForLocmafHevcInit();
+        this.assertStartNotDisposed(startGeneration);
 
-      // エンコーダーを設定
-      await this.setupEncoders();
-      // 解放が先行していれば、ここで確保したエンコーダーを残さずに "publishing" に
-      // 進まない (setupEncoders の await 中に解放された場合もここで止まる。以降に await は
-      // 無く、この検査の後に state を決めるだけである)
-      this.assertStartNotDisposed(startGeneration);
+        // Catalog を publish (hvcC から導出した映像 codec と hvcC を載せる)。draft-ietf-moq-msf-02
+        // §11.3 は media track の Object より前に catalog の Object を publish する MUST を
+        // 定めるため、保持した映像 chunk を送る前に送る。
+        await this.publishCatalog();
+        this.assertStartNotDisposed(startGeneration);
+        if (hevcInit.error !== null) {
+          throw hevcInit.error;
+        }
+        this.flushLocmafHevcInit();
+        // 映像の処理ループはすでに動いている。音声は catalog を送ってから始める。
+        if (this.audioFrameReader && this.audioEncoder) {
+          void this.processAudioFrames();
+        }
+      } else {
+        // Catalog を publish (取り出した形式を載せる)。draft-ietf-moq-msf-02 §11.3 は
+        // media track の Object より前に catalog の Object を publish する MUST を定めるため、
+        // 処理ループの起動より前に行う
+        await this.publishCatalog();
+        this.assertStartNotDisposed(startGeneration);
 
-      // 処理ループを開始
-      this.processingActive = true;
-      // 直前のキーフレームの記録は配信ごとに作り直す。再 start で映像の入力が
-      // 差し替わっても、最初のフレームが必ずキーフレームになる
-      this.lastKeyFrameTimestampUs = null;
-      this.startProcessingLoops();
+        // エンコーダーを設定
+        await this.setupEncoders();
+        // 解放が先行していれば、ここで確保したエンコーダーを残さずに "publishing" に
+        // 進まない (setupEncoders の await 中に解放された場合もここで止まる。以降に await は
+        // 無く、この検査の後に state を決めるだけである)
+        this.assertStartNotDisposed(startGeneration);
+
+        // 処理ループを開始
+        this.processingActive = true;
+        // 直前のキーフレームの記録は配信ごとに作り直す。再 start で映像の入力が
+        // 差し替わっても、最初のフレームが必ずキーフレームになる
+        this.lastKeyFrameTimestampUs = null;
+        this.startProcessingLoops();
+      }
 
       // 状態の通知の中で getter を読む利用者には、start() の完了前なので null を
       // 返し続ける。通知のあとに解除する (onStateChange が throw した場合も catch が解除する)
@@ -1241,6 +1348,12 @@ export class MediaPublisherImpl implements MediaPublisher {
    * 設定のエラーではなく接続のエラーだけが返る)
    */
   private assertAudioDeliverySupported(): void {
+    // LOCMAF の音声は配送設定にかかわらず Subgroup で送る (resolveAudioDelivery)。
+    // datagram を要求していても実際には使わないため、datagram を運べない
+    // reliability のセッションでも拒否しない
+    if (this.packaging === "locmaf") {
+      return;
+    }
     if (this.resolvedAudio?.delivery !== "datagram") {
       return;
     }
@@ -1520,7 +1633,8 @@ export class MediaPublisherImpl implements MediaPublisher {
     // await を挟むため、state だけを見た単発性の判定では同時に呼ばれた 2 回目が早期 return を
     // 通過してしまう
     if (this.closing !== null) {
-      return this.closing;
+      await this.closing;
+      return;
     }
     if (this.currentState === "closed") {
       return;
@@ -1594,7 +1708,7 @@ export class MediaPublisherImpl implements MediaPublisher {
   /**
    * 現在の Catalog を取得する
    */
-  getCatalog(): Catalog | null {
+  getCatalog(): MediaPublisherCatalog | null {
     return this.currentCatalog;
   }
 
@@ -2050,9 +2164,29 @@ export class MediaPublisherImpl implements MediaPublisher {
    * cache から落ちる程度の時間が経過したときに publish する SHOULD とする)。
    * 送り直しでも同じ catalog instance を送るため、generatedAt (§5.1.2 の「この catalog
    * instance を生成した時刻」) は配信の開始時に組み立てた時刻のままになる。
+   * LOC の配信では MSF の Catalog、LOCMAF の配信では CMSF の CmsfCatalog を作る。
+   * 組み立てた catalog は `getCatalog()` と `onCatalog` へ同じ instance を渡す。
    */
-  private buildCatalog(): Catalog {
-    const tracks = this.createCatalogTracks();
+  private buildCatalog(): MediaPublisherCatalog {
+    const catalog =
+      this.packaging === "locmaf" ? this.buildLocmafCatalog() : this.buildLocCatalog();
+    this.currentCatalog = catalog;
+    this.callbacks.onCatalog?.(catalog);
+    return catalog;
+  }
+
+  /**
+   * LOC の MSF catalog を組み立てる
+   *
+   * LOC の catalog / initDataList / payload は従来の LOC 専用実装から変えない。
+   */
+  private buildLocCatalog(): Catalog {
+    const tracks = this.createCatalogTracks(
+      "loc",
+      "streamMapping=group",
+      AUDIO_CONFIG_INIT_REF,
+      VIDEO_CONFIG_INIT_REF,
+    );
     // §12.2: 初期化データを Object property で送る track には、type が object-property の
     // initDataList エントリと initRef が MUST。載せる track がある分だけ宣言する
     const initDataList: InitDataEntry[] = [];
@@ -2074,11 +2208,53 @@ export class MediaPublisherImpl implements MediaPublisher {
       generatedAt: Date.now(),
       ...(initDataList.length === 0 ? {} : { initDataList }),
     });
-
-    // 作成した Catalog を保存
-    this.currentCatalog = catalog;
-
     return catalog;
+  }
+
+  /**
+   * LOCMAF の CMSF catalog を組み立て、CMAF Header と track ごとの状態を作る
+   *
+   * 音声 / 映像 track の宣言は LOC と同じその他のフィールド (latency / grouping /
+   * authInfo など) を持ち、packaging を `"locmaf"`、packagingMetadata を version=0.4、
+   * initRef を inline の CMAF Header に向ける。CMAF Header は track_ID 1、timescale
+   * 1,000,000 で生成し、initDataList に inline Base64 で載せる
+   * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-01 §3.1)。
+   * この関数は配信の開始ごとに呼ばれ、track ごとの GroupState と timing state も
+   * 配信ごとに新しく作る。
+   */
+  private buildLocmafCatalog(): CmsfCatalog {
+    const tracks = this.createCatalogTracks(
+      "locmaf",
+      LOCMAF_PACKAGING_METADATA,
+      LOCMAF_INIT_AUDIO,
+      LOCMAF_INIT_VIDEO,
+    );
+    const hasAudio = tracks.some((track) => track.role === "audio");
+    const hasVideo = tracks.some((track) => track.role === "video");
+    if (hasAudio && this.resolvedAudio === null) {
+      throw new Error("audio settings not resolved for the LOCMAF catalog");
+    }
+    if (hasVideo && this.resolvedVideo === null) {
+      throw new Error("video settings not resolved for the LOCMAF catalog");
+    }
+    const locmafHevcInit = this.locmafHevcInit;
+    const videoInit: LocmafVideoInit | undefined =
+      locmafHevcInit !== null &&
+      locmafHevcInit.description !== null &&
+      locmafHevcInit.codecString !== null
+        ? { codecString: locmafHevcInit.codecString, description: locmafHevcInit.description }
+        : undefined;
+    const built = createLocmafCatalog({
+      tracks,
+      audio: hasAudio ? this.resolvedAudio : null,
+      video: hasVideo ? this.resolvedVideo : null,
+      generatedAt: Date.now(),
+      ...(videoInit === undefined ? {} : { videoInit }),
+    });
+    // LOCMAF の encoder 状態は配信ごとに初期化する。生成に失敗した場合は
+    // ここへ到達しないため、前の配信の状態が残ることもない
+    this.locmafState = built.state;
+    return built.catalog;
   }
 
   /**
@@ -2099,14 +2275,16 @@ export class MediaPublisherImpl implements MediaPublisher {
    * §12.2 の DATA_STREAM_TIMEOUT でセッションを閉じうる (同節は STOP_SENDING か購読の終了を
    * MAY とするが、moqt-rs の moq-sub はセッションごと閉じる)。
    */
-  private async sendCatalogObject(catalog: Catalog, groupId: number): Promise<void> {
+  private async sendCatalogObject(catalog: MediaPublisherCatalog, groupId: number): Promise<void> {
     if (!this.catalogPublisher || this.catalogPublisher.state !== "active") {
       throw new Error(
         `cannot send the catalog: the catalog publisher state is ${this.catalogPublisher?.state ?? "missing"}`,
       );
     }
 
-    const payload = encodeCatalog(catalog);
+    // LOC は MSF、LOCMAF は CMSF の encoder で payload を作る。送り直しでも
+    // 同じ catalog instance から同じ payload を作る
+    const payload = encodeMediaPublisherCatalog(catalog);
     // §12.1: GZIP は Object property で signaling する (catalog は 1 Object 1 Group のため
     // Object scope を使う)。無圧縮のときは property を載せない
     const compression = this.options.catalogCompression;
@@ -2246,9 +2424,20 @@ export class MediaPublisherImpl implements MediaPublisher {
    * SETUP の Authorization Token が C4M のトークン (CAT) のときは、音声と映像の track に
    * authInfo を載せ、視聴側に同じ方式のトークンの提示を求める (draft-ietf-moq-msf-02
    * §5.2.42 / §11.5.1。catalogAuthInfoForSetupToken を参照)。
+   *
+   * packaging と packagingMetadata、initRef は LOC / LOCMAF で変わる。それ以外の
+   * フィールド (latency / grouping / authInfo など) は両方の packaging で同じ組み立てを使い、
+   * LOC と LOCMAF で宣言の内容がずれないようにする。LOC の packagingMetadata は
+   * group モードを表す `streamMapping=group`、LOCMAF は LOCMAF の version を載せる
+   * (draft-einarsson-moq-locmaf-02 §5)。
    */
-  private createCatalogTracks(): CatalogTrack[] {
-    const tracks: CatalogTrack[] = [];
+  private createCatalogTracks<Packaging extends CmsfPackagingType>(
+    packaging: Packaging,
+    packagingMetadata: string,
+    audioInitRef: string,
+    videoInitRef: string,
+  ): Array<CmsfCatalogTrack & { packaging: Packaging }> {
+    const tracks: Array<CmsfCatalogTrack & { packaging: Packaging }> = [];
 
     // 非有限値と renderGroup の非整数は、購読側が復号できない catalog になるため拒否する
     assertCatalogLatencyOptions(this.options);
@@ -2276,26 +2465,20 @@ export class MediaPublisherImpl implements MediaPublisher {
     const authInfoFields: Pick<CatalogTrack, "authInfo"> =
       authInfo !== undefined ? { authInfo } : {};
 
-    // draft-02 §4.1.1 / §5.2.5: LOC の stream mapping は packagingMetadata で伝える。
-    // 本実装は Group 内の全 Object を 1 つの Subgroup に載せる group モードである
-    const locMetadataFields: Pick<CatalogTrack, "packagingMetadata"> = {
-      packagingMetadata: "streamMapping=group",
-    };
-
     // Audio トラック
     const audio = this.resolvedAudio;
     if (audio) {
       tracks.push({
         name: audio.trackName,
-        packaging: "loc",
+        packaging,
         isLive: true,
         role: "audio",
-        ...locMetadataFields,
+        packagingMetadata,
         codec: audio.codecString,
         bitrate: audio.bitrate,
         samplerate: audio.sampleRate,
         channelConfig: String(audio.channels),
-        initRef: AUDIO_CONFIG_INIT_REF,
+        initRef: audioInitRef,
         ...latencyFields,
         ...authInfoFields,
       });
@@ -2306,16 +2489,16 @@ export class MediaPublisherImpl implements MediaPublisher {
     if (video && this.mediaStream) {
       tracks.push({
         name: video.trackName,
-        packaging: "loc",
+        packaging,
         isLive: true,
         role: "video",
-        ...locMetadataFields,
+        packagingMetadata,
         codec: video.codecString,
         bitrate: video.bitrate,
         width: video.width,
         height: video.height,
         framerate: video.framerate,
-        initRef: VIDEO_CONFIG_INIT_REF,
+        initRef: videoInitRef,
         ...latencyFields,
         ...videoGroupingFields,
         ...authInfoFields,
@@ -2374,15 +2557,25 @@ export class MediaPublisherImpl implements MediaPublisher {
 
       this.videoEncoder = new VideoEncoderWrapper(useWorker, {
         output: (chunk) => this.handleVideoEncodedChunk(chunk),
-        error: (error) => this.callbacks.onError?.(error),
+        error: (error) => {
+          // hvcC を待つ start の途中なら、その失敗として start() に運ぶ。ここで
+          // onError も呼ぶと同じ失敗を 2 回通知することになる。
+          if (!this.failLocmafHevcInit(error)) {
+            this.callbacks.onError?.(error);
+          }
+        },
       });
 
+      // LOCMAF の H.265 は parameter set を hvcC として最初の出力で受け取る
+      // `hevc` format を使う。LOC の H.265 は従来どおり Annex B のままにする。
+      const hevcFormat = this.packaging === "locmaf" && video.codec === "h265" ? "hevc" : "annexb";
       await this.videoEncoder.configure(
         video.codec,
         video.width,
         video.height,
         video.bitrate,
         video.framerate,
+        hevcFormat,
       );
 
       this.videoFrameSource = createVideoFrameSource(videoTrack);
@@ -2622,12 +2815,67 @@ export class MediaPublisherImpl implements MediaPublisher {
           frame.close();
         }
       }
+      // 入力が終わった、または encoder が構成済みでなくなったのに最初のキーフレームが
+      // 得られていない場合は、start が待ち続けないように失敗させる。
+      if (this.locmafHevcInit !== null && this.locmafHevcInit.description === null) {
+        this.failLocmafHevcInit(
+          new Error(
+            "LOCMAF H.265 initialization failed: the video frame source ended before the first encoded keyframe",
+          ),
+        );
+      }
     } catch (error) {
       // 旧世代ループの失敗は通知しない (多重発火の防止)
       if (this.processingActive && generation === this.processingGeneration) {
-        this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+        const failure = error instanceof Error ? error : new Error(String(error));
+        if (!this.failLocmafHevcInit(failure)) {
+          this.callbacks.onError?.(failure);
+        }
       }
     }
+  }
+
+  /**
+   * LOCMAF の壁時計時刻を配信共通のタイムラインへ換算する
+   *
+   * LOCMAF の chunk の presentation time は CMAF Header の timescale (1,000,000) 単位で、
+   * 音声と映像が同じ原点を持つ必要がある。壁時計 (Unix epoch マイクロ秒) から配信の
+   * 原点を引いた値を返す。原点は start() がフレームの取り出し経路を作る前に決めるが、
+   * start() を通らずに符号化出力を流す経路 (テストなど) では最初の sample の壁時計を
+   * 原点にする。原点は配信を通して共有し、音声と映像の相対位置を保つ。
+   */
+  private toLocmafTimelineTimestamp(wallClockMicros: bigint): number {
+    let origin = this.locmafTimelineOriginMicros;
+    if (origin === null) {
+      origin = wallClockMicros;
+      this.locmafTimelineOriginMicros = origin;
+    }
+    return resolveLocmafTimelineTimestamp(wallClockMicros, origin);
+  }
+
+  /**
+   * 音声 Object の送り方を解決する
+   *
+   * LOC は設定された配送方式 (既定は datagram) をそのまま使う。LOCMAF の音声は
+   * Subgroup 固定とし、設定が datagram でも Subgroup に切り替える。切り替えたときは
+   * 利用者が設定と実際の送り方の違いに気づけるよう、配信ごとに 1 回だけ英語の警告を出す。
+   * 警告は実際に音声 Object を送る時点で出し、音声を送らない配信では出さない。
+   */
+  private resolveAudioDelivery(): AudioDelivery {
+    if (this.packaging !== "locmaf") {
+      return this.resolvedAudio?.delivery ?? "datagram";
+    }
+    if (this.resolvedAudio?.delivery === "datagram" && !this.locmafAudioSubgroupWarned) {
+      this.locmafAudioSubgroupWarned = true;
+      const redundancy = this.resolvedAudio.redundancy;
+      // Subgroup は Data Stream が再送されるため、datagram 用に指定された冗長度は使わない。
+      // 設定したまま黙って無視せず、切り替えの警告に含める
+      const redundancyNote = redundancy > 1 ? ` and ignoring audio redundancy ${redundancy}` : "";
+      console.warn(
+        `LOCMAF publishing sends audio over subgroups; overriding audio delivery "datagram" to "subgroup"${redundancyNote}`,
+      );
+    }
+    return "subgroup";
   }
 
   private handleAudioEncodedChunk(chunk: AudioEncodedChunkData): void {
@@ -2671,47 +2919,90 @@ export class MediaPublisherImpl implements MediaPublisher {
     }
     if (!this.audioPublisher || this.audioPublisher.state !== "active") return;
 
-    // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config):
-    // encoder が返す description (AAC の AudioSpecificConfig) を AUDIO_CONFIG として送る。
-    // 同じ値の重複送出を避けつつ後着の購読者へ送り直す判断は
-    // resolveAudioConfigToSend が持つ
-    const {
-      config: audioConfig,
-      next,
-      resendNext,
-    } = resolveAudioConfigToSend(
-      this.lastSentAudioConfig,
-      selectCodecDescription(chunk.description, this.pendingAudioConfig),
-      this.audioConfigResendRequested,
-    );
-    this.lastSentAudioConfig = next;
-    this.audioConfigResendRequested = resendNext;
-    // 解決に使った保留値は消す (次に同じ値を載せない)
-    this.pendingAudioConfig = null;
-
-    // LOC Properties をエンコード。
-    // TIMESTAMP は Unix epoch マイクロ秒 (壁時計) で送る
-    // (draft-ietf-moq-loc-05 §2.3.1.1。TIMESCALE は付けない)。
-    // `AudioData.timestamp` は壁時計ではないため、読み出した壁時計との差の
-    // 最小値で原点を合わせる。まだ観測が無いときだけ従来の換算へ落とす
-    // フレームを捨てると、符号化の出力の timestamp は投入したフレームの timestamp より
-    // 古くなる。LOC TIMESTAMP は送るサンプルの取得時刻にする (audioPublishCatchUp.ts)
+    // 音声の壁時計への換算。LOC では TIMESTAMP property と末尾の統計に、
+    // LOCMAF では音声の取得時刻の基準に使う
     const capturedTimestampMicros = timestampMicros;
-    const wallClockMicros =
+    const capturedWallClockMicros =
       this.audioTimestampClock.apply(capturedTimestampMicros) ??
       LOC.toUnixEpochMicroseconds(BigInt(capturedTimestampMicros), performance.timeOrigin);
-    const properties = LOC.encodeAudioProperties({
-      timestamp: wallClockMicros,
-      config: audioConfig,
-      ...(this.pendingAudioGap === undefined ? {} : { priorGroupIdGap: this.takeAudioGap() }),
-    });
 
     // LOC draft-ietf-moq-loc-05 §4.1 (Application with one audio track):
-    // 音声 chunk 1 つ = Object 1 つ = Group 1 つ。フレームごとに Group を進める
+    // 音声 chunk 1 つ = Object 1 つ = Group 1 つ。フレームごとに Group を進める。
+    // 採番は LOC / LOCMAF で共通であり、LOCMAF の音声も常に Group の先頭 (Object ID 0) になる
     const audioAllocation = allocateAudioObject({
       groupId: this.audioGroupId,
       started: this.audioGroupStarted,
     });
+
+    let payload: Uint8Array;
+    let properties: Uint8Array;
+    if (this.packaging === "locmaf") {
+      const locmaf = this.locmafState?.audio ?? null;
+      if (locmaf === null) {
+        return;
+      }
+      // LOCMAF の音声 Object は LOCMAF Object で、Properties は持たない。
+      // CMAF chunk の presentation time は CMAF Header の timescale (1,000,000) 単位の
+      // 共通タイムライン時刻であり、音声と映像で同じ壁時計の原点を使う。sample の
+      // 提示時刻には、捨てたフレームの影響を受ける capturedTimestampMicros ではなく
+      // 符号化された chunk 自身の timestamp を AudioTimestampClock で壁時計へ換算して使う
+      const sampleWallClockMicros =
+        this.audioTimestampClock.apply(chunk.timestamp) ??
+        LOC.toUnixEpochMicroseconds(BigInt(chunk.timestamp), performance.timeOrigin);
+      try {
+        const encoded = encodeLocmafTrackSample(
+          locmaf,
+          {
+            data: chunk.data,
+            type: chunk.type,
+            timestamp: this.toLocmafTimelineTimestamp(sampleWallClockMicros),
+            duration: chunk.duration,
+          },
+          audioAllocation.objectId === 0,
+        );
+        locmaf.groupState = encoded.nextGroupState;
+        locmaf.timing = encoded.nextTiming;
+        payload = encoded.payload;
+      } catch (error) {
+        this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      properties = LOCMAF_EMPTY_PROPERTIES;
+    } else {
+      // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config):
+      // encoder が返す description (AAC の AudioSpecificConfig) を AUDIO_CONFIG として送る。
+      // 同じ値の重複送出を避けつつ後着の購読者へ送り直す判断は
+      // resolveAudioConfigToSend が持つ
+      const {
+        config: audioConfig,
+        next,
+        resendNext,
+      } = resolveAudioConfigToSend(
+        this.lastSentAudioConfig,
+        selectCodecDescription(chunk.description, this.pendingAudioConfig),
+        this.audioConfigResendRequested,
+      );
+      this.lastSentAudioConfig = next;
+      this.audioConfigResendRequested = resendNext;
+      // 解決に使った保留値は消す (次に同じ値を載せない)
+      this.pendingAudioConfig = null;
+
+      // LOC Properties をエンコード。
+      // TIMESTAMP は Unix epoch マイクロ秒 (壁時計) で送る
+      // (draft-ietf-moq-loc-05 §2.3.1.1。TIMESCALE は付けない)。
+      // `AudioData.timestamp` は壁時計ではないため、読み出した壁時計との差の
+      // 最小値で原点を合わせる。まだ観測が無いときだけ従来の換算へ落とす
+      // フレームを捨てると、符号化の出力の timestamp は投入したフレームの timestamp より
+      // 古くなる。LOC TIMESTAMP は送るサンプルの取得時刻にする (audioPublishCatchUp.ts)
+      properties = LOC.encodeAudioProperties({
+        timestamp: capturedWallClockMicros,
+        config: audioConfig,
+        ...(this.pendingAudioGap === undefined ? {} : { priorGroupIdGap: this.takeAudioGap() }),
+      });
+      payload = chunk.data;
+    }
+
+    // 符号化が成功した時点で Group / Object の採番を確定する
     this.audioGroupId = audioAllocation.state.groupId;
     this.audioGroupStarted = audioAllocation.state.started;
     if (audioAllocation.groupAdvanced) {
@@ -2735,7 +3026,6 @@ export class MediaPublisherImpl implements MediaPublisher {
           ? coveredEndMicros
           : Math.max(tail.sentEndMicros, coveredEndMicros);
     }
-    const payload = chunk.data;
     this.audioStats.framesSent++;
     this.audioStats.bytesSent += payload.length + properties.length;
     this.audioStats.currentGroupId = this.audioGroupId;
@@ -2759,23 +3049,144 @@ export class MediaPublisherImpl implements MediaPublisher {
       },
       {
         timestampMicros: capturedTimestampMicros,
-        capturedWallClockMs: Number(wallClockMicros) / 1_000,
+        capturedWallClockMs: Number(capturedWallClockMicros) / 1_000,
         durationMs: coveredMicros / 1_000,
         nowMs: performance.now(),
       },
       // 送り方は start で解決済みの設定を使う (既定は Datagram。reliable-only の
-      // セッションで datagram が指定されていれば start が失敗している)
-      this.resolvedAudio?.delivery ?? "datagram",
+      // セッションで datagram が指定されていれば start が失敗している)。
+      // LOCMAF は設定が datagram でも Subgroup に切り替える
+      this.resolveAudioDelivery(),
     );
   }
 
-  private handleVideoEncodedChunk(chunk: {
-    data: Uint8Array;
-    type: "key" | "delta";
-    timestamp: number;
-    duration: number | null;
-    description?: Uint8Array;
-  }): void {
+  /**
+   * LOCMAF H.265 で最初のキーフレームの hvcC を待つ必要があるか
+   */
+  private needsLocmafHevcInit(): boolean {
+    return (
+      this.packaging === "locmaf" &&
+      this.resolvedVideo?.codec === "h265" &&
+      this.mediaVideoTrack !== null
+    );
+  }
+
+  /**
+   * 最初のキーフレームを待つ状態を開始する
+   */
+  private beginLocmafHevcInit(): LocmafHevcInitState {
+    let resolve: () => void = () => {};
+    let reject: (error: Error) => void = () => {};
+    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise;
+      reject = rejectPromise;
+    });
+    this.locmafHevcInit = {
+      promise,
+      resolve,
+      reject,
+      chunks: [],
+      description: null,
+      codecString: null,
+      error: null,
+    };
+    return this.locmafHevcInit;
+  }
+
+  /**
+   * 最初のキーフレームが届くまで待つ
+   */
+  private waitForLocmafHevcInit(): Promise<void> {
+    const init = this.locmafHevcInit;
+    if (init === null) {
+      throw new Error("LOCMAF H.265 initialization state is not initialized");
+    }
+    return init.promise;
+  }
+
+  /**
+   * 初期化の失敗を記録し、待機中の start を失敗させる
+   *
+   * 初期化の待機中に映像 encoder がエラーになった場合は、この関数が start の失敗を
+   * 運ぶため、呼び出し側は同じエラーを onError で二重に通知しない。初期化の待機が
+   * 始まっていなければ false を返し、通常のエラー通知に任せる。
+   */
+  private failLocmafHevcInit(error: Error): boolean {
+    const init = this.locmafHevcInit;
+    if (init === null) {
+      return false;
+    }
+    init.error ??= error;
+    init.reject(error);
+    return true;
+  }
+
+  /**
+   * 最初のキーフレームを待つ間の映像 chunk を保持する
+   */
+  private enqueueLocmafHevcChunk(chunk: EncodedChunkData): void {
+    const init = this.locmafHevcInit;
+    if (init === null) {
+      throw new Error("LOCMAF H.265 initialization state is missing");
+    }
+    if (init.description === null) {
+      // `hevc` format の最初の出力はキーフレームで、metadata.decoderConfig.description に
+      // hvcC が入る。それ以外の出力を最初の chunk として受け取った場合は、catalog を
+      // 作れないまま待ち続けないように start を失敗させる。
+      if (
+        chunk.type !== "key" ||
+        chunk.description === undefined ||
+        chunk.description.length === 0
+      ) {
+        this.failLocmafHevcInit(
+          new Error(
+            "LOCMAF H.265 initialization failed: the first encoded video output must be a keyframe with an HEVCDecoderConfigurationRecord (hvcC) description",
+          ),
+        );
+        return;
+      }
+      try {
+        const codecString = deriveHevcCodecString(chunk.description, "hvc1");
+        init.description = new Uint8Array(chunk.description);
+        init.codecString = codecString;
+      } catch (error) {
+        this.failLocmafHevcInit(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      init.chunks.push(chunk);
+      init.resolve();
+      return;
+    }
+    init.chunks.push(chunk);
+  }
+
+  /**
+   * catalog を送った後に、hvcC を待つ間で保持した映像 chunk を順に送る
+   */
+  private flushLocmafHevcInit(): void {
+    const init = this.locmafHevcInit;
+    if (init === null) {
+      return;
+    }
+    const chunks = init.chunks.splice(0);
+    this.locmafHevcInit = null;
+    for (const chunk of chunks) {
+      // 保持した chunk は受け取った時点で世代を確認済みであり、記録はそこで消費している。
+      // ここで再度 shouldSendEncodedChunk を呼ぶと記録が無いため送れなくなる。
+      this.handleVideoEncodedChunk(chunk, true);
+    }
+  }
+
+  private handleVideoEncodedChunk(
+    chunk: {
+      data: Uint8Array;
+      type: "key" | "delta";
+      timestamp: number;
+      duration: number | null;
+      description?: Uint8Array;
+    },
+    fromInitBuffer = false,
+  ): void {
     // 符号化を依頼した時点の世代と一致する出力だけを送る (規則は src/encodeGeneration.ts)
     // 送らない出力でも description は失わない。保留した値は次に送る Object で載せる
     // (値が変わった出力として扱うため resolveVideoConfigToSend はキーフレームに限らず載せる)。
@@ -2785,6 +3196,7 @@ export class MediaPublisherImpl implements MediaPublisher {
       this.pendingVideoConfig = chunk.description;
     }
     if (
+      !fromInitBuffer &&
       !shouldSendEncodedChunk(
         this.videoEncodeGenerations,
         this.processingGeneration,
@@ -2794,6 +3206,10 @@ export class MediaPublisherImpl implements MediaPublisher {
       return;
     }
     if (!this.videoPublisher || this.videoPublisher.state !== "active") return;
+    if (this.locmafHevcInit !== null) {
+      this.enqueueLocmafHevcChunk(chunk);
+      return;
+    }
 
     // キーフレームで新しいグループを開始
     // (初回オブジェクトは加算せず初期値を送る。実運用経路は初回を
@@ -2806,6 +3222,93 @@ export class MediaPublisherImpl implements MediaPublisher {
       },
       chunk.type === "key",
     );
+
+    // 映像の壁時計への換算。LOC では TIMESTAMP property に、LOCMAF では映像の
+    // presentation time に使う。toWallClockMicroseconds は換算の対応を進める副作用を
+    // 持つため、1 chunk につき 1 回だけ呼ぶ
+    const wallClockMicros = this.videoWallClock.toWallClockMicroseconds(
+      chunk.timestamp,
+      performance.timeOrigin + performance.now(),
+    );
+
+    let payload: Uint8Array;
+    let properties: Uint8Array;
+    if (this.packaging === "locmaf") {
+      const locmaf = this.locmafState?.video ?? null;
+      if (locmaf === null) {
+        return;
+      }
+      // LOCMAF の映像 Object は Group の先頭 (Object ID 0) を full header、それ以外を
+      // delta header で符号化する。音声と同じ壁時計の原点を引いたタイムライン時刻を
+      // 使うため、音声と映像の A/V の基準が共通になる。Properties は持たない
+      try {
+        const encoded = encodeLocmafTrackSample(
+          locmaf,
+          {
+            data: chunk.data,
+            type: chunk.type,
+            timestamp: this.toLocmafTimelineTimestamp(wallClockMicros),
+            duration: chunk.duration,
+          },
+          videoAllocation.objectId === 0,
+        );
+        locmaf.groupState = encoded.nextGroupState;
+        locmaf.timing = encoded.nextTiming;
+        payload = encoded.payload;
+      } catch (error) {
+        this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      properties = LOCMAF_EMPTY_PROPERTIES;
+    } else {
+      // LOC Properties をエンコード。
+      // TIMESTAMP は Unix epoch マイクロ秒 (壁時計) で送る
+      // (draft-ietf-moq-loc-05 §2.3.1.1。TIMESCALE は付けない)。
+      // VideoFrame の timestamp は取得元ごとに基準が異なるため、読んだフレームとの
+      // 対応から換算する (mediaClock.ts)。
+      // isDiscardable は WebCodecs が破棄可能性情報を提供しないため false 固定 (RFC 9626 §3.1 D の
+      // 「the sender knows」を守るため)。isBaseLayerSync はソース上のキーフレーム意図マーカとして
+      // 残すが、temporalLayerId=0 固定のためワイヤ上 B=0 に抑圧される (詳細は
+      // encodeVideoFrameMarking を参照)。
+      // draft-ietf-moq-loc-05 §2.3.2.1 (Video Config):
+      // encoder が返す description (avcC / hvcC などの extradata) を VIDEO_CONFIG として送る。
+      // 受信側は VideoDecoderConfig.description に渡して canonical 形式 (avc1 / hvc1) を
+      // 復元できる。description は configure 後の最初の出力と構成変更時にしか現れないため、
+      // 同じ値の重複送出を避けつつ後着の購読者へキーフレームで送り直す判断は
+      // resolveVideoConfigToSend が持つ
+      const {
+        config: videoConfig,
+        next: nextVideoConfig,
+        resendNext: resendVideoConfigNext,
+      } = resolveVideoConfigToSend(
+        this.lastSentVideoConfig,
+        selectCodecDescription(chunk.description, this.pendingVideoConfig),
+        chunk.type === "key",
+        this.videoConfigResendRequested,
+      );
+      this.lastSentVideoConfig = nextVideoConfig;
+      this.videoConfigResendRequested = resendVideoConfigNext;
+      // 解決に使った保留値は消す (次に同じ値を載せない)
+      this.pendingVideoConfig = null;
+
+      // フレームを読んだ時点で記録するため、ここで記録が無いことは無い。念のため、無ければ
+      // この chunk を読んだ時点とみなす
+      properties = LOC.encodeVideoProperties({
+        timestamp: wallClockMicros,
+        frameMarking: {
+          isIndependent: chunk.type === "key",
+          isDiscardable: false,
+          isBaseLayerSync: chunk.type === "key",
+          temporalLayerId: 0,
+          spatialLayerId: 0,
+        },
+        config: videoConfig,
+        ...(this.pendingVideoGap === undefined ? {} : { priorGroupIdGap: this.takeVideoGap() }),
+      });
+      payload = chunk.data;
+    }
+
+    // 符号化が成功した時点で Group / Object の採番を確定する
     this.videoGroupId = videoAllocation.state.groupId;
     this.videoObjectId = videoAllocation.state.objectId;
     if (videoAllocation.groupAdvanced) {
@@ -2815,55 +3318,6 @@ export class MediaPublisherImpl implements MediaPublisher {
       this.videoStats.keyFramesSent++;
     }
 
-    // LOC Properties をエンコード。
-    // TIMESTAMP は Unix epoch マイクロ秒 (壁時計) で送る
-    // (draft-ietf-moq-loc-05 §2.3.1.1。TIMESCALE は付けない)。
-    // VideoFrame の timestamp は取得元ごとに基準が異なるため、読んだフレームとの
-    // 対応から換算する (mediaClock.ts)。
-    // isDiscardable は WebCodecs が破棄可能性情報を提供しないため false 固定 (RFC 9626 §3.1 D の
-    // 「the sender knows」を守るため)。isBaseLayerSync はソース上のキーフレーム意図マーカとして
-    // 残すが、temporalLayerId=0 固定のためワイヤ上 B=0 に抑圧される (詳細は
-    // encodeVideoFrameMarking を参照)。
-    // draft-ietf-moq-loc-05 §2.3.2.1 (Video Config):
-    // encoder が返す description (avcC / hvcC などの extradata) を VIDEO_CONFIG として送る。
-    // 受信側は VideoDecoderConfig.description に渡して canonical 形式 (avc1 / hvc1) を
-    // 復元できる。description は configure 後の最初の出力と構成変更時にしか現れないため、
-    // 同じ値の重複送出を避けつつ後着の購読者へキーフレームで送り直す判断は
-    // resolveVideoConfigToSend が持つ
-    const {
-      config: videoConfig,
-      next: nextVideoConfig,
-      resendNext: resendVideoConfigNext,
-    } = resolveVideoConfigToSend(
-      this.lastSentVideoConfig,
-      selectCodecDescription(chunk.description, this.pendingVideoConfig),
-      chunk.type === "key",
-      this.videoConfigResendRequested,
-    );
-    this.lastSentVideoConfig = nextVideoConfig;
-    this.videoConfigResendRequested = resendVideoConfigNext;
-    // 解決に使った保留値は消す (次に同じ値を載せない)
-    this.pendingVideoConfig = null;
-
-    // フレームを読んだ時点で記録するため、ここで記録が無いことは無い。念のため、無ければ
-    // この chunk を読んだ時点とみなす
-    const properties = LOC.encodeVideoProperties({
-      timestamp: this.videoWallClock.toWallClockMicroseconds(
-        chunk.timestamp,
-        performance.timeOrigin + performance.now(),
-      ),
-      frameMarking: {
-        isIndependent: chunk.type === "key",
-        isDiscardable: false,
-        isBaseLayerSync: chunk.type === "key",
-        temporalLayerId: 0,
-        spatialLayerId: 0,
-      },
-      config: videoConfig,
-      ...(this.pendingVideoGap === undefined ? {} : { priorGroupIdGap: this.takeVideoGap() }),
-    });
-
-    const payload = chunk.data;
     this.videoStats.framesSent++;
     this.videoStats.bytesSent += payload.length + properties.length;
     // §5.2.46: keyframeSpacing と比較できるよう、Group ごとの Object 数を数える
@@ -3020,6 +3474,11 @@ export class MediaPublisherImpl implements MediaPublisher {
   private async disposeAllResources(): Promise<void> {
     this.processingActive = false;
     this.sessionGeneration++;
+    // hvcC を待つ start が残っていれば、解放で待ちを解除する。解放後に最初の
+    // キーフレームが来ないまま start が待ち続けるのを防ぐ
+    this.failLocmafHevcInit(
+      new Error("LOCMAF H.265 initialization aborted: resources were disposed"),
+    );
 
     // catalog の送り直しの予約を取り消す。解放の途中で満了すると、破棄中の
     // catalog Publisher へ送ろうとする
@@ -3132,6 +3591,13 @@ export class MediaPublisherImpl implements MediaPublisher {
     // 停止時の末尾 flush の状態を戻す (再 start は通常の周期読み出しから始める)
     this.audioTailDrain = null;
     this.pendingAudioTailGrace = false;
+
+    // LOCMAF の encoder 状態と共通タイムラインの原点も解放する。停止後の再 start で
+    // 前の配信の GroupState / timing state を持ち越さず、start() が作り直す
+    this.locmafState = null;
+    this.locmafTimelineOriginMicros = null;
+    this.locmafHevcInit = null;
+    this.locmafAudioSubgroupWarned = false;
 
     if (firstFailure !== null) {
       const failure: Error = firstFailure;
@@ -3363,6 +3829,8 @@ export async function createMediaPublisher(
 export type {
   MediaPublisher,
   MediaPublisherOptions,
+  MediaPublisherPackaging,
+  MediaPublisherCatalog,
   MediaPublisherCallbacks,
   MediaPublisherState,
   MediaStats,

@@ -1,14 +1,30 @@
 import { test, assert } from "vite-plus/test";
-import { AuthorizationTokenAliasType, LOC, decodeCatalogMessage, encodeCatalog } from "moqt-js";
+import {
+  AuthorizationTokenAliasType,
+  CMAF,
+  CMSF,
+  LOC,
+  LOCMAF,
+  decodeCatalogMessage,
+  encodeCatalog,
+} from "moqt-js";
 import type { NamespacePublication, Publisher } from "moqt-js";
 import {
+  assertLocmafCodecSupport,
   buildAudioSendCopyPlan,
+  buildLocmafVideoSendPlan,
   buildObjectSendPlan,
   buildPublishStopPlan,
   buildPublisherCatalog,
   buildPublisherCatalogOptions,
   buildPublisherCatalogOptionsFromSettings,
+  buildPublisherLocmafCatalog,
   buildPublisherTrackDeclarations,
+  encodePublisherCatalog,
+  isCmsfCatalog,
+  isLocmafAudioCodec,
+  isLocmafVideoCodec,
+  LOCMAF_TRACK_TIMESCALE,
   PublisherNamespaceAnnouncement,
   PublisherNamespaceAnnouncementCancelledError,
   startEventPublisherAndAnnounceNamespace,
@@ -25,10 +41,12 @@ import type {
   PublisherStartCompletion,
   PublisherVideoCatalogOptions,
 } from "./usePublisher";
+import type { CmafTrackInfo } from "../../../src/locmaf/index.ts";
 import { getAudioEncoderConfig } from "../../../src/codec/config";
 import { AudioPublishCatchUp } from "../../../src/audioPublishCatchUp";
 import { allocateInitialGroupId } from "../../../src/createMediaPublisher";
 import { resolveDeclarationAudioFormat } from "../utils/publishTracks";
+import { createLocmafMediaEncoderState } from "../utils/locmafPublisher";
 import { MESSAGES_EVENT_TYPE, EVENT_TRACK_NAME } from "../utils/eventTimeline";
 import type { EncodedChunkData } from "../utils/EncoderWrapper";
 import * as pub from "../signals/publisher";
@@ -71,6 +89,27 @@ function makeChunk(options: {
     timestamp: options.timestamp,
     duration: 33_333,
     ...(options.description !== undefined ? { description: options.description } : {}),
+  };
+}
+
+/**
+ * CMAF Header から読み取れる想定の track 情報
+ *
+ * LOCMAF の映像 / 音声サンプルを encode するテストで使う。timescale は LOCMAF の
+ * Publisher が作る CMAF Header と同じ 1,000,000 にする。
+ */
+function makeCmafTrackInfo(isVideo: boolean): CmafTrackInfo {
+  return {
+    trackId: 1,
+    timescale: LOCMAF_TRACK_TIMESCALE,
+    isVideo,
+    hasEditList: false,
+    trex: {
+      defaultSampleDescriptionIndex: 1,
+      defaultSampleDuration: 0,
+      defaultSampleSize: 0,
+      defaultSampleFlags: 0,
+    },
   };
 }
 
@@ -338,6 +377,95 @@ test("buildObjectSendPlan: payload は chunk の data をそのまま使う", ()
   const plan = buildObjectSendPlan({ groupId: 0, objectId: 0 }, chunk, TEST_WALL_CLOCK_MICROS);
 
   assert.strictEqual(plan.payload, chunk.data);
+});
+
+// ============================================================================
+// LOCMAF の映像 Object の送信計画
+// ============================================================================
+
+// LOCMAF は Group の先頭 Object を full header にし、同じ Group の続きを delta header に
+// する (draft-einarsson-moq-locmaf-02 §11 / §12)。Group の先頭が keyframe のときに新しい
+// Group を始めるのは LOC と同じである。
+test("buildLocmafVideoSendPlan: キーフレームは新しい Group の先頭で full Object を作る", () => {
+  const trackInfo = makeCmafTrackInfo(true);
+  const plan = buildLocmafVideoSendPlan(
+    { groupId: 1000, objectId: 5 },
+    makeChunk({ type: "key", timestamp: 0 }),
+    createLocmafMediaEncoderState(),
+    trackInfo,
+    33_333,
+  );
+
+  assert.equal(plan.plan.groupId, 1001);
+  assert.equal(plan.plan.objectId, 0);
+  assert.equal(plan.plan.nextGroupId, 1001);
+  assert.equal(plan.plan.nextObjectId, 1);
+  assert.equal(plan.plan.isKeyFrame, true);
+  // LOCMAF は LOC Properties を使わない。キーフレームは即時配送の優先度にする
+  assert.equal(plan.plan.properties.length, 0);
+  assert.equal(plan.plan.priority, 0);
+
+  const decoded = LOCMAF.decodeObject(plan.plan.payload, new LOCMAF.GroupState(), trackInfo);
+  assert.equal(decoded.object.kind, "chunk");
+  if (decoded.object.kind === "chunk") {
+    assert.equal(decoded.object.header.kind, "full");
+  }
+  assert.equal(decoded.chunk?.baseMediaDecodeTime, 0n);
+  assert.equal(decoded.chunk?.sequenceNumber, 0);
+  assert.equal(plan.nextState.timing.sequenceNumber, 1);
+});
+
+test("buildLocmafVideoSendPlan: デルタフレームは同じ Group の続きで delta Object を作る", () => {
+  const trackInfo = makeCmafTrackInfo(true);
+  const first = buildLocmafVideoSendPlan(
+    { groupId: 1000, objectId: 5 },
+    makeChunk({ type: "key", timestamp: 0 }),
+    createLocmafMediaEncoderState(),
+    trackInfo,
+    33_333,
+  );
+  const second = buildLocmafVideoSendPlan(
+    { groupId: first.plan.nextGroupId, objectId: first.plan.nextObjectId },
+    makeChunk({ type: "delta", timestamp: 33_333 }),
+    first.nextState,
+    trackInfo,
+    33_333,
+  );
+
+  assert.equal(second.plan.groupId, 1001);
+  assert.equal(second.plan.objectId, 1);
+  assert.equal(second.plan.nextObjectId, 2);
+  assert.equal(second.plan.isKeyFrame, false);
+  assert.equal(second.plan.priority, 128);
+
+  const decoded = LOCMAF.decodeObject(second.plan.payload, first.nextState.groupState, trackInfo);
+  assert.equal(decoded.object.kind, "chunk");
+  if (decoded.object.kind === "chunk") {
+    assert.equal(decoded.object.header.kind, "delta");
+  }
+  assert.equal(decoded.chunk?.baseMediaDecodeTime, 33_333n);
+  assert.equal(decoded.chunk?.sequenceNumber, 1);
+});
+
+test("buildLocmafVideoSendPlan: Group の先頭にあるデルタも full header にする", () => {
+  const trackInfo = makeCmafTrackInfo(true);
+  // keyframe でない先頭 chunk でも、Group の先頭 Object なら full header で参照を作る。
+  // そうしないと後続の delta header が参照できる full を持てない
+  const plan = buildLocmafVideoSendPlan(
+    { groupId: 1000, objectId: 0 },
+    makeChunk({ type: "delta", timestamp: 0 }),
+    createLocmafMediaEncoderState(),
+    trackInfo,
+    33_333,
+  );
+  assert.equal(plan.plan.groupId, 1000);
+  assert.equal(plan.plan.objectId, 0);
+  assert.equal(plan.plan.isKeyFrame, false);
+  const decoded = LOCMAF.decodeObject(plan.plan.payload, new LOCMAF.GroupState(), trackInfo);
+  assert.equal(decoded.object.kind, "chunk");
+  if (decoded.object.kind === "chunk") {
+    assert.equal(decoded.object.header.kind, "full");
+  }
 });
 
 // ============================================================================
@@ -948,6 +1076,51 @@ function makeVideoCatalogOptions(): PublisherVideoCatalogOptions {
 }
 
 /**
+ * テスト用の HEVCDecoderConfigurationRecord (hvcC) を作る
+ *
+ * profile 1 / level 4 / Main tier / constraint B0 で、VPS / SPS / PPS を 1 つずつ
+ * 持つ。NAL unit 自体はヘッダーと短い payload だけであり、デコードには使わない。
+ * level は getCatalogCodec("h265") が返す 3.1 とあえて変えて、videoInit による上書きを
+ * 確認できるようにする。
+ */
+function makeHevcHvcCFixture(): Uint8Array {
+  const arrays = [
+    { type: 32, nal: [0x40, 0x01, 0x0c, 0x01] },
+    { type: 33, nal: [0x42, 0x01, 0x01, 0x01] },
+    { type: 34, nal: [0x44, 0x01, 0xc1, 0x72] },
+  ];
+  const bytes: number[] = [
+    0x01,
+    0x01,
+    0x60,
+    0x00,
+    0x00,
+    0x00,
+    0xb0,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    120,
+    0xf0,
+    0x00,
+    0xfc,
+    0xfd,
+    0xf8,
+    0xf8,
+    0x00,
+    0x00,
+    0x03,
+    arrays.length,
+  ];
+  for (const array of arrays) {
+    bytes.push(0x80 | array.type, 0x00, 0x01, 0x00, array.nal.length, ...array.nal);
+  }
+  return Uint8Array.from(bytes);
+}
+
+/**
  * 検証用の音声トラックの設定 (画面の既定値と同じ組み合わせ)
  */
 function makeAudioCatalogOptions(): PublisherAudioCatalogOptions {
@@ -1159,6 +1332,7 @@ function resetCatalogSettings(): void {
   settings.audioBitrate.value = 64_000;
   settings.audioSampleRate.value = 48_000;
   settings.audioChannels.value = 2;
+  settings.packaging.value = "loc";
   settings.targetLatency.value = null;
   settings.renderGroup.value = null;
   settings.authorizationTokenType.value = "0";
@@ -1532,6 +1706,276 @@ test("buildPublisherTrackDeclarations: 画面の設定と実際に取れた音�
   } finally {
     resetCatalogSettings();
   }
+});
+
+// ============================================================================
+// LOCMAF の CMSF catalog
+// ============================================================================
+
+// packaging は指定があるときだけ options に載せる。既定の LOC は key を落とし、
+// 画面と URL の設定 (null) と同じように「未指定」として扱う
+test("buildPublisherCatalogOptions: packaging を指定したときだけ options に載せる", () => {
+  const unspecified = buildPublisherCatalogOptions({
+    video: null,
+    audio: null,
+    targetLatency: null,
+    renderGroup: null,
+    authInfo: null,
+  });
+  assert.isFalse("packaging" in unspecified);
+
+  const locmaf = buildPublisherCatalogOptions({
+    video: makeVideoCatalogOptions(),
+    audio: null,
+    targetLatency: null,
+    renderGroup: null,
+    authInfo: null,
+    packaging: "locmaf",
+  });
+  assert.equal(locmaf.packaging, "locmaf");
+});
+
+test("buildPublisherCatalogOptionsFromSettings: packaging signal を options に渡す", () => {
+  resetCatalogSettings();
+  try {
+    settings.packaging.value = "locmaf";
+    const options = buildPublisherCatalogOptionsFromSettings({
+      sampleRate: 48000,
+      channels: 2,
+    });
+    assert.equal(options.packaging, "locmaf");
+  } finally {
+    resetCatalogSettings();
+  }
+});
+
+// LOCMAF の track は packaging を locmaf にし、LOCMAF の version を packagingMetadata に、
+// CMAF Header を指す initDataList の id を initRef に載せる
+// (draft-einarsson-moq-locmaf-02 §5)。event timeline は MSF のまま残る
+test("buildPublisherTrackDeclarations: locmaf の宣言に version と initRef を載せる", () => {
+  const declarations = buildPublisherTrackDeclarations({
+    video: makeVideoCatalogOptions(),
+    audio: makeAudioCatalogOptions(),
+    packaging: "locmaf",
+  });
+  assert.equal(declarations.audio?.packaging, "locmaf");
+  assert.equal(declarations.audio?.packagingMetadata, "version=0.4");
+  assert.equal(declarations.audio?.initRef, "init-audio");
+  assert.equal(declarations.video?.packaging, "locmaf");
+  assert.equal(declarations.video?.packagingMetadata, "version=0.4");
+  assert.equal(declarations.video?.initRef, "init-video");
+  assert.equal(declarations.event.packaging, "eventtimeline");
+
+  // LOCMAF の track を含む catalog は MSF の buildPublisherCatalog では作らない
+  assert.throws(
+    () =>
+      buildPublisherCatalog({
+        video: makeVideoCatalogOptions(),
+        packaging: "locmaf",
+      }),
+    /buildPublisherCatalog cannot build a locmaf catalog/,
+  );
+});
+
+// initDataList の inline data は track ごとの CMAF Header を Base64 にしたもの。
+// track の initRef と initDataList の id がずれると、購読側が CMAF Header を解決できない
+test("buildPublisherLocmafCatalog: CMAF Header を initDataList に載せ、track の initRef が指す", () => {
+  const result = buildPublisherLocmafCatalog({
+    video: makeVideoCatalogOptions(),
+    audio: makeAudioCatalogOptions(),
+  });
+
+  assert.equal(result.catalog.version, "draft-02");
+  assert.deepEqual(
+    result.catalog.tracks.map((track) => track.role),
+    ["audio", "video", "eventtimeline"],
+  );
+  const audioTrack = result.catalog.tracks[0];
+  const videoTrack = result.catalog.tracks[1];
+  assert.equal(audioTrack?.packaging, "locmaf");
+  assert.equal(audioTrack?.packagingMetadata, "version=0.4");
+  assert.equal(audioTrack?.initRef, "init-audio");
+  assert.equal(videoTrack?.packaging, "locmaf");
+  assert.equal(videoTrack?.packagingMetadata, "version=0.4");
+  assert.equal(videoTrack?.initRef, "init-video");
+
+  const expectedAudio = CMAF.buildCmafHeader({
+    trackId: 1,
+    timescale: LOCMAF_TRACK_TIMESCALE,
+    track: {
+      kind: "audio",
+      codec: "opus",
+      sampleRate: 48_000,
+      channelCount: 2,
+    },
+  });
+  const expectedVideo = CMAF.buildCmafHeader({
+    trackId: 1,
+    timescale: LOCMAF_TRACK_TIMESCALE,
+    track: {
+      kind: "video",
+      codec: "vp8",
+      width: VIDEO_WIDTH,
+      height: VIDEO_HEIGHT,
+    },
+  });
+  const initDataList = result.catalog.initDataList ?? [];
+  assert.deepEqual(
+    initDataList.map((entry) => entry.id),
+    ["init-audio", "init-video"],
+  );
+  assert.equal(initDataList[0]?.type, "inline");
+  assert.equal(initDataList[0]?.data, CMSF.encodeInlineInitData(expectedAudio.bytes));
+  assert.equal(initDataList[1]?.type, "inline");
+  assert.equal(initDataList[1]?.data, CMSF.encodeInlineInitData(expectedVideo.bytes));
+  assert.deepEqual(result.audioTrackInfo, expectedAudio.trackInfo);
+  assert.deepEqual(result.videoTrackInfo, expectedVideo.trackInfo);
+  assert.equal(result.audioTrackInfo?.timescale, LOCMAF_TRACK_TIMESCALE);
+  assert.equal(result.videoTrackInfo?.isVideo, true);
+
+  // 送る bytes は、initDataList を含む JSON として読める
+  const json = JSON.parse(new TextDecoder().decode(result.bytes)) as {
+    tracks: Array<{ packaging: string }>;
+    initDataList: unknown[];
+  };
+  assert.deepEqual(
+    json.tracks.map((track) => track.packaging),
+    ["locmaf", "locmaf", "eventtimeline"],
+  );
+  assert.equal(json.initDataList.length, 2);
+});
+
+test("buildPublisherLocmafCatalog: 音声だけ / 映像だけの initDataList を作る", () => {
+  const audioOnly = buildPublisherLocmafCatalog({ audio: makeAudioCatalogOptions() });
+  assert.deepEqual(
+    audioOnly.catalog.initDataList?.map((entry) => entry.id),
+    ["init-audio"],
+  );
+  assert.isNull(audioOnly.videoTrackInfo);
+  assert.isNotNull(audioOnly.audioTrackInfo);
+
+  const videoOnly = buildPublisherLocmafCatalog({ video: makeVideoCatalogOptions() });
+  assert.deepEqual(
+    videoOnly.catalog.initDataList?.map((entry) => entry.id),
+    ["init-video"],
+  );
+  assert.isNull(videoOnly.audioTrackInfo);
+  assert.isNotNull(videoOnly.videoTrackInfo);
+});
+
+test("buildPublisherLocmafCatalog: 送る bytes を CMSF decoder で読み、initData を解決できる", () => {
+  const result = buildPublisherLocmafCatalog({
+    video: { ...makeVideoCatalogOptions(), codec: "vp9" },
+    audio: makeAudioCatalogOptions(),
+  });
+  const decoded = CMSF.decodeCmsfCatalog(result.bytes);
+  assert.equal(decoded.version, "draft-02");
+  const videoTrack = decoded.tracks.find((track) => track.role === "video");
+  const audioTrack = decoded.tracks.find((track) => track.role === "audio");
+  assert.equal(videoTrack?.packaging, "locmaf");
+  assert.equal(audioTrack?.packaging, "locmaf");
+  assert.equal(videoTrack?.packagingMetadata, "version=0.4");
+  assert.equal(audioTrack?.packagingMetadata, "version=0.4");
+  const videoHeader = CMSF.resolveCmsfInlineInitData(decoded, videoTrack?.initRef ?? "");
+  const audioHeader = CMSF.resolveCmsfInlineInitData(decoded, audioTrack?.initRef ?? "");
+  assert.isAbove(videoHeader.length, 0);
+  assert.isAbove(audioHeader.length, 0);
+  assert.deepEqual(
+    videoTrack?.initRef === undefined
+      ? null
+      : decoded.initDataList?.find((entry) => entry.id === videoTrack.initRef)?.data,
+    CMSF.encodeInlineInitData(videoHeader),
+  );
+});
+
+test("buildPublisherLocmafCatalog: AV1 と H.265 の CMAF Header を作り、未対応の codec を拒否する", () => {
+  // AV1 は av01 sample entry と av1C を作れるため、catalog を作成できる
+  const av1 = buildPublisherLocmafCatalog({
+    video: { ...makeVideoCatalogOptions(), codec: "av1" },
+  });
+  assert.equal(
+    av1.catalog.tracks.find((track) => track.role === "video")?.codec,
+    "av01.0.04M.08",
+    "AV1 の catalog の codec が av01.0.04M.08 であること",
+  );
+
+  // H.265 は最初のキーフレームから得る hvcC が必要。渡せば hvc1 の CMAF Header を作る
+  const h265 = buildPublisherLocmafCatalog(
+    { video: { ...makeVideoCatalogOptions(), codec: "h265" } },
+    {
+      codecString: "hvc1.1.6.L120.B0",
+      description: makeHevcHvcCFixture(),
+    },
+  );
+  assert.equal(
+    h265.catalog.tracks.find((track) => track.role === "video")?.codec,
+    "hvc1.1.6.L120.B0",
+    "H.265 の catalog の codec が hvcC 由来の値に上書きされること",
+  );
+
+  // H.264 など CMAF Header の sample entry を作れない codec では catalog も作らない
+  assert.throws(
+    () =>
+      buildPublisherLocmafCatalog({
+        video: { ...makeVideoCatalogOptions(), codec: "h264" },
+      }),
+    /unsupported video codec "avc1\.42001f"/,
+  );
+});
+
+test("encodePublisherCatalog: LOC は MSF、LOCMAF は CMSF として encode する", () => {
+  const loc = buildPublisherCatalog({ video: makeVideoCatalogOptions() });
+  assert.isFalse(isCmsfCatalog(loc));
+  assert.deepEqual(Array.from(encodePublisherCatalog(loc)), Array.from(encodeCatalog(loc)));
+
+  const locmaf = buildPublisherLocmafCatalog({ video: makeVideoCatalogOptions() });
+  assert.isTrue(isCmsfCatalog(locmaf.catalog));
+  assert.deepEqual(Array.from(encodePublisherCatalog(locmaf.catalog)), Array.from(locmaf.bytes));
+  // CMSF の catalog は MSF の decoder では読めない (packaging が MSF の Table 5 に無い)
+  assert.throws(
+    () => decodeCatalogMessage(encodePublisherCatalog(locmaf.catalog)),
+    /packaging 'locmaf' is not defined/,
+  );
+});
+
+test("isLocmafVideoCodec / isLocmafAudioCodec: 対応する codec だけを受理する", () => {
+  // CMAF Header 自体は VP8 にも作れるが、Shaka Player の MP4 parser は vp08 を
+  // 認識しないため、devtools の LOCMAF 配信では VP9 / AV1 / H.265 だけを受理する
+  assert.isFalse(isLocmafVideoCodec("vp8"));
+  assert.isTrue(isLocmafVideoCodec("vp9"));
+  assert.isTrue(isLocmafVideoCodec("av1"));
+  assert.isTrue(isLocmafVideoCodec("h265"));
+  assert.isFalse(isLocmafVideoCodec("h264"));
+  assert.isTrue(isLocmafAudioCodec("opus"));
+  assert.isTrue(isLocmafAudioCodec("aac"));
+});
+
+test("assertLocmafCodecSupport: LOCMAF で対応外の映像 codec を接続前に拒否する", () => {
+  // LOC では codec の制限を設けない
+  assert.doesNotThrow(() => {
+    assertLocmafCodecSupport("loc", "camera", "av1", "none", "opus");
+  });
+  // LOCMAF では Shaka Player の MP4 parser が認識する VP9 / AV1 と、hvcC を使う H.265 を
+  // 受理する。VP8 は CMAF Header を作れても再生できないため拒否する
+  assert.throws(() => {
+    assertLocmafCodecSupport("locmaf", "camera", "vp8", "none", "opus");
+  }, /LOCMAF publishing supports VP9, AV1, and H\.265 video, got codec 'vp8'/);
+  assert.throws(() => {
+    assertLocmafCodecSupport("locmaf", "camera", "h264", "none", "opus");
+  }, /LOCMAF publishing supports VP9, AV1, and H\.265 video, got codec 'h264'/);
+  assert.doesNotThrow(() => {
+    assertLocmafCodecSupport("locmaf", "camera", "vp9", "none", "opus");
+  });
+  assert.doesNotThrow(() => {
+    assertLocmafCodecSupport("locmaf", "camera", "av1", "none", "opus");
+  });
+  assert.doesNotThrow(() => {
+    assertLocmafCodecSupport("locmaf", "camera", "h265", "none", "opus");
+  });
+  // 映像を広告しない (source が none) ときは映像 codec を検証しない
+  assert.doesNotThrow(() => {
+    assertLocmafCodecSupport("locmaf", "none", "vp8", "none", "opus");
+  });
 });
 
 // ============================================================================

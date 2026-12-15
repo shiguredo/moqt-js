@@ -104,6 +104,15 @@ export {
 // LOC の再エクスポート (draft-ietf-moq-loc)
 // モジュール全体を名前空間付きで公開する (公開 API として導入済み)
 export * as LOC from "./loc";
+// LOCMAF の再エクスポート (draft-einarsson-moq-locmaf-02)
+// LOC と同じくモジュール全体を名前空間付きで公開する
+export * as LOCMAF from "./locmaf";
+// CMAF Header の再エクスポート (ISO/IEC 23000-19)
+// LOCMAF Publisher が初期化セグメントを生成するために公開する
+export * as CMAF from "./cmaf";
+// CMSF の再エクスポート (draft-ietf-moq-cmsf-01)
+// CMAF / LOCMAF packaging を含む catalog の拡張を名前空間付きで公開する
+export * as CMSF from "./cmsf";
 
 // MSF の再エクスポート (draft-ietf-moq-msf)
 // 公開するのは Catalog / Timeline / msf fragment の解析 / トラック検索と関連する型・定数のみ。
@@ -209,6 +218,8 @@ export {
   createMediaPublisher,
   type MediaPublisher,
   type MediaPublisherOptions,
+  type MediaPublisherPackaging,
+  type MediaPublisherCatalog,
   type MediaPublisherCallbacks,
   type MediaPublisherState,
   type MediaStats,

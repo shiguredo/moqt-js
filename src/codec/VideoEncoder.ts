@@ -51,8 +51,9 @@ export class VideoEncoderWrapper {
     height: number,
     bitrate: number,
     framerate: number,
+    hevcFormat: "annexb" | "hevc" = "annexb",
   ): Promise<void> {
-    const config = getVideoEncoderConfig(codec, width, height, bitrate, framerate);
+    const config = getVideoEncoderConfig(codec, width, height, bitrate, framerate, hevcFormat);
 
     if (this.useWorker) {
       await this.configureWorker(config);

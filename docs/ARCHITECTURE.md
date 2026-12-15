@@ -175,10 +175,15 @@ GOP の途中で復号器を再構成することになり、参照フレーム�
 購読側 (`createMediaSubscriber`) は再構成の完了まで入力を止め、
 成功した場合は構成を変更した最初のキーフレームも復号する。
 
-高レベル API は H.264 / H.265 を annexb 形式で設定するため、Chromium のエンコーダーは
+LOC の高レベル API は H.264 / H.265 を annexb 形式で設定するため、Chromium のエンコーダーは
 description を返さない (parameter sets は bitstream に含まれる)。VP8 / VP9 / AV1 は
 description を使わないため、この送り直しは canonical 形式 (avc / hev1) の description が
 届く設定 / 実装で働く。
+
+LOCMAF の H.265 は例外であり、parameter set を hvcC として最初の出力で受け取る
+`hevc` format を使う。hvcC は CMAF Header に載せ、catalog の映像 track の codec 文字列も
+hvcC から導出した値に揃える。catalog と CMAF Header を最初のキーフレームより前に
+送れないため、LOCMAF の H.265 では最初のキーフレームが届くまで catalog の送信を待つ。
 
 paused でないまま購読者が接続した場合は変化が起きないため送り直されず、
 Relay のキャッシュに依存する。購読者がいない間に Relay が購読を paused にするかは

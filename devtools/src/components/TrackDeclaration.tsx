@@ -1,9 +1,10 @@
 import type { CatalogTrack } from "moqt-js";
+import type { CmsfCatalogTrack } from "../../../src/cmsf/index.ts";
 import { formatCatalogValue } from "../utils/catalogValue";
 
 interface TrackDeclarationProps {
   /** 表示するトラックの宣言。広告しないトラックは null */
-  track: CatalogTrack | null;
+  track: CatalogTrack | CmsfCatalogTrack | null;
   /** 既に上の入力欄 / 選択欄で値を見せているキー。行にしない */
   controlKeys: readonly string[];
   /** 行の data-testid に使う接頭辞 (例: "audio-track") */

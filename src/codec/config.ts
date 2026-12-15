@@ -34,6 +34,11 @@ export const DEFAULT_KEYFRAME_INTERVAL_SECONDS = 2;
 
 /**
  * ビデオエンコーダー設定を取得する
+ *
+ * H.265 は LOC では Annex B 形式、LOCMAF では parameter set を hvcC として最初の
+ * 出力で受け取る `hevc` 形式を使う。`hevc` 形式では EncodedVideoChunk が長さ前置 NAL に
+ * なり、`EncodedVideoChunkMetadata.decoderConfig.description` に hvcC が入る。
+ * それ以外の codec には hevcFormat は影響しない。
  */
 export function getVideoEncoderConfig(
   codec: VideoCodecType,
@@ -41,6 +46,7 @@ export function getVideoEncoderConfig(
   height: number,
   bitrate: number,
   framerate: number,
+  hevcFormat: "annexb" | "hevc" = "annexb",
 ): VideoEncoderConfig {
   switch (codec) {
     case "vp8":
@@ -65,7 +71,7 @@ export function getVideoEncoderConfig(
         height,
         bitrate,
         framerate,
-        hevc: { format: "annexb" },
+        hevc: { format: hevcFormat },
       };
     default:
       return { codec: "vp8", width, height, bitrate, framerate };
