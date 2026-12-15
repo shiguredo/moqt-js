@@ -74,7 +74,13 @@ import {
 import type { AudioEncoderWrapper } from "./codec/AudioEncoder";
 import type { VideoEncoderWrapper } from "./codec/VideoEncoder";
 import { DEFAULT_KEYFRAME_INTERVAL_SECONDS } from "./codec/config";
-import type { MediaPublisherState } from "./codec/types";
+import type {
+  AudioCodecType,
+  MediaPublisherCatalog,
+  MediaPublisherPackaging,
+  MediaPublisherState,
+} from "./codec/types";
+import type { AudioTimestampClock } from "./audioTimestampClock";
 import type { MediaConnectSettings } from "./createMedia/connect";
 import { resolveAudioPublishSettings, resolveVideoPublishSettings } from "./createMedia/settings";
 import type {
@@ -83,7 +89,15 @@ import type {
 } from "./createMedia/settings";
 import type { VideoFrameSource } from "./frameSource";
 import type { AudioFrameSource } from "./audioSource";
-import { CATALOG_TRACK_NAME, decompressGzip, decodeCatalogMessage, type Catalog } from "./msf";
+import {
+  CATALOG_TRACK_NAME,
+  decompressGzip,
+  decodeCatalogMessage,
+  encodeCatalog,
+  type Catalog,
+} from "./msf";
+import * as CMSF from "./cmsf";
+import * as LOCMAF from "./locmaf";
 import { MOQTPropertyId, MSFPropertyId, decodeObjectPropertiesTolerant } from "./properties";
 import { PublisherImpl, isErrorNotifiedByPublisher, type Publisher } from "./publisher";
 import type {
@@ -2005,6 +2019,8 @@ interface OpenedPublisherConnection {
  *   holdSessionClose を立てると session の close の await もテストが解放するまで保留する
  *   (解放が session の close で止まる窓を作る。解放は参照を切り離してから close するため、
  *   止めている間も state は遷移前のままである)
+ *   mediaPublishers を渡すと、catalog 以外の track の Publisher として track 名で引いた
+ *   ものを返す (音声 / 映像の送信内容を記録する harness 用)
  */
 function createStartConnectHarness(
   callbacks: MediaPublisherCallbacks = {},
@@ -2027,6 +2043,8 @@ function createStartConnectHarness(
       // publish / publishNamespace / done の呼び出し順の記録先
       eventLog?: string[];
     };
+    // catalog 以外の track の Publisher。指定した track はその Publisher を返す
+    mediaPublishers?: Map<string, Publisher>;
   } = {},
 ): {
   publisher: MediaPublisherImpl;
@@ -2144,6 +2162,10 @@ function createStartConnectHarness(
         }
         if (trackName === CATALOG_TRACK_NAME) {
           return catalog.publisher;
+        }
+        const providedPublisher = options.mediaPublishers?.get(trackName);
+        if (providedPublisher !== undefined) {
+          return providedPublisher;
         }
         // 音声 / 映像の Publisher も最小の Publisher を返す (音声 / 映像の設定を持つ
         // harness で createPublishers を通すため)
@@ -7979,4 +8001,1029 @@ test("publishCatalog: 差が 0 のときは PRIOR_GROUP_ID_GAP を載せない (
   await control.publishCatalog();
 
   assert.isUndefined(sent[0]?.properties);
+});
+
+/**
+ * packaging を指定して catalog の構築と符号化出力の送信を駆動するための制御口
+ *
+ * start() は WebTransport と WebCodecs を要するため、catalog の構築と、符号化された
+ * 出力を publisher へ渡す経路を直接駆動する。start() と同じく catalog を作ってから
+ * 音声 / 映像の Publisher を割り当てる。
+ */
+interface PublisherPackagingControl extends PublisherPausedControl {
+  audioTimestampClock: AudioTimestampClock;
+  audioGroupId: number;
+  videoGroupId: number;
+  locmafTimelineOriginMicros: bigint | null;
+  locmafAudioSubgroupWarned: boolean;
+  currentCatalog: MediaPublisherCatalog | null;
+  videoEncodeGenerations: EncodeGenerationRecords;
+  processingGeneration: number;
+  buildCatalog(): MediaPublisherCatalog;
+  handleAudioEncodedChunk(chunk: {
+    data: Uint8Array;
+    type: "key" | "delta";
+    timestamp: number;
+    duration: number | null;
+    description?: Uint8Array;
+  }): void;
+  handleVideoEncodedChunk(chunk: {
+    data: Uint8Array;
+    type: "key" | "delta";
+    timestamp: number;
+    duration: number | null;
+    description?: Uint8Array;
+  }): void;
+}
+
+/**
+ * LOCMAF の catalog 送り直しを駆動するための制御口
+ */
+interface PublisherPackagingCatalogControl extends PublisherPackagingControl {
+  catalogGroupId: number;
+  lastCatalogGroupId: number | undefined;
+  catalogInitialSent: boolean;
+  catalogRepublishTimer: ReturnType<typeof setTimeout> | null;
+  catalogRepublishInterval: number;
+  disposalInFlight: Promise<void> | null;
+}
+
+/**
+ * packaging を指定した catalog 構築と media Object 送信のテスト用コンテキスト
+ *
+ * 実際の MediaPublisherImpl に解決済みの音声 / 映像設定と記録用 Publisher を注入し、
+ * buildCatalog() を呼んで catalog と LOCMAF の encoder 状態を作る。符号化出力は
+ * テストから handleAudioEncodedChunk / handleVideoEncodedChunk へ直接渡す。
+ */
+function createPackagingTestContext(options: {
+  packaging?: MediaPublisherPackaging;
+  audio?: NonNullable<MediaPublisherOptions["audio"]>;
+  video?: NonNullable<MediaPublisherOptions["video"]>;
+  catalogCompression?: "none" | "gzip";
+  callbacks?: MediaPublisherCallbacks;
+}): {
+  publisher: MediaPublisherImpl;
+  control: PublisherPackagingControl;
+  errors: Error[];
+  audioSent: ReturnType<typeof createRecordingSendPublisher>["sent"];
+  videoSent: ReturnType<typeof createRecordingSendPublisher>["sent"];
+  catalog: MediaPublisherCatalog;
+  onCatalog: MediaPublisherCatalog[];
+} {
+  const errors: Error[] = [];
+  const onCatalog: MediaPublisherCatalog[] = [];
+  const publisher = new MediaPublisherImpl(
+    "moqt://example.com/live",
+    {
+      namespace: ["live"],
+      ...(options.packaging === undefined ? {} : { packaging: options.packaging }),
+      ...(options.audio === undefined ? {} : { audio: options.audio }),
+      ...(options.video === undefined ? {} : { video: options.video }),
+      ...(options.catalogCompression === undefined
+        ? {}
+        : { catalogCompression: options.catalogCompression }),
+    },
+    {
+      ...options.callbacks,
+      onCatalog: (catalog) => {
+        onCatalog.push(catalog);
+        options.callbacks?.onCatalog?.(catalog);
+      },
+      onError: (error) => {
+        errors.push(error);
+      },
+    },
+  );
+  const control = publisher as unknown as PublisherPackagingControl;
+  control.currentState = "publishing";
+  control.resolvedAudio =
+    options.audio === undefined ? null : resolveAudioPublishSettings(options.audio);
+  control.resolvedVideo =
+    options.video === undefined ? null : resolveVideoPublishSettings(options.video, undefined);
+  // buildCatalog の映像トラック生成は start() と同じく mediaStream の存在を見る
+  control.mediaStream = {} as MediaStream;
+  const audioRecording = createRecordingSendPublisher();
+  const videoRecording = createRecordingSendPublisher();
+  control.audioPublisher = audioRecording.publisher;
+  control.videoPublisher = videoRecording.publisher;
+  // start() の publishCatalog と同じ順序で catalog と LOCMAF の encoder 状態を作る
+  const catalog = control.buildCatalog();
+  return {
+    publisher,
+    control,
+    errors,
+    audioSent: audioRecording.sent,
+    videoSent: videoRecording.sent,
+    catalog,
+    onCatalog,
+  };
+}
+
+/**
+ * テスト用の HEVCDecoderConfigurationRecord (hvcC) を作る
+ *
+ * profile 1 / level 3.1 / Main tier / constraint B0 で、VPS / SPS / PPS を 1 つずつ
+ * 持つ。NAL unit 自体はヘッダーと短い payload だけであり、デコードには使わない。
+ */
+function makeHevcHvcCTestFixture(): Uint8Array {
+  const arrays = [
+    { type: 32, nal: [0x40, 0x01, 0x0c, 0x01] },
+    { type: 33, nal: [0x42, 0x01, 0x01, 0x01] },
+    { type: 34, nal: [0x44, 0x01, 0xc1, 0x72] },
+  ];
+  const bytes: number[] = [
+    0x01,
+    0x01,
+    0x60,
+    0x00,
+    0x00,
+    0x00,
+    0xb0,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    93,
+    0xf0,
+    0x00,
+    0xfc,
+    0xfd,
+    0xf8,
+    0xf8,
+    0x00,
+    0x00,
+    0x03,
+    arrays.length,
+  ];
+  for (const array of arrays) {
+    bytes.push(0x80 | array.type, 0x00, 0x01, 0x00, array.nal.length, ...array.nal);
+  }
+  return Uint8Array.from(bytes);
+}
+
+/**
+ * LOCMAF の catalog から指定した role の track と CMAF Header 情報を取り出す
+ *
+ * initRef から inline の CMAF Header を解決し、parseCmafHeader で解析する経路を通す。
+ */
+function requireLocmafTrack(
+  catalog: CMSF.CmsfCatalog,
+  role: "audio" | "video",
+): { track: CMSF.CmsfCatalogTrack; trackInfo: LOCMAF.CmafTrackInfo } {
+  const track = catalog.tracks.find((candidate) => candidate.role === role);
+  if (track === undefined) {
+    throw new Error(`LOCMAF の catalog に ${role} track が無い`);
+  }
+  const { trackInfo } = CMSF.resolveCmsfTrackHeader(catalog, track);
+  return { track, trackInfo };
+}
+
+/**
+ * 送信された LOCMAF Object の payload を読み戻す
+ *
+ * 送信内容が LOCMAF の decodeObject で読めること (full / delta の別と effective な chunk) を
+ * 確認する。decodeObject は入力を変更しないため、呼び出し側が返した nextState を次の
+ * Object の decode に渡す。
+ */
+function decodeLocmafObject(
+  sent: { payload?: Uint8Array },
+  state: LOCMAF.GroupState,
+  trackInfo: LOCMAF.CmafTrackInfo,
+): {
+  headerKind: "full" | "delta";
+  chunk: LOCMAF.LocmafChunk;
+  nextState: LOCMAF.GroupState;
+} {
+  const payload = sent.payload;
+  if (payload === undefined) {
+    throw new Error("LOCMAF Object の payload が無い");
+  }
+  const decoded = LOCMAF.decodeObject(payload, state, trackInfo);
+  if (decoded.object.kind !== "chunk") {
+    throw new Error("LOCMAF の chunk Object を期待したが rawBoxes だった");
+  }
+  if (decoded.chunk === null) {
+    throw new Error("LOCMAF の chunk Object から effective 値が得られなかった");
+  }
+  return {
+    headerKind: decoded.object.header.kind,
+    chunk: decoded.chunk,
+    nextState: decoded.nextState,
+  };
+}
+
+/**
+ * 音声と映像の両方のトラックを持つ媒体ストリーム
+ *
+ * start() の LOCMAF catalog 構築では、取り出し経路が実際に流す形式が catalog とエンコーダーに
+ * 使われる。ここではマイクとカメラを模した設定を返す。
+ */
+function createAvMediaStream(): MediaStream {
+  return {
+    getAudioTracks: () => [{ getSettings: () => ({ sampleRate: 48_000, channelCount: 2 }) }],
+    getVideoTracks: () => [{ getSettings: () => ({ width: 640, height: 480 }) }],
+  } as unknown as MediaStream;
+}
+
+/**
+ * 映像と音声の WebCodecs 境界を同時に置き換える
+ *
+ * MediaStreamTrackProcessor は両者で共有するグローバルなので、後から置き換えた音声側を
+ * 先に戻してから映像側を戻す。node には WebCodecs が無いため、start() を最後まで駆動する
+ * テストでだけ使う。
+ */
+function replaceAvCodecBoundaries(): { restore: () => void } {
+  const video = replaceVideoCodecBoundary();
+  const audio = replaceAudioCodecBoundary();
+  return {
+    restore: () => {
+      audio.restore();
+      video.restore();
+    },
+  };
+}
+
+test("packaging を省略した MediaPublisher は従来の LOC catalog と Object properties を使う", () => {
+  // 既定の packaging が "loc" であること、LOC の catalog / initDataList / Object properties が
+  // LOCMAF の追加で変わらないことを確認する
+  const context = createPackagingTestContext({
+    audio: { codec: "opus", bitrate: 64_000, delivery: "subgroup" },
+    video: { codec: "vp8", bitrate: 1_000_000 },
+  });
+  assert.deepEqual(context.onCatalog, [context.catalog]);
+
+  // Catalog は MSF として encode / decode でき、LOC の track と object-property の
+  // initDataList を持つ
+  const decoded = decodeCatalogMessage(encodeCatalog(context.catalog as Catalog));
+  if (!("version" in decoded)) {
+    throw new Error("MSF の full catalog を期待したが delta update だった");
+  }
+  assert.equal(decoded.version, "draft-02");
+  const audioTrack = decoded.tracks.find((track) => track.role === "audio");
+  const videoTrack = decoded.tracks.find((track) => track.role === "video");
+  assert.isDefined(audioTrack);
+  assert.isDefined(videoTrack);
+  assert.equal(audioTrack?.packaging, "loc");
+  assert.equal(audioTrack?.packagingMetadata, "streamMapping=group");
+  assert.equal(audioTrack?.initRef, "audio-config");
+  assert.equal(videoTrack?.packaging, "loc");
+  assert.equal(videoTrack?.packagingMetadata, "streamMapping=group");
+  assert.equal(videoTrack?.initRef, "video-config");
+  assert.deepEqual(decoded.initDataList, [
+    { id: "audio-config", type: "object-property", data: "0x0f" },
+    { id: "video-config", type: "object-property", data: "0x0d" },
+  ]);
+
+  // Object properties は従来どおり TIMESTAMP などの LOC Properties を持つ
+  const { control, audioSent, videoSent } = context;
+  recordVideoEncode(control, 1000);
+  control.handleVideoEncodedChunk({
+    data: new Uint8Array([0x11]),
+    type: "key",
+    timestamp: 1000,
+    duration: 33_333,
+  });
+  recordAudioEncode(control, 1000);
+  control.handleAudioEncodedChunk({
+    data: new Uint8Array([0x22]),
+    type: "key",
+    timestamp: 1000,
+    duration: 20_000,
+  });
+  assert.equal(videoSent.length, 1);
+  assert.equal(audioSent.length, 1);
+  assert.isAbove(videoSent[0]?.properties?.length ?? 0, 0);
+  assert.isAbove(audioSent[0]?.properties?.length ?? 0, 0);
+  assert.isTrue(
+    (LOC.decodeVideoProperties(videoSent[0]?.properties ?? new Uint8Array(0)).timestamp ?? 0n) > 0n,
+  );
+  assert.isTrue(
+    (LOC.decodeAudioProperties(audioSent[0]?.properties ?? new Uint8Array(0)).timestamp ?? 0n) > 0n,
+  );
+});
+
+test("start: LOCMAF の catalog を CMSF として送り、onCatalog と getCatalog が同じ CMSF catalog を返す", async () => {
+  const boundary = replaceAvCodecBoundaries();
+  try {
+    const receivedCatalogs: MediaPublisherCatalog[] = [];
+    let catalogSent: ReturnType<typeof createRecordingSendPublisher>["sent"] = [];
+    const { publisher, errors } = createStartConnectHarness(
+      {
+        onCatalog: (catalog) => {
+          receivedCatalogs.push(catalog);
+        },
+      },
+      {
+        publisherOptions: {
+          namespace: ["live"],
+          packaging: "locmaf",
+          audio: { codec: "opus", bitrate: 64_000, delivery: "subgroup" },
+          video: { codec: "vp9", bitrate: 1_000_000, framerate: 30 },
+          targetLatency: 150,
+          renderGroup: 1,
+          altGroup: 2,
+          keyframeSpacing: 30,
+          useWorker: false,
+        },
+        createCatalogPublisher: () => {
+          const recording = createRecordingSendPublisher();
+          catalogSent = recording.sent;
+          return { publisher: recording.publisher, doneCount: recording.doneCount };
+        },
+      },
+    );
+
+    await publisher.start(createAvMediaStream());
+    assert.equal(errors.length, 0);
+    assert.equal(catalogSent.length, 1);
+    assert.isTrue(catalogSent[0]?.endOfSubgroup);
+    assert.equal(catalogSent[0]?.objectId, 0);
+    assert.equal(catalogSent[0]?.priority, PRIORITY_CATALOG);
+
+    // 送信された catalog は CMSF として decode でき、LOCMAF の track と inline の
+    // CMAF Header を持つ
+    const payload = catalogSent[0]?.payload;
+    if (payload === undefined) {
+      throw new Error("catalog Object の payload が無い");
+    }
+    const decodedCatalog = CMSF.decodeCmsfCatalog(payload);
+    assert.equal(decodedCatalog.version, "draft-02");
+    assert.equal(typeof decodedCatalog.generatedAt, "number");
+    assert.equal(decodedCatalog.tracks.length, 2);
+    const audioTrack = requireLocmafTrack(decodedCatalog, "audio");
+    const videoTrack = requireLocmafTrack(decodedCatalog, "video");
+    assert.equal(audioTrack.track.packaging, "locmaf");
+    assert.equal(audioTrack.track.packagingMetadata, "version=0.4");
+    assert.equal(audioTrack.track.initRef, "init-audio");
+    assert.equal(audioTrack.track.codec, "opus");
+    assert.equal(audioTrack.track.samplerate, 48_000);
+    assert.equal(audioTrack.track.channelConfig, "2");
+    assert.equal(audioTrack.track.targetLatency, 150);
+    assert.equal(audioTrack.track.renderGroup, 1);
+    assert.equal(videoTrack.track.packaging, "locmaf");
+    assert.equal(videoTrack.track.packagingMetadata, "version=0.4");
+    assert.equal(videoTrack.track.initRef, "init-video");
+    assert.equal(videoTrack.track.codec, "vp09.00.10.08");
+    assert.equal(videoTrack.track.width, 640);
+    assert.equal(videoTrack.track.height, 480);
+    assert.equal(videoTrack.track.framerate, 30);
+    assert.equal(videoTrack.track.altGroup, 2);
+    assert.equal(videoTrack.track.keyframeSpacing, 30);
+    assert.equal(videoTrack.track.targetLatency, 150);
+    assert.equal(videoTrack.track.renderGroup, 1);
+    // initDataList は inline の CMAF Header だけを持ち、initRef から解決できる
+    assert.equal(decodedCatalog.initDataList?.length, 2);
+    for (const entry of decodedCatalog.initDataList ?? []) {
+      assert.equal(entry.type, "inline");
+      assert.isAbove(entry.data.length, 0);
+    }
+    // CMAF Header は track_ID 1、timescale 1,000,000 で、映像 / 音声の hdlr が正しい
+    assert.equal(audioTrack.trackInfo.trackId, 1);
+    assert.equal(audioTrack.trackInfo.timescale, 1_000_000);
+    assert.isFalse(audioTrack.trackInfo.isVideo);
+    assert.equal(videoTrack.trackInfo.trackId, 1);
+    assert.equal(videoTrack.trackInfo.timescale, 1_000_000);
+    assert.isTrue(videoTrack.trackInfo.isVideo);
+
+    // getCatalog と onCatalog は同じ CMSF catalog instance を返す
+    const liveCatalog = publisher.getCatalog();
+    assert.isNotNull(liveCatalog);
+    assert.strictEqual(liveCatalog, receivedCatalogs[0]);
+    assert.equal(receivedCatalogs.length, 1);
+    const liveCmsf = liveCatalog as CMSF.CmsfCatalog;
+    assert.equal(liveCmsf.tracks.length, 2);
+    assert.equal(liveCmsf.tracks.find((track) => track.role === "audio")?.packaging, "locmaf");
+    assert.equal(liveCmsf.tracks.find((track) => track.role === "video")?.packaging, "locmaf");
+    assert.equal(liveCmsf.initDataList?.length, 2);
+    await publisher.close();
+  } finally {
+    boundary.restore();
+  }
+});
+
+test("start: LOCMAF H.265 は最初のキーフレームの hvcC で catalog を作り、その後に映像 Object を送る", async () => {
+  const videoBoundary = replaceVideoCodecBoundary();
+  let publisher: MediaPublisherImpl | null = null;
+  try {
+    const videoRecording = createRecordingSendPublisher();
+    const catalogRecording = createRecordingSendPublisher();
+    const catalogs: MediaPublisherCatalog[] = [];
+    let videoSentAtCatalogSend = -1;
+    const originalCatalogSend = catalogRecording.publisher.sendObject.bind(
+      catalogRecording.publisher,
+    );
+    catalogRecording.publisher.sendObject = async (params) => {
+      // catalog を送る時点で映像 Object がまだ送られていないことを記録する
+      videoSentAtCatalogSend = videoRecording.sent.length;
+      return originalCatalogSend(params);
+    };
+    const mediaPublishers = new Map<string, Publisher>([["video", videoRecording.publisher]]);
+    const harness = createStartConnectHarness(
+      {
+        onCatalog: (catalog) => {
+          catalogs.push(catalog);
+        },
+      },
+      {
+        createCatalogPublisher: () => ({
+          publisher: catalogRecording.publisher,
+          doneCount: catalogRecording.doneCount,
+        }),
+        mediaPublishers,
+        publisherOptions: {
+          namespace: ["live"],
+          packaging: "locmaf",
+          video: { codec: "h265", bitrate: 1_000_000, framerate: 30 },
+          useWorker: false,
+        },
+      },
+    );
+    publisher = harness.publisher;
+    let startFailure: unknown = null;
+    const startPromise = harness.publisher
+      .start(createVideoMediaStream())
+      .catch((error: unknown) => {
+        startFailure = error;
+        throw error;
+      });
+    // 開始が失敗した場合に unhandled rejection として残さない (成功時は下で await する)
+    void startPromise.catch(() => {});
+
+    const internal = harness.publisher as unknown as PublisherPackagingControl & {
+      locmafHevcInit: { description: Uint8Array | null } | null;
+    };
+    const deadline = Date.now() + 1_000;
+    while (internal.locmafHevcInit === null) {
+      if (startFailure !== null) {
+        await startPromise;
+      }
+      if (Date.now() > deadline) {
+        throw new Error("LOCMAF H.265 の初期化待ちに到達しなかった");
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    }
+    assert.isNotNull(internal.locmafHevcInit);
+
+    // 最初のキーフレームを直接渡す (このテストでは WebCodecs の encoder 出力の代わりに
+    // 最初の出力を注入する。catalog はこの description から作られる)
+    recordVideoEncode(internal, 1_000);
+    internal.handleVideoEncodedChunk({
+      data: Uint8Array.of(0xaa),
+      type: "key",
+      timestamp: 1_000,
+      duration: null,
+      description: makeHevcHvcCTestFixture(),
+    });
+    await startPromise;
+    assert.equal(harness.errors.length, 0);
+    assert.equal(
+      videoSentAtCatalogSend,
+      0,
+      "catalog を送る時点で映像 Object がまだ送られていないこと",
+    );
+    assert.equal(
+      videoRecording.sent.length,
+      1,
+      "catalog の送信後に、保持していた最初のキーフレームが 1 つ送られること",
+    );
+    assert.equal(videoRecording.sent[0]?.objectId, 0, "最初の映像 Object が Group 先頭であること");
+    assert.equal(catalogs.length, 1, "catalog が 1 回だけ通知されること");
+    const catalog = catalogs[0];
+    if (catalog === undefined || !("initDataList" in catalog)) {
+      throw new Error("LOCMAF の CMSF catalog が通知されなかった");
+    }
+    const videoTrack = catalog.tracks.find((track) => track.role === "video");
+    assert.equal(
+      videoTrack?.codec,
+      "hvc1.1.6.L93.B0",
+      "catalog の映像 codec が hvcC から導出した値であること",
+    );
+    assert.isAbove(catalog.initDataList?.length ?? 0, 0, "inline の CMAF Header が載ること");
+  } finally {
+    await publisher?.close().catch(() => {});
+    videoBoundary.restore();
+  }
+});
+
+test("start: LOCMAF は対応外の codec を接続前に拒否する", async () => {
+  // 映像は VP9 / AV1 / H.265 だけ、音声は Opus / AAC-LC だけを LOCMAF で受理する。対応外の
+  // codec は接続前に拒否し、relay に publish を作らず onError も通知しない
+  for (const codec of ["vp8", "h264"] as const) {
+    const { publisher, errors, opened } = createStartConnectHarness(undefined, {
+      publisherOptions: {
+        namespace: ["live"],
+        packaging: "locmaf",
+        video: { codec, bitrate: 1_000_000 },
+      },
+    });
+    const failure = await publisher.start(createVideoMediaStream()).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    assert.instanceOf(failure, Error);
+    assert.equal(
+      (failure as Error).message,
+      `LOCMAF publishing supports VP9, AV1, and H.265 video, got codec '${codec}'`,
+    );
+    assert.equal(opened.length, 0, "接続前に拒否すること");
+    assert.equal(errors.length, 0);
+    assert.equal(publisher.state, "created");
+  }
+
+  // AudioCodecType の型では opus / aac だけだが、実行時に別の文字列が渡された場合も
+  // 接続前に拒否する
+  const unsupportedAudio = { codec: "flac" as unknown as AudioCodecType, bitrate: 64_000 };
+  const { publisher, errors, opened } = createStartConnectHarness(undefined, {
+    publisherOptions: {
+      namespace: ["live"],
+      packaging: "locmaf",
+      audio: unsupportedAudio,
+    },
+  });
+  const failure = await publisher
+    .start(createAudioMediaStream({ sampleRate: 48_000, channelCount: 2 }))
+    .then(
+      () => null,
+      (error: unknown) => error,
+    );
+  assert.instanceOf(failure, Error);
+  assert.equal(
+    (failure as Error).message,
+    "LOCMAF publishing supports Opus and AAC-LC audio, got codec 'flac'",
+  );
+  assert.equal(opened.length, 0, "接続前に拒否すること");
+  assert.equal(errors.length, 0);
+  assert.equal(publisher.state, "created");
+});
+
+test("LOCMAF: 映像は Group 先頭が full / それ以外が delta、音声は常に full で Properties を持たない", () => {
+  const context = createPackagingTestContext({
+    packaging: "locmaf",
+    audio: { codec: "opus", bitrate: 64_000, delivery: "subgroup" },
+    video: { codec: "vp9", bitrate: 1_000_000, framerate: 30 },
+  });
+  const { control, audioSent, videoSent, catalog } = context;
+  const cmsfCatalog = catalog as CMSF.CmsfCatalog;
+  const { trackInfo: audioTrackInfo } = requireLocmafTrack(cmsfCatalog, "audio");
+  const { trackInfo: videoTrackInfo } = requireLocmafTrack(cmsfCatalog, "video");
+  const initialVideoGroupId = control.videoGroupId;
+  const initialAudioGroupId = control.audioGroupId;
+  // 壁時計の対応と共通原点をテストから決め、相対時刻を timestamp と同じにする
+  const wallBaseMs = 1_790_000_000_000;
+  const wallBaseMicros = BigInt(wallBaseMs) * 1000n;
+  control.locmafTimelineOriginMicros = wallBaseMicros;
+  control.videoWallClock.observe(0, wallBaseMs);
+  control.audioTimestampClock.record(wallBaseMicros, 0);
+
+  // 映像: キーフレームで新しい Group を始め、Group の先頭は full、続く delta は delta にする。
+  // 次のキーフレームでは新しい Group の先頭として再び full にする
+  recordVideoEncode(control, 1000);
+  control.handleVideoEncodedChunk({
+    data: new Uint8Array([0x01]),
+    type: "key",
+    timestamp: 1000,
+    duration: null,
+  });
+  recordVideoEncode(control, 34_333);
+  control.handleVideoEncodedChunk({
+    data: new Uint8Array([0x02]),
+    type: "delta",
+    timestamp: 34_333,
+    duration: null,
+  });
+  recordVideoEncode(control, 67_666);
+  control.handleVideoEncodedChunk({
+    data: new Uint8Array([0x03]),
+    type: "key",
+    timestamp: 67_666,
+    duration: 33_333,
+  });
+
+  // 音声: 1 chunk = 1 Object = 1 Group なので、毎回 Group の先頭の full Object になる
+  recordAudioEncode(control, 0);
+  control.handleAudioEncodedChunk({
+    data: new Uint8Array([0xaa]),
+    type: "key",
+    timestamp: 0,
+    duration: null,
+  });
+  recordAudioEncode(control, 20_000);
+  control.handleAudioEncodedChunk({
+    data: new Uint8Array([0xbb]),
+    type: "key",
+    timestamp: 20_000,
+    duration: null,
+  });
+
+  assert.equal(context.errors.length, 0);
+  assert.equal(videoSent.length, 3);
+
+  // 1 つ目は full。duration が null なので framerate 30 の 33333 マイクロ秒を使う
+  const firstVideo = decodeLocmafObject(
+    videoSent[0] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    videoTrackInfo,
+  );
+  assert.equal(firstVideo.headerKind, "full");
+  assert.deepEqual(firstVideo.chunk.sampleDurations, [33_333]);
+  assert.equal(firstVideo.chunk.baseMediaDecodeTime, 0n);
+  assert.deepEqual(firstVideo.chunk.compositionTimeOffsets, [1000]);
+
+  // 2 つ目は delta。前の Object の状態を渡して decode できる
+  const secondVideo = decodeLocmafObject(
+    videoSent[1] as { payload?: Uint8Array },
+    firstVideo.nextState,
+    videoTrackInfo,
+  );
+  assert.equal(secondVideo.headerKind, "delta");
+  assert.deepEqual(secondVideo.chunk.sampleDurations, [33_333]);
+  assert.equal(secondVideo.chunk.baseMediaDecodeTime, 33_333n);
+  assert.deepEqual(secondVideo.chunk.compositionTimeOffsets, [1000]);
+
+  // 3 つ目は新しい Group の先頭なので full。decode time は配信を通して進む
+  const thirdVideo = decodeLocmafObject(
+    videoSent[2] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    videoTrackInfo,
+  );
+  assert.equal(thirdVideo.headerKind, "full");
+  assert.deepEqual(thirdVideo.chunk.sampleDurations, [33_333]);
+  assert.equal(thirdVideo.chunk.baseMediaDecodeTime, 66_666n);
+  assert.deepEqual(thirdVideo.chunk.compositionTimeOffsets, [1000]);
+
+  for (const object of videoSent) {
+    assert.equal(object.properties?.length, 0, "LOCMAF の映像 Object は Properties を持たない");
+  }
+  assert.equal(videoSent[0]?.groupId, initialVideoGroupId);
+  assert.equal(videoSent[0]?.objectId, 0);
+  assert.equal(videoSent[1]?.groupId, initialVideoGroupId);
+  assert.equal(videoSent[1]?.objectId, 1);
+  assert.equal(videoSent[2]?.groupId, initialVideoGroupId + 1);
+  assert.equal(videoSent[2]?.objectId, 0);
+  assert.equal(videoSent[0]?.priority, PRIORITY_VIDEO_KEY);
+  assert.equal(videoSent[1]?.priority, PRIORITY_VIDEO_DELTA);
+  assert.equal(videoSent[2]?.priority, PRIORITY_VIDEO_KEY);
+  assert.equal(context.publisher.getStats().video?.keyFramesSent, 2);
+  assert.equal(context.publisher.getStats().video?.framesSent, 3);
+  // keyframeSpacing と比較できる Group ごとの Object 数も LOC と同じ規則で数える
+  assert.equal(context.publisher.getStats().video?.objectsInPreviousGroup, 2);
+  assert.equal(context.publisher.getStats().video?.objectsInCurrentGroup, 1);
+
+  // 音声は 1 chunk = 1 Group の full Object。duration が null なので Opus の 20 ms を使う
+  assert.equal(audioSent.length, 2);
+  const firstAudio = decodeLocmafObject(
+    audioSent[0] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    audioTrackInfo,
+  );
+  assert.equal(firstAudio.headerKind, "full");
+  assert.deepEqual(firstAudio.chunk.sampleDurations, [20_000]);
+  assert.equal(firstAudio.chunk.baseMediaDecodeTime, 0n);
+  assert.deepEqual(firstAudio.chunk.compositionTimeOffsets, [0]);
+  const secondAudio = decodeLocmafObject(
+    audioSent[1] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    audioTrackInfo,
+  );
+  assert.equal(secondAudio.headerKind, "full");
+  assert.deepEqual(secondAudio.chunk.sampleDurations, [20_000]);
+  assert.equal(secondAudio.chunk.baseMediaDecodeTime, 20_000n);
+  assert.deepEqual(secondAudio.chunk.compositionTimeOffsets, [0]);
+  for (const object of audioSent) {
+    assert.equal(object.properties?.length, 0, "LOCMAF の音声 Object は Properties を持たない");
+    assert.isTrue(object.endOfSubgroup);
+    assert.equal(object.priority, PRIORITY_AUDIO);
+  }
+  assert.equal(audioSent[0]?.groupId, initialAudioGroupId);
+  assert.equal(audioSent[0]?.objectId, 0);
+  assert.equal(audioSent[1]?.groupId, initialAudioGroupId + 1);
+  assert.equal(audioSent[1]?.objectId, 0);
+  assert.equal(context.publisher.getStats().audio?.framesSent, 2);
+  // 配送方式が Subgroup の設定なので警告は出さない
+  assert.isFalse(control.locmafAudioSubgroupWarned);
+});
+
+test("LOCMAF: 音声は datagram 設定でも Subgroup で送り、警告を配信ごとに 1 回だけ出す", () => {
+  const context = createPackagingTestContext({
+    packaging: "locmaf",
+    audio: { codec: "opus", bitrate: 64_000 },
+  });
+  const { control, audioSent } = context;
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]): void => {
+    warnings.push(args.map(String).join(" "));
+  };
+  try {
+    recordAudioEncode(control, 0);
+    control.handleAudioEncodedChunk({
+      data: new Uint8Array([0x01]),
+      type: "key",
+      timestamp: 0,
+      duration: 20_000,
+    });
+    recordAudioEncode(control, 20_000);
+    control.handleAudioEncodedChunk({
+      data: new Uint8Array([0x02]),
+      type: "key",
+      timestamp: 20_000,
+      duration: 20_000,
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(context.errors.length, 0);
+  assert.equal(audioSent.length, 2);
+  for (const object of audioSent) {
+    // Subgroup の sendObject に渡り、datagram の送信経路は使われない
+    assert.isTrue(object.endOfSubgroup);
+    assert.equal(object.properties?.length, 0);
+    assert.equal(object.objectId, 0);
+  }
+  // 2 chunk 送っても警告は 1 回だけ
+  assert.equal(warnings.length, 1);
+  assert.isTrue(warnings[0]?.includes("LOCMAF"));
+  assert.isTrue(warnings[0]?.includes("subgroup"));
+  assert.isTrue(warnings[0]?.includes("datagram"));
+  assert.isTrue(control.locmafAudioSubgroupWarned);
+  // 送信された payload は音声の LOCMAF Object として読める
+  const cmsfCatalog = context.catalog as CMSF.CmsfCatalog;
+  const { trackInfo: audioTrackInfo } = requireLocmafTrack(cmsfCatalog, "audio");
+  const decoded = decodeLocmafObject(
+    audioSent[0] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    audioTrackInfo,
+  );
+  assert.equal(decoded.headerKind, "full");
+});
+
+test("LOCMAF: AAC-LC の catalog と CMAF Header を作り、duration が無い音声に 1024 サンプルの長さを使う", () => {
+  // 音声の初期対応 codec のもう一方 (AAC-LC) を、CMAF Header の生成から Object の
+  // duration フォールバックまで通す。Catalog の codec は encoder config と同じ
+  // mp4a.40.2 になり、CMAF Header の track 情報も音声として解析できる
+  const context = createPackagingTestContext({
+    packaging: "locmaf",
+    audio: { codec: "aac", bitrate: 64_000, delivery: "subgroup" },
+  });
+  const cmsfCatalog = context.catalog as CMSF.CmsfCatalog;
+  const { track, trackInfo } = requireLocmafTrack(cmsfCatalog, "audio");
+  assert.equal(track.codec, "mp4a.40.2");
+  assert.equal(track.samplerate, 48_000);
+  assert.equal(track.channelConfig, "2");
+  assert.isFalse(trackInfo.isVideo);
+  assert.equal(trackInfo.timescale, 1_000_000);
+  assert.equal(cmsfCatalog.initDataList?.[0]?.type, "inline");
+
+  const { control, audioSent } = context;
+  recordAudioEncode(control, 0);
+  control.handleAudioEncodedChunk({
+    data: new Uint8Array([0xaa]),
+    type: "key",
+    timestamp: 0,
+    duration: null,
+  });
+  const decoded = decodeLocmafObject(
+    audioSent[0] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    trackInfo,
+  );
+  // 48 kHz の AAC-LC は 1024 サンプル = 21333 マイクロ秒 (端数は四捨五入)
+  assert.deepEqual(decoded.chunk.sampleDurations, [21_333]);
+});
+
+test("LOCMAF: 音声と映像は壁時計の共通原点を引いたタイムラインで A/V の位置関係を保つ", () => {
+  const context = createPackagingTestContext({
+    packaging: "locmaf",
+    audio: { codec: "opus", bitrate: 64_000, delivery: "subgroup" },
+    video: { codec: "vp9", bitrate: 1_000_000 },
+  });
+  const { control, audioSent, videoSent, catalog } = context;
+  const cmsfCatalog = catalog as CMSF.CmsfCatalog;
+  const { trackInfo: audioTrackInfo } = requireLocmafTrack(cmsfCatalog, "audio");
+  const { trackInfo: videoTrackInfo } = requireLocmafTrack(cmsfCatalog, "video");
+  // 共通原点を 1,790,000,000,000 ms に固定し、音声は原点から 250 ms、映像は 500 ms の
+  // sample を送る。両 track の presentation time が同じ原点からの位置を表すこと
+  const wallBaseMs = 1_790_000_000_000;
+  const originMicros = BigInt(wallBaseMs) * 1000n;
+  control.locmafTimelineOriginMicros = originMicros;
+  control.videoWallClock.observe(0, wallBaseMs);
+  control.audioTimestampClock.record(originMicros, 0);
+
+  recordAudioEncode(control, 250_000);
+  control.handleAudioEncodedChunk({
+    data: new Uint8Array([0xaa]),
+    type: "key",
+    timestamp: 250_000,
+    duration: 20_000,
+  });
+  recordVideoEncode(control, 500_000);
+  control.handleVideoEncodedChunk({
+    data: new Uint8Array([0x01]),
+    type: "key",
+    timestamp: 500_000,
+    duration: 33_333,
+  });
+
+  const audioChunk = decodeLocmafObject(
+    audioSent[0] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    audioTrackInfo,
+  ).chunk;
+  const videoChunk = decodeLocmafObject(
+    videoSent[0] as { payload?: Uint8Array },
+    new LOCMAF.GroupState(),
+    videoTrackInfo,
+  ).chunk;
+  const audioPresentation =
+    Number(audioChunk.baseMediaDecodeTime) + (audioChunk.compositionTimeOffsets[0] ?? 0);
+  const videoPresentation =
+    Number(videoChunk.baseMediaDecodeTime) + (videoChunk.compositionTimeOffsets[0] ?? 0);
+  assert.equal(audioPresentation, 250_000);
+  assert.equal(videoPresentation, 500_000);
+  // 音声と映像の差が壁時計の差 (250 ms) と一致する
+  assert.equal(videoPresentation - audioPresentation, 250_000);
+  // CTO は signed 32 bit に収まる
+  const audioCto = audioChunk.compositionTimeOffsets[0] ?? 0;
+  const videoCto = videoChunk.compositionTimeOffsets[0] ?? 0;
+  assert.isAtLeast(audioCto, -0x8000_0000);
+  assert.isAtMost(audioCto, 0x7fff_ffff);
+  assert.isAtLeast(videoCto, -0x8000_0000);
+  assert.isAtMost(videoCto, 0x7fff_ffff);
+});
+
+test("createPublishers: LOCMAF の catalog を gzip 圧縮し、PAUSED 1→0 で同じ CMSF catalog を送り直す", async () => {
+  const errors: Error[] = [];
+  const receivedCatalogs: MediaPublisherCatalog[] = [];
+  const publisher = new MediaPublisherImpl(
+    "moqt://example.com/live",
+    {
+      namespace: ["live"],
+      packaging: "locmaf",
+      audio: { codec: "opus", bitrate: 64_000, delivery: "subgroup" },
+      catalogCompression: "gzip",
+    },
+    {
+      onError: (error) => {
+        errors.push(error);
+      },
+      onCatalog: (catalog) => {
+        receivedCatalogs.push(catalog);
+      },
+    },
+  );
+  const control = publisher as unknown as PublisherPackagingCatalogControl;
+  control.currentState = "publishing";
+  control.resolvedAudio = resolveAudioPublishSettings({
+    codec: "opus",
+    bitrate: 64_000,
+    delivery: "subgroup",
+  });
+  control.mediaStream = {} as MediaStream;
+  const { publisher: catalogPublisher, sent: catalogSent } = createRecordingSendPublisher();
+  const { publisher: audioPublisher } = createRecordingSendPublisher();
+  const publishers = new Map<string, Publisher>([
+    [CATALOG_TRACK_NAME, catalogPublisher],
+    ["audio", audioPublisher],
+  ]);
+  const { session, callbacksByTrack } = createPublishRecordingSession(publishers);
+  control.session = session;
+
+  await control.createPublishers();
+  await control.publishCatalog();
+  assert.equal(errors.length, 0);
+  assert.equal(catalogSent.length, 1);
+  const firstObject = catalogSent[0];
+  if (firstObject?.payload === undefined) {
+    throw new Error("LOCMAF catalog の payload が無い");
+  }
+  assert.isTrue(firstObject.endOfSubgroup);
+  assert.equal(firstObject.objectId, 0);
+  // gzip の Object property と展開後の CMSF catalog を LOC と同じ規則で扱う
+  const properties = decodeObjectPropertiesTolerant(
+    firstObject.properties ?? new Uint8Array(0),
+  ).properties;
+  assert.equal(
+    properties.find((property) => property.id === MSFPropertyId.MSF_COMPRESSION)?.value,
+    1n,
+  );
+  const firstCatalog = CMSF.decodeCmsfCatalog(await decompressGzip(firstObject.payload));
+  assert.equal(firstCatalog.tracks.length, 1);
+  assert.equal(firstCatalog.tracks[0]?.packaging, "locmaf");
+  assert.equal(firstCatalog.tracks[0]?.packagingMetadata, "version=0.4");
+  assert.equal(firstCatalog.tracks[0]?.role, "audio");
+  assert.equal(typeof firstCatalog.generatedAt, "number");
+  // onCatalog と getCatalog は初回送信で作った同じ CMSF catalog instance を返す
+  assert.equal(receivedCatalogs.length, 1);
+  assert.strictEqual(receivedCatalogs[0], publisher.getCatalog());
+  assert.strictEqual(control.currentCatalog, receivedCatalogs[0]);
+
+  // PAUSED 1→0 の送り直しは新しい Group の先頭 Object に同じ catalog を載せる
+  const groupIdBeforeRepublish = firstObject.groupId;
+  callbacksByTrack.get(CATALOG_TRACK_NAME)?.onPausedChange?.(false);
+  await sleep(20);
+  assert.equal(errors.length, 0);
+  assert.equal(catalogSent.length, 2);
+  assert.isAbove(catalogSent[1]?.groupId ?? 0, groupIdBeforeRepublish);
+  assert.equal(catalogSent[1]?.objectId, 0);
+  assert.isTrue(catalogSent[1]?.endOfSubgroup);
+  // 送り直しでは catalog を組み立て直さない (generatedAt も同じ)
+  assert.strictEqual(control.currentCatalog, receivedCatalogs[0]);
+  assert.equal(receivedCatalogs.length, 1);
+  const secondPayload = catalogSent[1]?.payload;
+  if (secondPayload === undefined) {
+    throw new Error("送り直した LOCMAF catalog の payload が無い");
+  }
+  const secondCatalog = CMSF.decodeCmsfCatalog(await decompressGzip(secondPayload));
+  assert.deepEqual(secondCatalog, firstCatalog);
+  await publisher.close();
+});
+
+test("start: LOCMAF の encoder 状態は start ごとに初期化され、stop 後の再 start に持ち越さない", async () => {
+  const boundary = replaceAudioCodecBoundary();
+  try {
+    const stream = createAudioMediaStream({ sampleRate: 48_000, channelCount: 2 });
+    const mediaPublishers = new Map<string, Publisher>();
+    const firstRecording = createRecordingSendPublisher();
+    mediaPublishers.set("audio", firstRecording.publisher);
+    const receivedCatalogs: MediaPublisherCatalog[] = [];
+    const { publisher, control, errors } = createStartConnectHarness(
+      {
+        onCatalog: (catalog) => {
+          receivedCatalogs.push(catalog);
+        },
+      },
+      {
+        publisherOptions: {
+          namespace: ["live"],
+          packaging: "locmaf",
+          audio: { codec: "opus", bitrate: 64_000, delivery: "subgroup" },
+          useWorker: false,
+        },
+        mediaPublishers,
+      },
+    );
+    const internal = control as unknown as PublisherPackagingControl;
+
+    await publisher.start(stream);
+    assert.equal(publisher.state, "publishing");
+    assert.equal(errors.length, 0);
+    const firstCatalog = publisher.getCatalog();
+    assert.isNotNull(firstCatalog);
+    const firstAudio = requireLocmafTrack(firstCatalog as CMSF.CmsfCatalog, "audio");
+    recordAudioEncode(internal, 0);
+    internal.handleAudioEncodedChunk({
+      data: new Uint8Array([0x01]),
+      type: "key",
+      timestamp: 0,
+      duration: 20_000,
+    });
+    assert.equal(firstRecording.sent.length, 1);
+    const firstChunk = decodeLocmafObject(
+      firstRecording.sent[0] as { payload?: Uint8Array },
+      new LOCMAF.GroupState(),
+      firstAudio.trackInfo,
+    );
+    assert.equal(firstChunk.headerKind, "full");
+    assert.equal(firstChunk.chunk.sequenceNumber, 0);
+    assert.equal(firstChunk.chunk.baseMediaDecodeTime, 0n);
+
+    await publisher.stop();
+    assert.equal(publisher.state, "stopped");
+
+    // 再 start は新しい catalog と encoder 状態を作る
+    const secondRecording = createRecordingSendPublisher();
+    mediaPublishers.set("audio", secondRecording.publisher);
+    await publisher.start(stream);
+    assert.equal(publisher.state, "publishing");
+    assert.equal(errors.length, 0);
+    const secondCatalog = publisher.getCatalog();
+    assert.isNotNull(secondCatalog);
+    assert.notStrictEqual(secondCatalog, firstCatalog);
+    const secondAudio = requireLocmafTrack(secondCatalog as CMSF.CmsfCatalog, "audio");
+    recordAudioEncode(internal, 0);
+    internal.handleAudioEncodedChunk({
+      data: new Uint8Array([0x02]),
+      type: "key",
+      timestamp: 0,
+      duration: 20_000,
+    });
+    assert.equal(secondRecording.sent.length, 1);
+    const secondChunk = decodeLocmafObject(
+      secondRecording.sent[0] as { payload?: Uint8Array },
+      new LOCMAF.GroupState(),
+      secondAudio.trackInfo,
+    );
+    assert.equal(secondChunk.headerKind, "full");
+    // 前の配信の sequence number と decode time を持ち越さない
+    assert.equal(secondChunk.chunk.sequenceNumber, 0);
+    assert.equal(secondChunk.chunk.baseMediaDecodeTime, 0n);
+    assert.equal(receivedCatalogs.length, 2);
+    await publisher.close();
+  } finally {
+    boundary.restore();
+  }
 });

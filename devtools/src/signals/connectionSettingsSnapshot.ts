@@ -4,6 +4,7 @@ import type {
   AudioSourceType,
   CodecType,
   DevtoolsMode,
+  PublisherPackaging,
   VideoSourceType,
 } from "../types";
 import { maskC4mValue } from "../utils/c4m";
@@ -37,6 +38,8 @@ export interface ConnectionSettingsSnapshot {
   /** Event Timeline の GZIP 圧縮を有効にするか */
   eventTimelineCompression: boolean;
   codec: CodecType;
+  /** Publisher がメディアトラックを送るときの Object packaging。既定は loc */
+  packaging: PublisherPackaging;
   videoSource: VideoSourceType;
   /** 選んだカメラの deviceId。既定は空文字列 (ブラウザが選ぶ) */
   cameraDeviceId: string;
@@ -108,6 +111,7 @@ export function buildConnectionSettingsSnapshot(): ConnectionSettingsSnapshot {
     audioTrackName: settings.audioTrackName.value,
     eventTimelineCompression: settings.eventTimelineCompression.value,
     codec: settings.codec.value,
+    packaging: settings.packaging.value,
     videoSource: settings.videoSource.value,
     cameraDeviceId: settings.selectedCameraDeviceId.value,
     resolution: settings.resolution.value,

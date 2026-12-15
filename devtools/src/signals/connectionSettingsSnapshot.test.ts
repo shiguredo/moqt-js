@@ -13,6 +13,7 @@ function resetSettingSignals(): void {
   settings.audioTrackName.value = "audio";
   settings.eventTimelineCompression.value = true;
   settings.codec.value = "vp8";
+  settings.packaging.value = "loc";
   settings.videoSource.value = "dummy";
   settings.selectedCameraDeviceId.value = "";
   settings.resolution.value = "1280x720";
@@ -55,6 +56,7 @@ test("buildConnectionSettingsSnapshot: 接続に使う設定をそのまま写�
   settings.audioTrackName.value = "mic";
   settings.eventTimelineCompression.value = false;
   settings.codec.value = "h265";
+  settings.packaging.value = "locmaf";
   settings.videoSource.value = "camera";
   settings.selectedCameraDeviceId.value = "camera-1";
   settings.resolution.value = "1920x1080";
@@ -91,6 +93,7 @@ test("buildConnectionSettingsSnapshot: 接続に使う設定をそのまま写�
     assert.equal(snapshot.audioTrackName, "mic");
     assert.isFalse(snapshot.eventTimelineCompression);
     assert.equal(snapshot.codec, "h265");
+    assert.equal(snapshot.packaging, "locmaf");
     assert.equal(snapshot.videoSource, "camera");
     assert.equal(snapshot.cameraDeviceId, "camera-1");
     assert.equal(snapshot.resolution, "1920x1080");

@@ -3,6 +3,7 @@ import { MAX_PRE_DECODE_DELAY_MS } from "../../../src/playout/preDecodeDelay";
 import { AuthorizationTokenAliasType, C4M } from "moqt-js";
 import {
   applyC4mFromUrl,
+  applyPublisherPreset,
   applyRelayUriInput,
   setServerUrlCandidates,
   audioTrackNameLocked,
@@ -12,6 +13,7 @@ import {
   authorizationTokenType,
   authorizationTokenValue,
   buildAuthorizationToken,
+  bitrate,
   buildConnectUrl,
   buildCopyQueryString,
   buildQueryString,
@@ -20,6 +22,7 @@ import {
   catalogSubscriptionTimeout,
   CATALOG_SUBSCRIPTION_TIMEOUTS,
   clearImportedC4mToken,
+  codec,
   discardImportedC4mToken,
   enabledServerUrlCandidateUrls,
   eventTimelineCompression,
@@ -37,6 +40,7 @@ import {
   namespaceArray,
   namespaceLocked,
   namespaceProblem,
+  packaging,
   refreshMsfFragmentSettings,
   renderGroup,
   requireConnectNamespace,
@@ -46,6 +50,10 @@ import {
   RENDER_GROUP_OPTIONS,
   resolveAudioBitrateForCodec,
   resolveOptionNumber,
+  SHAKA_PLAYER_LOC_PRESET,
+  SHAKA_PLAYER_LOCMAF_AV1_PRESET,
+  SHAKA_PLAYER_LOCMAF_H265_PRESET,
+  SHAKA_PLAYER_LOCMAF_VP9_PRESET,
   connectTargetProblem,
   moqtUriDisplayValue,
   serverUrlCandidates,
@@ -57,6 +65,7 @@ import {
   audioBitrate,
   audioCodec,
   audioEchoCancellation,
+  audioRedundancy,
   audioNoiseSuppression,
   audioSource,
   audioDelivery,
@@ -582,6 +591,99 @@ test("buildQueryString: audioDelivery=subgroup を URL で往復でき、未知�
   initFromUrl("audioDelivery=stream");
   assert.equal(audioDelivery.value, "subgroup");
   audioDelivery.value = "datagram";
+});
+
+// Publisher の packaging の既定は LOC
+test("packaging: default is loc", () => {
+  assert.equal(packaging.value, "loc");
+});
+
+// Publisher の packaging。既定の LOC は URL に載せず、LOCMAF を選んだときだけ
+// packaging=locmaf として往復する。許可リストに無い値は既定の LOC に戻す
+test("initFromUrl / buildQueryString: round-trips packaging=locmaf and resets unknown values to loc", () => {
+  packaging.value = "loc";
+  assert.isNull(new URLSearchParams(buildQueryString()).get("packaging"));
+
+  packaging.value = "locmaf";
+  const params = new URLSearchParams(buildQueryString());
+  assert.equal(params.get("packaging"), "locmaf");
+
+  // 既定の LOC に戻してから共有 URL を開き、LOCMAF が復元されることを確かめる
+  packaging.value = "loc";
+  initFromUrl(params.toString());
+  assert.equal(packaging.value, "locmaf");
+
+  // 許可リストに無い値は、現在値 (LOCMAF) に関係なく既定の LOC に戻す
+  initFromUrl("packaging=cmaf");
+  assert.equal(packaging.value, "loc");
+
+  // 明示的な packaging=loc も復元できる
+  packaging.value = "locmaf";
+  initFromUrl("packaging=loc");
+  assert.equal(packaging.value, "loc");
+});
+
+test("applyPublisherPreset: applies the Shaka Player presets without changing other settings", () => {
+  const original = {
+    packaging: packaging.value,
+    codec: codec.value,
+    audioCodec: audioCodec.value,
+    audioDelivery: audioDelivery.value,
+    videoSource: videoSource.value,
+    audioSource: audioSource.value,
+    bitrate: bitrate.value,
+    audioBitrate: audioBitrate.value,
+    audioRedundancy: audioRedundancy.value,
+    keyframeInterval: keyframeInterval.value,
+  };
+  try {
+    // 入力元、ビットレート、キーフレーム間隔は preset の対象外である。
+    videoSource.value = "none";
+    audioSource.value = "none";
+    bitrate.value = 1_000_000;
+    audioBitrate.value = 128_000;
+    audioRedundancy.value = 2;
+    keyframeInterval.value = 2;
+
+    const cases = [
+      { preset: SHAKA_PLAYER_LOCMAF_VP9_PRESET, packaging: "locmaf", videoCodec: "vp9" },
+      { preset: SHAKA_PLAYER_LOCMAF_AV1_PRESET, packaging: "locmaf", videoCodec: "av1" },
+      { preset: SHAKA_PLAYER_LOCMAF_H265_PRESET, packaging: "locmaf", videoCodec: "h265" },
+      { preset: SHAKA_PLAYER_LOC_PRESET, packaging: "loc", videoCodec: "av1" },
+    ] as const;
+    for (const entry of cases) {
+      // 適用先と別の値にしてから適用し、packaging と映像 codec が切り替わることを確かめる。
+      packaging.value = entry.packaging === "locmaf" ? "loc" : "locmaf";
+      codec.value = entry.videoCodec === "vp9" ? "h264" : "vp9";
+      audioCodec.value = "aac";
+      audioDelivery.value = "datagram";
+
+      applyPublisherPreset(entry.preset);
+
+      assert.equal(packaging.value, entry.packaging);
+      assert.equal(codec.value, entry.videoCodec);
+      assert.equal(audioCodec.value, "opus");
+      assert.equal(audioDelivery.value, "subgroup");
+    }
+
+    assert.equal(videoSource.value, "none");
+    assert.equal(audioSource.value, "none");
+    assert.equal(bitrate.value, 1_000_000);
+    assert.equal(audioBitrate.value, 128_000);
+    assert.equal(audioRedundancy.value, 2);
+    assert.equal(keyframeInterval.value, 2);
+  } finally {
+    packaging.value = original.packaging;
+    codec.value = original.codec;
+    audioCodec.value = original.audioCodec;
+    audioDelivery.value = original.audioDelivery;
+    videoSource.value = original.videoSource;
+    audioSource.value = original.audioSource;
+    bitrate.value = original.bitrate;
+    audioBitrate.value = original.audioBitrate;
+    audioRedundancy.value = original.audioRedundancy;
+    keyframeInterval.value = original.keyframeInterval;
+  }
 });
 
 // Stop Publish の止め方。既定の PUBLISH_DONE を送る止め方は URL に載せず、他の 2 つだけ

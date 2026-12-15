@@ -20,6 +20,23 @@ export type VideoCodecType = "h264" | "h265" | "vp8" | "vp9" | "av1";
 // MediaPublisher の状態
 export type MediaPublisherState = "created" | "publishing" | "paused" | "stopped" | "closed";
 
+/**
+ * MediaPublisher の Object packaging
+ *
+ * `"loc"` は LOC (draft-ietf-moq-loc-05) を MSF catalog で送る従来の配信、
+ * `"locmaf"` は LOCMAF (draft-einarsson-moq-locmaf-02) を CMSF catalog で送る配信である。
+ * 既定は `"loc"`。
+ */
+export type MediaPublisherPackaging = "loc" | "locmaf";
+
+/**
+ * MediaPublisher が生成する catalog
+ *
+ * LOC の配信では MSF の Catalog、LOCMAF の配信では CMSF の CmsfCatalog を返す。
+ * どちらであるかは `MediaPublisherOptions.packaging` と対応する。
+ */
+export type MediaPublisherCatalog = import("../msf").Catalog | import("../cmsf").CmsfCatalog;
+
 // MediaSubscriber の状態
 export type MediaSubscriberState = "created" | "subscribing" | "active" | "stopped" | "closed";
 
@@ -227,6 +244,9 @@ export interface MediaReceiverStats {
 // - "subgroup": Subgroup の Data Stream で送る。FIN で閉じる限り再送され、欠落しない
 //   (§11.3.2。RESET された場合は欠落し得る)。reliable-only のセッションで配信する場合や、
 //   再送を優先する場合に明示する
+// LOCMAF の配信 (MediaPublisherOptions.packaging が "locmaf") では、この設定に
+// かかわらず音声を Subgroup で送る。datagram を指定した場合は Subgroup に切り替え、
+// 配信ごとに 1 回だけ警告を出す
 export type AudioDelivery = "subgroup" | "datagram";
 
 // オーディオ配信オプション
@@ -240,7 +260,7 @@ export interface AudioPublishOptions {
   sampleRate?: number;
   // 音声の取り出し経路へ要求するチャンネル数。省略時は 2。使い道は sampleRate と同じ
   channels?: number;
-  // 音声 Object の送り方 (既定は "datagram")
+  // 音声 Object の送り方 (既定は "datagram")。LOCMAF の配信では Subgroup 固定
   delivery?: AudioDelivery;
   // 音声 Object を 1 つにつき何回送るか (1〜3 の整数。既定は 1)。
   //
@@ -329,6 +349,20 @@ export interface VideoSubscribeOptions {
 // MediaPublisher オプション
 export interface MediaPublisherOptions {
   namespace: string[];
+  /**
+   * メディア Object の packaging (省略時は `"loc"`)
+   *
+   * `"loc"` は従来の LOC 配信で、MSF catalog に LOC の Object を載せる。
+   * `"locmaf"` は LOCMAF 配信で、CMSF catalog に CMAF Header を inline で載せ、
+   * メディア Object を LOCMAF Object にする。LOCMAF で配信できる codec は映像が VP9 / AV1 / H.265、
+   * 音声が Opus / AAC-LC のみであり、対応外の codec は接続前に拒否する。H.265 は
+   * WebCodecs の最初のキーフレームの description (hvcC) を待ってから catalog を送る。
+   * LOCMAF の音声は配送設定にかかわらず Subgroup で送り、`delivery: "datagram"` を
+   * 指定した場合は配信ごとに 1 回だけ警告を出す。
+   * 根拠の仕様はドラフトであり将来変更される可能性がある
+   * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-01 §3.1)。
+   */
+  packaging?: MediaPublisherPackaging;
   // namespace discovery への告知 (PUBLISH_NAMESPACE)
   // draft-ietf-moq-transport-23 §4.1 (Publishing Namespaces):
   // true のとき、catalog と媒体トラックの PUBLISH の後に PUBLISH_NAMESPACE を送り、
@@ -429,6 +463,15 @@ export interface MediaPublisherOptions {
 // MediaPublisher コールバック
 export interface MediaPublisherCallbacks {
   onStateChange?: (state: MediaPublisherState) => void;
+  /**
+   * catalog を組み立てたときに呼ばれる
+   *
+   * LOC の配信では MSF の Catalog、LOCMAF の配信では CMSF の CmsfCatalog を渡す。
+   * `start()` のたびに 1 回呼ばれ、`getCatalog()` が返す値と同じ instance である。
+   * catalog の送り直し (PAUSED 1→0 や定期送信) では新しい catalog を組み立てないため
+   * 呼ばれない。このコールバックが例外を投げた場合は `start()` が失敗する。
+   */
+  onCatalog?: (catalog: MediaPublisherCatalog) => void;
   /**
    * GOAWAY を受信したときに呼ばれる (新しい Session URI が 0 バイトなら空文字列)
    *
@@ -592,6 +635,8 @@ export interface MediaPublisher {
    * `audio` / `video` を指定して対応するトラックが `MediaStream` に無い場合は、接続前に
    * 拒否する (catalog に宣言だけを残さない)。指定したトラックは開始時に保持し、その後の
    * `removeTrack` / `addTrack` は配信に反映しない。
+   * `packaging: "locmaf"` では、接続前に codec を検証して映像は VP9 / AV1 / H.265、音声は
+   * Opus / AAC-LC だけを受理する。LOCMAF の音声は配送設定にかかわらず Subgroup で送る。
    * 入口の拒否は `onError` を通知しない。
    * 並行呼び出しは未対応であり直列に呼ぶこと。
    */
@@ -661,7 +706,13 @@ export interface MediaPublisher {
    */
   close(): Promise<void>;
   getStats(): MediaStats;
-  getCatalog(): import("../msf").Catalog | null;
+  /**
+   * 配信中に生成した catalog を取得する
+   *
+   * LOC の配信では MSF の Catalog、LOCMAF の配信では CMSF の CmsfCatalog を返す。
+   * まだ catalog を生成していない場合は null を返す。
+   */
+  getCatalog(): MediaPublisherCatalog | null;
 }
 
 // MediaSubscriber インターフェース

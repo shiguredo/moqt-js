@@ -28,6 +28,7 @@ import type {
   AudioSourceType,
   CodecType,
   DevtoolsMode,
+  PublisherPackaging,
   VideoSourceType,
 } from "../types";
 
@@ -327,6 +328,12 @@ function LocHelpModal() {
 const AUDIO_DELIVERY_LABELS: Record<AudioDelivery, string> = {
   subgroup: "Subgroup",
   datagram: "Datagram",
+};
+
+// Publisher の packaging の表示名。値 (loc / locmaf) は URL のクエリにもそのまま使う
+const PUBLISHER_PACKAGING_LABELS: Record<PublisherPackaging, string> = {
+  loc: "LOC",
+  locmaf: "LOCMAF",
 };
 
 // チャンネル数の表示名。許可リストに値を足したときはここにも足す
@@ -1130,6 +1137,96 @@ export function ConnectionSettings() {
             <div class="space-y-4">
               <SettingsCard>
                 <SettingsSubsection title="Tracks" />
+                {/* Publisher がメディアトラックを送るときの Object packaging
+                    (draft-ietf-moq-msf-02 §5.2.4)。LOCMAF は
+                    draft-einarsson-moq-locmaf-02 §5 が CMSF catalog 向けに追加した値。
+                    音声と映像の両方に効く設定なので、Tracks カードの先頭に置く */}
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+                  <div>
+                    <label for="packaging" class="block text-xs text-slate-500 mb-1">
+                      Packaging
+                    </label>
+                    <select
+                      id="packaging"
+                      data-testid="packaging"
+                      value={settings.packaging.value}
+                      onChange={(e) => {
+                        const value = e.currentTarget.value;
+                        if (settings.isPublisherPackaging(value)) {
+                          settings.packaging.value = value;
+                        }
+                      }}
+                      disabled={settings.settingsDisabled.value}
+                      class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                    >
+                      {settings.PUBLISHER_PACKAGINGS.map((value) => (
+                        <option key={value} value={value}>
+                          {PUBLISHER_PACKAGING_LABELS[value]}
+                        </option>
+                      ))}
+                    </select>
+                    {settings.packaging.value === "locmaf" && (
+                      <p class="mt-1 text-xs text-slate-500">
+                        Supports VP9, AV1, and H.265 video and Opus / AAC audio. Audio is sent on a
+                        subgroup stream.
+                      </p>
+                    )}
+                  </div>
+                  <div>
+                    <span class="block text-xs text-slate-500 mb-1">Shaka Player preset</span>
+                    <div class="flex flex-col gap-2">
+                      <button
+                        type="button"
+                        data-testid="shaka-player-locmaf-preset"
+                        onClick={() =>
+                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOCMAF_VP9_PRESET)
+                        }
+                        disabled={settings.settingsDisabled.value}
+                        title="Apply Shaka Player LOCMAF preset (VP9, Opus, subgroup)"
+                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
+                      >
+                        LOCMAF / VP9
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="shaka-player-locmaf-av1-preset"
+                        onClick={() =>
+                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOCMAF_AV1_PRESET)
+                        }
+                        disabled={settings.settingsDisabled.value}
+                        title="Apply Shaka Player LOCMAF preset (AV1, Opus, subgroup)"
+                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
+                      >
+                        LOCMAF / AV1
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="shaka-player-locmaf-h265-preset"
+                        onClick={() =>
+                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOCMAF_H265_PRESET)
+                        }
+                        disabled={settings.settingsDisabled.value}
+                        title="Apply Shaka Player LOCMAF preset (H.265, Opus, subgroup)"
+                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
+                      >
+                        LOCMAF / H.265
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="shaka-player-loc-preset"
+                        onClick={() =>
+                          settings.applyPublisherPreset(settings.SHAKA_PLAYER_LOC_PRESET)
+                        }
+                        disabled={settings.settingsDisabled.value}
+                        title="Apply Shaka Player LOC preset (AV1, Opus, subgroup)"
+                        class="w-full px-3 py-2 text-sm font-medium border border-blue-200 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
+                      >
+                        LOC / AV1
+                      </button>
+                    </div>
+                    <p class="mt-1 text-xs text-slate-500">Audio: Opus, subgroup.</p>
+                  </div>
+                </div>
                 {/* 配信するトラックの一覧。トラック名とコーデックは catalog のトラックの宣言で
                     あり、符号化の設定 (Video / Audio カード) とは分ける。Advertised は catalog に
                     載せる予定を出し、配信を始めるまで確定しない要素は含めない。

@@ -1,5 +1,6 @@
 import { computed, signal } from "@preact/signals";
 import type { Session, Publisher, Catalog, LOC, AudioFrameSource } from "moqt-js";
+import type { CmsfCatalog } from "../../../src/cmsf/index.ts";
 import type { PanelHttpVersion } from "../utils/httpVersion";
 import type { StatusType } from "../types";
 import type { EncoderWrapper } from "../utils/EncoderWrapper";
@@ -21,7 +22,15 @@ import { AUTO_CANDIDATE_SELECTION, type CandidateSelection } from "../utils/cand
 export const pubSession = signal<Session | null>(null);
 export const publisher = signal<Publisher | null>(null);
 export const catalogPublisher = signal<Publisher | null>(null);
-export const catalog = signal<Catalog | null>(null);
+/**
+ * Publisher が送っている catalog
+ *
+ * packaging が LOC のときは MSF の Catalog、LOCMAF のときは CMSF の CmsfCatalog。
+ * Catalog パネルは両方の track を同じ表示で扱う。LOCMAF の catalog は初期化ヘッダを
+ * initDataList に含むため、MSF の型には収まらない。
+ */
+export type PublisherCatalog = Catalog | CmsfCatalog;
+export const catalog = signal<PublisherCatalog | null>(null);
 /**
  * 接続に使った Track Namespace のフィールド列
  *
