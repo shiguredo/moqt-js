@@ -69,6 +69,10 @@ export interface ShakaMsfConfig {
 }
 
 export interface ShakaPlayerConfig {
+  /** ClearKey の生鍵 (KID から content key へのマップ)。Shaka Player の drm.clearKeys に対応する */
+  drm?: {
+    clearKeys?: Record<string, string>;
+  };
   manifest?: {
     msf?: ShakaMsfConfig;
   };

@@ -42,8 +42,20 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
   await page.getByTestId("load").click();
   await expect(page.getByTestId("error")).toContainText("Buffer Eviction Goal");
 
-  // Copy URL は token を載せず、URL、namespace、変更したしきい値を共有する。
+  // 有効なしきい値へ戻したうえで、ClearKey の入力が不正なら relay へ接続せずに
+  // 形式のエラーを返す。
   await evictionGoal.fill("12");
+  const clearKeys = page.getByTestId("clear-keys");
+  const clearKeyId = "01234567-89ab-cdef-0123-456789abcdef";
+  const clearKey = "00112233445566778899aabbccddeeff";
+  await clearKeys.fill("not-a-kid:not-a-key");
+  await page.getByTestId("load").click();
+
+  await expect(page.getByTestId("error")).toContainText("invalid ClearKey key ID on line 1");
+
+  await clearKeys.fill(`${clearKeyId}:${clearKey}`);
+
+  // Copy URL は token と ClearKey の鍵を載せず、URL、namespace、変更したしきい値を共有する。
   await page.getByTestId("authorization-token").fill("secret-token");
   await page.getByTestId("copy-url").click();
   await expect(page.getByTestId("copy-url")).toHaveText("Copied!");
@@ -53,8 +65,14 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
   expect(clipboard).toContain("evictionGoal=12");
   expect(clipboard).not.toContain("secret-token");
   expect(clipboard).not.toContain("authorizationToken");
+  expect(clipboard).not.toContain(clearKeyId);
+  expect(clipboard).not.toContain(clearKey);
+  expect(new URL(clipboard).searchParams.has("clearKeys")).toBe(false);
+
   await page.goto(clipboard);
+
   await expect(evictionGoal).toHaveValue("12");
+  await expect(clearKeys).toHaveValue("");
 });
 
 // devtools の shaka-player.html から Shaka Player の画面へ移動できること。
