@@ -5,6 +5,7 @@ import { maskRelayUrl, VERSION_OPTIONS } from "../utils/relay";
 
 export interface FormState extends ShareState {
   authorizationToken: string;
+  clearKeysText: string;
 }
 
 interface ConnectionFormProps {
@@ -188,6 +189,29 @@ export function ConnectionForm({
         />
         <p class="mt-1 text-xs text-slate-500">
           The token is kept in memory and is never written to the shared URL.
+        </p>
+
+        {/* ClearKey の鍵は catalog に載らないため、Shaka Player に drm.clearKeys で渡す。
+            Authorization Token と同じく、入力値は共有 URL には載せない */}
+        <label class="mt-4 block text-sm font-medium text-slate-700" for="clear-keys">
+          ClearKey Keys
+        </label>
+        <textarea
+          id="clear-keys"
+          data-testid="clear-keys"
+          aria-describedby="clear-keys-help"
+          class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+          rows={3}
+          value={state.clearKeysText}
+          placeholder="01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff"
+          autocomplete="off"
+          spellcheck={false}
+          onInput={(event) => onChange("clearKeysText", event.currentTarget.value)}
+        />
+        <p id="clear-keys-help" class="mt-1 text-xs text-slate-500">
+          Optional. One KID:KEY pair per line. Both are 32 hexadecimal digits; a UUID KID is
+          accepted. Passed to Shaka Player as drm.clearKeys. Keys are kept in memory and are never
+          written to the shared URL.
         </p>
 
         <label class="mt-4 block text-sm font-medium text-slate-700" for="eviction-goal">

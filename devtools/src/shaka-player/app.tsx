@@ -5,6 +5,7 @@ import { StatusPanel } from "./components/StatusPanel";
 import { PlayerController } from "./player/playerController";
 import { statusBadgeClass, statusLabel, type ConnectionStatus } from "./status";
 import type { ShakaStats, ShakaVariantTrack } from "./shaka";
+import { parseClearKeys } from "./utils/clearKey";
 import { formatError } from "./utils/error";
 import { describeShakaVersion } from "./utils/version";
 import {
@@ -18,6 +19,7 @@ import {
 const initialFormState = (): FormState => ({
   ...parseShareQuery(window.location.search),
   authorizationToken: "",
+  clearKeysText: "",
 });
 
 export function App() {
@@ -79,6 +81,7 @@ export function App() {
       const relayUrl = normalizeRelayUrl(form.relayUrl);
       const namespaces = parseNamespace(form.namespaceText);
       const evictionGoalSeconds = parseEvictionGoalSeconds(form.evictionGoal);
+      const clearKeys = parseClearKeys(form.clearKeysText);
       if (!shakaAvailable) {
         throw new Error("shaka-player is not loaded; the experimental build is missing");
       }
@@ -115,6 +118,7 @@ export function App() {
           version: form.version,
           fingerprintUri: form.fingerprintUri,
           authorizationToken: form.authorizationToken,
+          clearKeys,
           evictionGoalSeconds,
           disableAudio,
         });
@@ -145,6 +149,7 @@ export function App() {
       appendLog,
       clearFallbackTimer,
       form.authorizationToken,
+      form.clearKeysText,
       form.evictionGoal,
       form.fingerprintUri,
       form.namespaceText,
@@ -288,6 +293,10 @@ export function App() {
                   Namespaces.
                 </li>
                 <li>Draft-23 needs the shaka-player experimental build built from main.</li>
+                <li>
+                  ClearKey playback uses KID:KEY keys entered above as drm.clearKeys, or a ClearKey
+                  license URL from the catalog. Entered keys take precedence.
+                </li>
                 <li>LOC playback supports h264, hevc, and av01. VP8 LOC is not supported.</li>
                 <li>If an audio LOC track does not start, playback retries without audio.</li>
                 <li>

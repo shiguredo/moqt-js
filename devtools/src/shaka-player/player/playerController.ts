@@ -5,6 +5,7 @@ import type {
   ShakaStats,
   ShakaVariantTrack,
 } from "../shaka";
+import type { ClearKeyMap } from "../utils/clearKey";
 import { formatShakaError } from "../utils/error";
 
 export interface PlayerCallbacks {
@@ -19,6 +20,8 @@ export interface LoadOptions {
   version: string;
   fingerprintUri: string;
   authorizationToken: string;
+  /** ClearKey の生鍵。空でなければ Shaka Player の drm.clearKeys へ渡す */
+  clearKeys: ClearKeyMap;
   evictionGoalSeconds: number;
   disableAudio: boolean;
 }
@@ -61,6 +64,11 @@ export class PlayerController {
     try {
       await player.attach(this.video);
       player.configure({
+        // ClearKey の鍵は catalog に載らないため、画面で入力されたときだけ
+        // Shaka Player の drm.clearKeys へ渡す。空のときは catalog の laURL に任せる。
+        ...(Object.keys(options.clearKeys).length === 0
+          ? {}
+          : { drm: { clearKeys: options.clearKeys } }),
         manifest: {
           msf: {
             namespaces: options.namespaces,
