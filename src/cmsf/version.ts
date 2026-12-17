@@ -31,3 +31,12 @@ export const CMSF_PACKAGING_VALUES: ReadonlySet<string> = new Set<string>([
   "cmaf",
   "locmaf",
 ]);
+
+/**
+ * ClearKey の DRM System ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3)
+ *
+ * W3C EME の Common System ID と同じ値であり、DASH-IF ECCP の Explicit Clear Key
+ * Content Protection に対応する。ClearKey の contentProtection では systemID をこの値に
+ * 設定する MUST がある (§4.3)。
+ */
+export const CMSF_CLEARKEY_SYSTEM_ID = "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b";

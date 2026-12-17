@@ -271,6 +271,8 @@ const SUBSCRIBER_COVERAGE: CoverageExpectation = {
     subscribeTracksEnabled: "subscribeTracksEnabled",
   },
   excluded: {
+    clearKeysText:
+      "画面で入力した ClearKey の鍵そのもの。ログ・エラー・コピー本文に含めない (メモリ上だけで扱う)",
     candidateSelection:
       "購読ごとの接続先の選び方の UI 状態で、実際に使った接続先は serverUrl として出す",
     session: "Session の実体。制御ストリームとデータストリームの統計は sessionStatistics に出す",

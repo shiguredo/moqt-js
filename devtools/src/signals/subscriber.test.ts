@@ -41,6 +41,8 @@ test("createSubscriberInstance initializes signals with expected defaults", () =
   assert.equal(instance.status.value, "disconnected");
   assert.equal(instance.statusMessage.value, "Ready to subscribe");
   assert.equal(instance.codec.value, "");
+  // ClearKey は画面で入力するまで空であり、メモリ上の signal にだけ保持する
+  assert.equal(instance.clearKeysText.value, "");
   assert.equal(instance.isStopping.value, false);
   assert.equal(instance.newGroupRequestEnabled.value, false);
   assert.equal(instance.framesDecoded.value, 0);

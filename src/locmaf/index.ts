@@ -30,7 +30,7 @@ export type {
   LocmafTencDefaults,
   LocmafTrexDefaults,
 } from "./types";
-export { LocmafError } from "./errors";
+export { LocmafError, LocmafMissingReferenceError } from "./errors";
 export {
   GroupState,
   decodeObject,

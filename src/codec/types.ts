@@ -37,6 +37,23 @@ export type MediaPublisherPackaging = "loc" | "locmaf";
  */
 export type MediaPublisherCatalog = import("../msf").Catalog | import("../cmsf").CmsfCatalog;
 
+/**
+ * MediaSubscriber が受信する catalog
+ *
+ * MSF catalog または CMSF catalog。CMSF には LOCMAF / CMAF の packaging と
+ * contentProtections が含まれる。
+ */
+export type MediaSubscriberCatalog = import("../msf").Catalog | import("../cmsf").CmsfCatalog;
+
+/**
+ * MediaSubscriber が扱う track
+ *
+ * CMSF の track は contentProtectionRefIDs などを持つ。
+ */
+export type MediaSubscriberTrack =
+  | import("../msf").CatalogTrack
+  | import("../cmsf").CmsfCatalogTrack;
+
 // MediaSubscriber の状態
 export type MediaSubscriberState = "created" | "subscribing" | "active" | "stopped" | "closed";
 
@@ -571,12 +588,21 @@ export interface MediaSubscriberOptions {
   // RequestError で失敗し、code と retryInterval を読める。根拠の仕様はドラフトであり
   // 将来変更される可能性がある
   rendezvousTimeout?: number;
+  /**
+   * LOCMAF の ClearKey で保護された track に使う鍵のマップ
+   *
+   * KID (32 桁の 16 進数または UUID 表記) から 16 バイトの content key (32 桁の 16 進数)
+   * へのマップである。CMSF catalog の contentProtections が ClearKey を示し、CMAF Header の
+   * tenc.default_KID に対応する鍵が必要な track で使う。鍵の値はログや例外に含めない。
+   */
+  clearKeys?: import("../cenc/clearKey").ClearKeyMap;
 }
 
 // MediaSubscriber コールバック
 export interface MediaSubscriberCallbacks {
   onStateChange?: (state: MediaSubscriberState) => void;
-  onCatalog?: (catalog: import("../msf").Catalog) => void;
+  /** カタログを受信するたびに呼ばれる (MSF catalog または CMSF catalog。更新時も呼ばれる) */
+  onCatalog?: (catalog: MediaSubscriberCatalog) => void;
   /**
    * GOAWAY を受信したときに呼ばれる (新しい Session URI が 0 バイトなら空文字列)
    *
@@ -719,7 +745,8 @@ export interface MediaPublisher {
 export interface MediaSubscriber {
   readonly state: MediaSubscriberState;
   readonly mediaStream: MediaStream | null;
-  readonly catalog: import("../msf").Catalog | null;
+  /** 受信した最新の catalog (MSF catalog または CMSF catalog) */
+  readonly catalog: MediaSubscriberCatalog | null;
   /**
    * 購読を開始する
    *

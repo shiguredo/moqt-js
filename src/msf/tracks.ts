@@ -96,7 +96,10 @@ import type { PackagingType, TrackRole } from "./version";
  * - initDataList エントリの `type` が `"inline"` 以外 → undefined
  *   (§5.1.7 Table 3: inline / track-property / object-property を定義)
  */
-export function resolveInitData(catalog: Catalog, track: CatalogTrack): string | undefined {
+export function resolveInitData(
+  catalog: { readonly initDataList?: readonly InitDataEntry[] },
+  track: { readonly initRef?: string },
+): string | undefined {
   if (track.initRef === undefined) return undefined;
   if (catalog.initDataList === undefined) return undefined;
   const entry = catalog.initDataList.find((e) => e.id === track.initRef);
@@ -112,21 +115,28 @@ export function resolveInitData(catalog: Catalog, track: CatalogTrack): string |
 /**
  * Catalog からビデオトラックを取得する
  */
-export function getVideoTracks(catalog: Catalog): CatalogTrack[] {
+export function getVideoTracks<T extends { role?: TrackRole }>(catalog: {
+  tracks: readonly T[];
+}): T[] {
   return catalog.tracks.filter((track) => track.role === "video");
 }
 
 /**
  * Catalog からオーディオトラックを取得する
  */
-export function getAudioTracks(catalog: Catalog): CatalogTrack[] {
+export function getAudioTracks<T extends { role?: TrackRole }>(catalog: {
+  tracks: readonly T[];
+}): T[] {
   return catalog.tracks.filter((track) => track.role === "audio");
 }
 
 /**
  * Catalog から指定した名前のトラックを取得する
  */
-export function getTrackByName(catalog: Catalog, name: string): CatalogTrack | undefined {
+export function getTrackByName<T extends { name: string }>(
+  catalog: { tracks: readonly T[] },
+  name: string,
+): T | undefined {
   return catalog.tracks.find((track) => track.name === name);
 }
 
@@ -191,9 +201,16 @@ export function createCompleteCatalog(): Catalog {
 // targetLatency の解決
 // =============================================================================
 
+/** targetLatency の解決に使う track の部分構造 */
+type TargetLatencyTrack = Pick<
+  CatalogTrack,
+  "isLive" | "targetLatency" | "renderGroup" | "altGroup"
+>;
+
 /**
  * トラックが宣言する `targetLatency` を使える値にする (ミリ秒)
  *
+ * MSF の track と CMSF の track のどちらも受け取れるよう、使うフィールドだけを要求する。
  * draft-ietf-moq-msf-02 §5.2.9: `isLive` が false のトラックの `targetLatency` は
  * 無視する MUST。宣言が無いときは null を返し、使う側が表示の遅れを選ぶ (MAY)。
  * 負や非有限の値は表示の遅れにできないため、宣言が無いものとして null を返す
@@ -202,7 +219,7 @@ export function createCompleteCatalog(): Catalog {
  *
  * @param track - 対象のトラック。解決できていないときは null
  */
-export function effectiveTargetLatencyMs(track: CatalogTrack | null): number | null {
+export function effectiveTargetLatencyMs(track: TargetLatencyTrack | null): number | null {
   if (track === null || !track.isLive) {
     return null;
   }
@@ -221,8 +238,8 @@ export function effectiveTargetLatencyMs(track: CatalogTrack | null): number | n
  * track に限られる。group が無い、または異なる場合は仕様に反しない。
  */
 function sharesRenderOrAlternateGroup(
-  audio: CatalogTrack | null,
-  video: CatalogTrack | null,
+  audio: TargetLatencyTrack | null,
+  video: TargetLatencyTrack | null,
 ): boolean {
   if (audio === null || video === null) {
     return false;
@@ -252,8 +269,8 @@ function sharesRenderOrAlternateGroup(
  *   track で値が異なり通知が必要かどうか
  */
 export function resolveSharedTargetLatencyMs(
-  audio: CatalogTrack | null,
-  video: CatalogTrack | null,
+  audio: TargetLatencyTrack | null,
+  video: TargetLatencyTrack | null,
 ): { value: number | null; conflict: boolean } {
   const audioMs = effectiveTargetLatencyMs(audio);
   const videoMs = effectiveTargetLatencyMs(video);

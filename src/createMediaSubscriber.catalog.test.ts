@@ -13,7 +13,7 @@ import type { Session, SubscribeOptions } from "./session";
 
 import type { Subscriber } from "./subscriber";
 
-import type { AudioDelivery } from "./codec/types";
+import type { AudioDelivery, MediaSubscriberCatalog } from "./codec/types";
 
 import {
   compressGzip,
@@ -23,6 +23,7 @@ import {
   type CatalogDelta,
   type CatalogTrack,
 } from "./msf";
+import { encodeCmsfCatalog, isCmsfCatalog } from "./cmsf";
 
 import {
   filterPendingCatalogObjects,
@@ -39,6 +40,7 @@ import { type MoqtObject } from "./dataStream";
 import type { AuthorizationToken, Location } from "./message";
 
 import { useValueToken } from "./testSupport/helpers";
+import { makeLocmafVideoFixture } from "./testSupport/locmafFixtures";
 
 import {
   createTestSubscriber,
@@ -337,7 +339,7 @@ test("catalog の delta 適用: 空文字の namespace は invalid になる (§
  * `handleCatalogObject` は private であるため、この形にキャストして呼ぶ。
  */
 interface SubscriberCatalogDeltaControl {
-  receivedCatalog: Catalog | null;
+  receivedCatalog: MediaSubscriberCatalog | null;
   handleCatalogObject(obj: MoqtObject): Promise<void>;
 }
 
@@ -351,7 +353,7 @@ interface SubscriberCatalogDeltaControl {
  */
 function createDeltaTestSubscriber(namespace: string[]): {
   control: SubscriberCatalogDeltaControl;
-  catalogs: Catalog[];
+  catalogs: MediaSubscriberCatalog[];
   errors: Error[];
 } {
   const { subscriber, catalogs, errors } = createTestSubscriber({ namespace });
@@ -361,6 +363,84 @@ function createDeltaTestSubscriber(namespace: string[]): {
     errors,
   };
 }
+
+test("processCatalogPayload: CMSF のフル catalog を decode して置換する", () => {
+  const fixture = makeLocmafVideoFixture();
+  const bytes = encodeCmsfCatalog(fixture.catalog);
+  const result = processCatalogPayload(null, bytes);
+
+  assert.equal(result.kind, "full");
+  if (result.kind === "full" && isCmsfCatalog(result.catalog)) {
+    assert.equal(result.catalog.tracks.length, 1);
+    assert.equal(result.catalog.tracks[0]?.packaging, "locmaf");
+    assert.equal(result.catalog.initDataList?.length, 1);
+  } else {
+    assert.fail("expected a CMSF full catalog");
+  }
+});
+
+test("processCatalogPayload: CMSF catalog の delta update と catalogVariables は未対応として拒否する", () => {
+  const fixture = makeLocmafVideoFixture();
+  const bytes = encodeCmsfCatalog(fixture.catalog);
+
+  // CMSF の delta は packaging の検証より前に CMSF の未対応 delta として拒否する
+  const cmsfDelta = processCatalogPayload(
+    null,
+    new TextEncoder().encode(
+      JSON.stringify({
+        deltaUpdate: [{ type: "add", tracks: [fixture.track] }],
+      }),
+    ),
+  );
+  assert.equal(cmsfDelta.kind, "error");
+  if (cmsfDelta.kind === "error") {
+    assert.match(cmsfDelta.error.message, /CMSF catalog delta/);
+  }
+
+  // CMSF の delta update は CMSF decoder が扱わないため、適用せずエラーにする
+  const delta = processCatalogPayload(
+    fixture.catalog,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [
+        {
+          type: "add",
+          tracks: [{ name: "extra", packaging: "loc", isLive: true }],
+        },
+      ],
+    }),
+  );
+  assert.equal(delta.kind, "error");
+  if (delta.kind === "error") {
+    assert.match(delta.error.message, /CMSF catalog delta/);
+  }
+
+  // CMSF の変数置換は未対応であり、未置換のまま適用しない
+  const variables = processCatalogPayload(null, bytes, {
+    variables: { token: "abc" },
+  });
+  assert.equal(variables.kind, "error");
+  if (variables.kind === "error") {
+    assert.match(variables.error.message, /catalogVariables is not supported for CMSF/);
+  }
+});
+
+test("handleCatalogObject: CMSF フル catalog を保存して onCatalog に渡す", async () => {
+  const fixture = makeLocmafVideoFixture();
+  const { control, catalogs, errors } = createDeltaTestSubscriber([]);
+  await control.handleCatalogObject({
+    ...makeCatalogObject(0n, 0n),
+    payload: encodeCmsfCatalog(fixture.catalog),
+  });
+  assert.deepEqual(errors, []);
+  assert.equal(catalogs.length, 1);
+  const catalog = catalogs[0];
+  assert.isDefined(catalog);
+  if (catalog !== undefined) {
+    assert.isTrue(isCmsfCatalog(catalog));
+  }
+});
 
 // ============================================================================
 // filterPendingCatalogObjects（FETCH と live の二重配信除去）

@@ -748,8 +748,42 @@ interface MediaSubscriberOptions {
   // 0 を指定した場合は 0 のパラメータを載せ、即時応答を要求することを明示する。
   // SUBSCRIBE ごとの上限であるため、start() は catalog・音声・映像の最大 3 回分待つ
   rendezvousTimeout?: number;
+  // LOCMAF の ClearKey で保護された track に使う鍵のマップ。
+  // KID (32 桁の 16 進数または UUID) から content key (32 桁の 16 進数) へ対応付ける。
+  // CMSF catalog の contentProtections が ClearKey を示し、CMAF Header の tenc.default_KID
+  // に対応する鍵が必要な track で使う。鍵はログや例外に含めない。
+  clearKeys?: Record<string, string>;
 }
 ```
+
+### LOCMAF と CMSF catalog
+
+`createMediaSubscriber` は MSF catalog の `loc` track に加え、CMSF catalog の `locmaf` track を
+購読できる。CMSF のフル catalog を `MediaSubscriberCatalog` (`Catalog | CmsfCatalog`) として
+受け取り、CMAF Header から codec 設定と CENC の per-sample IV / subsample map を解決して
+WebCodecs へ渡す。対応する sample entry は次のとおりである。
+
+- 映像: `avc1` / `avc3` / `hvc1` / `hev1` / `vp08` / `vp09` / `av01`
+- 音声: `mp4a` / `Opus`
+
+LOCMAF では catalog の完全な codec 文字列と CMAF Header の設定を正本とする。そのため、
+`audio.codec` / `video.codec` による LOC 用の codec 上書きは使わない。
+
+次の機能は未対応であり、該当するとエラーになる。
+
+- `cmaf` packaging の track
+- LOCMAF の track を始点または終点とする `switchVideoTrack`
+- CMSF catalog の delta update
+- CMSF catalog への `catalogVariables` による変数置換
+
+CENC の `cbcs` scheme と ClearKey 以外の DRM も未対応である。ClearKey は `cenc` scheme だけを
+復号し、`clearKeys` に登録された鍵を CMAF Header の `tenc.default_KID` で選ぶ。鍵が不足して
+いる場合は `start()` が失敗し、鍵の値はログや例外に含めない。
+
+LOCMAF の sample の presentation time は track timescale 単位の共通メディア時刻として届く。
+受信側で音声と映像に共通のオフセットを決めて壁時計へ写し、既存の A/V 同期の時間軸へ渡す。
+壁時計の原点は CMAF Header に含まれないため、この写像は送信側の絶対的な原点には
+一致しない。相対的な A/V のタイミングは保たれる。
 
 `audio.trackName` / `video.trackName` を指定した場合は、Catalog で名前が一致するトラックだけを
 購読する。省略した場合は `"audio"` / `"video"` を優先し、該当する名前が無ければ要求した
@@ -841,7 +875,7 @@ MediaPublisherOptions も `audio` / `video` / `useWorker` / `serverCertificateHa
 interface MediaSubscriberCallbacks {
   onStateChange?: (state: MediaSubscriberState) => void;
   // カタログを受信するたびに呼ばれる (更新時も呼ばれる)
-  onCatalog?: (catalog: Catalog) => void;
+  onCatalog?: (catalog: MediaSubscriberCatalog) => void;
   // GOAWAY を受信したときに呼ばれる。新しい Session URI が 0 バイトなら空文字列が
   // 渡り、現在の URI の再利用を意味する。再接続はアプリが行う (下記「GOAWAY の扱い」)
   onGoaway?: (newSessionUri: string) => void;
@@ -865,11 +899,11 @@ interface MediaSubscriberCallbacks {
 
 ### プロパティ
 
-| プロパティ    | 型                     | 説明                   |
-| ------------- | ---------------------- | ---------------------- |
-| `state`       | `MediaSubscriberState` | 現在の状態             |
-| `mediaStream` | `MediaStream \| null`  | 再生用 MediaStream     |
-| `catalog`     | `Catalog \| null`      | 受信した最新のカタログ |
+| プロパティ    | 型                               | 説明                                                     |
+| ------------- | -------------------------------- | -------------------------------------------------------- |
+| `state`       | `MediaSubscriberState`           | 現在の状態                                               |
+| `mediaStream` | `MediaStream \| null`            | 再生用 MediaStream                                       |
+| `catalog`     | `MediaSubscriberCatalog \| null` | 受信した最新のカタログ (MSF catalog または CMSF catalog) |
 
 ### 状態
 

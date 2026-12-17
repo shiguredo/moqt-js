@@ -9,6 +9,14 @@ import { supportsDynamicGroups } from "./properties";
 import { createVideoTrackOutput } from "./videoTrackOutput";
 import { resumeAudioOutput } from "./playout/audioOutputRenderer";
 import {
+  decodeCmsfCatalogIfPresent,
+  isCmsfCatalog,
+  isCmsfCatalogDeltaPayload,
+  isCmsfCatalogTrack,
+  type CmsfCatalog,
+  type CmsfCatalogTrack,
+} from "./cmsf";
+import {
   CATALOG_FILL_GRACE_MS,
   CatalogSubscription,
   type CatalogSubscriptionState,
@@ -71,8 +79,6 @@ import {
   planTrackSwitch,
   resolveCatalogTrackNamespace,
   resolveLocStreamMapping,
-  type Catalog,
-  type CatalogTrack,
 } from "./msf";
 import { AudioDecoderWrapper } from "./codec/AudioDecoder";
 import { VideoDecoderWrapper } from "./codec/VideoDecoder";
@@ -84,6 +90,17 @@ import {
   AudioPlayoutTimingStats,
   AUDIO_PLAYOUT_TIMING_WINDOW_MS,
 } from "./playout/audioPlayoutTimingStats";
+import {
+  LocmafTrackPlayback,
+  LocmafWallClockMapper,
+  type LocmafTrackPlaybackOptions,
+} from "./mediaSubscriber/locmafPlayback";
+import {
+  buildLocmafAudioDecoderConfig,
+  buildLocmafVideoDecoderConfig,
+} from "./mediaSubscriber/locmafDecoderConfig";
+import type { LocmafFrame } from "./mediaSubscriber/locmafFrames";
+import { LocmafMissingReferenceError } from "./locmaf";
 // 復号済みの音声と映像の再生の入口。時間軸 (jitter buffer)・音声の再生の組み立て・映像の
 // 表示の組み立て・計器・復号へ渡した入力の対応表を 1 か所にまとめる。組み立てをここへ
 // 置くと、到着基準の予算・出力時計の観測・計器の修正が 1 か所で済む
@@ -119,9 +136,11 @@ import type {
   DecodedAudioOutput,
   MediaReceiverStats,
   MediaSubscriber,
+  MediaSubscriberCatalog,
   MediaSubscriberCallbacks,
   MediaSubscriberOptions,
   MediaSubscriberState,
+  MediaSubscriberTrack,
   VideoCodecType,
   VideoReceiverCounters,
   VideoReceiverStats,
@@ -283,10 +302,10 @@ function moqtObjectBufferedBytes(obj: MoqtObject): number {
  * - `error`: decode / apply 失敗（`catalog` は入力 `current` を維持）
  */
 type ProcessCatalogPayloadResult =
-  | { kind: "full"; catalog: Catalog }
-  | { kind: "delta"; catalog: Catalog }
-  | { kind: "ignored"; catalog: Catalog | null }
-  | { kind: "error"; catalog: Catalog | null; error: Error };
+  | { kind: "full"; catalog: MediaSubscriberCatalog }
+  | { kind: "delta"; catalog: MediaSubscriberCatalog }
+  | { kind: "ignored"; catalog: MediaSubscriberCatalog | null }
+  | { kind: "error"; catalog: MediaSubscriberCatalog | null; error: Error };
 
 /**
  * FETCH フェーズ終了時に live バッファから適用すべきオブジェクトを抽出する
@@ -473,12 +492,16 @@ export function resolvePublishDoneError(publishDone: PublishDoneInfo): Error | n
  * remove / clone の対象の解決に使われる。省略すると継承を解決しない
  * (`applyCatalogDelta` の未指定挙動)。
  *
+ * full catalog は CMSF の目印があれば decodeCmsfCatalog で読み、そうでなければ MSF として読む。
+ * CMSF の delta update と CMSF catalog の変数置換は現在扱わない。CMSF の delta は明示的な
+ * エラーにし、CMSF catalog に variables が渡された場合も静かに未置換のまま扱わずエラーにする。
+ *
  * @param current 現在の catalog (未受信なら null)
  * @param payload Catalog Object の payload
  * @param options delta の適用に使う catalog namespace
  */
 export function processCatalogPayload(
-  current: Catalog | null,
+  current: MediaSubscriberCatalog | null,
   payload: Uint8Array,
   options?: {
     catalogNamespace?: string;
@@ -486,10 +509,51 @@ export function processCatalogPayload(
   },
 ): ProcessCatalogPayloadResult {
   try {
+    // CMSF の delta update は未対応である。MSF の delta decoder へ渡す前に CMSF の目印を
+    // 判定し、packaging の検証エラーではなく未対応の delta として明示的に拒否する
+    if (isCmsfCatalogDeltaPayload(payload)) {
+      return {
+        kind: "error",
+        catalog: current,
+        error: new Error(
+          "invalid CMSF catalog delta: delta updates for CMSF catalogs are not supported",
+        ),
+      };
+    }
+    // CMSF の目印がある full catalog は CMSF として検証する。MSF catalog や delta update は
+    // undefined が返るため、既存の MSF decoder の経路へ進む
+    const cmsfCatalog = decodeCmsfCatalogIfPresent(payload);
+    if (cmsfCatalog !== undefined) {
+      if (options?.variables !== undefined) {
+        throw new Error(
+          "invalid CMSF catalog: catalogVariables is not supported for CMSF catalogs",
+        );
+      }
+      assertTrackNameUnique(
+        cmsfCatalog.tracks,
+        cmsfCatalog.publishTracks,
+        options?.catalogNamespace,
+      );
+      // MSF draft-02 §5.1.3: 独立カタログで更新しても配信完了の宣言は取り消せない。
+      // 仕様の節番号と要件は将来の版で変わり得る。
+      if (current?.isComplete === true && cmsfCatalog.isComplete !== true) {
+        throw new Error("invalid catalog: isComplete must be retained once declared per §5.1.3");
+      }
+      return { kind: "full", catalog: cmsfCatalog };
+    }
     const message = decodeCatalogMessage(payload);
     if ("deltaUpdate" in message) {
       if (current === null) {
         return { kind: "ignored", catalog: null };
+      }
+      if (isCmsfCatalog(current)) {
+        return {
+          kind: "error",
+          catalog: current,
+          error: new Error(
+            "invalid CMSF catalog delta: delta updates for CMSF catalogs are not supported",
+          ),
+        };
       }
       const catalog = applyCatalogDelta(current, message, options);
       // §5.4: delta の適用結果にも変数置換を適用する
@@ -691,8 +755,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private userDisposalCount = 0;
 
   // Catalog
-  private receivedCatalog: Catalog | null = null;
-  private catalogResolve: ((catalog: Catalog) => void) | null = null;
+  private receivedCatalog: MediaSubscriberCatalog | null = null;
+  private catalogResolve: ((catalog: MediaSubscriberCatalog) => void) | null = null;
   // Catalog 受信待ちの reject。解放時の打ち切りは abortReceive が行う
   private catalogReject: ((error: Error) => void) | null = null;
   // Catalog 受信待ちを await しているか。解放で打ち切るのは await が付いた
@@ -713,8 +777,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private catalogReceiveFailed = false;
 
   // Catalog から取得したトラック情報
-  private audioTrackInfo: CatalogTrack | null = null;
-  private videoTrackInfo: CatalogTrack | null = null;
+  private audioTrackInfo: MediaSubscriberTrack | null = null;
+  private videoTrackInfo: MediaSubscriberTrack | null = null;
 
   // Catalog 購読フェーズの処理。状態は上のフィールドが持ち、ここは処理だけを持つ
   private readonly catalogSubscription: CatalogSubscription;
@@ -763,6 +827,15 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private audioDecoder: AudioDecoderWrapper | null = null;
   private audioDecodeOrder: AudioDecodeOrder<PendingAudioObject> | null = null;
   private videoDecoder: VideoDecoderWrapper | null = null;
+  // LOCMAF track の再生アダプター。LOC の track では null
+  private audioLocmaf: LocmafTrackPlayback | null = null;
+  private videoLocmaf: LocmafTrackPlayback | null = null;
+  // LOCMAF の音声と映像で共有するメディア時刻から壁時計への変換
+  private readonly locmafTimeline = new LocmafWallClockMapper();
+  // LOCMAF の復号は CENC の復号 (WebCrypto) を待つため非同期になる。音声と映像で
+  // 別々のチェーンにして、届いた順序のまま復号器へ渡す
+  private locmafAudioDecodeChain: Promise<void> = Promise.resolve();
+  private locmafVideoDecodeChain: Promise<void> = Promise.resolve();
 
   // デコーダー設定状態
   private audioDecoderConfigured = false;
@@ -1176,7 +1249,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     return this.outputStream;
   }
 
-  get catalog(): Catalog | null {
+  get catalog(): MediaSubscriberCatalog | null {
     return this.receivedCatalog;
   }
 
@@ -1311,6 +1384,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.audioDecoderRecovery.reset();
     this.audioDecoderReset = null;
     this.pendingDrainMaxMs = null;
+    // 前の購読の LOCMAF 参照状態と復号チェーンを持ち越さない
+    this.audioLocmaf = null;
+    this.videoLocmaf = null;
+    this.locmafAudioDecodeChain = Promise.resolve();
+    this.locmafVideoDecodeChain = Promise.resolve();
+    this.locmafTimeline.reset();
 
     // 失敗時に戻す遷移前の state
     const previousState = this.currentState;
@@ -1715,6 +1794,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.activeVideoSource = null;
     this.videoDecoderConfigured = false;
     this.clearVideoSourceState();
+    this.videoLocmaf = null;
     for (const { handoff } of this.republishRoutes.values()) handoff.reset();
     this.republishRoutes.clear();
     const republishSubscriptions = [...this.republishSubscriptions.values()];
@@ -1785,7 +1865,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       await guard(async () => {
         await this.playout.drainAudio({
           maxWaitMs: drainMaxMs,
-          isFlushSettled: () => this.audioDrain.isFlushSettled,
+          // LOCMAF の音声は CENC の復号 (WebCrypto) を待つ非同期チェーンへ積むため、
+          // 復号器へまだ渡っていない flush 分も待つ
+          isFlushSettled: () =>
+            this.audioDrain.isFlushSettled && this.audioDrain.unsubmittedFlushedObjects === 0,
           flushedObjects,
           remainingFlushedObjects: () => this.audioDrain.remainingFlushedObjects,
         });
@@ -1796,6 +1879,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
     // ここから先は flush 分も復号しない (復号前の段の onDue も decodeAudioObject も止まる)
     this.audioDecodeStopped = true;
+    // LOCMAF の音声復号チェーンもここで止める。drain の間は CMAF Header の設定と
+    // ClearKey を使って flush 分を復号するため、ここより前に破棄しない
+    this.audioLocmaf = null;
+    this.locmafAudioDecodeChain = Promise.resolve();
     // 進行中の復帰を作り直しの結果ごと無効にする (以下で復号器を閉じる)。drain の前は
     // 無効にしない (flush した音を復号する必要がある)
     this.audioDecoderRecovery.close();
@@ -1865,6 +1952,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // (playoutLatenessMs) が読むため残す
     this.playout.clearAll();
     this.audioWallClockSeen = false;
+    this.locmafTimeline.reset();
     // Catalog の受信状態を初期値に戻す。受信待ちの打ち切りは abortReceive が行う
     this.receivedCatalog = null;
     this.audioTrackInfo = null;
@@ -2095,8 +2183,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    */
   private resolveAudioPlayoutSampleRate(): number {
     const catalogSampleRate = this.audioTrackInfo?.samplerate ?? DEFAULT_AUDIO_SAMPLE_RATE;
+    // LOCMAF では catalog の codec 文字列と CMAF Header の設定が正本であり、LOC 用の
+    // options.audio.codec による上書きを使わない
+    const locmafAudio =
+      this.audioTrackInfo !== null &&
+      isCmsfCatalogTrack(this.audioTrackInfo) &&
+      this.audioTrackInfo.packaging === "locmaf";
     let codec: AudioCodecType | null = null;
-    if (this.options.audio?.codec) {
+    if (!locmafAudio && this.options.audio?.codec) {
       codec = this.options.audio.codec;
     } else if (this.audioTrackInfo?.codec) {
       try {
@@ -2174,103 +2268,208 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /**
+   * 指定した種類の LOCMAF track を返す
+   *
+   * CMSF catalog の locmaf packaging の track だけを対象にする。CMSF でも cmaf の track は
+   * 再生しない (呼び出し側の setupDecoders が事前に拒否する)。
+   */
+  private locmafTrackFor(kind: "audio" | "video"): CmsfCatalogTrack | null {
+    const track = kind === "audio" ? this.audioTrackInfo : this.videoTrackInfo;
+    if (track === null || !isCmsfCatalogTrack(track)) {
+      return null;
+    }
+    return track.packaging === "locmaf" ? track : null;
+  }
+
+  /**
+   * CMSF catalog を取得する
+   *
+   * LOCMAF track の再生アダプターを作るときに使う。CMSF の拡張を含まない catalog しか
+   * ない場合は、LOCMAF track 自体が存在しないためエラーになる。
+   */
+  private requireCmsfCatalog(): CmsfCatalog {
+    const catalog = this.receivedCatalog;
+    if (catalog === null || !isCmsfCatalog(catalog)) {
+      throw new Error("LOCMAF playback requires a CMSF catalog");
+    }
+    return catalog;
+  }
+
+  /**
+   * LOCMAF track の再生アダプターを作るときの ClearKey 設定を作る
+   */
+  private locmafPlaybackOptions(): LocmafTrackPlaybackOptions {
+    return this.options.clearKeys === undefined ? {} : { clearKeys: this.options.clearKeys };
+  }
+
+  /**
    * デコーダーを設定する
    *
    * @param startGeneration start の開始時に捕捉した世代番号 (解放が先行していないかの検査用)
    */
   private async setupDecoders(startGeneration: number): Promise<void> {
     const useWorker = this.options.useWorker ?? true;
+    // 再構成で前の購読の LOCMAF アダプターを持ち越さない (start の入口でも初期化する)
+    this.audioLocmaf = null;
+    this.videoLocmaf = null;
+
+    // CMAF packaging の track は再生対象外である。LOC と LOCMAF だけを扱う
+    for (const track of [this.audioTrackInfo, this.videoTrackInfo]) {
+      if (track !== null && isCmsfCatalogTrack(track) && track.packaging !== "locmaf") {
+        throw new Error(
+          `unsupported track packaging '${track.packaging}' for track '${track.name}': only LOC and LOCMAF playback are supported`,
+        );
+      }
+    }
 
     // 音声デコーダー
     if (this.audioTrackInfo) {
-      this.audioDecoder = new AudioDecoderWrapper(useWorker, {
-        output: (data) => this.handleAudioDecodedData(data),
-        error: (error) => this.handleAudioDecoderError(error),
-      });
-
-      // Catalog または options から codec を取得
-      let audioCodec: AudioCodecType;
-      if (this.options.audio?.codec) {
-        audioCodec = this.options.audio.codec;
-      } else if (this.audioTrackInfo.codec) {
-        audioCodec = parseAudioCodec(this.audioTrackInfo.codec);
+      const locmafTrack = this.locmafTrackFor("audio");
+      if (locmafTrack !== null) {
+        const playback = await LocmafTrackPlayback.create(
+          this.requireCmsfCatalog(),
+          locmafTrack,
+          this.locmafPlaybackOptions(),
+        );
+        this.assertStartNotDisposed(startGeneration);
+        this.audioLocmaf = playback;
+        this.audioDecoder = new AudioDecoderWrapper(useWorker, {
+          output: (data) => this.handleAudioDecodedData(data),
+          error: (error) => this.handleAudioDecoderError(error),
+        });
+        const trackCodec = this.audioTrackInfo.codec;
+        if (trackCodec === undefined) {
+          throw new Error("audio codec not specified and not found in catalog");
+        }
+        const audioCodec = parseAudioCodec(trackCodec);
+        // AudioContext の生成と同じ解決値へ揃える
+        const sampleRate = this.resolveAudioPlayoutSampleRate();
+        const channels = resolveAudioChannelCount(this.audioTrackInfo.channelConfig);
+        const config = buildLocmafAudioDecoderConfig(
+          playback,
+          this.audioTrackInfo,
+          sampleRate,
+          channels,
+        );
+        await this.audioDecoder.configureConfig(config);
+        this.assertStartNotDisposed(startGeneration);
+        this.audioDecoderConfigured = true;
+        const descriptionRequired = requiresAudioSpecificConfig(audioCodec);
+        this.audioDescriptionRequired = descriptionRequired;
+        this.lastAppliedAudioConfig = playback.codec.description ?? null;
+        // LOCMAF の音声は Group ごとに 1 sample の Subgroup 配送であり、LOC の順序器を
+        // 使わない。CENC 復号を含む非同期の投入順は locmafAudioDecodeChain が守る
+        this.audioDecodeOrder = null;
       } else {
-        throw new Error("audio codec not specified and not found in catalog");
-      }
+        this.audioDecoder = new AudioDecoderWrapper(useWorker, {
+          output: (data) => this.handleAudioDecodedData(data),
+          error: (error) => this.handleAudioDecoderError(error),
+        });
 
-      // AudioContext の生成と同じ解決値へ揃える。Chromium の Opus 復号は configure の
-      // sampleRate に関係なく 48 kHz を返すため、Catalog の値のままにすると復号フレームと
-      // AudioContext のレートが食い違う (docs/AUDIO_GLITCH_CAUSES.md の A1)
-      const sampleRate = this.resolveAudioPlayoutSampleRate();
-      // channelConfig は名前付き値 (mono / stereo) と整数文字列を受け付ける。
-      // 解決不能な明示値はここで throw し、NaN をデコーダに渡さない
-      const channels = resolveAudioChannelCount(this.audioTrackInfo.channelConfig);
+        // Catalog または options から codec を取得
+        let audioCodec: AudioCodecType;
+        if (this.options.audio?.codec) {
+          audioCodec = this.options.audio.codec;
+        } else if (this.audioTrackInfo.codec) {
+          audioCodec = parseAudioCodec(this.audioTrackInfo.codec);
+        } else {
+          throw new Error("audio codec not specified and not found in catalog");
+        }
 
-      // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config):
-      // この時点では SUBSCRIBE 前であり Track Property を持たないため description 無しで
-      // configure する。SUBSCRIBE_OK の AUDIO_CONFIG は subscribeMediaTracks が
-      // 購読確立直後に applyInitialAudioConfig で反映する (AAC の復号に必要)。
-      await this.audioDecoder.configure(audioCodec, sampleRate, channels);
-      // 解放が先行していれば、映像デコーダの作成も購読も進めない
-      // (確保したデコーダは start の巻き戻しが閉じる)
-      this.assertStartNotDisposed(startGeneration);
-      this.audioDecoderConfigured = true;
-      const descriptionRequired = requiresAudioSpecificConfig(audioCodec);
-      this.audioDescriptionRequired = descriptionRequired;
-      this.audioDecodeOrder = createLocAudioDecodeOrder<PendingAudioObject>(
-        audioCodec,
-        this.audioTrackInfo,
-        {
-          submit: (item) => this.decodeOrderedAudioObject(item),
-          recoveryState: () =>
-            this.audioDecoderConfigured
-              ? {
-                  playout: this.playout,
-                  trackProperties: this.trackSubscriptions.audioSubscriber?.trackProperties,
-                  appliedDescription: this.lastAppliedAudioConfig ?? undefined,
-                  useTrackDescription: this.lastAppliedAudioConfig === null,
-                }
-              : null,
-          discard: (item) => {
-            this.audioStats.lateAudioObjectsDropped++;
-            if (
-              descriptionRequired &&
-              !this.audioReceiveStopped &&
-              hasLocAudioDescription(item.object)
-            ) {
-              this.decodeOrderedAudioObject({ ...item, configurationOnly: true });
-            }
+        // AudioContext の生成と同じ解決値へ揃える。Chromium の Opus 復号は configure の
+        // sampleRate に関係なく 48 kHz を返すため、Catalog の値のままにすると復号フレームと
+        // AudioContext のレートが食い違う (docs/AUDIO_GLITCH_CAUSES.md の A1)
+        const sampleRate = this.resolveAudioPlayoutSampleRate();
+        // channelConfig は名前付き値 (mono / stereo) と整数文字列を受け付ける。
+        // 解決不能な明示値はここで throw し、NaN をデコーダに渡さない
+        const channels = resolveAudioChannelCount(this.audioTrackInfo.channelConfig);
+
+        // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config):
+        // この時点では SUBSCRIBE 前であり Track Property を持たないため description 無しで
+        // configure する。SUBSCRIBE_OK の AUDIO_CONFIG は subscribeMediaTracks が
+        // 購読確立直後に applyInitialAudioConfig で反映する (AAC の復号に必要)。
+        await this.audioDecoder.configure(audioCodec, sampleRate, channels);
+        // 解放が先行していれば、映像デコーダの作成も購読も進めない
+        // (確保したデコーダは start の巻き戻しが閉じる)
+        this.assertStartNotDisposed(startGeneration);
+        this.audioDecoderConfigured = true;
+        const descriptionRequired = requiresAudioSpecificConfig(audioCodec);
+        this.audioDescriptionRequired = descriptionRequired;
+        this.audioDecodeOrder = createLocAudioDecodeOrder<PendingAudioObject>(
+          audioCodec,
+          this.audioTrackInfo,
+          {
+            submit: (item) => this.decodeOrderedAudioObject(item),
+            recoveryState: () =>
+              this.audioDecoderConfigured
+                ? {
+                    playout: this.playout,
+                    trackProperties: this.trackSubscriptions.audioSubscriber?.trackProperties,
+                    appliedDescription: this.lastAppliedAudioConfig ?? undefined,
+                    useTrackDescription: this.lastAppliedAudioConfig === null,
+                  }
+                : null,
+            discard: (item) => {
+              this.audioStats.lateAudioObjectsDropped++;
+              if (
+                descriptionRequired &&
+                !this.audioReceiveStopped &&
+                hasLocAudioDescription(item.object)
+              ) {
+                this.decodeOrderedAudioObject({ ...item, configurationOnly: true });
+              }
+            },
           },
-        },
-      );
+        );
+      }
     }
 
     // 映像デコーダー
     if (this.videoTrackInfo) {
-      this.videoDecoder = this.createVideoDecoder();
-
-      // Catalog または options から codec を取得
-      let videoCodec: VideoCodecType;
-      if (this.options.video?.codec) {
-        videoCodec = this.options.video.codec;
-      } else if (this.videoTrackInfo.codec) {
-        videoCodec = parseVideoCodec(this.videoTrackInfo.codec);
+      const locmafTrack = this.locmafTrackFor("video");
+      if (locmafTrack !== null) {
+        const playback = await LocmafTrackPlayback.create(
+          this.requireCmsfCatalog(),
+          locmafTrack,
+          this.locmafPlaybackOptions(),
+        );
+        this.assertStartNotDisposed(startGeneration);
+        this.videoLocmaf = playback;
+        this.videoDecoder = this.createVideoDecoder();
+        const config = buildLocmafVideoDecoderConfig(playback, this.videoTrackInfo);
+        await this.videoDecoder.configureConfig(config);
+        // 解放が先行していれば、購読も進めない (確保したデコーダは start の巻き戻しが閉じる)
+        this.assertStartNotDisposed(startGeneration);
+        this.videoDecodeOrder.reset();
+        this.videoDecoderConfigured = true;
+        this.lastAppliedVideoConfig = playback.codec.description ?? null;
+        this.failedVideoConfig = null;
       } else {
-        throw new Error("video codec not specified and not found in catalog");
+        this.videoDecoder = this.createVideoDecoder();
+
+        // Catalog または options から codec を取得
+        let videoCodec: VideoCodecType;
+        if (this.options.video?.codec) {
+          videoCodec = this.options.video.codec;
+        } else if (this.videoTrackInfo.codec) {
+          videoCodec = parseVideoCodec(this.videoTrackInfo.codec);
+        } else {
+          throw new Error("video codec not specified and not found in catalog");
+        }
+
+        const width = this.videoTrackInfo.width ?? 640;
+        const height = this.videoTrackInfo.height ?? 480;
+
+        // draft-ietf-moq-loc-05 §2.3.2.1 (Video Config):
+        // この時点では SUBSCRIBE 前であり Track Property を持たないため description 無しで
+        // configure する。SUBSCRIBE_OK の VIDEO_CONFIG は subscribeMediaTracks が
+        // 購読確立直後に applyInitialVideoConfig で反映する (canonical 形式に必要)。
+        await this.videoDecoder.configure(videoCodec, width, height);
+        // 解放が先行していれば、購読も進めない (確保したデコーダは start の巻き戻しが閉じる)
+        this.assertStartNotDisposed(startGeneration);
+        this.videoDecodeOrder.reset();
+        this.videoDecoderConfigured = true;
       }
-
-      const width = this.videoTrackInfo.width ?? 640;
-      const height = this.videoTrackInfo.height ?? 480;
-
-      // draft-ietf-moq-loc-05 §2.3.2.1 (Video Config):
-      // この時点では SUBSCRIBE 前であり Track Property を持たないため description 無しで
-      // configure する。SUBSCRIBE_OK の VIDEO_CONFIG は subscribeMediaTracks が
-      // 購読確立直後に applyInitialVideoConfig で反映する (canonical 形式に必要)。
-      await this.videoDecoder.configure(videoCodec, width, height);
-      // 解放が先行していれば、購読も進めない (確保したデコーダは start の巻き戻しが閉じる)
-      this.assertStartNotDisposed(startGeneration);
-      this.videoDecodeOrder.reset();
-      this.videoDecoderConfigured = true;
     }
   }
 
@@ -2312,9 +2511,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       throw new Error("cannot switch track: catalog not received");
     }
     const current = this.videoTrackInfo;
-    const target = getTrackByName(this.receivedCatalog, trackName);
+    const target = getTrackByName<MediaSubscriberTrack>(this.receivedCatalog, trackName);
     if (current === null || target === undefined) {
       throw new Error(`cannot switch track: track '${trackName}' not found in the catalog`);
+    }
+    if (isCmsfCatalogTrack(current) || isCmsfCatalogTrack(target)) {
+      throw new Error(
+        "cannot switch track: switching to or from a LOCMAF or CMAF track is not supported",
+      );
     }
     const location = this.lastVideoLocation ?? { groupId: 0n, objectId: 0n };
     const point = planTrackSwitch(current, target, location);
@@ -2395,7 +2599,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * @param track - 購読対象の track
    * @returns SUBSCRIBE に渡す Track Namespace フィールド列
    */
-  private resolveTrackNamespace(track: CatalogTrack): string[] {
+  private resolveTrackNamespace(track: MediaSubscriberTrack): string[] {
     return resolveCatalogTrackNamespace(track, this.options.namespace);
   }
 
@@ -2805,6 +3009,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       if (this.closed) {
         return;
       }
+      // LOCMAF は setupDecoders が CMAF Header の設定で構成済みである。LOC の Track
+      // Property の AUDIO_CONFIG で上書きしない。保留分は finally で解放する
+      if (this.audioLocmaf !== null) {
+        return;
+      }
       const config =
         this.audioDescriptionRequired !== false
           ? readLocAudioObject(source?.trackProperties, undefined, true).description?.data
@@ -2835,6 +3044,15 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     const source = this.activeVideoSource;
     try {
       if (this.closed || this.activeDisposals > 0) return;
+      // LOCMAF は setupDecoders が CMAF Header の設定で構成済みである。LOC の Track
+      // Property の VIDEO_CONFIG を適用しない。再配信で decoder が作り直された場合だけ
+      // 現在の CMAF Header の設定で構成し直す
+      if (this.videoLocmaf !== null) {
+        if (!this.videoDecoderConfigured) {
+          await this.reconfigureVideoDecoder(undefined);
+        }
+        return;
+      }
       const config = LOC.resolveVideoProperties(
         this.trackSubscriptions.videoSubscriber?.trackProperties,
         undefined,
@@ -3252,6 +3470,14 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         this.holdPendingObject("audio", obj, delivery, arrivalWallClockMs, configurationOnly);
       return;
     }
+    // LOCMAF の音声は LOC の境界構成を持たないため、LOC の AUDIO_CONFIG を読まずに
+    // CMAF Header の設定で復号する
+    if (this.audioLocmaf !== null) {
+      if (!configurationOnly) {
+        this.decodeLocmafAudioObject(obj, delivery, arrivalWallClockMs);
+      }
+      return;
+    }
 
     // 設定値の省略は直前の構成を維持する。Track Property は初期構成か、その失敗の再試行に使う。
     const fallbackToTrackConfig = !configurationOnly && this.lastAppliedAudioConfig === null;
@@ -3302,6 +3528,102 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 復号。LOC は再生長を運ばないため duration は渡さない (AudioData.duration は復号結果の
     // フレーム数とサンプルレートから求まる)
     this.audioDecoder.decode(obj.payload, "key", timestamp);
+  }
+
+  /**
+   * LOCMAF の音声 Object を復号する
+   *
+   * LOCMAF の音声は Group ごとに連続した sample から成る。sample の presentation time は
+   * 共通メディア時刻なので、購読側の壁時計へ写して再生の時間軸へ渡す。CENC の復号を待つ
+   * ため、locmafAudioDecodeChain で Object と sample の投入順を保つ。
+   */
+  private decodeLocmafAudioObject(
+    obj: MoqtObject,
+    delivery: AudioDelivery,
+    arrivalWallClockMs: number,
+  ): void {
+    const playback = this.audioLocmaf;
+    const decoder = this.audioDecoder;
+    if (
+      playback === null ||
+      decoder === null ||
+      !this.audioDecoderConfigured ||
+      !this.audioDecoderRecovery.acceptsInput
+    ) {
+      return;
+    }
+    let frames: readonly LocmafFrame[];
+    try {
+      frames = playback.receiveObject(obj);
+    } catch (error) {
+      if (error instanceof LocmafMissingReferenceError) {
+        return;
+      }
+      this.notifyErrorSafely(error);
+      return;
+    }
+    if (frames.length === 0) {
+      return;
+    }
+
+    this.audioStats.framesReceived += frames.length;
+    if (delivery === "datagram") {
+      this.audioStats.datagramFramesReceived += frames.length;
+    } else {
+      this.audioStats.subgroupFramesReceived += frames.length;
+    }
+    this.audioStats.bytesReceived += moqtObjectBufferedBytes(obj);
+
+    const flushed = this.capturingAudioDrainFlush;
+    const location = { group: obj.groupId, object: obj.objectId };
+    const arrivalWallClockMicros = arrivalWallClockMs * 1000;
+    this.locmafAudioDecodeChain = this.locmafAudioDecodeChain
+      .then(async () => {
+        if (
+          this.audioLocmaf !== playback ||
+          this.audioDecoder !== decoder ||
+          this.audioDecodeStopped
+        ) {
+          return;
+        }
+        for (const frame of frames) {
+          if (
+            this.audioLocmaf !== playback ||
+            this.audioDecoder !== decoder ||
+            this.audioDecodeStopped ||
+            !this.audioDecoderConfigured ||
+            !this.audioDecoderRecovery.acceptsInput
+          ) {
+            return;
+          }
+          const data = await playback.dataForFrame(frame);
+          if (
+            this.audioLocmaf !== playback ||
+            this.audioDecoder !== decoder ||
+            this.audioDecodeStopped ||
+            !this.audioDecoderConfigured ||
+            !this.audioDecoderRecovery.acceptsInput
+          ) {
+            return;
+          }
+          const wallClockMicros = this.locmafTimeline.toWallClockMicros(
+            frame.timestamp,
+            arrivalWallClockMicros,
+          );
+          const { timestamp, record } = audioDecodeInputOf(
+            { kind: "wallClock", timestampMicroseconds: wallClockMicros },
+            location,
+            arrivalWallClockMs,
+            performance.timeOrigin + performance.now(),
+          );
+          this.playout.trackAudioDecodeInput(timestamp ?? 0, record);
+          this.audioDrain.noteSubmit(flushed);
+          decoder.decode(data, "key", timestamp);
+        }
+      })
+      .catch((error: unknown) => {
+        this.notifyErrorSafely(error);
+      });
   }
 
   /**
@@ -3420,27 +3742,40 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     const decoder = this.videoDecoder;
     const track = this.videoTrackInfo;
     if (this.closed || this.activeDisposals > 0 || decoder === null || track === null) return;
-    const codec = this.options.video?.codec ?? track.codec;
+    const locmaf = this.videoLocmaf;
+    // LOCMAF は catalog の完全な codec 文字列と CMAF Header の description を正本にする。
+    // LOC 用の VideoCodecType による options.video.codec の上書きは行わない
+    const codec = locmaf !== null ? track.codec : (this.options.video?.codec ?? track.codec);
     if (codec === undefined) return;
     const width = track.width ?? 640;
     const height = track.height ?? 480;
+    const appliedDescription = locmaf !== null ? locmaf.codec.description : description;
     const failed = this.failedVideoConfig;
     if (
       failed !== null &&
       failed.codec === codec &&
       failed.width === width &&
       failed.height === height &&
-      failed.description?.length === description?.length &&
+      failed.description?.length === appliedDescription?.length &&
       (failed.description === undefined ||
-        failed.description.every((value, index) => value === description?.[index]))
+        failed.description.every((value, index) => value === appliedDescription?.[index]))
     )
       return;
     const generation = ++this.videoDecoderGeneration;
     this.videoDecoderReconfiguring = true;
     this.videoDecoderConfigured = false;
     try {
-      const videoCodec = this.options.video?.codec ?? parseVideoCodec(codec);
-      await decoder.configure(videoCodec, width, height, description);
+      if (locmaf !== null) {
+        await decoder.configureConfig({
+          codec,
+          codedWidth: width,
+          codedHeight: height,
+          ...(appliedDescription === undefined ? {} : { description: appliedDescription }),
+        });
+      } else {
+        const videoCodec = this.options.video?.codec ?? parseVideoCodec(codec);
+        await decoder.configure(videoCodec, width, height, description);
+      }
       if (
         this.closed ||
         this.videoDecoder !== decoder ||
@@ -3450,13 +3785,18 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       // 同じ購読の位置は保ち、参照を失った decoder だけ次のキーフレームを待つ。
       this.videoDecodeOrder.requireKeyFrame();
       this.playout.clearVideoDecodeInputs();
-      this.lastAppliedVideoConfig = description ?? null;
+      this.lastAppliedVideoConfig = appliedDescription ?? null;
       this.failedVideoConfig = null;
       this.videoDecoderConfigured = true;
     } catch (error) {
       if (this.closed || generation !== this.videoDecoderGeneration) return;
       // 同じ恒久エラーを Object ごとに繰り返さない。異なる構成では再試行できる。
-      this.failedVideoConfig = { codec, width, height, description: description?.slice() };
+      this.failedVideoConfig = {
+        codec,
+        width,
+        height,
+        description: appliedDescription?.slice(),
+      };
       this.videoDecoderConfigured = decoder.state === "configured";
       try {
         this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
@@ -3490,6 +3830,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   /** 切替と停止で、旧購読に属する映像だけを失効させる。 */
   private clearVideoSourceState(): void {
     this.videoDecoderGeneration++;
+    // 旧世代の LOCMAF 復号チェーンを新しい Object の後ろに並べない
+    this.locmafVideoDecodeChain = Promise.resolve();
     this.videoDecoderReconfiguring = false;
     this.videoConfigObject = null;
     this.lastAppliedVideoConfig = null;
@@ -3508,7 +3850,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.videoWallClockSeen = false;
   }
 
-  private beginVideoSource(source: symbol, track: CatalogTrack, replaceDecoder: boolean): void {
+  private beginVideoSource(
+    source: symbol,
+    track: MediaSubscriberTrack,
+    replaceDecoder: boolean,
+  ): void {
     this.activeVideoSource = source;
     this.clearVideoSourceState();
     this.configureVideoOrdering(track);
@@ -3526,7 +3872,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
   /** 切替先を採用するまでは旧購読だけを順序器へ流す。先着データは単一の候補に保留する。 */
   private prepareVideoSource(
-    track: CatalogTrack,
+    track: MediaSubscriberTrack,
     sessionGeneration: number,
     replaceDecoder = true,
   ) {
@@ -3595,7 +3941,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   }
 
   /** draft-ietf-moq-msf-02 §4.1.1 の配送方式を、開始する購読ごとに確定する。 */
-  private configureVideoOrdering(track: CatalogTrack): void {
+  private configureVideoOrdering(track: MediaSubscriberTrack): void {
     // Object 単位の Subgroup の FIN では、Group の完了を判定できない。通常の Group 保留を
     // 重ねず、Group 内の欠けだけを短く待つ。この仕様の節番号と要件は将来の版で変わり得る。
     this.videoObjectOrderer =
@@ -3750,6 +4096,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       return;
     }
     if (this.videoDecoderReconfiguring) return;
+    // LOCMAF の映像は Object Property ではなく LOCMAF Object の sample flags と時刻から
+    // 復号へ渡す内容を決める
+    if (this.videoLocmaf !== null) {
+      this.decodeLocmafVideoObject(obj);
+      return;
+    }
 
     // Track の VIDEO_CONFIG は購読開始時に適用済み。Object の新しい設定で再構成した後に、
     // 設定を持たない delta で開始時点の設定へ戻さない。
@@ -3855,6 +4207,143 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 復号。LOC は再生長を運ばないため duration は渡さない (復号した VideoFrame の duration は
     // null になり、長さ不明を 0 と偽らない)
     this.videoDecoder.decode(obj.payload, isKeyFrame ? "key" : "delta", decodeTimestamp);
+  }
+
+  /**
+   * LOCMAF の映像 Object を復号する
+   *
+   * Group の順序と Object の順序は既存の順序器が確定している。Group 先頭 Object ID 0 を
+   * キーフレームとする既存のフォールバックで順序器を動かし、ここでは LOCMAF Object から
+   * 取り出した実際の sample flags と presentation time を使う。CENC の復号を待つため、
+   * Object を復号器へ渡す順序は locmafVideoDecodeChain で保つ。
+   */
+  private decodeLocmafVideoObject(obj: MoqtObject): void {
+    const playback = this.videoLocmaf;
+    const decoder = this.videoDecoder;
+    if (playback === null || decoder === null || !this.videoDecoderConfigured) {
+      return;
+    }
+    const orderLocation = { groupId: obj.groupId, objectId: obj.objectId };
+    const location = { group: obj.groupId, object: obj.objectId };
+    // 復号済みの位置より古い Object と重複は、LOCMAF の参照状態を進める前に捨てる
+    if (this.videoDecodeOrder.isStale(orderLocation)) {
+      const fallbackKeyFrame = isIndependentVideoObject(obj);
+      this.videoStats.framesReceived++;
+      this.videoStats.bytesReceived += moqtObjectBufferedBytes(obj);
+      if (fallbackKeyFrame) {
+        this.videoStats.keyFramesReceived++;
+      }
+      this.videoStats.staleFramesDropped++;
+      return;
+    }
+
+    let frames: readonly LocmafFrame[];
+    try {
+      frames = playback.receiveObject(obj);
+    } catch (error) {
+      if (error instanceof LocmafMissingReferenceError) {
+        // Group の途中から購読した場合の先着 delta は、次の full header まで待つ
+        return;
+      }
+      this.notifyErrorSafely(error);
+      return;
+    }
+
+    if (frames.length === 0) {
+      // rawBoxes / event-only の Object は sample を持たない。位置の連続性だけを進めて
+      // 後続 Object の参照判定を継続する
+      this.videoDecodeOrder.admit({
+        groupId: obj.groupId,
+        objectId: obj.objectId,
+        isKeyFrame: false,
+        priorObjectIdGap: priorObjectIdGapOf(obj.properties),
+      });
+      return;
+    }
+    const firstFrame = frames[0];
+    if (firstFrame === undefined) {
+      return;
+    }
+    const keyFrameCount = frames.reduce((count, frame) => count + (frame.isKeyFrame ? 1 : 0), 0);
+    this.videoStats.framesReceived += frames.length;
+    this.videoStats.bytesReceived += moqtObjectBufferedBytes(obj);
+    this.videoStats.keyFramesReceived += keyFrameCount;
+    const admission = this.videoDecodeOrder.admit({
+      groupId: obj.groupId,
+      objectId: obj.objectId,
+      isKeyFrame: firstFrame.isKeyFrame,
+      priorObjectIdGap: priorObjectIdGapOf(obj.properties),
+    });
+    if (!admission.decode) {
+      if (admission.reason === "stale") {
+        this.videoStats.staleFramesDropped++;
+      } else {
+        this.videoStats.missingReferenceFramesDropped++;
+      }
+      return;
+    }
+
+    const arrivalMs = this.videoArrivalMs.get(obj);
+    this.videoArrivalMs.delete(obj);
+    const effectiveArrivalMs = arrivalMs ?? performance.now();
+    const arrivalWallClockMicros = (performance.timeOrigin + effectiveArrivalMs) * 1000;
+    const source = this.activeVideoSource;
+    const generation = this.videoDecoderGeneration;
+    this.locmafVideoDecodeChain = this.locmafVideoDecodeChain
+      .then(async () => {
+        if (
+          this.closed ||
+          this.activeDisposals > 0 ||
+          this.videoLocmaf !== playback ||
+          this.videoDecoder !== decoder ||
+          this.activeVideoSource !== source ||
+          this.videoDecoderGeneration !== generation
+        ) {
+          return;
+        }
+        for (const frame of frames) {
+          if (
+            this.closed ||
+            this.activeDisposals > 0 ||
+            this.videoLocmaf !== playback ||
+            this.videoDecoder !== decoder ||
+            this.activeVideoSource !== source ||
+            this.videoDecoderGeneration !== generation ||
+            !this.videoDecoderConfigured
+          ) {
+            return;
+          }
+          const data = await playback.dataForFrame(frame);
+          if (
+            this.closed ||
+            this.activeDisposals > 0 ||
+            this.videoLocmaf !== playback ||
+            this.videoDecoder !== decoder ||
+            this.activeVideoSource !== source ||
+            this.videoDecoderGeneration !== generation ||
+            !this.videoDecoderConfigured
+          ) {
+            return;
+          }
+          const wallClockMicros = this.locmafTimeline.toWallClockMicros(
+            frame.timestamp,
+            arrivalWallClockMicros,
+          );
+          const decodeTimestamp = this.playout.trackVideoDecodeInput(wallClockMicros, {
+            timestampKind: "wallClock",
+            location,
+            keyframe: frame.isKeyFrame,
+            arrivalMs: effectiveArrivalMs,
+          });
+          decoder.decode(data, frame.isKeyFrame ? "key" : "delta", decodeTimestamp);
+        }
+      })
+      .catch((error: unknown) => {
+        // 復号できなかった sample を参照に後続の delta を渡さないよう、次のキーフレームを待つ
+        this.videoDecodeOrder.requireKeyFrame();
+        this.videoDecoder?.resetKeyframeWait();
+        this.notifyErrorSafely(error);
+      });
   }
 
   /**
@@ -4285,9 +4774,11 @@ export async function createMediaSubscriber(
 // 型のエクスポート
 export type {
   MediaSubscriber,
+  MediaSubscriberCatalog,
   MediaSubscriberOptions,
   MediaSubscriberCallbacks,
   MediaSubscriberState,
+  MediaSubscriberTrack,
   MediaReceiverStats,
   AudioReceiverStats,
   VideoReceiverStats,

@@ -266,6 +266,37 @@ export function SubscriberPanel({
           />
         </div>
 
+        {/*
+          ClearKey の鍵は catalog に載らないため、保護された LOCMAF track を復号するときに
+          画面から入力する。値を共有 URL やログには載せず、メモリ上だけで扱う
+        */}
+        <label class="block mb-3" for={`subscriber-clear-keys-${subscriberId}`}>
+          <span class="block text-xs font-semibold text-slate-500 mb-0.5">ClearKey Keys</span>
+          <textarea
+            id={`subscriber-clear-keys-${subscriberId}`}
+            data-testid="subscriber-clear-keys"
+            aria-describedby={`subscriber-clear-keys-help-${subscriberId}`}
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs focus:border-blue-500 focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:bg-slate-100 disabled:cursor-not-allowed"
+            rows={2}
+            value={instance.clearKeysText.value}
+            placeholder="01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff"
+            autocomplete="off"
+            spellcheck={false}
+            disabled={isSubscribing || instance.isSettingUp.value || instance.isStopping.value}
+            onInput={(event) => {
+              instance.clearKeysText.value = event.currentTarget.value;
+            }}
+          />
+          <span
+            id={`subscriber-clear-keys-help-${subscriberId}`}
+            class="block mt-1 text-xs text-slate-500"
+          >
+            Optional. One KID:KEY pair per line. Both are 32 hexadecimal digits; a UUID KID is
+            accepted. Used to decrypt ClearKey-protected LOCMAF tracks. Keys are kept in memory and
+            are never logged.
+          </span>
+        </label>
+
         {/* Subscribe Options。Publisher の paused 状態の行と同じ高さの枠で描き、
             映像の上端をそろえる。項目の見出しは、その操作がどのメッセージで効くのか
             (SUBSCRIBE / SUBSCRIBE_TRACKS / REQUEST_UPDATE) を表す */}

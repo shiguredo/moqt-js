@@ -50,6 +50,17 @@ DevTools も同じ `subscribeTrack` を使い (音声 / 映像 / event timeline)
 Group の到着順と参照の欠落は `VideoDecodeOrder` と `GroupSwitchGate` で扱う。
 これらはパケットの受信バッファや再生の jitter buffer とは別の段である。
 
+LOCMAF の track は `src/mediaSubscriber/locmafPlayback.ts` が CMSF catalog から CMAF Header と
+CENC の保護情報を解決し、Group ごとの `LocmafTrackReceiver` で LOCMAF Object を sample に戻す。
+sample の抽出、key/delta、presentation time、per-sample CENC 情報は
+`src/mediaSubscriber/locmafFrames.ts` が扱う。CENC の AES-128-CTR 復号と ClearKey の鍵解決は
+`src/cenc/` が担い、鍵の値はログや例外に含めない。音声と映像の LOCMAF sample は共通のメディア
+時刻を持つため、`LocmafWallClockMapper` で共通のオフセットを使って壁時計へ写し、既存の
+`MediaPlayout` の A/V 同期へ渡す。
+decoder 設定は `src/mediaSubscriber/locmafDecoderConfig.ts` に置き、高レベル MediaSubscriber と
+DevTools の Subscriber で共有する。DevTools も同じアダプターと decoder 設定を使い、LOCMAF の
+解析と CENC の復号を独自に実装しない。
+
 ## 再生の組み立て
 
 MediaSubscriber と DevTools は `MediaPlayout` を共通の入口として使う。

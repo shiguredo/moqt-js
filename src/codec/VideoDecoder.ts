@@ -42,6 +42,11 @@ export class VideoDecoderWrapper {
   private warnedNotConfigured = false;
   // configure() 発行ごとの世代管理 (並行 configure の所有権分離用)
   private readonly generationTracker = new ConfigureGenerationTracker();
+  // configure() / configureConfig() の呼び出しごとの所有権トークン。
+  // configureConfig() は呼び出し側が持つ設定オブジェクトを受け取るため、同じ
+  // オブジェクトが再利用されたときに lastConfig の参照比較だけでは並行する構成要求を
+  // 区別できない
+  private configureToken = 0;
   // 直接モード用: キーフレーム待ちフラグ
   private needsKeyframe = true;
   private lastConfig: VideoDecoderConfig | null = null;
@@ -57,6 +62,7 @@ export class VideoDecoderWrapper {
   /**
    * デコーダーを設定する
    *
+   * codec 種別から LOC 用の設定を組み立て、configureConfig() に委譲する。
    * 非対応 codec では Worker も VideoDecoder も作らずに失敗する
    * (対応確認は Worker の生成 / VideoDecoder の configure の直前で行う)。
    * 対応確認の await 中に close() や reset() などの後発の構成操作が始まった場合も
@@ -69,16 +75,30 @@ export class VideoDecoderWrapper {
     description?: Uint8Array,
   ): Promise<void> {
     const config = getVideoDecoderConfig(codec, width, height, description);
+    return this.configureConfig(config);
+  }
 
-    // configure() は呼び出し側が要求した新しい設定であるため、復帰の予算を戻す。
-    // getVideoDecoderConfig() が毎回新しいオブジェクトを作るため参照の比較は常に真で
-    // あり、configure() が呼ばれたら戻すという規則そのものになる。
+  /**
+   * 任意の WebCodecs 設定でデコーダーを設定する
+   *
+   * LOCMAF 再生のように CMSF catalog の完全な codec 文字列と CMAF Header の description を
+   * そのまま VideoDecoderConfig として渡す経路で使う。渡された設定は codec 文字列や
+   * description を補正せず、対応確認と configure へそのまま渡す。
+   * 構成操作の規則 (対応確認、世代の所有権、Worker / 直接実行の切り替え) は configure() と
+   * 共通である。
+   */
+  async configureConfig(config: VideoDecoderConfig): Promise<void> {
+    // configure() / configureConfig() は呼び出し側が要求した新しい設定であるため、
+    // 復帰の予算を戻す。
     // reset() は configure() を通らず同じ設定で再入するため、この経路では戻らない
     // (戻すと上限が無効になり、恒久エラーで再生成が止まらない)
     this.resetBudget.restore();
     this.lastConfig = config;
 
-    await this.applyConfig(config);
+    // 対応確認の await 中に後発の構成操作が始まったかを applyConfig() が判定できるよう、
+    // 自分の構成要求の番号を控える
+    const entryToken = ++this.configureToken;
+    await this.applyConfig(config, entryToken);
     this.markConfigured();
   }
 
@@ -93,8 +113,11 @@ export class VideoDecoderWrapper {
    * 失敗する。作ると、解放のあとに生成した Worker と VideoDecoder を誰も破棄せず
    * (createMediaSubscriber は解放時に参照を切ってから閉じる)、configured も true に
    * 戻って close() の終端契約に反する。
+   *
+   * @param config - 構成する設定
+   * @param entryToken - configureConfig() が採番した構成要求の番号
    */
-  private async applyConfig(config: VideoDecoderConfig): Promise<void> {
+  private async applyConfig(config: VideoDecoderConfig, entryToken: number): Promise<void> {
     // 対応確認の await 中に破棄 (teardown() の invalidateAll()) が起きたかを判定する
     // ため、対応確認より前の世代を控える
     const entryGeneration = this.generationTracker.currentGeneration;
@@ -102,9 +125,13 @@ export class VideoDecoderWrapper {
     await this.assertConfigSupported(config);
 
     // 後発の構成操作が始まっていれば、その操作がデコーダーの所有権を持つ。別の
-    // configure() は新しい設定を lastConfig へ代入してから待つため設定の比較で分かり、
+    // configure() / configureConfig() は構成要求の番号を進めてから待つため番号の比較で分かり、
     // close() と reset() の破棄、Worker モードの configure() の世代採番は世代番号で分かる
-    if (this.lastConfig !== config || !this.generationTracker.isLatest(entryGeneration)) {
+    if (
+      this.lastConfig !== config ||
+      this.configureToken !== entryToken ||
+      !this.generationTracker.isLatest(entryGeneration)
+    ) {
       throw new Error("video decoder configure superseded by newer generation");
     }
 
@@ -328,8 +355,9 @@ export class VideoDecoderWrapper {
     }
 
     // 対応確認の await 中に後発の構成操作が始まったかを判定するため、対応確認より
-    // 前の世代を控える
+    // 前の世代と構成要求の番号を控える
     const entryGeneration = this.generationTracker.currentGeneration;
+    const entryToken = this.configureToken;
 
     // 対応確認は破棄より先に行う。非対応と分かった時点で作り直しの手順に入らずに
     // 打ち切れる (破棄は abortReset が行う)。失敗理由はそのまま警告に載せる
@@ -341,12 +369,14 @@ export class VideoDecoderWrapper {
     }
 
     // 対応確認の await 中に後発の構成操作が始まっていれば、その操作がデコーダーの
-    // 所有権を持つ。configure() は新しい設定を lastConfig へ代入してから待つため
-    // 設定の比較で分かり、close() と別の reset() の破棄、Worker モードの configure() の
+    // 所有権を持つ。configure() / configureConfig() は構成要求の番号を進めてから待つため
+    // 番号の比較で分かり、close() と別の reset() の破棄、Worker モードの configure() の
     // 世代採番は世代番号で分かる (直接モードの configure() は世代を採番しないため、
-    // 設定の比較も必要になる)
+    // 構成要求の番号の比較も必要になる)
     const superseded =
-      this.lastConfig !== config || !this.generationTracker.isLatest(entryGeneration);
+      this.lastConfig !== config ||
+      this.configureToken !== entryToken ||
+      !this.generationTracker.isLatest(entryGeneration);
 
     if (supportError !== null) {
       if (superseded) {

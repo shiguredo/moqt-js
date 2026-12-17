@@ -190,16 +190,16 @@ export function validateCatalog(value: unknown): Catalog {
  * §5.2.2 の継承を解決した値で比較する。
  * 違反した track がどちらの配列に由来するかをエラー文言に含める。
  */
-export function assertTrackNameUnique(
-  tracks: readonly CatalogTrack[],
-  publishTracks: readonly CatalogTrack[] | undefined,
+export function assertTrackNameUnique<T extends Pick<CatalogTrack, "name" | "namespace">>(
+  tracks: readonly T[],
+  publishTracks: readonly T[] | undefined,
   catalogNamespace?: string,
 ): void {
   // namespace を持つ track と持たない track を別容器で管理することで、
   // 文字列連結による衝突 (例: namespace="a b" name="c" と namespace="a" name="b c") を防ぐ。
   const seenWithNs = new Map<string, Set<string>>();
   const seenWithoutNs = new Set<string>();
-  const check = (track: CatalogTrack, arrayName: "tracks" | "publishTracks"): void => {
+  const check = (track: T, arrayName: "tracks" | "publishTracks"): void => {
     // §5.2.2: namespace 未指定は catalog namespace を継承する。delta のように
     // catalog namespace が既知の文脈では解決後の値で比較する
     const namespace = track.namespace ?? catalogNamespace;

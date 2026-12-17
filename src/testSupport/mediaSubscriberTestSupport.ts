@@ -17,9 +17,11 @@ import type { Subscriber } from "../subscriber";
 import type {
   AudioDelivery,
   AudioReceiverStats,
+  MediaSubscriberCatalog,
   MediaSubscriberCallbacks,
   MediaSubscriberOptions,
   MediaSubscriberState,
+  MediaSubscriberTrack,
   VideoReceiverCounters,
 } from "../codec/types";
 import type { Fetcher } from "../fetcher";
@@ -111,8 +113,8 @@ export interface SubscriberInitialConfigControl {
     audio: { trackProperties?: { id: bigint; data?: Uint8Array }[] } | null;
   };
   // configure は codec / 解像度 / サンプルレートを Catalog の track info から解決するため注入する
-  videoTrackInfo: CatalogTrack | null;
-  audioTrackInfo: CatalogTrack | null;
+  videoTrackInfo: MediaSubscriberTrack | null;
+  audioTrackInfo: MediaSubscriberTrack | null;
   handleVideoObject(obj: MoqtObject): void;
   handleAudioObject(obj: MoqtObject, delivery?: string): void;
   /** 受信の入口 (重複の判定を行う。配信側の冗長化で同じ Object が 2 回届く) */
@@ -504,10 +506,10 @@ export interface SubscriberLifecycleControl {
   // 音声の出力 (AudioContext と出力先) の組。実装と同じく 1 つにまとめて持つ
   audioOutput: SubscriberAudioOutput | null;
   outputStream: MediaStream | null;
-  receivedCatalog: Catalog | null;
-  audioTrackInfo: CatalogTrack | null;
-  videoTrackInfo: CatalogTrack | null;
-  catalogResolve: ((catalog: Catalog) => void) | null;
+  receivedCatalog: MediaSubscriberCatalog | null;
+  audioTrackInfo: MediaSubscriberTrack | null;
+  videoTrackInfo: MediaSubscriberTrack | null;
+  catalogResolve: ((catalog: MediaSubscriberCatalog) => void) | null;
   catalogReject: ((error: Error) => void) | null;
   catalogFetchInProgress: boolean;
   pendingCatalogObjects: MoqtObject[];
@@ -826,7 +828,7 @@ export interface TestSubscriber {
   /** `onError` で届いた失敗の記録 */
   readonly errors: Error[];
   /** `onCatalog` で届いたカタログの記録 */
-  readonly catalogs: Catalog[];
+  readonly catalogs: MediaSubscriberCatalog[];
 }
 
 /**
@@ -846,7 +848,7 @@ export function createTestSubscriber(
 ): TestSubscriber {
   const states: MediaSubscriberState[] = [];
   const errors: Error[] = [];
-  const catalogs: Catalog[] = [];
+  const catalogs: MediaSubscriberCatalog[] = [];
   let closeCount = 0;
   const subscriber = new MediaSubscriberImpl(
     TEST_SUBSCRIBER_URL,

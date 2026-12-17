@@ -2,9 +2,9 @@
  * CMSF catalog の canonical エンコードとフル catalog のデコード
  *
  * draft-ietf-moq-cmsf-01 / draft-ietf-moq-msf-02 §5。MSF の catalog JSON に
- * CMSF の packaging 値 (`cmaf` / `locmaf`) を加える。MSF の packaging 値集合は
- * 変更せず、CMSF 側で別の集合を使う。encode / decode は同じ検証関数を共有し、
- * CMSF の MUST を二重管理しない。
+ * CMSF の packaging 値 (`cmaf` / `locmaf`) と content protection (§4.1) を加える。
+ * MSF の packaging 値集合は変更せず、CMSF 側で別の集合を使う。encode / decode は同じ
+ * 検証関数を共有し、CMSF の MUST を二重管理しない。
  */
 
 import { LOCMAF_VERSION } from "../locmaf/constants";
@@ -12,6 +12,10 @@ import { KNOWN_CATALOG_ROOT_FIELDS, validateCatalog } from "../msf/catalogValida
 import { validateMediaTimelineTemplate } from "../msf/catalogTrackValidation";
 import { parsePackagingMetadata } from "../msf/version";
 import { CMSF_PACKAGING_VALUES } from "./version";
+import {
+  validateCmsfContentProtections,
+  validateCmsfTrackContentProtectionRefIDs,
+} from "./contentProtection";
 import type { CmsfCatalog, CmsfCatalogTrack } from "./types";
 
 /**
@@ -76,8 +80,9 @@ function serializeTracksForJson(value: unknown): unknown {
  * CMSF catalog の wire オブジェクトを組み立てる
  *
  * MSF の encodeCatalog と同じフィールド順 (`version → generatedAt → isComplete →
- * tracks → publishTracks → initDataList`) にする。initDataList は tracks より後に置く
- * (draft-ietf-moq-msf-02 §5.1.7)。
+ * tracks → publishTracks → initDataList`) にする。contentProtections は仕様の例
+ * (draft-ietf-moq-cmsf-01 §5.2 / §5.3) に合わせて tracks より前に置き、initDataList は
+ * tracks より後に置く (draft-ietf-moq-msf-02 §5.1.7)。
  */
 function buildCmsfCatalogObject(catalog: CmsfCatalog): Record<string, unknown> {
   const catalogRecord = catalog as unknown as Record<string, unknown>;
@@ -90,6 +95,9 @@ function buildCmsfCatalogObject(catalog: CmsfCatalog): Record<string, unknown> {
   if (Object.keys(catalog).includes("isComplete") && isComplete !== undefined) {
     obj["isComplete"] = isComplete;
   }
+  if (catalog.contentProtections !== undefined) {
+    obj["contentProtections"] = catalog.contentProtections;
+  }
   obj["tracks"] = serializeTracksForJson(catalog.tracks);
   if (catalog.publishTracks !== undefined) {
     obj["publishTracks"] = serializeTracksForJson(catalog.publishTracks);
@@ -98,7 +106,7 @@ function buildCmsfCatalogObject(catalog: CmsfCatalog): Record<string, unknown> {
     obj["initDataList"] = catalog.initDataList;
   }
   for (const key of Object.keys(catalog)) {
-    if (!KNOWN_CATALOG_ROOT_FIELDS.has(key)) {
+    if (key !== "contentProtections" && !KNOWN_CATALOG_ROOT_FIELDS.has(key)) {
       setOwnField(obj, key, catalogRecord[key]);
     }
   }
@@ -192,7 +200,8 @@ function assertCmsfCatalogRoot(parsed: unknown): Record<string, unknown> {
  * 検証は MSF の root / track / initDataList の共通検証に委譲する。MSF の検証へは
  * `cmaf` / `locmaf` を `loc` に置き換えた複製を渡すが、返すのは検証前の元の object である。
  * これにより decode の結果は CMSF の packaging と未知の root field を保持し、
- * 入力 object を変更しない。
+ * 入力 object を変更しない。MSF の検証に加えて、root の contentProtections と track の
+ * contentProtectionRefIDs を draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2 で検証する。
  */
 function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
   const obj = assertCmsfCatalogRoot(parsed);
@@ -204,6 +213,9 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
     validateCatalog(parsed);
     throw new Error("invalid CMSF catalog: tracks must be an array per §5.1.4");
   }
+  // draft-ietf-moq-cmsf-01 §4.1.1: root の contentProtections を検証し、track の
+  // contentProtectionRefIDs から参照できる refID の集合を得る。
+  const contentProtections = validateCmsfContentProtections(obj);
   const sanitizedTracks: unknown[] = [];
   for (let index = 0; index < tracks.length; index++) {
     const track = tracks[index];
@@ -213,7 +225,17 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
       typeof (track as Record<string, unknown>)["name"] === "string"
         ? String((track as Record<string, unknown>)["name"])
         : `tracks[${index}]`;
-    const { sanitized } = sanitizeCmsfTrack(track, `track '${name}'`);
+    const trackContext = `track '${name}'`;
+    const { sanitized } = sanitizeCmsfTrack(track, trackContext);
+    // draft-ietf-moq-cmsf-01 §4.1.2: track の contentProtectionRefIDs を root の
+    // contentProtections と照合する。track が object でない場合は MSF の検証が拒否する。
+    if (typeof track === "object" && track !== null && !Array.isArray(track)) {
+      validateCmsfTrackContentProtectionRefIDs(
+        track as Record<string, unknown>,
+        trackContext,
+        contentProtections,
+      );
+    }
     sanitizedTracks.push(sanitized);
   }
 
@@ -229,7 +251,17 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
         typeof (track as Record<string, unknown>)["name"] === "string"
           ? String((track as Record<string, unknown>)["name"])
           : `publishTracks[${index}]`;
-      const { sanitized } = sanitizeCmsfTrack(track, `publish track '${name}'`);
+      const trackContext = `publish track '${name}'`;
+      const { sanitized } = sanitizeCmsfTrack(track, trackContext);
+      // draft-ietf-moq-cmsf-01 §4.1.2: publishTracks の track も root の
+      // contentProtections を参照する。
+      if (typeof track === "object" && track !== null && !Array.isArray(track)) {
+        validateCmsfTrackContentProtectionRefIDs(
+          track as Record<string, unknown>,
+          trackContext,
+          contentProtections,
+        );
+      }
       sanitizedPublishTracks.push(sanitized);
     }
   }
@@ -251,6 +283,8 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
  * MSF catalog の JSON 形式で `packaging: "locmaf"` / `"cmaf"` を運ぶ。locmaf track は
  * `packagingMetadata` に `version=0.4` を持ち、`initRef` で initDataList の
  * CMAF Header を参照しなければならない。入力の catalog は変更しない。
+ * contentProtections と track の contentProtectionRefIDs は §4.1.1 / §4.1.2 に従って
+ * 検証し、同じ JSON に含める。
  *
  * @throws Error 入力が CMSF catalog の MUST を満たさない場合
  */
@@ -288,15 +322,17 @@ export function encodeCmsfCatalog(catalog: CmsfCatalog): Uint8Array {
  * draft-ietf-moq-cmsf-01 §3.5.1 と draft-einarsson-moq-locmaf-02 §5 に従い、MSF catalog の
  * JSON 形式で `packaging: "locmaf"` / `"cmaf"` を運ぶフル catalog を読み取る。検証は
  * encode と同じ `validateCmsfCatalogObject` を通すため、共通フィールド・initRef の解決・
- * name の一意性・depends の解決は MSF と同じ境界で拒否される。返り値は CMSF の packaging と
- * 未知の root field を保持し、入力の JSON から組み立てた object をそのまま返す。
+ * name の一意性・depends の解決は MSF と同じ境界で拒否される。contentProtections と track の
+ * contentProtectionRefIDs も §4.1.1 / §4.1.2 により検証する。返り値は CMSF の packaging・
+ * contentProtections・contentProtectionRefIDs と未知の root field を保持し、入力の JSON から
+ * 組み立てた object をそのまま返す。
  *
  * `deltaUpdate` は full catalog と判別するための field であり (§5.1.6)、この関数は full
  * catalog だけを扱うため値の型にかかわらず拒否する。将来 delta update を扱うときは、この
  * field 名と値の型で処理を分岐する。
  *
  * @throws Error 入力が BOM 付き / 不正な UTF-8 / JSON でない、root が object でない、
- *   `deltaUpdate` を持つ、または CMSF catalog の MUST を満たさない場合
+ *   `deltaUpdate` を持つ、または CMSF catalog の MUST (§4.1 を含む) を満たさない場合
  */
 export function decodeCmsfCatalog(data: Uint8Array): CmsfCatalog {
   // §11.2.1: The catalog document itself MUST be encoded in UTF-8 and MUST NOT begin with a

@@ -1,9 +1,10 @@
 /**
- * AudioDecoderWrapper が復号へ渡す chunk の契約のテスト
+ * AudioDecoderWrapper の設定適用と、復号へ渡す chunk の契約のテスト
  *
  * Node には WebCodecs が無いため、境界 (globalThis.AudioDecoder と
  * globalThis.EncodedAudioChunk) だけを置き換え、復号へ渡す EncodedAudioChunk に
- * duration を載せないことと、timestamp / type が渡した値になることを固定する。
+ * duration を載せないこと、timestamp / type が渡した値になること、渡した設定が補正されずに
+ * 復号器へ渡ることを固定する。
  * 復号そのものの挙動は e2e の codec-wrappers が実ブラウザで確認する。
  */
 
@@ -66,6 +67,7 @@ interface ObservedOutputCallback {
 function createObservedAudioDecoder(
   decoded: ObservedChunk[],
   outputCallback?: ObservedOutputCallback,
+  configuredConfigs?: AudioDecoderConfig[],
 ): unknown {
   return class {
     readonly state = "configured";
@@ -74,7 +76,9 @@ function createObservedAudioDecoder(
       if (outputCallback !== undefined) outputCallback.output = init.output;
     }
 
-    configure(): void {}
+    configure(config: AudioDecoderConfig): void {
+      configuredConfigs?.push(config);
+    }
 
     decode(chunk: ObservedChunk): void {
       decoded.push({ type: chunk.type, timestamp: chunk.timestamp, duration: chunk.duration });
@@ -91,6 +95,47 @@ interface ObservedDecodedAudioData {
   sampleRate: number;
   numberOfChannels: number;
 }
+
+test("configureConfig: 渡した任意の WebCodecs 設定を補正せずに復号器へ渡す", async () => {
+  const decoded: ObservedChunk[] = [];
+  const configuredConfigs: AudioDecoderConfig[] = [];
+  await withAudioDecoder(
+    createObservedAudioDecoder(decoded, undefined, configuredConfigs),
+    async () => {
+      const errors: Error[] = [];
+      const wrapper = new AudioDecoderWrapper(false, {
+        output: () => {},
+        error: (error) => {
+          errors.push(error);
+        },
+      });
+      // LOC の固定設定 (mp4a.40.2 / 48 kHz / 2 ch) ではない codec 文字列と値、CMAF Header
+      // から得た description を組む。configureConfig() が値も参照もそのまま使うことを固定する
+      const config: AudioDecoderConfig = {
+        codec: "mp4a.40.5",
+        sampleRate: 44_100,
+        numberOfChannels: 1,
+        description: Uint8Array.from([0x2b, 0x92, 0x08, 0x00]),
+      };
+
+      await wrapper.configureConfig(config);
+
+      // 直接実行の configure() へ同じ設定オブジェクトをそのまま渡す
+      assert.equal(wrapper.state, "configured");
+      assert.equal(configuredConfigs.length, 1);
+      assert.equal(configuredConfigs[0], config);
+      assert.deepEqual(errors, []);
+
+      // lastConfig に configureConfig() へ渡した設定が残り、reset() も同じ設定で作り直す
+      await wrapper.reset();
+      assert.equal(configuredConfigs.length, 2);
+      assert.equal(configuredConfigs[1], config);
+      assert.equal(wrapper.state, "configured");
+      wrapper.close();
+      assert.deepEqual(errors, []);
+    },
+  );
+});
 
 test("decode: 直接モードは chunk に duration を載せない", async () => {
   const decoded: ObservedChunk[] = [];
