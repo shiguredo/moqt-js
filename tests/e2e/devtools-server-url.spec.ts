@@ -1066,14 +1066,20 @@ test("Publisher と Subscriber パネルは接続を試みたときに選ばれ�
   await expect(page.getByTestId("uri-fragment")).toHaveValue("");
   await expect(page.getByTestId("namespace")).toHaveValue("invalid/namespace");
 
-  // Copy URL は、接続を試みた Publisher が選んだ relay を url に載せる。
-  // 共有先で別の候補を選び直さないよう、urlCandidates は外す。
+  // 接続を試みた後でも、Copy URL は有効な候補を urlCandidates に載せる (リンクの相手にも
+  // 同じ候補を使わせる)。パネルは Auto のままなので、パネルごとの選択は載せない。
   await page.getByTestId("copy-url").click();
+  await expect(page).toHaveURL(/urlCandidates=/);
   const copiedUrl = new URL(page.url());
-  const copiedRelay = copiedUrl.searchParams.get("url");
-  expect(copiedRelay ?? "").not.toBe("");
-  expect(candidates.includes(copiedRelay ?? "")).toBe(true);
-  expect(copiedUrl.searchParams.has("urlCandidates")).toBe(false);
+  // 起動時に url クエリが無く、欄へ入力もしていないため空のまま
+  expect(copiedUrl.searchParams.get("url")).toBe("");
+  const candidatesParam = copiedUrl.searchParams.get("urlCandidates");
+  if (candidatesParam === null) {
+    throw new Error("共有 URL に urlCandidates が含まれていません");
+  }
+  expect(JSON.parse(candidatesParam)).toEqual(candidates);
+  expect(copiedUrl.searchParams.has("publisherCandidate")).toBe(false);
+  expect(copiedUrl.searchParams.has("subscriberCandidates")).toBe(false);
 });
 
 test("候補チップから Auto と固定の候補を選び、選択モーダルを閉じられる", async ({ page }) => {
@@ -1196,7 +1202,7 @@ test("固定した候補を無効化すると Not enabled になり、開始前�
   );
 });
 
-test("Copy URL は固定した選択だけを載せ、共有 URL で復元して追加の Subscriber にも順に適用する", async ({
+test("Copy URL は接続後も候補一覧と固定した選択を載せ、共有 URL で復元して追加の Subscriber にも順に適用する", async ({
   page,
 }) => {
   await openDevtoolsWithCleanOpfs(page);
@@ -1218,10 +1224,24 @@ test("Copy URL は固定した選択だけを載せ、共有 URL で復元して
   await chooseCandidateSelection(subscriberRows.nth(1), 2);
   await expectFixedTaggedCandidate(subscriberRows.nth(1), relayC);
 
-  // Copy URL には固定した選択だけが載る
+  // 接続を試みた状態でも、Copy URL は候補一覧と固定した選択を共有する
+  await page.getByTestId("namespace").fill("invalid/namespace");
+  await page.getByTestId("publisher-publish-button").click();
+  await expect(page.getByTestId("publisher-status-message")).toContainText("Failed:");
+  const subscribeButtons = page.getByTestId("subscriber-subscribe-button");
+  await subscribeButtons.nth(0).click();
+  await expect(page.getByTestId("subscriber-status-message").nth(0)).toContainText("Failed:");
+
+  // Copy URL には固定した選択だけが載り、接続に使った relay を url に写さない
   await page.getByTestId("copy-url").click();
   await expect(page).toHaveURL(/subscriberCandidates=/);
   const copiedUrl = new URL(page.url());
+  expect(copiedUrl.searchParams.get("url")).toBe("");
+  const candidatesParam = copiedUrl.searchParams.get("urlCandidates");
+  if (candidatesParam === null) {
+    throw new Error("共有 URL に urlCandidates が含まれていません");
+  }
+  expect(JSON.parse(candidatesParam)).toEqual([relayA, relayB, relayC]);
   expect(copiedUrl.searchParams.get("publisherCandidate")).toBe(relayA);
   const subscribersParam = copiedUrl.searchParams.get("subscriberCandidates");
   if (subscribersParam === null) {

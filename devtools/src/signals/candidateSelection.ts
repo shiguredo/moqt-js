@@ -5,7 +5,11 @@
  * 別のクエリパラメータとして載せる。購読は複数あり得るため、購読ごとの選択は配列で持つ。
  */
 
-import { enabledServerUrlCandidateUrls, serverUrlPoolEnabled } from "./connectionSettings";
+import {
+  buildQueryString,
+  enabledServerUrlCandidateUrls,
+  serverUrlPoolEnabled,
+} from "./connectionSettings";
 import * as pub from "./publisher";
 import {
   AUTO_CANDIDATE_SELECTION,
@@ -108,4 +112,21 @@ export function appendCandidateSelections(
     params.set(SUBSCRIBER_CANDIDATES_QUERY_KEY, subscribersParam);
   }
   return params.toString();
+}
+
+/**
+ * Copy URL のクエリ文字列を組み立てる
+ *
+ * 接続設定のクエリに、パネルごとの候補の選択を足す。候補プールを使っている page では、
+ * 接続を試みた後でも候補一覧 (urlCandidates) と選択をそのまま共有する。接続に使った
+ * relay だけを url に写して urlCandidates を外すと、共有先で候補を選び直せず、固定した
+ * 選択も効かなくなるため。
+ *
+ * @param subscriberSelections 購読ごとの選択 (パネルの並び順)
+ * @returns Copy URL のクエリ文字列
+ */
+export function buildCopyUrlQueryString(
+  subscriberSelections: readonly CandidateSelection[],
+): string {
+  return appendCandidateSelections(buildQueryString(), subscriberSelections);
 }
