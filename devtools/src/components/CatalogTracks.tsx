@@ -67,11 +67,13 @@ interface CatalogTracksProps {
  *
  * draft-ietf-moq-msf-02 §5.2.4 (Table 5): `loc` は音声 / 映像などの
  * メディアを運ぶパッケージングで、`mediatimeline` / `eventtimeline` / `moqlog` /
- * `moqmetrics` はデータを運ぶ。CMSF の `locmaf` もメディアを運ぶ。
+ * `moqmetrics` はデータを運ぶ。CMSF の `cmaf` と `locmaf` もメディアを運ぶ。
  * Catalog パネルはこの 2 つを分けて並べる
  */
 function resolveTrackGroup(track: CatalogTrackLike): "media" | "data" {
-  return track.packaging === "loc" || track.packaging === "locmaf" ? "media" : "data";
+  return track.packaging === "loc" || track.packaging === "locmaf" || track.packaging === "cmaf"
+    ? "media"
+    : "data";
 }
 
 interface CatalogTrackRowProps {
@@ -152,9 +154,9 @@ function CatalogTrackGroup({ label, tracks, trackNamespace, cardClass }: Catalog
  * ` / ` 区切りで 1 行に出す (例: `audio / video / events`)。閉じている間は中身を
  * DOM に置かない。
  *
- * 開いたときは Track をメディア (`packaging: "loc"` / `"locmaf"`) とデータ (それ以外) に分けて
- * 並べる (§5.2.4)。グループの見出しには件数を出す。Track ごとに、1 行目へ namespace を
- * 含む Full Track Name を出し (draft-ietf-moq-transport-23 §8.8)、2 行目以降へ
+ * 開いたときは Track をメディア (`packaging: "loc"` / `"cmaf"` / `"locmaf"`) と
+ * データ (それ以外) に分けて並べる (§5.2.4)。グループの見出しには件数を出す。Track ごとに、
+ * 1 行目へ namespace を含む Full Track Name を出し (draft-ietf-moq-transport-23 §8.8)、2 行目以降へ
  * 残りのキーと値を 1 組ずつ横に詰めて並べる。幅が足りない分だけ折り返す。高さは
  * Track の数と中身に合わせ、欄の中でスクロールさせない (映像と音声の Track を
  * 一目で読める)。長い値 (initRef など) は 1 組の幅に収めて省き、全文はマウスを

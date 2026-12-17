@@ -3564,7 +3564,7 @@ test("Catalog: packagingMetadata の key=value を解釈する (§5.2.5)", () =>
   }
 });
 
-test("Catalog: streamMapping を解決する (§4.1.1)", () => {
+test("Catalog: streamMapping を解決する (§4.1.1 / CMSF §3.5)", () => {
   assert.strictEqual(resolveLocStreamMapping({ packaging: "loc" }), "group");
   assert.strictEqual(
     resolveLocStreamMapping({ packaging: "loc", packagingMetadata: "streamMapping=group" }),
@@ -3574,12 +3574,17 @@ test("Catalog: streamMapping を解決する (§4.1.1)", () => {
     resolveLocStreamMapping({ packaging: "loc", packagingMetadata: "streamMapping=object" }),
     "object",
   );
+  assert.strictEqual(
+    resolveLocStreamMapping({ packaging: "cmaf", packagingMetadata: "streamMapping=object" }),
+    "object",
+  );
+  assert.strictEqual(resolveLocStreamMapping({ packaging: "cmaf" }), "group");
   // 未定義の key は無視する
   assert.strictEqual(
     resolveLocStreamMapping({ packaging: "loc", packagingMetadata: "unknown=1" }),
     "group",
   );
-  // loc 以外では streamMapping を解釈しない
+  // loc と cmaf 以外では streamMapping を解釈しない
   assert.strictEqual(
     resolveLocStreamMapping({ packaging: "moqlog", packagingMetadata: "streamMapping=object" }),
     "group",
@@ -3588,6 +3593,10 @@ test("Catalog: streamMapping を解決する (§4.1.1)", () => {
   assert.throws(
     () => resolveLocStreamMapping({ packaging: "loc", packagingMetadata: "streamMapping=x" }),
     /must be 'group' or 'object' per §4\.1\.1/,
+  );
+  assert.throws(
+    () => resolveLocStreamMapping({ packaging: "cmaf", packagingMetadata: "streamMapping=x" }),
+    /must be 'group' or 'object' per §3\.5 \/ §3\.7\.3/,
   );
 });
 

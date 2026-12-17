@@ -6,7 +6,7 @@
  * src/locmaf/、CMAF Header の生成は src/cmaf/、CMSF catalog の encode は src/cmsf/ が
  * 担当し、ここでは Publisher の配信状態との接続だけを行う。
  *
- * 根拠の仕様は draft-einarsson-moq-locmaf-02 §5 / §6 と draft-ietf-moq-cmsf-01 §3.1 であり、
+ * 根拠の仕様は draft-einarsson-moq-locmaf-02 §5 / §6 と draft-ietf-moq-cmsf-02 §3.1 であり、
  * どちらもドラフトであるため将来変更される可能性がある。
  */
 
@@ -213,7 +213,7 @@ export function createLocmafTrackPublishState(
  *
  * 音声 / 映像 track の CMAF Header を track ごとに 1 つ作り、initDataList に inline の
  * Base64 で載せる。track の initRef はその initDataList の id を指す
- * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-01 §3.1)。
+ * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-02 §3.1)。
  * CMAF Header は track_ID 1、timescale 1,000,000 とする。映像は resolvedVideo の
  * codec / width / height、音声は encoder config の codec / sampleRate / channels を使う
  * (framerate は CMAF Header ではなく duration のフォールバックに使う)。

@@ -46,7 +46,7 @@ Please read <https://github.com/shiguredo/oss/blob/master/README.en.md> before u
   - `draft-02` 対応
   - Catalog / Timeline
 - CMSF / LOCMAF 対応
-  - [CMAF compliant MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01)
+  - [CMAF compliant MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-02)
   - [Low Overhead CMAF for Media over QUIC](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02)
   - LOCMAF の配信と購読、ClearKey (CENC) の復号
 - C4M (CAT-4-MOQT) 対応

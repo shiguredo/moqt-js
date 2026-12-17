@@ -126,7 +126,7 @@ function catalogCodecMatches(sampleEntryType: string, codec: string): boolean {
 /**
  * 保護された LOCMAF track の ClearKey を解決し、復号用の鍵を import する
  *
- * draft-ietf-moq-cmsf-01 §4.1 / §4.3 に従い、CMAF Header の tenc が保護を示すときは
+ * draft-ietf-moq-cmsf-02 §5.2.2 / §5.3 / §5.4 に従い、CMAF Header の tenc が保護を示すときは
  * catalog の contentProtectionRefIDs に ClearKey の entry があり、tenc.default_KID が
  * その defaultKID に含まれていなければならない。cenc scheme だけを扱い、鍵は
  * clearKeys の KID から探す。鍵が見つからない場合は接続前にエラーにする。

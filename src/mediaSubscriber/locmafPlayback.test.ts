@@ -470,6 +470,19 @@ test("resolveLocmafClearKey: cenc 以外の scheme、ClearKey 以外の DRM、KI
   );
   assert.include(cbcsError.message, "unsupported LOCMAF protection scheme 'cbcs'");
 
+  // §5.4: W3C EME の Common System ID は ClearKey の DRM System ID ではない
+  const { catalog: commonSystemIdCatalog, track: commonSystemIdTrack } = makeProtectedCatalog([
+    makeClearKeyProtection({
+      drmSystem: { systemID: "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b" },
+    }),
+  ]);
+  const commonSystemIdError = await captureRejectedError(() =>
+    resolveLocmafClearKey(commonSystemIdCatalog, commonSystemIdTrack, makeProtection(), {
+      [KEY_ID_UUID]: KEY_HEX,
+    }),
+  );
+  assert.include(commonSystemIdError.message, "ClearKey is required");
+
   const { catalog: widevineCatalog, track: widevineTrack } = makeProtectedCatalog([
     makeClearKeyProtection({
       drmSystem: { systemID: WIDEVINE_SYSTEM_ID },

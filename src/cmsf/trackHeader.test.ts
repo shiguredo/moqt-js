@@ -1,8 +1,9 @@
 /**
  * CMSF track の CMAF Header 解決のテスト
  *
- * draft-einarsson-moq-locmaf-02 §6: 購読側は initRef から inline の CMAF Header を
- * 取り出し、track_ID / timescale / trex / tenc を解析して LOCMAF の再構成に使う。
+ * draft-einarsson-moq-locmaf-02 §6 と draft-ietf-moq-cmsf-02 §3.1: 購読側は initRef から
+ * inline または track-property の CMAF Header を取り出し、track_ID / timescale / trex / tenc
+ * を解析して LOCMAF の再構成に使う。
  */
 
 import { test, assert } from "vite-plus/test";
@@ -54,6 +55,41 @@ test("resolveCmsfTrackHeader returns the CMAF Header and parsed track info", () 
   const resolved = resolveCmsfTrackHeader(decoded, track);
   assert.deepEqual(Array.from(resolved.header), Array.from(built.bytes));
   assert.deepEqual(resolved.trackInfo, built.trackInfo);
+});
+
+test("resolveCmsfTrackHeader resolves a track-property CMAF Header", () => {
+  const built = buildCmafHeader({
+    trackId: 7,
+    timescale: 1_000_000,
+    track: { kind: "video", codec: "vp09.00.10.08", width: 640, height: 360 },
+  });
+  const track: CmsfCatalogTrack = {
+    name: "video",
+    packaging: "cmaf",
+    isLive: true,
+    role: "video",
+    codec: "vp09.00.10.08",
+    width: 640,
+    height: 360,
+    framerate: 30,
+    bitrate: 1_000_000,
+    initRef: "init-video",
+  };
+  const catalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [track],
+    initDataList: [{ id: "init-video", type: "track-property", data: "0x0D" }],
+  };
+
+  const resolved = resolveCmsfTrackHeader(catalog, track, [{ id: 0x0dn, data: built.bytes }]);
+  assert.deepEqual(Array.from(resolved.header), Array.from(built.bytes));
+  assert.deepEqual(resolved.trackInfo, built.trackInfo);
+
+  // track-property の値が Track Properties に無ければ解決できない
+  assert.throws(
+    () => resolveCmsfTrackHeader(catalog, track),
+    /initRef 'init-video' refers to track property 0x0D, but the track properties do not contain it/,
+  );
 });
 
 test("resolveCmsfTrackHeader rejects tracks that are not cmaf or locmaf", () => {

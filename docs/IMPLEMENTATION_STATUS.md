@@ -211,15 +211,19 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
 
 ## CMSF / LOCMAF
 
-[draft-ietf-moq-cmsf-01](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01) と
+[draft-ietf-moq-cmsf-02](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-02) と
 [draft-einarsson-moq-locmaf-02](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02)
 の実装状況である。LOCMAF の配信と購読、CMAF Header の解析、CENC の ClearKey 復号を実装している。
 
 ### 対応済み
 
 - CMSF catalog
-  - `contentProtections` と track の `contentProtectionRefIDs` の検証、encode / decode
-  - inline の `initDataList` から CMAF Header を解決する
+  - `cmaf` / `locmaf` packaging の検証、encode / decode
+  - `contentProtections` と track の `contentProtectionRefIDs` の検証。ClearKey の systemID は DASH-IF の Clear Key system ID を使う
+  - `initDataList` の `inline` / `track-property` を検証し、`cmaf` の `object-property` と role に合わない `track-property` を拒否する
+  - `emsg`、`maxGrpSapStartingType`、`maxObjSapStartingType`、`streamMapping`、SAP Type timeline の catalog 要件を検証する
+  - SAP Type timeline の payload を検証してデコードする
+  - `resolveCmsfTrackHeader` は `inline` または `track-property` の `initDataList` から CMAF Header を解決する
   - CMSF のフル catalog を購読する (`MediaSubscriberCatalog` = `Catalog | CmsfCatalog`)
 - CMAF Header
   - sample entry から codec 設定と CENC の `schm` / `tenc` 既定値を解析する (`parseCmafPlaybackHeader`)
@@ -245,6 +249,8 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
 - CENC の `cbcs` scheme (constant IV と pattern 暗号) の復号
 - ClearKey 以外の DRM
 - `cmaf` packaging の購読再生
+- SAP Type timeline の更新ルールの適用 (独立 timeline と増分更新)
+- 高レベル LOCMAF 再生経路での `track-property` 型初期化データの解決
 - CMSF catalog の delta update と `catalogVariables` による変数置換
 - LOCMAF の track を始点または終点とする track 切り替え
 

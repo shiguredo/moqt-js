@@ -2218,7 +2218,7 @@ export class MediaPublisherImpl implements MediaPublisher {
    * authInfo など) を持ち、packaging を `"locmaf"`、packagingMetadata を version=0.4、
    * initRef を inline の CMAF Header に向ける。CMAF Header は track_ID 1、timescale
    * 1,000,000 で生成し、initDataList に inline Base64 で載せる
-   * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-01 §3.1)。
+   * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-02 §3.1)。
    * この関数は配信の開始ごとに呼ばれ、track ごとの GroupState と timing state も
    * 配信ごとに新しく作る。
    */

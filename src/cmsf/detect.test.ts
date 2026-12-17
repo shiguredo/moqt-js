@@ -125,3 +125,79 @@ test("isCmsfCatalogDeltaPayload: CMSF の delta update を判定し、MSF の de
   withBom.set(cmsfDelta, 3);
   assert.isFalse(isCmsfCatalogDeltaPayload(withBom));
 });
+
+test("decodeCmsfCatalogIfPresent: CMSF 独自の track フィールドと SAP Type timeline を目印として判定する", () => {
+  const encoder = new TextEncoder();
+
+  // MSF の loc track でも CMSF の max SAP フィールドを持てば CMSF として検証する
+  const maxSapCatalog = encoder.encode(
+    JSON.stringify({
+      version: "draft-02",
+      tracks: [
+        {
+          name: "video",
+          packaging: "loc",
+          isLive: true,
+          maxGrpSapStartingType: 2,
+        },
+      ],
+    }),
+  );
+  const maxSapDecoded = decodeCmsfCatalogIfPresent(maxSapCatalog);
+  assert.isDefined(maxSapDecoded);
+  assert.equal(maxSapDecoded?.tracks[0]?.maxGrpSapStartingType, 2);
+  if (maxSapDecoded !== undefined) {
+    assert.isTrue(isCmsfCatalog(maxSapDecoded));
+  }
+
+  // SAP Type timeline の eventType だけでも CMSF の目印になる
+  const sapTimelineCatalog = encoder.encode(
+    JSON.stringify({
+      version: "draft-02",
+      tracks: [
+        {
+          name: "video",
+          packaging: "loc",
+          isLive: true,
+          role: "video",
+          codec: "vp09.00.10.08",
+          bitrate: 1_000_000,
+          framerate: 30,
+        },
+        {
+          name: "video-sap",
+          packaging: "eventtimeline",
+          isLive: true,
+          role: "eventtimeline",
+          eventType: "org.ietf.moq.cmsf.sap",
+          depends: ["video"],
+        },
+      ],
+    }),
+  );
+  assert.isDefined(decodeCmsfCatalogIfPresent(sapTimelineCatalog));
+
+  // delta update の track が CMSF の emsg を持てば CMSF の delta として判定する
+  assert.isTrue(
+    isCmsfCatalogDeltaPayload(
+      encoder.encode(
+        JSON.stringify({
+          generatedAt: 1,
+          deltaUpdate: [
+            {
+              op: "add",
+              tracks: [
+                {
+                  name: "video",
+                  packaging: "cmaf",
+                  isLive: true,
+                  emsg: [{ schemeIdUri: "urn:example:events" }],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    ),
+  );
+});

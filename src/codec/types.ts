@@ -376,7 +376,7 @@ export interface MediaPublisherOptions {
    * LOCMAF の音声は配送設定にかかわらず Subgroup で送り、`delivery: "datagram"` を
    * 指定した場合は配信ごとに 1 回だけ警告を出す。
    * 根拠の仕様はドラフトであり将来変更される可能性がある
-   * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-01 §3.1)。
+   * (draft-einarsson-moq-locmaf-02 §5 / §6、draft-ietf-moq-cmsf-02 §3.1)。
    */
   packaging?: MediaPublisherPackaging;
   // namespace discovery への告知 (PUBLISH_NAMESPACE)

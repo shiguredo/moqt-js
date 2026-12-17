@@ -8,10 +8,11 @@
 
 import { test, assert } from "vite-plus/test";
 import { decodeCatalogMessage, encodeCatalog } from "../msf/catalogCodec";
-import { MSF_PACKAGING_VALUES } from "../msf/version";
+import { MSF_PACKAGING_VALUES, resolveLocStreamMapping } from "../msf/version";
 import type { Catalog } from "../msf/types";
 import {
   CMSF_PACKAGING_VALUES,
+  CMSF_SAP_EVENT_TYPE,
   decodeCmsfCatalog,
   encodeCmsfCatalog,
   type CmsfCatalog,
@@ -100,6 +101,48 @@ function makeCatalog(
 }
 
 /**
+ * テスト用の cmaf 映像 track を作る
+ *
+ * role video の必須フィールド (codec / bitrate / framerate / initRef) を満たす。
+ */
+function makeCmafVideoTrack(overrides?: Partial<CmsfCatalogTrack>): CmsfCatalogTrack {
+  return {
+    name: "video",
+    packaging: "cmaf",
+    isLive: true,
+    role: "video",
+    codec: "avc1.640028",
+    width: 1280,
+    height: 720,
+    framerate: 30,
+    bitrate: 1_000_000,
+    initRef: "init-video",
+    ...overrides,
+  };
+}
+
+/**
+ * テスト用の cmaf 音声 track を作る
+ *
+ * role audio の必須フィールド (codec / bitrate / samplerate / channelConfig / initRef) を
+ * 満たす。
+ */
+function makeCmafAudioTrack(overrides?: Partial<CmsfCatalogTrack>): CmsfCatalogTrack {
+  return {
+    name: "audio",
+    packaging: "cmaf",
+    isLive: true,
+    role: "audio",
+    codec: "mp4a.40.5",
+    bitrate: 64_000,
+    samplerate: 48_000,
+    channelConfig: "2",
+    initRef: "init-audio",
+    ...overrides,
+  };
+}
+
+/**
  * エンコード結果を JSON として読む
  */
 function decodeJson(bytes: Uint8Array): JsonCatalog {
@@ -167,7 +210,7 @@ test("encodeCmsfCatalog serializes locmaf tracks and initDataList", () => {
 
 test("encodeCmsfCatalog accepts cmaf tracks with initRef", () => {
   // CMSF は cmaf も追加する。cmaf は locmaf と違って version の packagingMetadata を
-  // 要求しない (draft-ietf-moq-cmsf-01 §3.1 / §3.5.1)。
+  // 要求しない (draft-ietf-moq-cmsf-02 §3.1 / §3.7.1)。
   const video: CmsfCatalogTrack = {
     name: "video",
     packaging: "cmaf",
@@ -524,5 +567,518 @@ test("decodeCmsfCatalog rejects catalogs with deltaUpdate", () => {
     () =>
       decodeCmsfCatalog(rawJsonBytes({ generatedAt: 1, deltaUpdate: [{ op: "add", tracks: [] }] })),
     /CMSF delta updates are not supported/,
+  );
+});
+
+test("decodeCmsfCatalog enforces cmaf initDataList types", () => {
+  // §3.1: cmaf track は inline と track-property を使える。
+  // video は VIDEO_CONFIG (0x0D)、audio は AUDIO_CONFIG (0x0F) の track-property を参照する
+  const trackPropertyCatalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [makeCmafVideoTrack(), makeCmafAudioTrack()],
+    initDataList: [
+      { id: "init-video", type: "track-property", data: "0x0D" },
+      { id: "init-audio", type: "track-property", data: "0x0F" },
+    ],
+  };
+  assert.deepStrictEqual(
+    decodeCmsfCatalog(encodeCmsfCatalog(trackPropertyCatalog)),
+    trackPropertyCatalog,
+  );
+
+  // §3.1: inline は video / audio 以外の role にも使える
+  const subtitleCatalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "subtitle",
+        packaging: "cmaf",
+        isLive: true,
+        role: "subtitle",
+        initRef: "init-subtitle",
+      },
+    ],
+    initDataList: [{ id: "init-subtitle", type: "inline", data: "AAAA" }],
+  };
+  assert.deepStrictEqual(decodeCmsfCatalog(encodeCmsfCatalog(subtitleCatalog)), subtitleCatalog);
+
+  // §3.1: cmaf track は object-property を使えない
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack()],
+          initDataList: [{ id: "init-video", type: "object-property", data: "0x0D" }],
+        }),
+      ),
+    /a cmaf track must not use object-property init data per §3\.1, got initRef 'init-video'/,
+  );
+
+  // §3.1: video の track-property は VIDEO_CONFIG (0x0D) だけを指せる
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack()],
+          initDataList: [{ id: "init-video", type: "track-property", data: "0x0F" }],
+        }),
+      ),
+    /a cmaf video track must reference VIDEO_CONFIG \(0x0D\) in track-property init data per §3\.1, got '0x0F'/,
+  );
+
+  // §3.1: audio の track-property は AUDIO_CONFIG (0x0F) だけを指せる
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafAudioTrack()],
+          initDataList: [{ id: "init-audio", type: "track-property", data: "0x0D" }],
+        }),
+      ),
+    /a cmaf audio track must reference AUDIO_CONFIG \(0x0F\) in track-property init data per §3\.1, got '0x0D'/,
+  );
+
+  // §3.1: video / audio 以外の role は track-property を使えない
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            {
+              name: "subtitle",
+              packaging: "cmaf",
+              isLive: true,
+              role: "subtitle",
+              initRef: "init-subtitle",
+            },
+          ],
+          initDataList: [{ id: "init-subtitle", type: "track-property", data: "0x0D" }],
+        }),
+      ),
+    /a cmaf track with role 'subtitle' must use inline init data per §3\.1, got track-property/,
+  );
+
+  // §3.1: audiodescription も audio 以外の role なので inline を使う
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            {
+              name: "audio-description",
+              packaging: "cmaf",
+              isLive: true,
+              role: "audiodescription",
+              codec: "opus",
+              samplerate: 48_000,
+              channelConfig: "2",
+              lang: "ja",
+              initRef: "init-audio",
+            },
+          ],
+          initDataList: [{ id: "init-audio", type: "track-property", data: "0x0F" }],
+        }),
+      ),
+    /a cmaf track with role 'audiodescription' must use inline init data per §3\.1, got track-property/,
+  );
+
+  // initDataList に % を含む id があっても、literal な initRef の cmaf track は検証する
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack()],
+          initDataList: [
+            { id: "init-video", type: "object-property", data: "0x0D" },
+            { id: "init-%future%", type: "inline", data: "AAAA" },
+          ],
+        }),
+      ),
+    /a cmaf track must not use object-property init data per §3\.1, got initRef 'init-video'/,
+  );
+});
+
+test("decodeCmsfCatalog validates emsg", () => {
+  // §3.7.5.1: value の省略は任意の値に一致し、value が異なれば同じ schemeIdUri を複数持てる
+  const valid: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      makeCmafVideoTrack({
+        emsg: [
+          { schemeIdUri: "urn:scte:scte35:2013:bin" },
+          { schemeIdUri: "https://aomedia.org/emsg/ID3", value: "" },
+          { schemeIdUri: "urn:example:events", value: "alpha" },
+          { schemeIdUri: "urn:example:events", value: "beta" },
+        ],
+      }),
+    ],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  assert.deepStrictEqual(decodeCmsfCatalog(encodeCmsfCatalog(valid)), valid);
+
+  // §3.7.5.1: emsg は packaging が cmaf の track にだけ付与できる
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            {
+              name: "video",
+              packaging: "loc",
+              isLive: true,
+              emsg: [{ schemeIdUri: "urn:example:events" }],
+            },
+          ],
+          initDataList: [],
+        }),
+      ),
+    /emsg must not be present unless packaging is 'cmaf' per §3\.7\.5\.1, got packaging 'loc'/,
+  );
+
+  // §3.7.5.1: 空配列は不可
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack({ emsg: [] })],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /emsg must contain at least one entry per §3\.7\.5\.1/,
+  );
+
+  // §3.7.5.1: schemeIdUri は必須文字列、value は存在すれば文字列
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack({ emsg: [{ value: "alpha" } as never] })],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /emsg\[0\]\.schemeIdUri must be a string per §3\.7\.5\.1, got undefined/,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            makeCmafVideoTrack({
+              emsg: [{ schemeIdUri: "urn:example:events", value: 1 } as never],
+            }),
+          ],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /emsg\[0\]\.value must be a string per §3\.7\.5\.1, got number/,
+  );
+
+  // §3.7.5.1: 同じ schemeIdUri と value の組は重複できない
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            makeCmafVideoTrack({
+              emsg: [
+                { schemeIdUri: "urn:example:events", value: "alpha" },
+                { schemeIdUri: "urn:example:events", value: "alpha" },
+              ],
+            }),
+          ],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /emsg entries must not duplicate schemeIdUri 'urn:example:events' and value 'alpha' per §3\.7\.5\.1/,
+  );
+
+  // §3.7.5.1: value の無い要素は同じ schemeIdUri の他の要素と組み合わせられない
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            makeCmafVideoTrack({
+              emsg: [
+                { schemeIdUri: "urn:example:events" },
+                { schemeIdUri: "urn:example:events", value: "alpha" },
+              ],
+            }),
+          ],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /emsg must not combine an entry without value with another entry for schemeIdUri 'urn:example:events' per §3\.7\.5\.1/,
+  );
+});
+
+test("decodeCmsfCatalog validates max SAP starting types", () => {
+  // §3.7.4: 値は任意の Number
+  const valid: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [makeCmafVideoTrack({ maxGrpSapStartingType: 2, maxObjSapStartingType: 3 })],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  assert.deepStrictEqual(decodeCmsfCatalog(encodeCmsfCatalog(valid)), valid);
+
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack({ maxGrpSapStartingType: "2" as never })],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /maxGrpSapStartingType must be a number per §3\.7\.4\.1, got '2'/,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack({ maxObjSapStartingType: null as never })],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /maxObjSapStartingType must be a number per §3\.7\.4\.2, got null/,
+  );
+});
+
+test("decodeCmsfCatalog resolves cmaf streamMapping and keeps altGroup consistent", () => {
+  // §3.5 / §3.7.3: cmaf の streamMapping は group と object を受理する
+  const objectCatalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [makeCmafVideoTrack({ packagingMetadata: "streamMapping=object" })],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  const decoded = decodeCmsfCatalog(encodeCmsfCatalog(objectCatalog));
+  assert.strictEqual(resolveLocStreamMapping(decoded.tracks[0] ?? {}), "object");
+  assert.strictEqual(resolveLocStreamMapping({ packaging: "cmaf" }), "group");
+
+  // draft-einarsson-moq-locmaf-02 §5 / MSF §5.2.5: LOCMAF は streamMapping キーを
+  // 定義しないため、未知キーとして無視する
+  const locmafCatalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "video",
+        packaging: "locmaf",
+        isLive: true,
+        role: "video",
+        codec: "vp09.00.10.08",
+        width: 640,
+        height: 360,
+        framerate: 30,
+        bitrate: 1_000_000,
+        packagingMetadata: "version=0.4;streamMapping=x",
+        initRef: "init-video",
+      },
+    ],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  const locmafDecoded = decodeCmsfCatalog(encodeCmsfCatalog(locmafCatalog));
+  assert.strictEqual(resolveLocStreamMapping(locmafDecoded.tracks[0] ?? {}), "group");
+
+  // §3.5: group と object 以外の値は拒否する
+  assert.throws(
+    () =>
+      encodeCmsfCatalog({
+        version: "draft-02",
+        tracks: [makeCmafVideoTrack({ packagingMetadata: "streamMapping=single" })],
+        initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+      }),
+    /invalid streamMapping 'single': must be 'group' or 'object' per §3\.5 \/ §3\.7\.3/,
+  );
+
+  // §3.5: 同じ altGroup の track は同じ streamMapping を使う
+  const consistent: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      makeCmafVideoTrack({
+        name: "hd",
+        altGroup: 1,
+        packagingMetadata: "streamMapping=object",
+      }),
+      makeCmafVideoTrack({
+        name: "sd",
+        altGroup: 1,
+        packagingMetadata: "streamMapping=object",
+      }),
+    ],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  assert.deepStrictEqual(decodeCmsfCatalog(encodeCmsfCatalog(consistent)), consistent);
+
+  const inconsistent: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      makeCmafVideoTrack({
+        name: "hd",
+        altGroup: 1,
+        packagingMetadata: "streamMapping=object",
+      }),
+      makeCmafVideoTrack({ name: "sd", altGroup: 1 }),
+    ],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  assert.throws(
+    () => encodeCmsfCatalog(inconsistent),
+    /tracks in altGroup 1 must use the same streamMapping per §3\.5, got 'object' for track 'hd' and 'group' for track 'sd'/,
+  );
+});
+
+test("decodeCmsfCatalog enforces SAP Type timeline catalog requirements", () => {
+  const sapTrack = (depends: unknown): Record<string, unknown> => ({
+    name: "video-sap",
+    packaging: "eventtimeline",
+    isLive: true,
+    role: "eventtimeline",
+    eventType: CMSF_SAP_EVENT_TYPE,
+    mimeType: "application/json",
+    ...(depends === undefined ? {} : { depends }),
+  });
+
+  // §3.8.2: depends にメディア track 名をちょうど 1 つ持つ
+  const valid: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [makeCmafVideoTrack(), sapTrack(["video"]) as CmsfCatalogTrack],
+    initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+  };
+  assert.deepStrictEqual(decodeCmsfCatalog(encodeCmsfCatalog(valid)), valid);
+
+  // depends が無い
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack(), sapTrack(undefined)],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /a SAP Type timeline track must have depends with exactly one track name per §3\.8\.2, got undefined/,
+  );
+
+  // depends に 2 つの track 名がある
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack(), sapTrack(["video", "audio"])],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /a SAP Type timeline track must have depends with exactly one track name per §3\.8\.2, got array of length 2/,
+  );
+
+  // depends の要素が文字列でない
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [makeCmafVideoTrack(), sapTrack([1])],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /a SAP Type timeline track must have depends with exactly one track name per §3\.8\.2, got array of length 1/,
+  );
+
+  // §3.8.2: depends の参照先はメディア track でなければならない
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            makeCmafVideoTrack(),
+            sapTrack(["other-events"]),
+            {
+              name: "other-events",
+              packaging: "eventtimeline",
+              isLive: true,
+              role: "eventtimeline",
+              eventType: "com.example.other",
+            },
+          ],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /a SAP Type timeline track must depend on a media track per §3\.8\.2, got 'other-events' with packaging 'eventtimeline'/,
+  );
+});
+
+test("decodeCmsfCatalog enforces cmaf role-specific required fields", () => {
+  // §3.7.2: audiodescription は lang が必須
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            {
+              name: "audio-description",
+              packaging: "cmaf",
+              isLive: true,
+              role: "audiodescription",
+              codec: "opus",
+              samplerate: 48_000,
+              channelConfig: "2",
+              initRef: "init-audio",
+            },
+          ],
+          initDataList: [{ id: "init-audio", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /cmaf \+ role 'audiodescription' track must include lang per §3\.7\.2/,
+  );
+
+  // §3.7.2: signlanguage は framerate が必須
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [
+            {
+              name: "sign",
+              packaging: "cmaf",
+              isLive: true,
+              role: "signlanguage",
+              codec: "avc1.640028",
+              initRef: "init-video",
+            },
+          ],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /cmaf \+ role 'signlanguage' track must include framerate per §3\.7\.2/,
+  );
+
+  // §3.1: initRef は表に無い role を含むすべての cmaf track で必須
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [{ name: "subtitle", packaging: "cmaf", isLive: true, role: "subtitle" }],
+          initDataList: [{ id: "init-video", type: "inline", data: "AAAA" }],
+        }),
+      ),
+    /cmaf track requires initRef per §3\.1/,
   );
 });

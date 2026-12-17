@@ -11,6 +11,7 @@
 import type { Catalog, CatalogTrack } from "../msf";
 import { decodeCmsfCatalog } from "./catalog";
 import type { CmsfCatalog, CmsfCatalogTrack } from "./types";
+import { CMSF_SAP_EVENT_TYPE } from "./version";
 
 /**
  * JSON の object か判定する
@@ -27,14 +28,32 @@ function isCmsfPackaging(value: unknown): boolean {
 }
 
 /**
- * track の object が CMSF 拡張の packaging を持つか判定する
+ * track の object が CMSF の拡張を持つか判定する
+ *
+ * packaging の `cmaf` / `locmaf` に加え、CMSF だけが定義する track フィールド
+ * (`contentProtectionRefIDs` / `emsg` / `maxGrpSapStartingType` /
+ * `maxObjSapStartingType`) と SAP Type timeline の eventType を目印にする。
  */
 function isCmsfTrackObject(value: unknown): boolean {
-  return isJsonObject(value) && isCmsfPackaging(value["packaging"]);
+  if (!isJsonObject(value)) {
+    return false;
+  }
+  if (isCmsfPackaging(value["packaging"])) {
+    return true;
+  }
+  if (
+    "contentProtectionRefIDs" in value ||
+    "emsg" in value ||
+    "maxGrpSapStartingType" in value ||
+    "maxObjSapStartingType" in value
+  ) {
+    return true;
+  }
+  return value["packaging"] === "eventtimeline" && value["eventType"] === CMSF_SAP_EVENT_TYPE;
 }
 
 /**
- * 配列の要素に CMSF 拡張の packaging の track が含まれるか判定する
+ * 配列の要素に CMSF の拡張を持つ track が含まれるか判定する
  */
 function containsCmsfTrack(value: unknown): boolean {
   if (!Array.isArray(value)) {
@@ -79,8 +98,8 @@ function parseCmsfJsonObject(data: Uint8Array): Record<string, unknown> | undefi
  * payload が CMSF の full catalog として読むべきものか判定する
  *
  * JSON として読めない場合や delta update は false を返す。MSF decoder がそれぞれの
- * エラーを報告する。CMSF の目印 (contentProtections、locmaf/cmaf packaging) がある
- * full catalog だけを true にする。
+ * エラーを報告する。CMSF の目印 (contentProtections、locmaf/cmaf packaging、CMSF の
+ * track フィールド) がある full catalog だけを true にする。
  */
 function looksLikeCmsfFullCatalog(data: Uint8Array): boolean {
   const parsed = parseCmsfJsonObject(data);
@@ -130,7 +149,7 @@ export function isCmsfCatalogDeltaPayload(data: Uint8Array): boolean {
     }
     const entries: readonly unknown[] = tracks;
     for (const track of entries) {
-      if (isJsonObject(track) && (isCmsfTrackObject(track) || "contentProtectionRefIDs" in track)) {
+      if (isCmsfTrackObject(track)) {
         return true;
       }
     }
@@ -170,22 +189,22 @@ export function isCmsfCatalogTrack(
 /**
  * catalog が CMSF の拡張を含むか判定する
  *
- * contentProtections、または locmaf / cmaf packaging の track を持つ場合に true を
- * 返す。CMSF の型で読めるが拡張機能を持たない catalog は MSF として扱っても同じ
- * 情報を持つため、あえて CMSF と判定しない。
+ * contentProtections、または CMSF が定義する拡張 (cmaf / locmaf packaging と CMSF の
+ * track フィールド) を持つ場合に true を返す。CMSF の型で読めるが拡張機能を持たない
+ * catalog は MSF として扱っても同じ情報を持つため、あえて CMSF と判定しない。
  */
 export function isCmsfCatalog(catalog: Catalog | CmsfCatalog): catalog is CmsfCatalog {
   if ("contentProtections" in catalog) {
     return true;
   }
   for (const track of catalog.tracks) {
-    if (isCmsfCatalogTrack(track)) {
+    if (isCmsfTrackObject(track)) {
       return true;
     }
   }
   if (catalog.publishTracks !== undefined) {
     for (const track of catalog.publishTracks) {
-      if (isCmsfCatalogTrack(track)) {
+      if (isCmsfTrackObject(track)) {
         return true;
       }
     }

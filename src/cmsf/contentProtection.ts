@@ -1,9 +1,9 @@
 /**
  * CMSF catalog の Content Protection の検証と track 参照の解決
  *
- * draft-ietf-moq-cmsf-01 §4.1 は root の contentProtections に DRM system ごとの entry を
- * 置き、track の contentProtectionRefIDs から参照する。§4.1.1 は各 entry の必須フィールドと
- * 型を、§4.1.2 は track からの参照規則を、§4.3 は ClearKey の systemID を定める。未知
+ * draft-ietf-moq-cmsf-02 §5.2 は root の contentProtections に DRM system ごとの entry を
+ * 置き、track の contentProtectionRefIDs から参照する。§5.2.1 は各 entry の必須フィールドと
+ * 型を、§5.2.2 は track からの参照規則を、§5.4 は ClearKey の systemID を定める。未知
  * フィールドは MSF (§5) と同じく拒否せず保持する。
  */
 
@@ -12,37 +12,37 @@ import type { CmsfCatalog, CmsfCatalogTrack, CmsfContentProtection } from "./typ
 /**
  * UUID 文字列の形式 (8-4-4-4-12、大文字小文字を問わない)
  *
- * §4.1.1.2 の defaultKID と §4.1.1.4.1 の systemID に適用する。UUID のバージョンや
+ * §5.2.1.2 の defaultKID と §5.2.1.4.1 の systemID に適用する。UUID のバージョンや
  * variant ビットまでは要求しない。
  */
 const UUID_PATTERN =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /**
- * §4.1.1.3 Table 3 が定義する scheme 値
+ * §5.2.1.3 Table 10 が定義する scheme 値
  */
 const CONTENT_PROTECTION_SCHEMES: ReadonlySet<string> = new Set<string>(["cenc", "cbcs"]);
 
 /**
  * DRM System が持つ任意の URL フィールドと、それぞれの節番号
  *
- * §4.1.1.4.2 laURL / §4.1.1.4.3 certURL / §4.1.1.4.4 authURL は同じ url / type の
+ * §5.2.1.4.2 laURL / §5.2.1.4.3 certURL / §5.2.1.4.4 authzURL は同じ url / type の
  * オブジェクト形を持つ。
  */
 const DRM_SYSTEM_URL_FIELDS: ReadonlyArray<readonly [string, string]> = [
-  ["laURL", "§4.1.1.4.2"],
-  ["certURL", "§4.1.1.4.3"],
-  ["authURL", "§4.1.1.4.4"],
+  ["laURL", "§5.2.1.4.2"],
+  ["certURL", "§5.2.1.4.3"],
+  ["authzURL", "§5.2.1.4.4"],
 ];
 
 /**
  * DRM System が持つ任意の文字列フィールドと、それぞれの節番号
  *
- * §4.1.1.4.5 pssh / §4.1.1.4.6 robustness。
+ * §5.2.1.4.5 pssh / §5.2.1.4.6 robustness。
  */
 const DRM_SYSTEM_STRING_FIELDS: ReadonlyArray<readonly [string, string]> = [
-  ["pssh", "§4.1.1.4.5"],
-  ["robustness", "§4.1.1.4.6"],
+  ["pssh", "§5.2.1.4.5"],
+  ["robustness", "§5.2.1.4.6"],
 ];
 
 /**
@@ -74,7 +74,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 /**
  * UUID 文字列 (8-4-4-4-12) であることを検証し、文字列として返す
  *
- * §4.1.1.2 の defaultKID と §4.1.1.4.1 の systemID は UUID 文字列でなければならない。
+ * §5.2.1.2 の defaultKID と §5.2.1.4.1 の systemID は UUID 文字列でなければならない。
  * 大文字小文字は受理し、入力の表記は変更しない。
  *
  * @throws Error UUID 文字列でないとき
@@ -89,7 +89,7 @@ function assertUuidString(value: unknown, prefix: string, field: string, section
 }
 
 /**
- * DRM System の URL オブジェクトを検証する (§4.1.1.4.2 - §4.1.1.4.4)
+ * DRM System の URL オブジェクトを検証する (§5.2.1.4.2 - §5.2.1.4.4)
  *
  * url は必須の文字列で、type は任意の文字列である。未知フィールドは拒否せず保持する。
  *
@@ -128,42 +128,42 @@ function validateDrmSystemUrl(
 }
 
 /**
- * Content Protection entry を検証する (draft-ietf-moq-cmsf-01 §4.1.1)
+ * Content Protection entry を検証する (draft-ietf-moq-cmsf-02 §5.2.1)
  *
  * refID / defaultKID / scheme / drmSystem の必須フィールドと型を検証する。検証後は入力の
  * object をそのまま返すため、未知フィールドも保持される。
  *
- * @throws Error §4.1.1 の必須フィールドまたは型を満たさないとき
+ * @throws Error §5.2.1 の必須フィールドまたは型を満たさないとき
  */
 function validateContentProtectionEntry(value: unknown, index: number): CmsfContentProtection {
   const prefix = `contentProtection at index ${index}`;
   if (!isJsonObject(value)) {
     throw new Error(
-      `invalid CMSF ${prefix}: expected object per §4.1.1, got ${describeValue(value)}`,
+      `invalid CMSF ${prefix}: expected object per §5.2.1, got ${describeValue(value)}`,
     );
   }
 
-  // §4.1.1.1 refID: 空でない文字列で、contentProtections 内で一意
+  // §5.2.1.1 refID: 空でない文字列で、contentProtections 内で一意
   const refID = value["refID"];
   if (typeof refID !== "string") {
     throw new Error(
-      `invalid CMSF ${prefix}: refID must be a non-empty string per §4.1.1.1, got ${describeValue(refID)}`,
+      `invalid CMSF ${prefix}: refID must be a non-empty string per §5.2.1.1, got ${describeValue(refID)}`,
     );
   }
   if (refID.length === 0) {
-    throw new Error(`invalid CMSF ${prefix}: refID must not be empty per §4.1.1.1`);
+    throw new Error(`invalid CMSF ${prefix}: refID must not be empty per §5.2.1.1`);
   }
 
-  // §4.1.1.2 defaultKID: 1 件以上の UUID 文字列で、重複しない
+  // §5.2.1.2 defaultKID: 1 件以上の UUID 文字列で、重複しない
   const defaultKID = value["defaultKID"];
   if (!Array.isArray(defaultKID)) {
     throw new Error(
-      `invalid CMSF ${prefix}: defaultKID must be an array of UUID strings per §4.1.1.2, got ${describeValue(defaultKID)}`,
+      `invalid CMSF ${prefix}: defaultKID must be an array of UUID strings per §5.2.1.2, got ${describeValue(defaultKID)}`,
     );
   }
   if (defaultKID.length === 0) {
     throw new Error(
-      `invalid CMSF ${prefix}: defaultKID must contain at least one UUID per §4.1.1.2`,
+      `invalid CMSF ${prefix}: defaultKID must contain at least one UUID per §5.2.1.2`,
     );
   }
   const seenDefaultKIDs = new Set<string>();
@@ -172,32 +172,32 @@ function validateContentProtectionEntry(value: unknown, index: number): CmsfCont
       defaultKID[kidIndex],
       prefix,
       `defaultKID[${kidIndex}]`,
-      "§4.1.1.2",
+      "§5.2.1.2",
     );
     // UUID は大文字小文字を区別しないため、小文字に正規化して重複を判定する
     const normalizedKid = kid.toLowerCase();
     if (seenDefaultKIDs.has(normalizedKid)) {
-      throw new Error(`invalid CMSF ${prefix}: duplicate defaultKID '${kid}' per §4.1.1.2`);
+      throw new Error(`invalid CMSF ${prefix}: duplicate defaultKID '${kid}' per §5.2.1.2`);
     }
     seenDefaultKIDs.add(normalizedKid);
   }
 
-  // §4.1.1.3 scheme: cenc / cbcs のみ
+  // §5.2.1.3 scheme: cenc / cbcs のみ
   const scheme = value["scheme"];
   if (typeof scheme !== "string" || !CONTENT_PROTECTION_SCHEMES.has(scheme)) {
     throw new Error(
-      `invalid CMSF ${prefix}: scheme must be 'cenc' or 'cbcs' per §4.1.1.3, got ${describeValue(scheme)}`,
+      `invalid CMSF ${prefix}: scheme must be 'cenc' or 'cbcs' per §5.2.1.3, got ${describeValue(scheme)}`,
     );
   }
 
-  // §4.1.1.4 drmSystem: systemID が必須で、URL オブジェクトと文字列フィールドは任意
+  // §5.2.1.4 drmSystem: systemID が必須で、URL オブジェクトと文字列フィールドは任意
   const drmSystem = value["drmSystem"];
   if (!isJsonObject(drmSystem)) {
     throw new Error(
-      `invalid CMSF ${prefix}: drmSystem must be an object per §4.1.1.4, got ${describeValue(drmSystem)}`,
+      `invalid CMSF ${prefix}: drmSystem must be an object per §5.2.1.4, got ${describeValue(drmSystem)}`,
     );
   }
-  assertUuidString(drmSystem["systemID"], prefix, "drmSystem.systemID", "§4.1.1.4.1");
+  assertUuidString(drmSystem["systemID"], prefix, "drmSystem.systemID", "§5.2.1.4.1");
   for (const [field, section] of DRM_SYSTEM_URL_FIELDS) {
     validateDrmSystemUrl(drmSystem, prefix, field, section);
   }
@@ -219,13 +219,13 @@ function validateContentProtectionEntry(value: unknown, index: number): CmsfCont
 /**
  * root の contentProtections を検証し、refID から entry を引く Map を返す
  *
- * draft-ietf-moq-cmsf-01 §4.1.1。contentProtections が無い catalog では undefined を
+ * draft-ietf-moq-cmsf-02 §5.2.1。contentProtections が無い catalog では undefined を
  * 返し、track に contentProtectionRefIDs がある場合の拒否は
  * validateCmsfTrackContentProtectionRefIDs に委ねる。
  *
  * @param root - catalog の root object
  * @returns refID ごとの Content Protection entry。contentProtections が無い場合は undefined
- * @throws Error contentProtections が配列でない、entry が §4.1.1 を満たさない、refID が
+ * @throws Error contentProtections が配列でない、entry が §5.2.1 を満たさない、refID が
  *   配列内で重複するとき
  */
 export function validateCmsfContentProtections(
@@ -237,16 +237,16 @@ export function validateCmsfContentProtections(
   const raw = root["contentProtections"];
   if (!Array.isArray(raw)) {
     throw new Error(
-      `invalid CMSF catalog: contentProtections must be an array per §4.1.1, got ${describeValue(raw)}`,
+      `invalid CMSF catalog: contentProtections must be an array per §5.2.1, got ${describeValue(raw)}`,
     );
   }
   const entries = new Map<string, CmsfContentProtection>();
   for (let index = 0; index < raw.length; index++) {
     const entry = validateContentProtectionEntry(raw[index], index);
-    // §4.1.1.1: refID は contentProtections 内で一意でなければならない
+    // §5.2.1.1: refID は contentProtections 内で一意でなければならない
     if (entries.has(entry.refID)) {
       throw new Error(
-        `invalid CMSF catalog: duplicate contentProtection refID '${entry.refID}' per §4.1.1.1`,
+        `invalid CMSF catalog: duplicate contentProtection refID '${entry.refID}' per §5.2.1.1`,
       );
     }
     entries.set(entry.refID, entry);
@@ -257,7 +257,7 @@ export function validateCmsfContentProtections(
 /**
  * track の contentProtectionRefIDs を検証し、参照する refID を宣言順で返す
  *
- * draft-ietf-moq-cmsf-01 §4.1.2。contentProtectionRefIDs は文字列配列で、各要素は root の
+ * draft-ietf-moq-cmsf-02 §5.2.2。contentProtectionRefIDs は文字列配列で、各要素は root の
  * contentProtections が持つ refID を指し、同じ refID を重複して含んではならない。
  * contentProtections が無い catalog でこのフィールドを持つ track は、参照先を解決できない
  * ため拒否する。
@@ -280,12 +280,12 @@ export function validateCmsfTrackContentProtectionRefIDs(
   const raw = track["contentProtectionRefIDs"];
   if (!Array.isArray(raw)) {
     throw new Error(
-      `invalid CMSF ${context}: contentProtectionRefIDs must be an array of strings per §4.1.2, got ${describeValue(raw)}`,
+      `invalid CMSF ${context}: contentProtectionRefIDs must be an array of strings per §5.2.2, got ${describeValue(raw)}`,
     );
   }
   if (contentProtections === undefined) {
     throw new Error(
-      `invalid CMSF ${context}: contentProtectionRefIDs requires root contentProtections per §4.1.2`,
+      `invalid CMSF ${context}: contentProtectionRefIDs requires root contentProtections per §5.2.2`,
     );
   }
   const seenRefIDs = new Set<string>();
@@ -294,17 +294,17 @@ export function validateCmsfTrackContentProtectionRefIDs(
     const refID = raw[index];
     if (typeof refID !== "string") {
       throw new Error(
-        `invalid CMSF ${context}: contentProtectionRefIDs[${index}] must be a string per §4.1.2, got ${describeValue(refID)}`,
+        `invalid CMSF ${context}: contentProtectionRefIDs[${index}] must be a string per §5.2.2, got ${describeValue(refID)}`,
       );
     }
     if (seenRefIDs.has(refID)) {
       throw new Error(
-        `invalid CMSF ${context}: contentProtectionRefIDs must not contain duplicate refID '${refID}' per §4.1.2`,
+        `invalid CMSF ${context}: contentProtectionRefIDs must not contain duplicate refID '${refID}' per §5.2.2`,
       );
     }
     if (!contentProtections.has(refID)) {
       throw new Error(
-        `invalid CMSF ${context}: contentProtectionRefIDs[${index}] '${refID}' not present in contentProtections per §4.1.2`,
+        `invalid CMSF ${context}: contentProtectionRefIDs[${index}] '${refID}' not present in contentProtections per §5.2.2`,
       );
     }
     seenRefIDs.add(refID);
@@ -316,7 +316,7 @@ export function validateCmsfTrackContentProtectionRefIDs(
 /**
  * track が参照する Content Protection entry を参照順に解決する
  *
- * draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2。track の contentProtectionRefIDs の並び順で
+ * draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2。track の contentProtectionRefIDs の並び順で
  * root の contentProtections から entry を返す。contentProtectionRefIDs が無い track は
  * 空配列を返す。decode を経ていない catalog でも検証してから解決するため、参照切れなどの
  * 不正な catalog は Error になる。
@@ -325,7 +325,7 @@ export function validateCmsfTrackContentProtectionRefIDs(
  * @param track - contentProtectionRefIDs を持つ track
  * @returns 参照順の Content Protection entry。保護されていない track では空配列
  * @throws Error contentProtections または track の contentProtectionRefIDs が
- *   §4.1.1 / §4.1.2 を満たさないとき
+ *   §5.2.1 / §5.2.2 を満たさないとき
  */
 export function resolveCmsfTrackContentProtections(
   catalog: CmsfCatalog,
@@ -344,7 +344,7 @@ export function resolveCmsfTrackContentProtections(
     const entry = contentProtections?.get(refID);
     if (entry === undefined) {
       throw new Error(
-        `invalid CMSF ${context}: contentProtectionRefIDs '${refID}' not present in contentProtections per §4.1.2`,
+        `invalid CMSF ${context}: contentProtectionRefIDs '${refID}' not present in contentProtections per §5.2.2`,
       );
     }
     resolved.push(entry);

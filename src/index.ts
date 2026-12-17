@@ -110,7 +110,7 @@ export * as LOCMAF from "./locmaf";
 // CMAF Header の再エクスポート (ISO/IEC 23000-19)
 // LOCMAF Publisher が初期化セグメントを生成するために公開する
 export * as CMAF from "./cmaf";
-// CMSF の再エクスポート (draft-ietf-moq-cmsf-01)
+// CMSF の再エクスポート (draft-ietf-moq-cmsf-02)
 // CMAF / LOCMAF packaging を含む catalog の拡張を名前空間付きで公開する
 export * as CMSF from "./cmsf";
 

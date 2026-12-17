@@ -594,7 +594,7 @@ export interface PublisherLocmafVideoInit {
  * 音声 / 映像 track の packaging を "locmaf" にした CMSF catalog を作り、各 track の
  * CMAF Header を initDataList に inline の Base64 で置く。track の initRef は
  * その initDataList の id を指す (draft-einarsson-moq-locmaf-02 §5 / §6、
- * draft-ietf-moq-cmsf-01 §3.1)。
+ * draft-ietf-moq-cmsf-02 §3.1)。
  *
  * CMAF Header は track ごとに 1 つ作り、track_ID は 1、timescale は
  * LOCMAF_TRACK_TIMESCALE (1,000,000) とする。CMAF Header の解析や、対応 codec の

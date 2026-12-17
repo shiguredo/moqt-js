@@ -113,14 +113,15 @@ export const KNOWN_CIPHER_SUITES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * LOC packaging の MOQT Stream へのマッピング (draft-02 §4.1.1 Table 1)
+ * LOC / CMAF packaging の MOQT Stream へのマッピング
+ * (draft-ietf-moq-msf-02 §4.1.1 Table 1 / draft-ietf-moq-cmsf-02 §3.5 Table 1)
  *
  * - `group`: Group 内の全 Object を 1 つの Subgroup に Object ID 順で送る (既定)
  * - `object`: Object ごとに別の Subgroup に送る
  */
 export type LocStreamMapping = "group" | "object";
 
-/** LOC の `streamMapping` キーが未指定のときの既定値 (§4.1.1) */
+/** `streamMapping` キーが未指定のときの既定値 (MSF §4.1.1 / CMSF §3.5) */
 export const DEFAULT_LOC_STREAM_MAPPING: LocStreamMapping = "group";
 
 /**
@@ -167,13 +168,14 @@ export function parsePackagingMetadata(metadata: string): ReadonlyMap<string, st
 }
 
 /**
- * track の LOC stream mapping を解決する (draft-02 §4.1.1 / §5.2.5)
+ * track の stream mapping を解決する
+ * (draft-ietf-moq-msf-02 §4.1.1 / §5.2.5、draft-ietf-moq-cmsf-02 §3.5 / §3.7.3)
  *
- * §4.1.1: If packagingMetadata is absent, or if it is present but does not carry a
- * streamMapping key, the mode group MUST be assumed.
+ * MSF §4.1.1: If packagingMetadata is absent, or if it is present but does not carry a
+ * streamMapping key, the mode group MUST be assumed. CMSF §3.5 も同じ既定値を定める。
  *
- * `loc` 以外の packaging では `streamMapping` を解釈しない (未定義の key は無視する)。
- * 値が `group` と `object` 以外なら Error にする。
+ * `loc` と `cmaf` 以外の packaging では `streamMapping` を解釈しない (未定義の key は
+ * 無視する)。値が `group` と `object` 以外なら Error にする。
  *
  * @param track - 対象の track
  * @returns 解決した stream mapping
@@ -183,7 +185,10 @@ export function resolveLocStreamMapping(track: {
   readonly packaging?: string;
   readonly packagingMetadata?: string;
 }): LocStreamMapping {
-  if (track.packaging !== "loc" || track.packagingMetadata === undefined) {
+  if (
+    (track.packaging !== "loc" && track.packaging !== "cmaf") ||
+    track.packagingMetadata === undefined
+  ) {
     return DEFAULT_LOC_STREAM_MAPPING;
   }
   const metadata = parsePackagingMetadata(track.packagingMetadata);
@@ -192,7 +197,8 @@ export function resolveLocStreamMapping(track: {
     return DEFAULT_LOC_STREAM_MAPPING;
   }
   if (value !== "group" && value !== "object") {
-    throw new Error(`invalid streamMapping '${value}': must be 'group' or 'object' per §4.1.1`);
+    const section = track.packaging === "cmaf" ? "§3.5 / §3.7.3" : "§4.1.1";
+    throw new Error(`invalid streamMapping '${value}': must be 'group' or 'object' per ${section}`);
   }
   return value;
 }
