@@ -51,13 +51,40 @@ test("復号前の順序回復は、欠けた音ではなくその後続を再�
   assert.isNull(order.successorStartSeconds(location, media(4_000)));
 });
 
+test("末尾へ予約した時点の媒体の欠けは、同じ時間軸上で比較できるときだけ返す", () => {
+  const order = new AudioReservationOrder();
+  // 最初の音は 2 ms 圧縮されても、媒体上では 20 ms まである。整数 μs への丸めは両向きに許す。
+  assert.isNull(order.commitAppend(media(0), 1, 0.018, "timestamp"));
+  assert.equal(order.commitAppend(media(20.001), 1.018, 0.02, "timestamp"), 0);
+  assert.equal(order.commitAppend(media(40), 1.038, 0.02, "timestamp"), 0);
+  // 伸縮で予約の穴が無くても、届いた実音の媒体時刻は 60 ms から 100 ms へ飛んでいる。
+  assert.equal(order.commitAppend(media(100), 1.058, 0.02, "timestamp"), 40);
+  // 媒体が重なる場合、時刻不明の音をまたぐ場合、時計や形式を取り直した場合は推測しない。
+  assert.isNull(order.commitAppend(media(115), 1.078, 0.02, "timestamp"));
+  assert.isNull(order.commitAppend(null, 1.098, 0.02, "arrival"));
+  assert.isNull(order.commitAppend(media(160), 1.118, 0.02, "timestamp"));
+  const next = media(3_180, 20, 2);
+  assert.isNull(order.commitAppend(next, 1.138, 0.02, "timestamp"));
+  assert.isNull(
+    order.commitAppend({ ...media(3_200, 20, 2), kind: "mediaTime" }, 1.158, 0.02, "arrival"),
+  );
+  assert.isNull(
+    order.commitAppend(
+      { ...media(3_240, 20, 2), kind: "mediaTime", channelCount: 2 },
+      1.178,
+      0.02,
+      "arrival",
+    ),
+  );
+});
+
 test("後続の予約を待たせず、まだ書き込める隙間へ逆順の音を差し込む", () => {
   const order = new AudioReservationOrder();
   // 0 → 40 ms の実音は、来ていない 20 ms の音のために保留しない。
   assert.deepEqual(order.plan(media(0), 0.003), { kind: "append" });
   order.commitAppend(media(0), 0.05, 0.02, "arrival");
   assert.deepEqual(order.plan(media(40), 0.043), { kind: "append" });
-  order.commitAppend(media(40), 0.09, 0.02, "arrival");
+  assert.equal(order.commitAppend(media(40), 0.09, 0.02, "arrival"), 20);
 
   const repair = order.plan(media(20), 0.048);
   assert.equal(repair.kind, "repair");
@@ -66,6 +93,8 @@ test("後続の予約を待たせず、まだ書き込める隙間へ逆順の�
   order.commitRepair(repair);
   assert.deepEqual(order.plan(media(20), 0.05), { kind: "drop" }, "同じ区間は再投入しないこと");
   assert.deepEqual(order.plan(media(60), 0.063), { kind: "append" });
+  // 差し込みは末尾を進めない。40 ms の実音の続きに、もう一度欠けを数えない。
+  assert.equal(order.commitAppend(media(60), 0.11, 0.02, "arrival"), 0);
 });
 
 test("締切を過ぎた入力と、出力上の穴を確保できなかった入力を末尾へ追記しない", () => {

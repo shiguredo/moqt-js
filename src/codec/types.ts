@@ -95,10 +95,9 @@ export interface AudioReceiverStats {
   framesReceived: number;
   // Subgroup (Data Stream) で届いた数 (draft-ietf-moq-transport-23 §11)
   subgroupFramesReceived: number;
-  // Datagram で届いた数 (draft-ietf-moq-transport-23 §11.2)。QUIC 上の WebTransport では
-  // 再送されないため、経路の欠落がそのままこの数の不足になる (HTTP/2 上の WebTransport では
-  // 再送される。§6.2)。補間と捨ての割合 (`playoutConcealments` / `playoutDrops` /
-  // `playoutTiming`) を経路ごとに比べられるようにする
+  // Datagram で届いた音声フレームの数 (draft-ietf-moq-transport-23 §11.2)。重複の排除や
+  // 遅着による破棄があるため、この数から経路の損失は求められない。予約時の媒体の欠けと、
+  // 連続した音の遅着は `playoutTiming` で見る。
   datagramFramesReceived: number;
   bytesReceived: number;
   // SUBSCRIBE_OK の LARGEST_OBJECT 以前の音声 Object を、relay の cache から届いた分として

@@ -806,11 +806,38 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
               },
             ]}
           />
-          {/* 補間で埋まらなかった無音の穴、予約の追い越しと押し直し、バッファ境界の段差。
-              「プチプチ」の原因が無音の穴なのか、段差なのか、予約の遅れなのかを分ける。
+          {/* 予約時の媒体の欠けと遅着、実際の出力で補間しきれなかった無音を分ける。
+              媒体時刻の比較ができなかったときに、欠けが無かったと取り違えないよう母数も示す。
               すべて購読の開始からの累積である (docs/archive/playout/AUDIO_PLAYOUT_GAPS_AND_TAIL.md) */}
           <StatList
             items={[
+              {
+                label: "mediaIntervalCount",
+                value: stats.audio.playoutTiming.mediaIntervalCount,
+                testId: "subscriber-audio-playback-media-interval-count",
+              },
+              {
+                label: "mediaGapCount",
+                value: stats.audio.playoutTiming.mediaGapCount,
+                testId: "subscriber-audio-playback-media-gap-count",
+              },
+              {
+                label: "mediaGapMs",
+                value: Math.round(stats.audio.playoutTiming.mediaGapMs),
+                testId: "subscriber-audio-playback-media-gap-ms",
+              },
+              {
+                label: "lateReservationGapCount",
+                value: stats.audio.playoutTiming.lateReservationGapCount,
+                tone: "warn",
+                testId: "subscriber-audio-playback-late-reservation-gap-count",
+              },
+              {
+                label: "lateReservationGapMs",
+                value: Math.round(stats.audio.playoutTiming.lateReservationGapMs),
+                tone: "warn",
+                testId: "subscriber-audio-playback-late-reservation-gap-ms",
+              },
               {
                 // 補間で埋まらなかった穴の回数と長さ。長い途絶も 1 回の穴として入る
                 label: "gapCount",

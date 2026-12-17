@@ -318,6 +318,12 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
   const instance = createSubscriberInstance("audio-playout-instruments");
   const playoutTiming = {
     ...EMPTY_AUDIO_PLAYOUT_TIMING,
+    // 媒体の欠けと、媒体が連続したまま予約が切れた区間は、実出力とは別に残す。
+    mediaIntervalCount: 3_199,
+    mediaGapCount: 1,
+    mediaGapMs: 20,
+    lateReservationGapCount: 2,
+    lateReservationGapMs: 326,
     // 実出力の補間で埋まらなかった区間
     gapCount: 3,
     gapMs: 48.4,
@@ -374,23 +380,7 @@ test("buildSubscriberStats: Audio Playback の穴・段差・drain・再生予�
         peakJitterMs: number | null;
         outputLeadMs: number | null;
       };
-      playoutTiming: {
-        gapCount: number;
-        gapMs: number;
-        gapMaxMs: number;
-        lateStartCount: number;
-        lateStartMaxMs: number;
-        pushStartCount: number;
-        pushStartMaxMs: number;
-        boundaryStepCount: number;
-        boundaryStepMax: number;
-        lastDrain: {
-          playedMs: number;
-          cutMs: number;
-          waitedMs: number;
-          requestedMs: number;
-        } | null;
-      };
+      playoutTiming: typeof playoutTiming;
     };
   };
   assert.equal(json.audio.receiveDelayMs, 120.5);

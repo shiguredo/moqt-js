@@ -229,6 +229,19 @@ export interface AudioPlayoutTimingSnapshot {
   readonly contextSampleRate: number | null;
   /** 直近の復号フレームのサンプルレート (Hz)。まだ記録していなければ null */
   readonly decodedSampleRate: number | null;
+  /** 末尾への予約時に前の音と媒体時刻を比較できた回数。時刻不明や同期の世代をまたぐ場合などは除く */
+  readonly mediaIntervalCount: number;
+  /**
+   * 予約時に直前の音の終端から媒体時刻が飛んでいた回数 (累積)。フレーム数ではない。
+   * DTX、受信側での破棄、後で差し込めた区間も含み得るため、経路の損失とは限らない。
+   */
+  readonly mediaGapCount: number;
+  /** 予約時に欠けていた媒体の長さ (ミリ秒、累積)。時間伸縮や出力側の補間を差し引かない */
+  readonly mediaGapMs: number;
+  /** 媒体時刻が連続しているのに次の音が予約に間に合わなかった回数 (累積)。投入時の押し直しは除く */
+  readonly lateReservationGapCount: number;
+  /** 媒体時刻が連続していたときの予約の空白 (ミリ秒、累積)。補間後の無音は `gapMs` で見る */
+  readonly lateReservationGapMs: number;
   /**
    * 出力側の補間で埋まらなかった区間の回数 (累積)
    *
@@ -303,6 +316,11 @@ export const EMPTY_AUDIO_PLAYOUT_TIMING: AudioPlayoutTimingSnapshot = {
   sampleRateMismatchFrames: 0,
   contextSampleRate: null,
   decodedSampleRate: null,
+  mediaIntervalCount: 0,
+  mediaGapCount: 0,
+  mediaGapMs: 0,
+  lateReservationGapCount: 0,
+  lateReservationGapMs: 0,
   gapCount: 0,
   gapMs: 0,
   gapMaxMs: 0,
@@ -400,6 +418,12 @@ export class AudioPlayoutTimingStats {
   private sampleRateMismatchFrames = 0;
   private contextSampleRate: number | null = null;
   private decodedSampleRate: number | null = null;
+  // 末尾への予約が確定した時点で、媒体時刻の欠けと連続した音の遅着を分ける。
+  private mediaIntervalCount = 0;
+  private mediaGapCount = 0;
+  private mediaGapMs = 0;
+  private lateReservationGapCount = 0;
+  private lateReservationGapMs = 0;
   // 補間で埋まらなかった無音の区間 (回数・合計 ms・最大 ms)
   private gapCount = 0;
   private gapMs = 0;
@@ -649,6 +673,11 @@ export class AudioPlayoutTimingStats {
       sampleRateMismatchFrames: this.sampleRateMismatchFrames,
       contextSampleRate: this.contextSampleRate,
       decodedSampleRate: this.decodedSampleRate,
+      mediaIntervalCount: this.mediaIntervalCount,
+      mediaGapCount: this.mediaGapCount,
+      mediaGapMs: this.mediaGapMs,
+      lateReservationGapCount: this.lateReservationGapCount,
+      lateReservationGapMs: this.lateReservationGapMs,
       gapCount: this.gapCount,
       gapMs: this.gapMs,
       gapMaxMs: this.gapMaxMs,
@@ -660,6 +689,20 @@ export class AudioPlayoutTimingStats {
       boundaryStepMax: this.boundaryStepMax,
       lastDrain: this.lastDrain,
     };
+  }
+
+  /** 予約時点の媒体の欠けと、連続した音を予約できなかった時間を排他的に集計する。 */
+  recordReservationGap(mediaGapMs: number | null, plannedGapMs: number): void {
+    if (mediaGapMs === null || !Number.isFinite(mediaGapMs) || mediaGapMs < 0) return;
+    this.mediaIntervalCount++;
+    if (mediaGapMs > 0) {
+      this.mediaGapCount++;
+      this.mediaGapMs += mediaGapMs;
+    } else if (Number.isFinite(plannedGapMs) && plannedGapMs > 1e-6) {
+      // 予約の計算と同じく、秒の加減算の誤差 (1 ns 以下) だけを除く。
+      this.lateReservationGapCount++;
+      this.lateReservationGapMs += plannedGapMs;
+    }
   }
 
   /** 出力済みの未補間区間を反映する。到着時点の予約空白では判定しない。 */
@@ -816,6 +859,11 @@ export class AudioPlayoutTimingStats {
     this.sampleRateMismatchFrames = 0;
     this.contextSampleRate = null;
     this.decodedSampleRate = null;
+    this.mediaIntervalCount = 0;
+    this.mediaGapCount = 0;
+    this.mediaGapMs = 0;
+    this.lateReservationGapCount = 0;
+    this.lateReservationGapMs = 0;
     this.gapCount = 0;
     this.gapMs = 0;
     this.gapMaxMs = 0;
