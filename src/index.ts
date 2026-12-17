@@ -234,9 +234,11 @@ export {
   catalogFetchFilter,
   createMediaSubscriber,
   type MediaSubscriber,
+  type MediaSubscriberCatalog,
   type MediaSubscriberOptions,
   type MediaSubscriberCallbacks,
   type MediaSubscriberState,
+  type MediaSubscriberTrack,
   type MediaReceiverStats,
   type AudioReceiverStats,
   type VideoReceiverStats,
@@ -247,6 +249,7 @@ export {
   type PendingObjectQueueOptions,
   DEFAULT_PENDING_OBJECT_QUEUE_OPTIONS,
 } from "./createMediaSubscriber";
+export type { ClearKeyMap } from "./cenc/clearKey";
 
 // コーデック型
 export type { AudioCodecType, VideoCodecType } from "./codec/types";

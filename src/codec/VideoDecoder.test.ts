@@ -1,9 +1,11 @@
 /**
- * VideoDecoderWrapper の configure() の追い越しと reset() の打ち切りのテスト
+ * VideoDecoderWrapper の設定適用、configure() / configureConfig() の追い越しと
+ * reset() の打ち切りのテスト
  *
  * Node には WebCodecs が無いため、その境界 (globalThis.VideoDecoder) だけを置き換え、
  * 対応確認の await で止まっている間に起きた操作との関係と、対応確認が非対応を返した
- * ときの打ち切り (Worker / VideoDecoder の破棄) だけを固定する。
+ * ときの打ち切り (Worker / VideoDecoder の破棄)、渡した設定が補正されずに復号器へ
+ * 渡ることだけを固定する。
  * 対応確認の判定規則 (isConfigSupported の解釈) は ./configSupport.test.ts が、実ブラウザの
  * Worker を含む経路は tests/e2e/codec-wrappers.spec.ts が担う。
  */
@@ -16,6 +18,8 @@ import { withVideoDecoder } from "../testSupport/helpers";
 interface ObservedVideoDecoderCalls {
   /** 生成したデコーダーの数 */
   createdCount: number;
+  /** isConfigSupported() へ渡った設定 (呼び出し順) */
+  supportedConfigs: VideoDecoderConfig[];
   /** configure() へ渡った設定 (呼び出し順) */
   configuredConfigs: VideoDecoderConfig[];
   /** close() された数 */
@@ -55,6 +59,7 @@ function createObservedVideoDecoder(
   const closeThrows = options.closeThrows ?? false;
   const calls: ObservedVideoDecoderCalls = {
     createdCount: 0,
+    supportedConfigs: [],
     configuredConfigs: [],
     closedCount: 0,
   };
@@ -63,7 +68,8 @@ function createObservedVideoDecoder(
     constructor() {
       calls.createdCount += 1;
     }
-    static async isConfigSupported(): Promise<{ supported: boolean }> {
+    static async isConfigSupported(config: VideoDecoderConfig): Promise<{ supported: boolean }> {
+      calls.supportedConfigs.push(config);
       return { supported: isSupported() };
     }
     configure(config: VideoDecoderConfig): void {
@@ -80,6 +86,114 @@ function createObservedVideoDecoder(
   };
   return { decoder, calls };
 }
+
+test("configureConfig: 渡した任意の WebCodecs 設定を補正せずにデコーダーへ渡す", async () => {
+  const { decoder, calls } = createObservedVideoDecoder();
+  await withVideoDecoder(decoder, async () => {
+    const wrapper = new VideoDecoderWrapper(false, {
+      output: () => {},
+      error: () => {},
+    });
+    // LOC の固定 codec 文字列 (avc1.42001f) ではない完全な codec 文字列と、CMAF Header から
+    // 得た description を組む。configureConfig() が値も参照もそのまま使うことを固定する
+    const config: VideoDecoderConfig = {
+      codec: "avc1.640028",
+      codedWidth: 1920,
+      codedHeight: 1080,
+      description: Uint8Array.from([0x01, 0x64, 0x00, 0x28]),
+    };
+
+    await wrapper.configureConfig(config);
+
+    // 対応確認にも configure() にも同じ設定オブジェクトをそのまま渡す
+    // (codec 文字列の組み直しも description の補正も行わない)
+    assert.equal(wrapper.state, "configured");
+    assert.equal(calls.supportedConfigs[0], config);
+    assert.equal(calls.configuredConfigs[0], config);
+    assert.equal(calls.createdCount, 1);
+    wrapper.close();
+    assert.equal(calls.closedCount, 1);
+  });
+});
+
+test("configureConfig: 同じ設定オブジェクトの並行呼び出しでも先発は構成しない", async () => {
+  const { decoder, calls } = createObservedVideoDecoder();
+  await withVideoDecoder(decoder, async () => {
+    const wrapper = new VideoDecoderWrapper(false, {
+      output: () => {},
+      error: () => {},
+    });
+    // configureConfig() は呼び出し側が持つ設定オブジェクトを受け取るため、同じオブジェクトで
+    // 並行に呼ばれる場合がある。参照が同じでも後発の構成要求を先発が追い越しとして
+    // 検出し、デコーダーを 1 回だけ構成することを固定する
+    const config: VideoDecoderConfig = {
+      codec: "avc1.640028",
+      codedWidth: 320,
+      codedHeight: 240,
+    };
+
+    const first = wrapper.configureConfig(config);
+    const second = wrapper.configureConfig(config);
+
+    let firstError: unknown = null;
+    try {
+      await first;
+    } catch (error) {
+      firstError = error;
+    }
+    await second;
+
+    assert.instanceOf(firstError, Error);
+    assert.equal(
+      (firstError as Error).message,
+      "video decoder configure superseded by newer generation",
+    );
+    assert.equal(calls.createdCount, 1);
+    assert.deepEqual(calls.configuredConfigs, [config]);
+    assert.equal(wrapper.state, "configured");
+    wrapper.close();
+  });
+});
+
+test("configureConfig: 最後に渡した設定を保ち、復帰の予算も戻す", async () => {
+  // 対応確認は最初は対応ありを返し、configureConfig() の後に非対応へ切り替える。
+  // reset() の対応確認が非対応を返して打ち切りを繰り返す状態を作る
+  let configSupported = true;
+  const { decoder, calls } = createObservedVideoDecoder({
+    isSupported: () => configSupported,
+  });
+  await withVideoDecoder(decoder, async () => {
+    const wrapper = new VideoDecoderWrapper(false, {
+      output: () => {},
+      error: () => {},
+    });
+    const config: VideoDecoderConfig = {
+      codec: "hvc1.1.6.L93.B0",
+      codedWidth: 1280,
+      codedHeight: 720,
+      description: Uint8Array.from([0x01, 0x02, 0x03]),
+    };
+    await wrapper.configureConfig(config);
+
+    // 予算 (3 回) を使い切る。以降は同じ設定での reset() が打ち切られる
+    configSupported = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      assert.isFalse(await wrapper.reset());
+    }
+    assert.isFalse(await wrapper.reset());
+
+    // 同じ設定オブジェクトを configureConfig() へ渡し直すと予算が戻り、lastConfig に
+    // その設定が残っているため reset() が同じ設定で作り直せる
+    configSupported = true;
+    await wrapper.configureConfig(config);
+    assert.isTrue(await wrapper.reset());
+
+    assert.equal(calls.createdCount, 3);
+    assert.equal(calls.configuredConfigs[calls.configuredConfigs.length - 1], config);
+    assert.equal(wrapper.state, "configured");
+    wrapper.close();
+  });
+});
 
 test("configure: 対応確認中に close したらデコーダーを作らない", async () => {
   const { decoder, calls } = createObservedVideoDecoder();

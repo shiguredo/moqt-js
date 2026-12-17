@@ -116,3 +116,92 @@ export interface CmafHeaderResult {
   /** 生成した CMAF Header から読み取れる track 情報 */
   trackInfo: CmafTrackInfo;
 }
+
+/**
+ * CMAF Header から取り出す再生用の codec 設定
+ *
+ * WebCodecs の decoder config に渡す sample entry の 4CC と description を表す。
+ * 保護された sample entry (encv / enca) では、内側の codec を `sinf` の `frma` から
+ * 取り出す (ISO/IEC 14496-12 §8.12.3、ISO/IEC 23001-7)。`description` は WebCodecs の
+ * `VideoDecoderConfig.description` / `AudioDecoderConfig.description` にそのまま
+ * 渡せる形式である。仕様の改訂で sample entry や設定 box のレイアウトが変わる可能性がある。
+ */
+export interface CmafPlaybackCodec {
+  /**
+   * sample entry の 4CC
+   *
+   * 保護された encv / enca では、`sinf` の `frma` が指す保護前の sample entry の 4CC に
+   * なる。例: `avc1`、`hvc1`、`mp4a`、`vp08`、`Opus`。
+   */
+  readonly sampleEntryType: string;
+  /**
+   * codec 設定 box の payload
+   *
+   * - avc1 / avc3: avcC の payload (box header を含まない)
+   * - hvc1 / hev1: hvcC の payload (box header を含まない)
+   * - mp4a: esds の DecoderSpecificInfo の payload (AudioSpecificConfig)
+   *
+   * vp08 / vp09 / av01 / Opus は codec 設定を持たないため省略する。値は入力の
+   * Uint8Array とは別に確保したコピーであり、呼び出し側が保持・変更できる。
+   */
+  readonly description?: Uint8Array;
+}
+
+/**
+ * CMAF Header から取り出す CENC 保護情報
+ *
+ * ISO/IEC 23001-7 の `schm` (Scheme Type Box) の `scheme_type` と、
+ * `sinf` > `schi` > `tenc` (Track Encryption Box) の既定値である。
+ * draft-einarsson-moq-locmaf-02 §13.1 は、保護スキームを `tenc.default_isProtected` と
+ * `schm.scheme_type` で示し、cbcs の constant IV とパターンを CMAF Header に置くと定める。
+ * 仕様の改訂で tenc のフィールドや制約が変わる可能性がある。
+ */
+export interface CmafPlaybackProtection {
+  /** schm.scheme_type。`cenc` または `cbcs` */
+  readonly schemeType: string;
+  /** tenc.default_isProtected。false のときは IV の組み合わせを検証しない */
+  readonly defaultIsProtected: boolean;
+  /** tenc.default_Per_Sample_IV_Size。cenc では 8 または 16、cbcs では 0 */
+  readonly defaultPerSampleIvSize: number;
+  /** tenc.default_KID (16 バイト)。入力とは別に確保したコピー */
+  readonly defaultKID: Uint8Array;
+  /**
+   * tenc.default_constant_IV
+   *
+   * tenc が constant IV を持つときだけ存在する。`default_isProtected` が true かつ
+   * `default_Per_Sample_IV_Size` が 0 のときだけ `constant_IV_size` とともに現れる
+   * (ISO/IEC 23001-7)。入力とは別に確保したコピーである。
+   */
+  readonly defaultConstantIV?: Uint8Array;
+  /**
+   * tenc.default_crypt_byte_block
+   *
+   * tenc version 1 の pattern byte の上位 4 bit。tenc version 0 は pattern を持たない
+   * ため 0 になる。cbcs は pattern を必須とするが、値の検証は呼び出し側が行う。
+   */
+  readonly defaultCryptByteBlock: number;
+  /** tenc.default_skip_byte_block。tenc version 1 の pattern byte の下位 4 bit */
+  readonly defaultSkipByteBlock: number;
+}
+
+/**
+ * CMAF Header から取り出した再生用の情報
+ *
+ * LOCMAF / CMAF の CMAF Header (ftyp + moov) を、WebCodecs での再生と CENC 復号に
+ * 必要な形にまとめたものである。draft-einarsson-moq-locmaf-02 §6 は receiver が
+ * CMAF Header から track-encryption 情報を含む再構成パラメータを取り出すことを求める。
+ * 仕様の改訂で構成要素が変わる可能性がある。
+ */
+export interface CmafPlaybackHeader {
+  /** LOCMAF の再構成に使う track 情報 (parseCmafHeader と同じ値) */
+  readonly trackInfo: CmafTrackInfo;
+  /** 再生に使う codec 設定 */
+  readonly codec: CmafPlaybackCodec;
+  /**
+   * 保護された sample entry (encv / enca) の CENC 保護情報
+   *
+   * 保護されていない sample entry では省略する。保護されていない sample entry に
+   * sinf / tenc が付いていても、ここでは保護情報として扱わない。
+   */
+  readonly protection?: CmafPlaybackProtection;
+}

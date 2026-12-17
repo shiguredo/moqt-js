@@ -20,10 +20,16 @@ import {
   type Property,
   AuthorizationTokenAliasType,
   PublishDoneStatusCode,
+  CMSF,
+  encodeCatalog,
 } from "moqt-js";
 import {
   buildVideoChunkPlan,
   buildVideoDecoderConfig,
+  buildVideoDecoderConfigForTrack,
+  decodeSubscriberCatalogPayload,
+  resolveStartClearKeys,
+  resolveSubscriberClearKeys,
   SubscriberVideoDecodeQueue,
   checkAborted,
   createAttemptGuard,
@@ -71,6 +77,13 @@ import {
   RecordingDecoderWrapper,
   type FakeCallLog,
 } from "../testSupport/fakes";
+import {
+  LOCMAF_CLEARKEY_KEY_HEX,
+  LOCMAF_CLEARKEY_KEY_ID_UUID,
+  makeLocmafProtectedMediaFixtures,
+} from "../../../src/testSupport/locmafProtectedFixtures";
+import { makeLocmafMediaFixtures } from "../../../src/testSupport/locmafFixtures";
+import { createLocmafPlayback } from "./subscriberLocmaf";
 
 test("checkAborted returns false and does not run cleanup when not aborted", () => {
   const controller = new AbortController();
@@ -911,6 +924,221 @@ test("resolveCatalogMediaTracks: 映像も音声も無い catalog では throw �
   const catalog = createCatalog([]);
 
   assert.throws(() => resolveCatalogMediaTracks(catalog), /no video or audio track in catalog/);
+});
+
+// ============================================================================
+// CMSF catalog の受理と ClearKey 入力
+// ============================================================================
+
+test("buildVideoDecoderConfigForTrack: LOCMAF は CMAF Header の設定、LOC は既存の MSF の設定を使う", async () => {
+  const media = makeLocmafMediaFixtures("opus");
+  const playback = await createLocmafPlayback(media.catalog, media.video.track, {});
+
+  // LOCMAF は catalog の完全な codec と CMAF Header の設定で構成する
+  const locmafConfig = buildVideoDecoderConfigForTrack(media.video.track, media.catalog, playback);
+  assert.equal(locmafConfig.codec, "av01.0.04M.08");
+  assert.equal(locmafConfig.codedWidth, 640);
+  assert.equal(locmafConfig.codedHeight, 480);
+  assert.isUndefined(locmafConfig.description);
+  // 再配信の経路で再生アダプターが無い場合は、構成を作らずエラーにする
+  assert.throws(
+    () => buildVideoDecoderConfigForTrack(media.video.track, media.catalog, null),
+    /LOCMAF playback is not initialized/,
+  );
+
+  // LOC の track は従来どおり buildVideoDecoderConfig と同じ設定になる
+  const msf = makeCatalogWithTrack(makeCatalogTrack({ codec: "vp8", width: 320, height: 240 }));
+  assert.deepEqual(
+    buildVideoDecoderConfigForTrack(msf.track, msf.catalog, null),
+    buildVideoDecoderConfig(msf.track, msf.catalog),
+  );
+});
+
+test("resolveCatalogMediaTracks: CMSF catalog の locmaf track も映像と音声として取り出す", () => {
+  const { catalog } = makeLocmafMediaFixtures("opus");
+  const tracks = resolveCatalogMediaTracks(catalog);
+  assert.equal(tracks.video?.name, "video");
+  assert.equal(tracks.video?.packaging, "locmaf");
+  assert.equal(tracks.audio?.name, "audio");
+  assert.equal(tracks.audio?.packaging, "locmaf");
+  assert.equal(resolveAudioTrack(catalog)?.name, "audio");
+});
+
+// CMSF の full catalog はまず CMSF として読み、MSF の decoder へ渡さない。
+// MSF の full catalog は従来どおり MSF として読む
+test("decodeSubscriberCatalogPayload: CMSF の full catalog を CmsfCatalog として受理する", () => {
+  const { catalog } = makeLocmafMediaFixtures("opus");
+  const decoded = decodeSubscriberCatalogPayload(CMSF.encodeCmsfCatalog(catalog));
+  assert.equal(decoded.kind, "full");
+  if (decoded.kind !== "full") {
+    assert.fail("full catalog を期待したが delta update として扱われた");
+  }
+  assert.equal(decoded.catalog.tracks[0]?.packaging, "locmaf");
+  assert.equal(decoded.catalog.tracks[1]?.packaging, "locmaf");
+  assert.equal(decoded.catalog.initDataList?.length, 2);
+});
+
+test("decodeSubscriberCatalogPayload: CMSF の contentProtections を含む full catalog を受理する", async () => {
+  const fixtures = await makeLocmafProtectedMediaFixtures();
+  const decoded = decodeSubscriberCatalogPayload(CMSF.encodeCmsfCatalog(fixtures.catalog));
+  assert.equal(decoded.kind, "full");
+  if (decoded.kind !== "full") {
+    assert.fail("full catalog を期待したが delta update として扱われた");
+  }
+  assert.equal(decoded.catalog.tracks[0]?.packaging, "locmaf");
+  assert.equal(
+    "contentProtections" in decoded.catalog
+      ? decoded.catalog.contentProtections?.length
+      : undefined,
+    1,
+  );
+});
+
+test("decodeSubscriberCatalogPayload: MSF の full catalog と delta update は従来の経路で扱う", () => {
+  const catalog = createCatalog([makeCatalogTrack()]);
+  const full = decodeSubscriberCatalogPayload(encodeCatalog(catalog));
+  assert.equal(full.kind, "full");
+  if (full.kind === "full") {
+    assert.equal(full.catalog.tracks[0]?.packaging, "loc");
+  }
+
+  // MSF の delta update は既存のログ形式でスキップされる (cmsf は false)
+  const msfDelta = new TextEncoder().encode(
+    JSON.stringify({
+      generatedAt: 1,
+      deltaUpdate: [
+        {
+          op: "add",
+          tracks: [
+            {
+              name: "video",
+              packaging: "loc",
+              isLive: true,
+              role: "video",
+              codec: "vp8",
+              framerate: 30,
+              bitrate: 1_000_000,
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(decodeSubscriberCatalogPayload(msfDelta), { kind: "delta", cmsf: false });
+});
+
+test("decodeSubscriberCatalogPayload: CMSF の delta update は未対応の delta として返し、適用しない", () => {
+  // CMSF の delta は locmaf track を含む。MSF の decoder へ渡すと packaging の検証で
+  // 失敗するため、devtools は先に CMSF の delta と判別してログだけ残す
+  const cmsfDelta = new TextEncoder().encode(
+    JSON.stringify({
+      generatedAt: 1,
+      deltaUpdate: [
+        {
+          op: "add",
+          tracks: [
+            {
+              name: "video",
+              packaging: "locmaf",
+              isLive: true,
+              role: "video",
+              codec: "av01.0.04M.08",
+              framerate: 30,
+              bitrate: 1_000_000,
+              packagingMetadata: "version=0.4",
+              initRef: "init-video",
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(decodeSubscriberCatalogPayload(cmsfDelta), { kind: "delta", cmsf: true });
+});
+
+test("resolveSubscriberClearKeys: 画面の KID:KEY 入力を ClearKeyMap へ変換し、誤りは鍵の値を含まずに返す", () => {
+  const valid = resolveSubscriberClearKeys(
+    `\n${LOCMAF_CLEARKEY_KEY_ID_UUID}:${LOCMAF_CLEARKEY_KEY_HEX}\r\n`,
+  );
+  if (!valid.ok) {
+    assert.fail(valid.message);
+  }
+  assert.isTrue(valid.ok);
+  assert.deepEqual(valid.clearKeys, {
+    [LOCMAF_CLEARKEY_KEY_ID_UUID.replaceAll("-", "")]: LOCMAF_CLEARKEY_KEY_HEX,
+  });
+  assert.deepEqual(resolveSubscriberClearKeys("  \n"), { ok: true, clearKeys: {} });
+
+  // 鍵の値そのもの (content key) はエラーメッセージに含めない
+  const invalidKey = "not-a-valid-content-key-value";
+  const invalid = resolveSubscriberClearKeys(`${LOCMAF_CLEARKEY_KEY_ID_UUID}:${invalidKey}`);
+  assert.isFalse(invalid.ok);
+  if (!invalid.ok) {
+    assert.match(invalid.message, /invalid ClearKey key on line 1/);
+    assert.notInclude(invalid.message, invalidKey);
+  }
+
+  const missingSeparator = resolveSubscriberClearKeys(
+    `${LOCMAF_CLEARKEY_KEY_ID_UUID}${LOCMAF_CLEARKEY_KEY_HEX}`,
+  );
+  assert.isFalse(missingSeparator.ok);
+  if (!missingSeparator.ok) {
+    assert.match(missingSeparator.message, /expected KID:KEY/);
+    assert.notInclude(missingSeparator.message, LOCMAF_CLEARKEY_KEY_HEX);
+  }
+});
+
+test("resolveStartClearKeys: 入力形式が不正なら開始前に status と statusMessage にエラーを出す", () => {
+  resetTestEnvironment();
+  const instance = createSubscriberInstance("invalid-clear-keys");
+  const invalidKey = "not-a-valid-content-key-value";
+  instance.clearKeysText.value = `${LOCMAF_CLEARKEY_KEY_ID_UUID}:${invalidKey}`;
+  instance.status.value = "disconnected";
+  instance.statusMessage.value = "Ready to subscribe";
+
+  const clearKeys = resolveStartClearKeys(instance);
+
+  assert.isNull(clearKeys);
+  assert.equal(instance.status.value, "error");
+  assert.match(instance.statusMessage.value, /^Failed: invalid ClearKey key on line 1/);
+  // 鍵の値を画面の status に含めない
+  assert.notInclude(instance.statusMessage.value, invalidKey);
+  // 開始前の検証なので接続設定は有効のままで、接続の状態も作らない
+  assert.isFalse(instance.isStarting.value);
+  assert.isNull(instance.session.value);
+});
+
+// 非同期の CENC 復号でも Object の順序を守り、世代の切り替えで古い Object を復号しない
+test("SubscriberVideoDecodeQueue: 非同期の decode を待って順に実行し、reset 後は古い Object を復号しない", async () => {
+  const chain = { current: Promise.resolve() };
+  const queue = new SubscriberVideoDecodeQueue(chain);
+  const order: bigint[] = [];
+  let releaseFirst = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  queue.append([{ object: makeVideoObject(0n), receivedAtMs: 0 }], async (received) => {
+    await gate;
+    order.push(received.object.objectId);
+  });
+  queue.append([{ object: makeVideoObject(1n), receivedAtMs: 0 }], async (received) => {
+    order.push(received.object.objectId);
+  });
+  await Promise.resolve();
+  assert.deepEqual(order, []);
+  releaseFirst();
+  await chain.current;
+  assert.deepEqual(order, [0n, 1n]);
+
+  // reset を挟んだ回の Object は実行しない
+  queue.append([{ object: makeVideoObject(2n), receivedAtMs: 0 }], async (received) => {
+    order.push(received.object.objectId);
+  });
+  const pendingAfterReset = chain.current;
+  queue.reset();
+  await pendingAfterReset;
+  assert.deepEqual(order, [0n, 1n]);
 });
 
 // ============================================================================

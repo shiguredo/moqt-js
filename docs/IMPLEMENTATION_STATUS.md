@@ -209,6 +209,45 @@ MSF-02 §9.2 / §10.2 は旧版を参照しており、payload の §9.1 / §10.
 Fragment の解析と認可の契約は [MOQT Streaming Format](MSF.md)、
 C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参照。
 
+## CMSF / LOCMAF
+
+[draft-ietf-moq-cmsf-01](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01) と
+[draft-einarsson-moq-locmaf-02](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02)
+の実装状況である。LOCMAF の配信と購読、CMAF Header の解析、CENC の ClearKey 復号を実装している。
+
+### 対応済み
+
+- CMSF catalog
+  - `contentProtections` と track の `contentProtectionRefIDs` の検証、encode / decode
+  - inline の `initDataList` から CMAF Header を解決する
+  - CMSF のフル catalog を購読する (`MediaSubscriberCatalog` = `Catalog | CmsfCatalog`)
+- CMAF Header
+  - sample entry から codec 設定と CENC の `schm` / `tenc` 既定値を解析する (`parseCmafPlaybackHeader`)
+  - 映像の `avcC` / `hvcC`、音声の `esds` から WebCodecs の description を取り出す
+  - 保護された `encv` / `enca` の `sinf` (`frma` / `schm` / `schi` / `tenc`) を解析する
+- LOCMAF Object
+  - full header / delta header / rawBoxes の受信と canonical CMAF chunk の再構成
+  - sample ごとの presentation time、duration、key/delta、CENC の per-sample IV と subsample map の抽出
+- 再生
+  - 高レベル `createMediaSubscriber` と moqt-devtools の Subscriber が CMSF の `locmaf` track を購読し、音声と映像を WebCodecs で再生する
+  - LOCMAF の共通メディア時刻を、音声と映像で共有するオフセットにより壁時計へ写して A/V 同期する
+- ClearKey (CENC)
+  - `cenc` scheme の full-sample / subsample 暗号化を AES-128-CTR で復号する
+  - CMSF の `contentProtections` と `tenc.default_KID` を照合し、`clearKeys` の KID から content key を選ぶ
+  - `ClearKeyMap` (KID は 32 桁の 16 進数または UUID、鍵は 32 桁の 16 進数) を公開する
+  - moqt-devtools の Subscriber は画面で入力した KID:KEY を LOCMAF の復号に使う。鍵はメモリ上だけで扱い、ログ、エラー、共有 URL に載せない
+- 検証
+  - CMAF Header 解析、CENC 復号、CMSF catalog、LOCMAF sample 抽出、高レベル購読と moqt-devtools Subscriber の単体テスト
+  - 実リレー経由の moqt-devtools Subscriber LOCMAF 再生 E2E テスト (CI で実行)
+
+### 未対応
+
+- CENC の `cbcs` scheme (constant IV と pattern 暗号) の復号
+- ClearKey 以外の DRM
+- `cmaf` packaging の購読再生
+- CMSF catalog の delta update と `catalogVariables` による変数置換
+- LOCMAF の track を始点または終点とする track 切り替え
+
 ## C4M
 
 [draft-ietf-moq-c4m-02](https://datatracker.ietf.org/doc/html/draft-ietf-moq-c4m-02) の CAT (Common Access Token) の実装状況である。

@@ -9,11 +9,9 @@ import {
   resolveLocStreamMapping,
   CATALOG_TRACK_NAME,
   supportsDynamicGroups,
-  type Catalog,
   type MoqtObject,
   type DebugMessage,
   type AvSyncStats,
-  type CatalogTrack,
   type Session,
   type Subscriber,
   type Property,
@@ -49,6 +47,9 @@ import {
   type TracksSubscriptionCallbacks,
   type SubscribeCallbacks,
   type SubgroupStreamEnd,
+  type ClearKeyMap,
+  type MediaSubscriberCatalog,
+  type MediaSubscriberTrack,
 } from "moqt-js";
 import { addLog } from "../signals/debugLog";
 import { type CandidateSelection } from "../utils/candidateSelection.ts";
@@ -140,6 +141,21 @@ import {
 } from "./subscriberAudioStop.ts";
 import { useSignalEffect } from "@preact/signals";
 import type { RefObject } from "preact";
+import { decodeCmsfCatalogIfPresent, isCmsfCatalogDeltaPayload } from "../../../src/cmsf/detect.ts";
+import {
+  LocmafWallClockMapper,
+  type LocmafTrackPlayback,
+} from "../../../src/mediaSubscriber/locmafPlayback.ts";
+import {
+  assertSupportedSubscriberTrack,
+  buildLocmafAudioDecoderConfig,
+  buildLocmafVideoDecoderConfig,
+  createLocmafPlayback,
+  decodeLocmafAudioObject,
+  decodeLocmafVideoObject,
+  isLocmafTrack,
+} from "./subscriberLocmaf";
+import { parseClearKeys } from "../shaka-player/utils/clearKey";
 
 // 通常は cache からの FETCH か配信の一時停止解除で届く。どちらも届かないときだけ、
 // 既定の取得期限 (5 秒) 内に新しい Group が届く余裕を残して 1 回要求する。
@@ -170,7 +186,10 @@ export async function requestMissingCatalog(
 }
 
 /** 最初のカタログの取得期限は、再送を要求しても延ばさない。 */
-async function waitForCatalog(catalog: Promise<Catalog>, timeoutMs: number): Promise<Catalog> {
+async function waitForCatalog(
+  catalog: Promise<MediaSubscriberCatalog>,
+  timeoutMs: number,
+): Promise<MediaSubscriberCatalog> {
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
@@ -191,8 +210,10 @@ async function waitForCatalog(catalog: Promise<Catalog>, timeoutMs: number): Pro
  * 返す。呼び出し側はこれを見て音声の購読を開始せず、映像だけを継続する。
  * ブラウザ API に依存しないため、この分岐はここで検証できる。
  */
-export function resolveAudioTrack(catalog: Catalog): CatalogTrack | undefined {
-  return getAudioTracks(catalog)[0];
+export function resolveAudioTrack(
+  catalog: MediaSubscriberCatalog,
+): MediaSubscriberTrack | undefined {
+  return getAudioTracks<MediaSubscriberTrack>(catalog)[0];
 }
 
 /**
@@ -201,8 +222,8 @@ export function resolveAudioTrack(catalog: Catalog): CatalogTrack | undefined {
  * どちらか一方は必ずある。映像が無いときは音声だけを購読する
  */
 export type CatalogMediaTracks =
-  | { video: CatalogTrack; audio: CatalogTrack | undefined }
-  | { video: undefined; audio: CatalogTrack };
+  | { video: MediaSubscriberTrack; audio: MediaSubscriberTrack | undefined }
+  | { video: undefined; audio: MediaSubscriberTrack };
 
 /**
  * Catalog から購読する映像トラックと音声トラックを取り出す
@@ -211,8 +232,8 @@ export type CatalogMediaTracks =
  * publisher も購読できるようにする。どちらのトラックも無い catalog は購読できないため
  * throw する。ブラウザ API に依存しないため、この分岐はここで検証できる。
  */
-export function resolveCatalogMediaTracks(catalog: Catalog): CatalogMediaTracks {
-  const video = getVideoTracks(catalog)[0];
+export function resolveCatalogMediaTracks(catalog: MediaSubscriberCatalog): CatalogMediaTracks {
+  const video = getVideoTracks<MediaSubscriberTrack>(catalog)[0];
   const audio = resolveAudioTrack(catalog);
   if (video !== undefined) {
     return { video, audio };
@@ -233,8 +254,77 @@ export function resolveCatalogMediaTracks(catalog: Catalog): CatalogMediaTracks 
  * §5.2.4)。event timeline を広告しない publisher では undefined を返し、購読しない。
  * ブラウザ API に依存しないため、この分岐はここで検証できる
  */
-export function resolveEventTimelineTrack(catalog: Catalog): CatalogTrack | undefined {
+export function resolveEventTimelineTrack(
+  catalog: MediaSubscriberCatalog,
+): MediaSubscriberTrack | undefined {
   return catalog.tracks.find((track) => track.packaging === "eventtimeline");
+}
+
+/** Catalog Object の payload を解釈した結果 */
+export type SubscriberCatalogPayload =
+  | { readonly kind: "full"; readonly catalog: MediaSubscriberCatalog }
+  | { readonly kind: "delta"; readonly cmsf: boolean };
+
+/**
+ * Catalog Object の payload をデコードする
+ *
+ * full catalog はまず CMSF として読めるか確認し、CMSF ならそのまま扱う。MSF の
+ * catalog と delta update は既存の `decodeCatalogMessage` へ渡す。CMSF の delta
+ * update は未対応のため、例外にせず delta として返し、呼び出し側がログを残して
+ * 適用をスキップできるようにする。
+ *
+ * @throws Error CMSF / MSF の full catalog の検証に失敗したとき
+ */
+export function decodeSubscriberCatalogPayload(payload: Uint8Array): SubscriberCatalogPayload {
+  const cmsfCatalog = decodeCmsfCatalogIfPresent(payload);
+  if (cmsfCatalog !== undefined) {
+    return { kind: "full", catalog: cmsfCatalog };
+  }
+  if (isCmsfCatalogDeltaPayload(payload)) {
+    return { kind: "delta", cmsf: true };
+  }
+  const message = decodeCatalogMessage(payload);
+  if ("deltaUpdate" in message) {
+    return { kind: "delta", cmsf: false };
+  }
+  return { kind: "full", catalog: message };
+}
+
+/** 画面の ClearKey 入力の解釈結果 */
+export type SubscriberClearKeysResult =
+  | { readonly ok: true; readonly clearKeys: ClearKeyMap }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * 画面の ClearKey 入力 (KID:KEY を 1 行に 1 組) を ClearKeyMap へ変換する
+ *
+ * 形式の誤りは例外にせず結果で返し、購読の開始前に画面のエラーとして示せるようにする。
+ * 鍵の値はエラーメッセージに含めない (`parseClearKeys` の契約)。
+ */
+export function resolveSubscriberClearKeys(input: string): SubscriberClearKeysResult {
+  try {
+    return { ok: true, clearKeys: parseClearKeys(input) };
+  } catch (error) {
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * 購読の開始前に画面の ClearKey 入力を解釈する
+ *
+ * 形式が誤っている場合は画面のエラー表示だけを更新し、null を返して接続へ進ませない。
+ */
+export function resolveStartClearKeys(instance: sub.SubscriberInstance): ClearKeyMap | null {
+  const result = resolveSubscriberClearKeys(instance.clearKeysText.value);
+  if (!result.ok) {
+    instance.status.value = "error";
+    instance.statusMessage.value = `Failed: ${result.message}`;
+    return null;
+  }
+  return result.clearKeys;
 }
 
 /**
@@ -562,7 +652,7 @@ export interface SubscribedTrackEntry {
 
 export function subscribedTrackNamesForTracksSubscription(
   tracks: CatalogMediaTracks,
-  catalog: Catalog,
+  catalog: MediaSubscriberCatalog,
 ): SubscribedTrackEntry[] {
   const entries: SubscribedTrackEntry[] = [{ name: CATALOG_TRACK_NAME, kind: "other" }];
   if (tracks.video !== undefined) {
@@ -886,8 +976,8 @@ const MAX_TRACKED_DECODE_INPUTS = 8192;
  * ブラウザ API に依存しないため、Catalog からの codec 解決の契約はここで検証できる。
  */
 export function buildVideoDecoderConfig(
-  videoTrack: CatalogTrack,
-  catalog: Catalog,
+  videoTrack: MediaSubscriberTrack,
+  catalog: MediaSubscriberCatalog,
   trackProperties?: ReadonlyArray<Property>,
 ): VideoDecoderConfig {
   if (!videoTrack.codec) {
@@ -911,6 +1001,30 @@ export function buildVideoDecoderConfig(
     if (initData !== undefined) decoderConfig.description = base64ToArrayBuffer(initData);
   }
   return decoderConfig;
+}
+
+/**
+ * 選択した映像 track の VideoDecoderConfig を組み立てる
+ *
+ * LOCMAF の track は CMAF Header から取り出した設定を使い、LOC の track は既存の
+ * MSF の設定を使う。CMSF の cmaf track は再生できないため拒否する。
+ *
+ * @param locmafPlayback - LOCMAF の再生アダプター。LOCMAF 以外の track では null
+ * @throws Error cmaf track、または LOCMAF で再生アダプターが未初期化のとき
+ */
+export function buildVideoDecoderConfigForTrack(
+  videoTrack: MediaSubscriberTrack,
+  catalog: MediaSubscriberCatalog,
+  locmafPlayback: LocmafTrackPlayback | null,
+): VideoDecoderConfig {
+  assertSupportedSubscriberTrack(videoTrack);
+  if (isLocmafTrack(videoTrack)) {
+    if (locmafPlayback === null) {
+      throw new Error(`LOCMAF playback is not initialized for track '${videoTrack.name}'`);
+    }
+    return buildLocmafVideoDecoderConfig(locmafPlayback, videoTrack);
+  }
+  return buildVideoDecoderConfig(videoTrack, catalog);
 }
 
 /**
@@ -1091,7 +1205,7 @@ export class SubscriberVideoDecodeQueue {
 
   append(
     objects: readonly ReceivedVideoObject[],
-    decode: (received: ReceivedVideoObject) => void,
+    decode: (received: ReceivedVideoObject) => void | Promise<void>,
   ): void {
     const pending = this.configuring;
     if (pending !== null) {
@@ -1110,8 +1224,8 @@ export class SubscriberVideoDecodeQueue {
     const generation = this.generation;
     for (const received of objects) {
       this.chain.current = this.chain.current
-        .then(() => {
-          if (generation === this.generation) decode(received);
+        .then(async () => {
+          if (generation === this.generation) await decode(received);
         })
         .catch(() => {});
     }
@@ -1457,6 +1571,12 @@ export function useSubscriber(
   // 購読の世代が変わるところで破棄する。対象は Catalog が宣言する LOC の raw Opus と
   // AAC-LC であり、それ以外の packaging / codec では使わない
   const audioDecodeOrderRef = useRef<AudioDecodeOrder<DelayedAudioObject> | null>(null);
+  // LOCMAF の映像と音声の再生アダプター。購読の開始時に作り、停止で捨てる
+  const videoLocmafPlaybackRef = useRef<LocmafTrackPlayback | null>(null);
+  const audioLocmafPlaybackRef = useRef<LocmafTrackPlayback | null>(null);
+  // LOCMAF の共通メディア時刻を購読側の壁時計へ写す。購読の試行ごとに 1 つを持ち、
+  // 映像と音声で同じオフセットを共有して A/V 同期を保つ
+  const locmafTimelineRef = useRef(new LocmafWallClockMapper());
   // 購読中か。停止後に設定を変えても段を作らないために使う
   const preDecodeSubscribedRef = useRef(false);
   // 音声の段から復号チェーンへ流す関数。購読を始めるときに設定し、
@@ -1478,6 +1598,13 @@ export function useSubscriber(
     const order = audioDecodeOrderRef.current;
     audioDecodeOrderRef.current = null;
     order?.reset();
+  }
+
+  /** 購読の開始と終了で、LOCMAF の再生アダプターと壁時計の写像を持ち越さない */
+  function resetLocmafAttemptState(): void {
+    videoLocmafPlaybackRef.current = null;
+    audioLocmafPlaybackRef.current = null;
+    locmafTimelineRef.current.reset();
   }
 
   /** 停止 (drain) の flush 用に、復号前の段の保持分を復号へ流す */
@@ -1684,7 +1811,7 @@ export function useSubscriber(
   }
 
   function prepareInitialVideoFill(
-    track: CatalogTrack,
+    track: MediaSubscriberTrack,
     newGroupRequestEnabled: boolean,
   ): VideoInitialFill | null {
     resetInitialVideoFill();
@@ -1868,7 +1995,8 @@ export function useSubscriber(
     const signal = abortControllerRef.current?.signal;
     if (signal === undefined || signal.aborted) return;
     videoDecodeQueueRef.current.append(objects, (received) => {
-      if (!signal.aborted) handleObject(received);
+      if (!signal.aborted) return handleObject(received);
+      return undefined;
     });
   }
 
@@ -2221,7 +2349,7 @@ export function useSubscriber(
   async function startEventSubscription(
     session: Session,
     namespaceArray: string[],
-    eventTrack: CatalogTrack,
+    eventTrack: MediaSubscriberTrack,
     instance: sub.SubscriberInstance,
     signal: AbortSignal,
   ): Promise<void> {
@@ -2329,12 +2457,15 @@ export function useSubscriber(
   async function startAudioSubscription(
     session: Session,
     namespaceArray: string[],
-    audioTrack: CatalogTrack,
+    audioTrack: MediaSubscriberTrack,
+    catalog: MediaSubscriberCatalog,
+    clearKeys: ClearKeyMap,
     instance: sub.SubscriberInstance,
     signal: AbortSignal,
     isCurrentAttempt: () => boolean,
     trackCallbacks?: TrackErrorCallbacks,
   ): Promise<void> {
+    assertSupportedSubscriberTrack(audioTrack);
     if (!audioTrack.codec) {
       throw new Error("audio track codec is not specified in catalog");
     }
@@ -2353,6 +2484,14 @@ export function useSubscriber(
     const channels = resolveAudioChannelCount(audioTrack.channelConfig);
     const useWorker = settings.useDedicatedWorker.value;
 
+    // LOCMAF の音声は CMAF Header の設定で復号する。再生アダプターは
+    // CMAF Header の解析と ClearKey の解決を購読開始前に済ませ、失敗は購読の開始へ返す
+    let locmafPlayback: LocmafTrackPlayback | null = null;
+    if (isLocmafTrack(audioTrack)) {
+      locmafPlayback = await createLocmafPlayback(catalog, audioTrack, clearKeys);
+      if (signal.aborted) return;
+    }
+
     // output はコンストラクタから同期で呼ばれないため、自身を参照しても TDZ にならない
     const audioDecoderInstance: AudioDecoderWrapper = new AudioDecoderWrapper(useWorker, {
       output: (output) => {
@@ -2366,7 +2505,13 @@ export function useSubscriber(
       },
     });
     try {
-      await audioDecoderInstance.configure(audioCodec, sampleRate, channels);
+      if (locmafPlayback !== null) {
+        await audioDecoderInstance.configureConfig(
+          buildLocmafAudioDecoderConfig(locmafPlayback, audioTrack, sampleRate, channels),
+        );
+      } else {
+        await audioDecoderInstance.configure(audioCodec, sampleRate, channels);
+      }
     } catch (error) {
       // configure に失敗した場合は Worker を作った後でも残さない
       audioDecoderInstance.close();
@@ -2385,6 +2530,7 @@ export function useSubscriber(
 
     instance.audioDecoder.value = audioDecoderInstance;
     instance.audioDecoderConfigured.value = true;
+    audioLocmafPlaybackRef.current = locmafPlayback;
     // 音声の再生の観測を始める (音声だけの購読でも再生は起きるため、映像の統計とは別に持つ)
     startAudioPlayoutTiming();
     // 復号の通し番号と drain の flush の待ちを購読ごとに初期化する (前の購読の出力を
@@ -2442,6 +2588,29 @@ export function useSubscriber(
       }
 
       try {
+        const locmafPlayback = audioLocmafPlaybackRef.current;
+        if (locmafPlayback !== null) {
+          // LOCMAF は LOC の Audio Config や Audio Level を持たない。設定は CMAF Header で
+          // 構成済みであり、sample の presentation time を壁時計へ写して復号する
+          if (configurationOnly) return;
+          await decodeLocmafAudioObject({
+            instance: current,
+            object: obj,
+            receivedAtMs,
+            flushed,
+            playback: locmafPlayback,
+            decoder: audioDecoderInstance,
+            timeline: locmafTimelineRef.current,
+            playout: mediaPlayoutRef.current,
+            audioStop: audioStopRef.current,
+            isCurrent: () =>
+              getCurrentAudioSubscriber(audioDecoderInstance) === current &&
+              audioLocmafPlaybackRef.current === locmafPlayback &&
+              current.audioDecoderConfigured.value,
+          });
+          return;
+        }
+
         const { mediaTime, description, audioLevel } = readLocAudioObject(
           current.audioSubscriber.value?.trackProperties,
           obj.properties,
@@ -2719,6 +2888,9 @@ export function useSubscriber(
     ).catch((error: unknown) => {
       // 購読の確立に失敗したときは、順序器の保留とタイマーを残さない
       resetCurrentAudioOrder();
+      if (audioLocmafPlaybackRef.current === locmafPlayback) {
+        audioLocmafPlaybackRef.current = null;
+      }
       throw error;
     });
 
@@ -2728,6 +2900,9 @@ export function useSubscriber(
       checkAborted(signal, () => {
         // 中断した購読の順序器も、タイマーごと破棄する
         resetCurrentAudioOrder();
+        if (audioLocmafPlaybackRef.current === locmafPlayback) {
+          audioLocmafPlaybackRef.current = null;
+        }
         void audioSubscriberInstance.unsubscribe().catch(() => {});
       })
     ) {
@@ -2777,7 +2952,9 @@ export function useSubscriber(
   async function subscribeAudioOnly(
     session: Session,
     namespaceArray: string[],
-    audioTrack: CatalogTrack,
+    audioTrack: MediaSubscriberTrack,
+    catalog: MediaSubscriberCatalog,
+    clearKeys: ClearKeyMap,
     instance: sub.SubscriberInstance,
     signal: AbortSignal,
     trackCallbacks: TrackErrorCallbacks,
@@ -2802,6 +2979,8 @@ export function useSubscriber(
       session,
       namespaceArray,
       audioTrack,
+      catalog,
+      clearKeys,
       instance,
       signal,
       isCurrentAttempt,
@@ -3118,7 +3297,7 @@ export function useSubscriber(
     return true;
   };
 
-  const handleObject = (received: ReceivedVideoObject): void => {
+  const handleObject = async (received: ReceivedVideoObject): Promise<void> => {
     const obj = received.object;
     const instance = sub.getSubscriber(subscriberId);
     if (!instance) return;
@@ -3174,6 +3353,31 @@ export function useSubscriber(
         return;
       }
 
+      // LOCMAF の映像は Object の sample flags と presentation time から復号へ渡す内容を
+      // 決める。既存の順序器を通ったこの位置で解析し、複数 sample は順に復号する
+      const locmafPlayback = videoLocmafPlaybackRef.current;
+      if (locmafPlayback !== null) {
+        await decodeLocmafVideoObject({
+          instance,
+          received,
+          playback: locmafPlayback,
+          decoder: decoderInstance,
+          decodeOrder: videoDecodeOrderRef.current,
+          timeline: locmafTimelineRef.current,
+          playout: mediaPlayoutRef.current,
+          playoutTiming: playoutTimingRef.current,
+          preDecodeKeyFrame: plan.type === "key",
+          timelineTimestamp,
+          isCurrent: () =>
+            sub.getSubscriber(subscriberId) === instance &&
+            instance.decoder.value === decoderInstance &&
+            instance.decoderConfigured.value &&
+            videoLocmafPlaybackRef.current === locmafPlayback &&
+            abortControllerRef.current?.signal.aborted !== true,
+        });
+        return;
+      }
+
       // draft-ietf-moq-transport-23 Section 2.3.1: Object は順不同で届きうる。Group ごとに
       // 別の stream で届くため、前の Group の末尾が次の Group の先頭より後に届くことが
       // ある。参照するフレームを復号していない Object は decoder へ渡さない
@@ -3217,6 +3421,11 @@ export function useSubscriber(
     } catch (error) {
       console.error(`[${subscriberId}] handleObject: failed to decode object:`, error);
       instance.decodeErrors.value += 1;
+      // LOCMAF は解析、CENC 復号、chunk 作成のどの段で失敗しても、その Object の参照を
+      // 後続の delta に使わせない。次のキーフレームから復号を再開する
+      if (videoLocmafPlaybackRef.current !== null) {
+        videoDecodeOrderRef.current.requireKeyFrame();
+      }
       recordDiscarded();
     }
   };
@@ -3421,13 +3630,79 @@ export function useSubscriber(
     return decoder;
   }
 
+  /**
+   * 映像 decoder を選択した track の設定で構成する
+   *
+   * LOCMAF は CMAF Header の設定で構成し、再生アダプターの作成で解決した ClearKey を使う。
+   * LOCMAF の設定失敗は track のエラーとして既存の表示経路へ通知して後始末する。MSF の
+   * configure 失敗は従来どおり呼び出し元の接続失敗の経路へ投げる。
+   *
+   * @returns 構成を終えて復号を始められる場合は true。中断・失敗・別の decoder への
+   *   切り替えで続行できない場合は false
+   */
+  async function configureVideoDecoderForTrack(options: {
+    instance: sub.SubscriberInstance;
+    signal: AbortSignal;
+    decoder: DecoderWrapper;
+    track: MediaSubscriberTrack;
+    catalog: MediaSubscriberCatalog;
+    clearKeys: ClearKeyMap;
+    trackCallbacks: TrackErrorCallbacks;
+  }): Promise<boolean> {
+    const { instance, signal, decoder, track, catalog, clearKeys, trackCallbacks } = options;
+    const reportLocmafFailure = (error: unknown): void => {
+      if (!ownsVideoDecoder(instance, signal, decoder)) return;
+      decoder.close();
+      instance.decoderState.value = decoder.state;
+      trackCallbacks.error(error instanceof Error ? error : new Error(String(error)));
+      teardownSubscriber();
+    };
+
+    const isLocmafVideo = isLocmafTrack(track);
+    let decoderConfig: VideoDecoderConfig;
+    if (isLocmafVideo) {
+      try {
+        const locmafPlayback = await createLocmafPlayback(catalog, track, clearKeys);
+        if (checkAborted(signal, () => decoder.close())) return false;
+        videoLocmafPlaybackRef.current = locmafPlayback;
+        decoderConfig = buildVideoDecoderConfigForTrack(track, catalog, locmafPlayback);
+      } catch (error) {
+        reportLocmafFailure(error);
+        return false;
+      }
+    } else {
+      // cmaf track はここで拒否され、LOC の track は MSF の設定になる
+      decoderConfig = buildVideoDecoderConfigForTrack(track, catalog, null);
+    }
+
+    try {
+      await decoder.configure(decoderConfig);
+    } catch (error) {
+      if (!isLocmafVideo) throw error;
+      reportLocmafFailure(error);
+      return false;
+    }
+    // configure await 中に中断された場合、中断元の teardownSubscriber も instance.decoder
+    // 経由で close する。configure が解決してから中断された場合はここで閉じる
+    if (!ownsVideoDecoder(instance, signal, decoder)) {
+      decoder.close();
+      return false;
+    }
+    // 構成した decoder はキーフレームから復号を始める
+    videoDecodeOrderRef.current.reset();
+    instance.decoderConfigured.value = true;
+    instance.decoderState.value = decoder.state;
+    instance.codec.value = `${track.codec} ${track.width}x${track.height}`;
+    return true;
+  }
+
   /** 採用済みの PUBLISH に映像の所有権を移し、構成中に期限を迎えた映像は待たせる。 */
   async function resumePublishedVideo(
     instance: sub.SubscriberInstance,
     signal: AbortSignal,
     useWorker: boolean,
-    track: CatalogTrack,
-    catalog: Catalog,
+    track: MediaSubscriberTrack,
+    catalog: MediaSubscriberCatalog,
   ): Promise<void> {
     // AbortSignal は同じままなので、復号チェーンも明示的に旧世代化する。
     const previous = instance.decoder.value;
@@ -3448,13 +3723,21 @@ export function useSubscriber(
       refreshCatchUpPending(instance);
       if (!ownsVideoDecoder(instance, signal, decoder)) return;
 
-      // 初回の Catalog 設定は Track VIDEO_CONFIG がない場合のフォールバックとする。
-      // 入力の TIMESCALE も以降は採用済みの購読の Track Properties で解決する。
-      const config = buildVideoDecoderConfig(
-        track,
-        catalog,
-        instance.subscriber.value?.trackProperties,
-      );
+      // LOCMAF の再配信でも CMAF Header の設定を再適用する。LOC の Track VIDEO_CONFIG は
+      // LOCMAF では使わない
+      let config: VideoDecoderConfig;
+      if (isLocmafTrack(track)) {
+        config = buildVideoDecoderConfigForTrack(track, catalog, videoLocmafPlaybackRef.current);
+      } else {
+        assertSupportedSubscriberTrack(track);
+        // 初回の Catalog 設定は Track VIDEO_CONFIG がない場合のフォールバックとする。
+        // 入力の TIMESCALE も以降は採用済みの購読の Track Properties で解決する。
+        config = buildVideoDecoderConfig(
+          track,
+          catalog,
+          instance.subscriber.value?.trackProperties,
+        );
+      }
       await decoder.configure(config);
     } catch (error) {
       if (!ownsVideoDecoder(instance, signal, decoder)) return;
@@ -3484,6 +3767,11 @@ export function useSubscriber(
     )
       return;
 
+    // ClearKey の入力形式は接続の前に確かめる。誤りは画面のエラーとして示し、
+    // 接続や既存のセッションへは触らない。鍵の値はエラーメッセージに含めない
+    const clearKeys = resolveStartClearKeys(instance);
+    if (clearKeys === null) return;
+
     // SETUP 済みの接続では controller も引き継ぐ。作り直すと、その接続の close / error
     // 通知が古い試行として無視されるためである。未接続の場合だけ新しい試行を作る。
     // 購読後の再実行では、以前の Catalog や decoder を引き継がずに後始末する。
@@ -3491,6 +3779,8 @@ export function useSubscriber(
       teardownSubscriber();
     }
     instance.isSetupOnly.value = false;
+    // 前の購読の LOCMAF アダプターと壁時計の写像を持ち越さない
+    resetLocmafAttemptState();
     if (instance.session.value === null) {
       abortControllerRef.current?.abort();
       abortControllerRef.current = new AbortController();
@@ -3546,7 +3836,7 @@ export function useSubscriber(
         // 2. 独立した FETCH で直近の Group の Catalog を取得
         // 3. どちらも届かない場合、対応する配信者に新しい Group を要求する
         let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
-        const catalogPromise = new Promise<Catalog>((resolve, reject) => {
+        const catalogPromise = new Promise<MediaSubscriberCatalog>((resolve, reject) => {
           // SUBSCRIBE と FETCH は独立したリクエストであり、古いフルカタログが
           // live の新しいフルカタログより後に届く可能性がある。instance.catalog を
           // 巻き戻さないよう、適用済みの最大 Location を保持して単調性を保証する。
@@ -3558,21 +3848,22 @@ export function useSubscriber(
           const processCatalogObject = (obj: MoqtObject, source: string) => {
             if (signal.aborted) return;
             try {
-              const message = decodeCatalogMessage(obj.payload);
-              // draft-ietf-moq-msf-02 §5.1.6 wire format で deltaUpdate が array 形式の場合は
-              // CatalogDelta を返す。devtools subscriber は現在 full catalog のみ処理する
-              // (applyCatalogDelta による差分適用は未実装)。
-              if (!("version" in message)) {
+              // full catalog は CMSF の目印があれば CMSF として読み、そうでなければ MSF として
+              // 読む。CMSF の delta update は未対応であり、適用せずログだけ残す
+              const decoded = decodeSubscriberCatalogPayload(obj.payload);
+              if (decoded.kind === "delta") {
                 addLog(
                   "info",
-                  `[${subscriberId}] [RECV] CatalogDelta (skipped, delta apply not supported)`,
+                  decoded.cmsf
+                    ? `[${subscriberId}] [RECV] CMSF CatalogDelta (skipped, CMSF delta apply not supported)`
+                    : `[${subscriberId}] [RECV] CatalogDelta (skipped, delta apply not supported)`,
                   {
                     source,
                   },
                 );
                 return;
               }
-              const catalog = message;
+              const catalog = decoded.catalog;
               const location: { group: bigint; object: bigint } = {
                 group: obj.groupId,
                 object: obj.objectId,
@@ -3738,7 +4029,7 @@ export function useSubscriber(
             .catch(reject);
         });
 
-        let receivedCatalog: Catalog;
+        let receivedCatalog: MediaSubscriberCatalog;
         try {
           receivedCatalog = await waitForCatalog(
             catalogPromise,
@@ -3789,12 +4080,19 @@ export function useSubscriber(
       // 確立は待たずに進める (startEventSubscriptionIfAdvertised)
       startEventSubscriptionIfAdvertised(session, namespaceArray, instance, signal);
 
+      const catalogValue = instance.catalog.value;
+      if (!catalogValue) {
+        throw new Error("catalog is not available after subscribing to catalog");
+      }
+
       // 映像トラックの無い catalog では、映像の decoder と購読を作らず音声だけを購読する
       if (catalogState.tracks.video === undefined) {
         await subscribeAudioOnly(
           session,
           namespaceArray,
           catalogState.tracks.audio,
+          catalogValue,
+          clearKeys,
           instance,
           signal,
           trackCallbacks,
@@ -3807,17 +4105,6 @@ export function useSubscriber(
 
       const useWorker = settings.useDedicatedWorker.value;
       const decoderInstance = createVideoDecoder(instance, signal, useWorker);
-
-      // デコーダを Catalog から取得した videoTrack で設定する。
-      // draft-ietf-moq-msf-02 §5.2.14 (initRef) → §5.1.7 (initDataList) 経路で initData
-      // を解決するため、現在保持している catalog signal を渡す。
-      const catalogValue = instance.catalog.value;
-      if (!catalogValue) {
-        throw new Error("catalog is not available when building VideoDecoderConfig");
-      }
-      const decoderConfig = buildVideoDecoderConfig(videoTrackFromCatalog, catalogValue);
-      const codecDisplay = `${videoTrackFromCatalog.codec} ${videoTrackFromCatalog.width}x${videoTrackFromCatalog.height}`;
-
       // decoder は構成が終わる前でも instance に載せる。configure() の await 中に
       // パネルが削除されると removeSubscriber が instance.decoder を見るが、未代入だと
       // 何も破棄せず、teardownSubscriber も Map から消えた instance では早期 return する
@@ -3827,20 +4114,16 @@ export function useSubscriber(
       // false の間 early return するため、復号の挙動は変わらない
       instance.decoder.value = decoderInstance;
 
-      await decoderInstance.configure(decoderConfig);
-      // configure await 中に中断された場合、中断元の teardownSubscriber も
-      // instance.decoder 経由で close する。configure が解決してから中断された場合は
-      // ここで閉じる。DecoderWrapper.close は同期メソッドで冪等、例外を投げない。
-      if (!ownsVideoDecoder(instance, signal, decoderInstance)) {
-        decoderInstance.close();
-        return;
-      }
-
-      // 構成した decoder はキーフレームから復号を始める
-      videoDecodeOrderRef.current.reset();
-      instance.decoderConfigured.value = true;
-      instance.decoderState.value = decoderInstance.state;
-      instance.codec.value = codecDisplay;
+      const configured = await configureVideoDecoderForTrack({
+        instance,
+        signal,
+        decoder: decoderInstance,
+        track: videoTrackFromCatalog,
+        catalog: catalogValue,
+        clearKeys,
+        trackCallbacks,
+      });
+      if (!configured) return;
 
       const newGroupRequestEnabled = instance.newGroupRequestEnabled.value;
 
@@ -4067,6 +4350,8 @@ export function useSubscriber(
           session,
           namespaceArray,
           audioTrackFromCatalog,
+          catalogValue,
+          clearKeys,
           instance,
           signal,
           isCurrentAttempt,
@@ -4085,6 +4370,11 @@ export function useSubscriber(
         });
         // 中間メッセージを残さず、購読が確立した表示に戻す
         applySubscribedStatus(instance);
+        // LOCMAF の音声は鍵の不足などで再生できない背景を画面からも分かるようにする。
+        // 映像の購読は維持し、status だけをトラックのエラーにする
+        if (isLocmafTrack(audioTrackFromCatalog)) {
+          trackCallbacks.error(error instanceof Error ? error : new Error(String(error)));
+        }
       }
     } catch (error) {
       // 中断時は teardownSubscriber が status / statusMessage / settingsDisabled を確定済み。
@@ -4182,6 +4472,8 @@ export function useSubscriber(
     // 削除済みのパネルでも、そのフックが持つ接続待ちは中断する。
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    // LOCMAF の再生アダプターと壁時計の写像も購読の終わりに捨てる
+    resetLocmafAttemptState();
     if (!instance) {
       // SETUP だけを済ませたパネルも削除できる。削除経路がセッションを閉じた後に
       // 接続設定を使うパネルが残っていなければ、入力を編集可能へ戻す。

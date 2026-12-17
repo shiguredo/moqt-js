@@ -8,7 +8,7 @@
 
 import { IncompleteDataError, ProtocolViolationError, SessionErrorCode } from "../error";
 import { LocmafFieldId, MAX_MDAT_PAYLOAD, MAX_SAMPLES_PER_CHUNK } from "./constants";
-import { LocmafCodecError, LocmafError } from "./errors";
+import { LocmafCodecError, LocmafError, LocmafMissingReferenceError } from "./errors";
 import { validateChunk } from "./chunk";
 import { parseLocmafObject } from "./object";
 import { isProtectedTrack, validateCmafTrackInfo } from "./track";
@@ -1181,7 +1181,7 @@ export function decodeObject(
     }
 
     if (current.reference === null) {
-      throw new LocmafCodecError(
+      throw new LocmafMissingReferenceError(
         "invalid LOCMAF element type 3 (locmafDeltaHeader): delta header has no in-group reference",
       );
     }

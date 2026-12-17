@@ -18,16 +18,14 @@
  */
 
 import { DEFAULT_AUDIO_TRACK_NAME, DEFAULT_VIDEO_TRACK_NAME } from "../createMedia/settings";
-import type { MediaSubscriberOptions } from "../codec/types";
+import type {
+  MediaSubscriberCatalog,
+  MediaSubscriberOptions,
+  MediaSubscriberTrack,
+} from "../codec/types";
 import type { MoqtObject } from "../dataStream";
 import type { AuthorizationToken, Location, LocationFilter } from "../message";
-import {
-  CATALOG_TRACK_NAME,
-  getAudioTracks,
-  getVideoTracks,
-  type Catalog,
-  type CatalogTrack,
-} from "../msf";
+import { CATALOG_TRACK_NAME, getAudioTracks, getVideoTracks } from "../msf";
 import { effectiveTargetLatencyMs, resolveSharedTargetLatencyMs } from "../msf/tracks";
 import { compareLocations } from "../session/params";
 import type { PublishDoneInfo, Session } from "../session";
@@ -74,9 +72,9 @@ export interface CatalogSubscriptionState {
   /** Catalog 購読の Subscriber (live 更新用) */
   catalogSubscriber: Subscriber | null;
   /** 受信済みの catalog */
-  receivedCatalog: Catalog | null;
+  receivedCatalog: MediaSubscriberCatalog | null;
   /** Catalog 受信待ちの resolve */
-  catalogResolve: ((catalog: Catalog) => void) | null;
+  catalogResolve: ((catalog: MediaSubscriberCatalog) => void) | null;
   /** Catalog 受信待ちの reject */
   catalogReject: ((error: Error) => void) | null;
   /** Catalog 受信待ちを await しているか */
@@ -94,9 +92,9 @@ export interface CatalogSubscriptionState {
   /** Catalog 受信失敗済みか (失敗後の遅延オブジェクトを無害化するガード) */
   catalogReceiveFailed: boolean;
   /** Catalog から取得した音声トラック情報 */
-  audioTrackInfo: CatalogTrack | null;
+  audioTrackInfo: MediaSubscriberTrack | null;
   /** Catalog から取得した映像トラック情報 */
-  videoTrackInfo: CatalogTrack | null;
+  videoTrackInfo: MediaSubscriberTrack | null;
 }
 
 /**
@@ -275,7 +273,7 @@ export class CatalogSubscription {
     // タイマーを張ると、relay が publisher の出現を待って SUBSCRIBE_OK を保留する間
     // (rendezvousTimeout) に受信タイマーが進み、購読確立の直後に timeout で失敗する。
     // Promise を先に作ると、購読失敗時にハンドラの無い rejection も残る
-    let catalogPromise: Promise<Catalog>;
+    let catalogPromise: Promise<MediaSubscriberCatalog>;
     // 受信待ちを作ったか。SUBSCRIBE_OK と同じチャンクで PUBLISH_DONE が届くと、end は
     // await session.subscribe の継続より先に走る。待ちを作る前の終了を、待ちの間の
     // 終了と取り違えないための判定である
@@ -400,7 +398,7 @@ export class CatalogSubscription {
     // タイマーは「未 resolve」で reject する。FETCH フェーズ中にフルが来ても
     // その場では resolve しない契約のため、`!receivedCatalog` だけではフェーズ未完了時に
     // ハングする。フェーズが終わらないまま期限に達したときは、ドレインしてから判定する
-    catalogPromise = new Promise<Catalog>((resolve, reject) => {
+    catalogPromise = new Promise<MediaSubscriberCatalog>((resolve, reject) => {
       // 決着は resolve / reject が呼ばれた時点で同期に記録する。await の継続や finally で
       // 立てると、その間に end が走ったとき決着後を決着前と誤判定する
       this.state.catalogResolve = (catalog) => {
@@ -568,7 +566,7 @@ export class CatalogSubscription {
     if (this.deps.options.audio) {
       this.state.audioTrackInfo = this.resolveTrackInfo(
         catalog,
-        getAudioTracks(catalog),
+        getAudioTracks<MediaSubscriberTrack>(catalog),
         this.deps.options.audio.trackName,
         "audio",
       );
@@ -578,7 +576,7 @@ export class CatalogSubscription {
     if (this.deps.options.video) {
       this.state.videoTrackInfo = this.resolveTrackInfo(
         catalog,
-        getVideoTracks(catalog),
+        getVideoTracks<MediaSubscriberTrack>(catalog),
         this.deps.options.video.trackName,
         "video",
       );
@@ -756,11 +754,11 @@ export class CatalogSubscription {
    * @returns 解決したトラック情報 (未解決時は null)
    */
   private resolveTrackInfo(
-    catalog: Catalog,
-    candidates: CatalogTrack[],
+    catalog: MediaSubscriberCatalog,
+    candidates: readonly MediaSubscriberTrack[],
     trackName: string | undefined,
     kind: "audio" | "video",
-  ): CatalogTrack | null {
+  ): MediaSubscriberTrack | null {
     const name =
       trackName ?? (kind === "audio" ? DEFAULT_AUDIO_TRACK_NAME : DEFAULT_VIDEO_TRACK_NAME);
     const named =

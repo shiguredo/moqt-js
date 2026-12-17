@@ -45,6 +45,10 @@ Please read <https://github.com/shiguredo/oss/blob/master/README.en.md> before u
   - [MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02)
   - `draft-02` 対応
   - Catalog / Timeline
+- CMSF / LOCMAF 対応
+  - [CMAF compliant MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01)
+  - [Low Overhead CMAF for Media over QUIC](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02)
+  - LOCMAF の配信と購読、ClearKey (CENC) の復号
 - C4M (CAT-4-MOQT) 対応
   - [C4M](https://datatracker.ietf.org/doc/html/draft-ietf-moq-c4m-02)
   - `draft-02` 対応
@@ -303,6 +307,8 @@ moqt-js を利用した MOQT の動作確認ツールです。
   - URL クエリ `mode` (`both` / `publisher` / `subscriber`) で切り替える
   - ヘッダーの副題のリンクから、他のモードのページを今の接続設定を載せた URL で新しいタブに開ける
 - 複数 Subscriber の同時接続
+- CMSF catalog の購読と LOCMAF の再生 (映像 / 音声)
+- ClearKey の入力 (LOCMAF の `cenc` で保護された track 用。KID:KEY を 1 行に 1 組、メモリ上だけで保持)
 - 音声の入力元の選択 (ダミー音声 / マイク / 音声なし) とマイクのデバイス選択
 - 音声の配送経路の選択 (Subgroup / Datagram)
 - 映像の入力元の選択 (ダミー映像 / カメラ映像 / 映像なし) とカメラのデバイス選択

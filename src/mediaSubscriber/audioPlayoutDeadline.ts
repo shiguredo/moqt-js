@@ -2,7 +2,6 @@ import { audioPacketCodec, audioPacketOutputFormat } from "../codec/audioDecoder
 import { isSameCodecDescription } from "../codec/config";
 import type { AudioCodecType } from "../codec/types";
 import type { MoqtObject } from "../dataStream";
-import type { CatalogTrack } from "../msf";
 import type { AudioRecoverySuccessor } from "../playout/audioReservationOrder";
 import type { MediaPlayout } from "../playout/mediaPlayout";
 import { readObjectTrackingProperties, type Property } from "../properties";
@@ -60,7 +59,7 @@ interface AudioRecoveryState {
 /** 順序器と再生締切の結線を共有する。検証対象外の形式や非 LOC では従来の復号経路を保つ。 */
 export function createLocAudioDecodeOrder<Packet extends { readonly object: MoqtObject }>(
   codec: AudioCodecType,
-  track: Pick<CatalogTrack, "codec" | "packaging">,
+  track: { readonly codec?: string; readonly packaging: string },
   options: Omit<AudioDecodeOrderOptions<Packet>, "deadline"> & {
     readonly recoveryState: () => AudioRecoveryState | null;
   },

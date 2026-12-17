@@ -51,6 +51,8 @@ export class AudioDecoderWrapper {
   /**
    * デコーダーを設定する
    *
+   * codec 種別から LOC 用の設定を組み立て、configureConfig() に委譲する。
+   *
    * @param description - AAC の AudioSpecificConfig (draft-ietf-moq-loc-05 §2.3.3.1)。
    *   opus では不要。
    */
@@ -61,7 +63,18 @@ export class AudioDecoderWrapper {
     description?: Uint8Array,
   ): Promise<void> {
     const config = getAudioDecoderConfig(codec, sampleRate, channels, description);
+    return this.configureConfig(config);
+  }
 
+  /**
+   * 任意の WebCodecs 設定でデコーダーを設定する
+   *
+   * LOCMAF 再生のように CMSF catalog の完全な codec 文字列と CMAF Header の description を
+   * そのまま AudioDecoderConfig として渡す経路で使う。渡された設定は codec 文字列や
+   * description を補正せず、Worker / 直接実行の configure へそのまま渡す。
+   * 世代管理と reconfiguring の扱いは configure() と共通である。
+   */
+  async configureConfig(config: AudioDecoderConfig): Promise<void> {
     this.lastConfig = config;
     const generation = ++this.configureGeneration;
     this.reconfiguring = false;
