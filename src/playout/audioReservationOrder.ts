@@ -175,19 +175,24 @@ export class AudioReservationOrder {
     return { kind: "drop" };
   }
 
+  /**
+   * 末尾への予約を確定し、この時点で欠けている媒体の長さ (ミリ秒) を返す。
+   * 連続なら 0、前後を比較できない場合は null。後の差し込みや伸縮で長さを変えない。
+   */
   commitAppend(
     media: OrderedAudioMedia | null,
     startAtSeconds: number,
     playedSeconds: number,
     basis: AudioPlayoutBasis,
-  ): void {
+  ): number | null {
     if (media === null) {
       // 時刻が分からない実音をまたいで、過去の媒体と出力の対応を引き伸ばさない。
       this.gaps.length = 0;
       this.untimedSinceLatest = true;
-      return;
+      return null;
     }
     const latest = this.latest;
+    let mediaGapMs: number | null = null;
     if (
       latest !== null &&
       latest.media.kind === media.kind &&
@@ -198,7 +203,11 @@ export class AudioReservationOrder {
     ) {
       const after = mediaEnd(latest.media);
       const before = media.timestampMicroseconds;
-      if (before - after > MEDIA_ROUNDING_MICROSECONDS && startAtSeconds > latest.endAtSeconds)
+      // 媒体時刻が重なるときは、予約が空いても連続した音の遅着とは言えない。
+      const gapMicroseconds = before - after;
+      if (Math.abs(gapMicroseconds) <= MEDIA_ROUNDING_MICROSECONDS) mediaGapMs = 0;
+      else if (gapMicroseconds > 0) mediaGapMs = gapMicroseconds / 1_000;
+      if (mediaGapMs !== null && mediaGapMs > 0 && startAtSeconds > latest.endAtSeconds)
         this.gaps.push({
           basis,
           after,
@@ -214,6 +223,7 @@ export class AudioReservationOrder {
     this.latest = { media, endAtSeconds: startAtSeconds + playedSeconds };
     if (media.location !== undefined) this.latestLocation = media.location;
     this.untimedSinceLatest = false;
+    return mediaGapMs;
   }
 
   commitRepair(repair: Repair): void {

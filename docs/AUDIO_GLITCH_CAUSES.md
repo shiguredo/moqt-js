@@ -16,7 +16,7 @@ DevTools では `Copy for LLM` のスナップショットと Debug の記録を
 | ---------- | ----------------------------------------------------------------------------------- |
 | 受信       | Object と Group の欠落、順序、stream reset、重複排除                                |
 | 復号       | decoder の状態、エラー、復号出力の媒体 timestamp、入力からの遅れ                    |
-| 予約と再生 | `startDelayMs`、`gapMs`、`missedByReason`、圧縮と補間の量                           |
+| 予約と再生 | `startDelayMs`、`mediaGapMs`、`lateReservationGapMs`、`gapMs`、`missedByReason`     |
 | 出力       | AudioContext の状態、サンプルレート、実出力時計、`baseLatencyMs`、`outputLatencyMs` |
 | A/V        | 基準を共有できているか、解除理由、補償量、予約と描画の `skewMs`                     |
 
@@ -66,6 +66,15 @@ Bluetooth のプロファイルが切り替わったことや無線区間の欠�
 同じ PCM と到着列で修正前後を収録し、継ぎ目、振幅、遅延を合わせて比較する。
 
 ## B5 / B6: 音切れと末尾
+
+症状の前後で、予約時の累積値の差を取る。`mediaIntervalCount` は前の音と媒体時刻を比較できた回数である。
+時刻が不明な場合や同期の世代が変わった場合などは比較しない。この回数が増えていなければ、次の 2 組の
+値が増えなくても欠けや遅着が無かったとは判断できない。
+
+- `mediaGapCount` / `mediaGapMs`: 予約時に媒体時刻が前の音の終端より先へ飛んだ回数と長さ。
+  DTX、受信側の破棄、後から差し込めた逆順の音も含み得る。経路の損失と断定しない。
+- `lateReservationGapCount` / `lateReservationGapMs`: 媒体時刻が連続したまま予約が切れた回数と長さ。
+  受信、復号、主スレッドの遅れを調べる。投入中に開始時刻を押し直した分は含めない。
 
 `gapMs` は出力側の補間で覆えなかった穴、`missedByReason` は鳴らすと決めたのに
 鳴らなかった音である。媒体の未着、再生段での破棄、停止で切った音を混ぜない。

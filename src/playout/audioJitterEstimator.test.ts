@@ -77,6 +77,77 @@ test("短時間に繰り返す遅着は 3 回目の予約から覆う", () => {
   }
 });
 
+/** 先頭だけ通常の学習対象になり、残りがほぼ同時に追いつく停滞を 1 回与える。 */
+function burst(estimator: AudioJitterEstimator, atMs: number, delayMs: number): void {
+  estimator.observe(atMs - delayMs - FRAME_MS, LEVEL_MS, true);
+  estimator.observe(atMs, LEVEL_MS + delayMs, true);
+  for (let remaining = delayMs - FRAME_MS; remaining >= 0; remaining -= FRAME_MS) {
+    estimator.observe(atMs + 1, LEVEL_MS + remaining + 1, false);
+  }
+}
+
+test("一括遅着の反復は小さい方の遅れまでを一時的に覆い、再発しなければ忘れる", () => {
+  const estimator = new AudioJitterEstimator(500);
+  // 先頭と後続が 500 ms の区間境界をまたいでも 1 回の停滞である。
+  estimator.observe(0, LEVEL_MS, true);
+  burst(estimator, 499, 200);
+  assert.equal(estimator.targetMs(), 0);
+  burst(estimator, 4_499, 160);
+  assert.equal(estimator.targetMs(), 160, "2 回に共通する分だけ広げること");
+  estimator.observe(9_500, LEVEL_MS, true);
+  assert.equal(estimator.targetMs(), 0, "分位の重みを増やして長く待たせないこと");
+});
+
+test("補間の範囲内と予算の上限を超える停滞、遅すぎる追いつきでは予算を先に広げない", () => {
+  // 反復を 2 回で学習するのは、補間で覆えず、かつ待ちを増やせば覆える遅れに限る。
+  for (const delayMs of [100, 520]) {
+    const estimator = new AudioJitterEstimator(500);
+    burst(estimator, 500, 180);
+    burst(estimator, 2_000, delayMs);
+    assert.equal(estimator.targetMs(), 0, `${delayMs} ms の停滞は対象外であること`);
+  }
+  // 元の水準に戻った音でも、先頭から 1 区間を過ぎたら同じ一括遅着とはみなさない。
+  const estimator = new AudioJitterEstimator(500);
+  burst(estimator, 500, 180);
+  estimator.observe(1_500, LEVEL_MS, true);
+  estimator.observe(1_700, LEVEL_MS + 180, true);
+  assert.isTrue(estimator.awaitingRepeat);
+  estimator.observe(1_700 + AUDIO_JITTER_PEAK_INTERVAL_MS + 1, LEVEL_MS, false);
+  assert.isFalse(estimator.awaitingRepeat, "期限切れで圧縮の保留も解くこと");
+  assert.equal(estimator.targetMs(), 0);
+});
+
+test("単発の一括遅着と、元へ戻らない水準の変化を組み合わせても反復としない", () => {
+  const estimator = new AudioJitterEstimator(500);
+  burst(estimator, 500, 180);
+  // 経路の水準が 180 ms 上がり、直後の 1 フレームだけが先頭に追いつく。
+  estimator.observe(1_300, LEVEL_MS, true);
+  estimator.observe(1_500, LEVEL_MS + 180, true);
+  estimator.observe(1_500, LEVEL_MS + 160, false);
+  assert.isTrue(estimator.awaitingRepeat, "反復かを判別する間は追いついてきた音を圧縮しないこと");
+  assert.equal(estimator.targetMs(), 0, "判別中に同期先を動かさないこと");
+  estimator.observe(1_540, LEVEL_MS + 180, true);
+  assert.isFalse(estimator.awaitingRepeat, "通常出力で候補を取り消すこと");
+  assert.equal(estimator.targetMs(), 0, "遅れが戻らなければ待ちを残さないこと");
+  estimator.reset();
+  burst(estimator, 2_500, 180);
+  assert.equal(estimator.targetMs(), 0, "リセット前の停滞と組み合わせないこと");
+  burst(estimator, 8_500, 180);
+  assert.equal(estimator.targetMs(), 0, "離れた単発の停滞を反復にしないこと");
+});
+
+test("巻き戻った時計をまたいで一括遅着を学習しない", () => {
+  const estimator = new AudioJitterEstimator(500);
+  burst(estimator, 500, 180);
+  estimator.observe(1_000, LEVEL_MS, true);
+  estimator.observe(1_200, LEVEL_MS + 180, true);
+  // 巻き戻しを挟んだ後続は、元と同じ水準へ戻っても同じ停滞の続きではない。
+  estimator.observe(1_100, LEVEL_MS + 20, false);
+  estimator.observe(1_200, LEVEL_MS, false);
+  assert.equal(estimator.targetMs(), 0);
+  assert.isFalse(estimator.awaitingRepeat);
+});
+
 test("下げるときは、分位が刻みの半分を下回るまで 1 つ上の刻みに留まる", () => {
   const estimator = new AudioJitterEstimator(500);
   let index = feed(estimator, 0, 60, 28);

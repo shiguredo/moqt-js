@@ -84,8 +84,8 @@ export interface AudioPlayoutDelayStats {
   /**
    * 繰り返す一時的な遅着から求めた、吸収すべき遅れ (ミリ秒)。未観測なら null
    *
-   * 500 ms の区間ごとの遅れの最大値を約 30 秒覚え、その 95 百分位を 10 ms 刻みへ
-   * 切り上げた値である。10 ms 以下のときは切り上げず、1 ms 単位の値になる
+   * 500 ms の区間ごとの遅れの最大値を約 30 秒覚え、その 95 百分位と、直近で繰り返した
+   * 遅れの大きい方を 10 ms 刻みへ切り上げる。10 ms 以下は 1 ms 単位の値になる
    * (src/playout/audioJitterEstimator.ts)
    */
   readonly peakJitterMs: number | null;
@@ -829,6 +829,11 @@ export class PlayoutTimeline {
             atMs: wallClockMs,
           };
     this.updateSyncDelays();
+  }
+
+  /** 反復する一括遅着かどうかの判別中は、予算を動かさず、溜まった音の圧縮だけを待つ。 */
+  get awaitingAudioBurstRepeat(): boolean {
+    return this.audioPeakJitter.awaitingRepeat;
   }
 
   /** 到着の分布が揃うまでは既存の不感帯を保ち、静かな経路だけ細かく回復する。 */

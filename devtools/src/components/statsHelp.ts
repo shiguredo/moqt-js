@@ -452,6 +452,21 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
         "Sample rate (Hz) of the latest AudioContext and of the latest decoded AudioData. - before the first sound is handled. Chromium's Opus decoder returns 48 kHz regardless of the configured rate. The subscriber also creates a 48 kHz AudioContext for Opus, even when the Catalog samplerate is 44100, so the values normally match.",
     },
     {
+      term: "mediaIntervalCount",
+      description:
+        "Consecutive audio reservations with comparable media timestamps. The first sound, ambiguous timestamps, overlaps and clock or format changes are excluded. If this count is zero, the two gap counters below cannot distinguish missing media from late delivery.",
+    },
+    {
+      term: "mediaGapCount / mediaGapMs",
+      description:
+        "Forward gaps in media timestamps when a new sound was scheduled: count and total missing media time (ms), even if output stayed continuous. These are not lost packet counts. DTX, dropped audio and gaps later filled by reordered audio can all contribute.",
+    },
+    {
+      term: "lateReservationGapCount / lateReservationGapMs",
+      description:
+        "Gaps in the playback schedule despite continuous media timestamps: count and total duration (ms) before concealment. They can reflect delivery, decoding or scheduling delays. They exclude start times pushed later during handoff. See gapMs for silence left after concealment.",
+    },
+    {
       term: "gapCount / gapMs / gapMaxMs",
       description:
         "Intervals the AudioWorklet rendered without real or concealed samples: the count, total duration and longest duration, in ms. The metrics exclude silence before the first sound. They include DTX, outages and silence after a stream ends, so they do not measure speech interruptions alone. An ongoing gap can increase its duration and maximum without increasing the count.",
@@ -477,7 +492,7 @@ export const AUDIO_PLAYOUT_TIMING_HELP: SectionHelp = {
     },
     {
       term: "targetMs / jitterMs / peakJitterMs / outputLeadMs",
-      description: `The configured buffering target for the current scheduling mode, recent arrival jitter (percentile over the last 2 s), recurring late-arrival estimate and output-clock lead (ms). peakJitterMs is the 95th percentile of the largest lateness in each ${AUDIO_JITTER_PEAK_INTERVAL_MS} ms interval over roughly the last 30 s, rounded up to a multiple of ${AUDIO_JITTER_STEP_MS} ms (kept in 1 ms units when it is ${AUDIO_JITTER_STEP_MS} ms or less); it is measured from the level of the surrounding intervals, so a lasting shift of the path delay or of TIMESTAMP is not counted. Shared audio uses at least ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms and goes above ${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS} ms only when peakJitterMs plus the output lead requires it; audio-only playout uses ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms. A resynchronization can temporarily reduce actual depth while it recovers. This target does not report that transient depth. Output lead is unknown without a valid output timestamp. Total capture-to-output delay also includes delivery and queued audio.`,
+      description: `The configured buffering target for the current scheduling mode, recent arrival jitter (percentile over the last 2 s), recurring late-arrival estimate and output-clock lead (ms). peakJitterMs uses the weighted 95th percentile of peak lateness in ${AUDIO_JITTER_PEAK_INTERVAL_MS} ms intervals over roughly 30 s. Repeated delays can raise it sooner. When two recent stalls each end in a burst that returns to the previous delay level, the smaller of the two delays sets a temporary minimum. It rounds up in ${AUDIO_JITTER_STEP_MS} ms steps (1 ms steps at or below ${AUDIO_JITTER_STEP_MS} ms). Shared audio uses at least ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms and goes above ${AUDIO_PLAYOUT_ARRIVAL_DELAY_MS} ms only when peakJitterMs plus the output lead requires it; audio-only playout uses ${AUDIO_PLAYOUT_DELAY_FLOOR_MS} ms. A resynchronization can temporarily reduce actual depth while it recovers. This target does not report that transient depth. Output lead is unknown without a valid output timestamp. Total capture-to-output delay also includes delivery and queued audio.`,
     },
     {
       term: "stallCount / stallMs / overlappedArrivals",

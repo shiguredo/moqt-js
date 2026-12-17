@@ -43,9 +43,12 @@
  *   停滞や、上の 2 つの標本だけで目標が跳ねない
  * - 直近 4 秒で 3 区間に現れた遅着は、減衰で分位にわずかに届かなくても覆う。逆に通常の
  *   出力が 32 秒分続いて一度も現れない大きさは、古い経路の遅れとして忘れる
+ * - 補間の上限を超えて遅れた音に後続が一気に追いつく場合は、段差と区別できる。
+ *   短時間に 2 回確認したら、分位の重みを増やさずに次の停滞に備える
  *
  * ブラウザ API に依存せず、時刻は引数で受ける。
  */
+import { AUDIO_EXPANSION_SECONDS } from "./audioExpansion";
 
 /** 遅れの最大値を 1 つの標本にまとめる区間 (ミリ秒) */
 export const AUDIO_JITTER_PEAK_INTERVAL_MS = 500;
@@ -66,8 +69,17 @@ const FULL_WEIGHT = 1 / (1 - AUDIO_JITTER_FORGET_FACTOR);
 const MIN_PEAK_WEIGHT = 0.01;
 
 /** 直近の繰り返しと、経路が改善したことを確認する有効区間数 */
-const REPEAT_INTERVALS = 4_000 / AUDIO_JITTER_PEAK_INTERVAL_MS;
+const REPEAT_WINDOW_MS = 4_000;
+const REPEAT_INTERVALS = REPEAT_WINDOW_MS / AUDIO_JITTER_PEAK_INTERVAL_MS;
 const RECOVERY_INTERVALS = 32_000 / AUDIO_JITTER_PEAK_INTERVAL_MS;
+// 反復の窓の端で到着の揺れだけで解除しないよう、次の区間まで待つ。
+const BURST_WINDOW_MS = REPEAT_WINDOW_MS + AUDIO_JITTER_PEAK_INTERVAL_MS;
+
+interface Burst {
+  readonly atMs: number;
+  readonly baselineMs: number;
+  readonly jitterMs: number;
+}
 
 /** 確定した区間の最大の遅れ */
 interface Peak {
@@ -93,6 +105,11 @@ export class AudioJitterEstimator {
   private closedQuantileMs = 0;
   private repeatedMs = 0;
   private secondLargestMs = 0;
+  private previousAtMs = -Infinity;
+  private previousOffsetMs: number | null = null;
+  private pendingBurst: Burst | null = null;
+  private lastBurst: Burst | null = null;
+  private repeatedBurstMs = 0;
   private open: OpenInterval | null = null;
   // 直前の区間の最小値 (ミリ秒)。区間が連続していなければ null
   private previousMinOffsetMs: number | null = null;
@@ -121,6 +138,7 @@ export class AudioJitterEstimator {
    */
   observe(atMs: number, offsetMs: number, regular: boolean): void {
     if (!Number.isFinite(atMs) || !Number.isFinite(offsetMs)) return;
+    this.observeBurst(atMs, offsetMs, regular);
     const open = this.open;
     if (open !== null && atMs < open.startedAtMs) {
       // 時計が戻った。進行中の区間は長さを決められないため、確定させずに取り直す
@@ -137,6 +155,56 @@ export class AudioJitterEstimator {
     if (regular) {
       this.open.maxOffsetMs = Math.max(this.open.maxOffsetMs ?? offsetMs, offsetMs);
     }
+  }
+
+  /** 直近に一括遅着があり、次の停滞で後続が追いつくかどうかを判別している間だけ真。 */
+  get awaitingRepeat(): boolean {
+    return this.lastBurst !== null && this.pendingBurst !== null;
+  }
+
+  /** 区間境界をまたいでも、遅れた先頭とそれに追いつく後続を 1 回だけ数える。 */
+  private observeBurst(atMs: number, offsetMs: number, regular: boolean): void {
+    if (atMs < this.previousAtMs) {
+      this.resetBursts();
+    } else if (this.lastBurst !== null && atMs - this.lastBurst.atMs > BURST_WINDOW_MS) {
+      this.lastBurst = null;
+      this.repeatedBurstMs = 0;
+    }
+    const previous = this.previousOffsetMs;
+    this.previousAtMs = atMs;
+    this.previousOffsetMs = offsetMs;
+    if (regular) {
+      // 到着間隔から媒体の進みを引いた分だけが遅れ。媒体の欠落では増えない。
+      const jitterMs = previous === null ? 0 : offsetMs - previous;
+      this.pendingBurst =
+        previous !== null &&
+        jitterMs > AUDIO_EXPANSION_SECONDS * 1_000 &&
+        jitterMs <= this.maxJitterMs
+          ? { atMs, baselineMs: previous, jitterMs }
+          : null;
+      return;
+    }
+    const pending = this.pendingBurst;
+    if (pending === null) return;
+    if (atMs - pending.atMs > AUDIO_JITTER_PEAK_INTERVAL_MS) {
+      this.pendingBurst = null;
+      return;
+    }
+    // 次の通常出力までに、まとめて届いた後続が元の水準へ刻み 1 つ以内まで戻る必要がある。
+    if (Math.abs(offsetMs - pending.baselineMs) > AUDIO_JITTER_STEP_MS) return;
+    if (this.lastBurst !== null) {
+      this.repeatedBurstMs = Math.min(this.lastBurst.jitterMs, pending.jitterMs);
+    }
+    this.lastBurst = pending;
+    this.pendingBurst = null;
+  }
+
+  private resetBursts(): void {
+    this.previousAtMs = -Infinity;
+    this.previousOffsetMs = null;
+    this.pendingBurst = null;
+    this.lastBurst = null;
+    this.repeatedBurstMs = 0;
   }
 
   /**
@@ -156,11 +224,12 @@ export class AudioJitterEstimator {
         AUDIO_JITTER_QUANTILE,
       );
     }
-    // 水準の段差が作る大きな標本は最大 2 つ。3 つ目を受けて初めて、3 つに共通する
-    // 遅れまで広げる。進行中の標本が小さい間は確定済みの目標を維持する。
+    // 水準の段差だけでも大きな標本が 2 つできるため、区間の最大値からは 3 つに共通する
+    // 遅れまで広げる。後続の追いつきを確認した一括遅着だけは 2 回で反映する。
     quantileMs = Math.max(
       quantileMs,
       this.repeatedMs,
+      this.repeatedBurstMs,
       Math.min(this.secondLargestMs, openJitterMs ?? 0),
     );
     const steppedMs = Math.ceil(quantileMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
@@ -189,6 +258,7 @@ export class AudioJitterEstimator {
     this.closedQuantileMs = 0;
     this.repeatedMs = 0;
     this.secondLargestMs = 0;
+    this.resetBursts();
     this.open = null;
     this.previousMinOffsetMs = null;
     this.lastTargetMs = null;

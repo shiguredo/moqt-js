@@ -20,6 +20,7 @@
  *   最大 10 回)
  * - 細りが終わって溜まった音が届いた後は、時刻基準の予定へ戻る
  * - 到着が乱れていない間は、供給不足とみなさず、伸縮もしない
+ * - 繰り返す一括遅着では 3 回目から予約が切れず、単発や媒体の欠落では待ちを増やさない
  *
  * 到着列は実測の分布に似せて作ったものであり、実会議の到着の再生ではない。時間伸縮は
  * 「周期 1 つ分 (6 ms) だけ、4 フレームに 3 回成立する」とする。実装
@@ -34,6 +35,13 @@ import {
   AudioClockBridge,
   AudioPlayoutScheduler,
 } from "./audioPlayout";
+import {
+  AUDIO_PLAYOUT_TIMING_WINDOW_MS,
+  type AudioPlayoutTimingSnapshot,
+  AudioPlayoutTimingStats,
+} from "./audioPlayoutTimingStats";
+import { AudioRenderConcealer } from "./audioRenderConcealer";
+import { AudioReservationOrder } from "./audioReservationOrder";
 import { AUDIO_PLAYOUT_DELAY_FLOOR_MS, PlayoutTimeline } from "./timeline";
 
 /** Opus の 1 フレーム (20 ms) */
@@ -111,6 +119,10 @@ function generateArrivals(): number[] {
 interface PlayedFrame {
   /** 届いた時刻 (ミリ秒) */
   readonly arrivalMs: number;
+  /** 媒体の時刻と平常時の経路の遅れを除いた、実際の予約の深さ (ミリ秒) */
+  readonly delayMs: number;
+  /** 音声の揺らぎと出力の先行量から求めた予算 (ミリ秒) */
+  readonly budgetMs: number;
   /** 直前の予約の終端からの穴 (ミリ秒)。0 なら穴は無い */
   readonly gapMs: number;
   /** 時刻基準の予定からの遅れ (ミリ秒) */
@@ -124,6 +136,7 @@ interface PlayedFrame {
 interface ScenarioResult {
   readonly frames: readonly PlayedFrame[];
   readonly drops: number;
+  readonly timing: AudioPlayoutTimingSnapshot;
 }
 
 /**
@@ -132,21 +145,29 @@ interface ScenarioResult {
  * 呼び出す順序は `AudioPlayoutSession.handleDecodedAudio` と同じにする。映像は同じ経路を
  * 通り、同じ時刻に送られた音声と一緒に届くものとして時間軸へ渡す。
  */
-function runScenario(arrivals: readonly number[]): ScenarioResult {
+function runScenario(arrivals: readonly (number | null)[]): ScenarioResult {
   const timeline = new PlayoutTimeline({ timeOriginMs: 0, maxQueuedFrames: 24 });
   const playout = new AudioPlayoutScheduler({
     minLeadSeconds: AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS,
   });
   const clock = new AudioClockBridge();
+  const reservations = new AudioReservationOrder();
+  const timing = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
   const frames: PlayedFrame[] = [];
   let nextVideoIndex = 0;
   for (let index = 0; index < arrivals.length; index++) {
-    const arrivalMs = arrivals[index] ?? 0;
+    const arrivalMs = arrivals[index];
     const sendMs = index * AUDIO_FRAME_MS;
     while (nextVideoIndex * VIDEO_FRAME_MS <= sendMs) {
-      timeline.observe("video", arrivalMs, (nextVideoIndex * VIDEO_FRAME_MS - 2) * 1_000);
+      timeline.observe(
+        "video",
+        arrivalMs ?? sendMs + BASE_LAG_MS,
+        (nextVideoIndex * VIDEO_FRAME_MS - 2) * 1_000,
+      );
       nextVideoIndex++;
     }
+    // 音声だけが欠けた場合も映像と送信時刻を詰めない。
+    if (arrivalMs === null || arrivalMs === undefined) continue;
     const timestampMicros = sendMs * 1_000;
     const contextNowSeconds = (arrivalMs + CONTEXT_LEAD_MS) / 1_000;
     const observation = clock.observeOutputTimestamp(
@@ -172,6 +193,7 @@ function runScenario(arrivals: readonly number[]): ScenarioResult {
       ) / 1_000;
     const decision = playout.schedule(contextNowSeconds, timestampMicros, AUDIO_FRAME_MS / 1_000, {
       targetStartSeconds,
+      holdCompression: timeline.awaitingAudioBurstRepeat,
       stretchMinSeconds: timeline.compressionDeadbandSeconds(
         Math.min(
           AUDIO_PLAYOUT_STRETCH_MIN_SECONDS,
@@ -194,12 +216,27 @@ function runScenario(arrivals: readonly number[]): ScenarioResult {
         : 0;
     const expandSeconds =
       stretchable && decision.expandSeconds >= STRETCH_PERIOD_SECONDS ? STRETCH_PERIOD_SECONDS : 0;
-    playout.commit(decision, {
-      startAt: decision.startAt,
-      playedSeconds: AUDIO_FRAME_MS / 1_000 - compressSeconds + expandSeconds,
-    });
+    const playedSeconds = AUDIO_FRAME_MS / 1_000 - compressSeconds + expandSeconds;
+    playout.commit(decision, { startAt: decision.startAt, playedSeconds });
+    // 媒体時刻は伸縮前の長さで比較し、実際の予約の終端は伸縮後の長さで進める。
+    const mediaGapMs = reservations.commitAppend(
+      {
+        kind: "wallClock",
+        timestampMicroseconds: timestampMicros,
+        durationSeconds: AUDIO_FRAME_MS / 1_000,
+        sampleRate: 48_000,
+        channelCount: 1,
+        epoch: timeline.audioPresentationEpoch,
+      },
+      decision.startAt,
+      playedSeconds,
+      decision.basis,
+    );
+    timing.recordReservationGap(mediaGapMs, decision.totalGapSeconds * 1_000);
     frames.push({
       arrivalMs,
+      delayMs: decision.startAt * 1_000 - sendMs - BASE_LAG_MS,
+      budgetMs: playoutDelaySeconds * 1_000,
       gapMs: decision.totalGapSeconds * 1_000,
       latenessMs: playout.lateness * 1_000,
       stretchMs: (expandSeconds - compressSeconds) * 1_000,
@@ -212,7 +249,7 @@ function runScenario(arrivals: readonly number[]): ScenarioResult {
       arrivalMs,
     );
   }
-  return { frames, drops: playout.drops };
+  return { frames, drops: playout.drops, timing: timing.snapshot(frames.at(-1)?.arrivalMs ?? 0) };
 }
 
 /** 指定した区間に届いたフレームのうち、穴を伴ったものを 1 秒ごとに数える */
@@ -286,4 +323,81 @@ test("到着が乱れていない間は、供給不足とみなさず、伸縮�
   const starvations = result.frames.at(-1)?.starvations ?? 0;
   console.log(`供給不足とみなした回数: ${starvations}、破棄: ${result.drops}`);
   assert.equal(starvations, THIN_STARTS_MS.length);
+});
+
+/** 4 秒ごとに 200 ms 分を最後の音の到着まで溜める。欠落の対照では最後の音しか届かない。 */
+function burstArrivals(count: number, loss = false): (number | null)[] {
+  return Array.from({ length: (count * 4_000 + 40_000) / AUDIO_FRAME_MS }, (_, index) => {
+    const sendMs = index * AUDIO_FRAME_MS;
+    const burst = Math.floor(sendMs / 4_000);
+    const lastMs = burst * 4_000 + 180;
+    if (burst > 0 && burst <= count && sendMs < lastMs) return loss ? null : lastMs + BASE_LAG_MS;
+    return sendMs + BASE_LAG_MS;
+  });
+}
+
+/** 各停滞の直前に十分な周期音がある条件で、実際の出力側が埋められなかった時間を測る。 */
+function uncoveredMs(gapMs: number): number {
+  const rate = 48_000;
+  const history = Float32Array.from({ length: rate * 0.03 }, (_, i) =>
+    Math.sin((2 * Math.PI * i) / (rate * STRETCH_PERIOD_SECONDS)),
+  );
+  const renderer = new AudioRenderConcealer(rate, { ranges: [{ start: 0, end: history.length }] });
+  renderer.process([history], [new Float32Array(history.length)], 0);
+  renderer.process([], [new Float32Array(Math.round((gapMs * rate) / 1_000))], history.length);
+  return (renderer.uncoveredFrames * 1_000) / rate;
+}
+
+test("通常の到着、単発の停滞、音声の欠落では反復する遅着の待ちを加えない", () => {
+  // 欠落では 180 ms ずつ 6 回、媒体そのものが欠ける。待ちを足しても届く音は増えない。
+  for (const [arrivals, missing, late, expectedUncoveredMs] of [
+    [burstArrivals(0), 0, 0, 0],
+    [burstArrivals(1), 0, 1, 64],
+    [burstArrivals(6, true), 6, 0, 480],
+  ] as const) {
+    const { frames, drops, timing } = runScenario(arrivals);
+    const holes = frames.filter((frame) => frame.gapMs > 1e-3);
+    assert.lengthOf(holes, missing + late);
+    assert.equal(timing.mediaIntervalCount, frames.length - 1);
+    assert.equal(timing.mediaGapCount, missing);
+    assert.equal(timing.mediaGapMs, missing * 180);
+    assert.equal(timing.lateReservationGapCount, late);
+    assert.closeTo(timing.lateReservationGapMs, late * 164, 1e-3);
+    assert.equal(
+      holes.reduce((sum, frame) => sum + uncoveredMs(frame.gapMs), 0),
+      expectedUncoveredMs,
+    );
+    assert.equal(drops, 0);
+    assert.equal(Math.max(...frames.map((frame) => frame.budgetMs)), AUDIO_PLAYOUT_DELAY_FLOOR_MS);
+  }
+});
+
+test("音声が欠けずに一括で遅れるときは、繰り返しを確認した後の予約を切らさない", () => {
+  const { frames, drops, timing } = runScenario(burstArrivals(6));
+  assert.equal(drops, 0, "遅着した音もすべて鳴らすこと");
+  const holes = frames.filter((frame) => frame.gapMs > 1e-3);
+  // 初回は予測できない。従来は 4 回目まで計 650 ms の穴があり、周期音でも 250 ms 残った。
+  assert.deepEqual(
+    holes.map((frame) => frame.arrivalMs),
+    [4_195, 8_195],
+  );
+  assert.equal(timing.mediaIntervalCount, frames.length - 1);
+  assert.equal(timing.mediaGapCount, 0);
+  assert.equal(timing.lateReservationGapCount, 2);
+  assert.closeTo(timing.lateReservationGapMs, 326, 1e-3);
+  assert.isAtMost(
+    holes.reduce((sum, frame) => sum + uncoveredMs(frame.gapMs), 0),
+    126,
+  );
+  // 180 ms の遅れと 34 ms の出力先行量を覆う。圧縮して伸長し直すと、20 ms の不感帯の
+  // 内側に深さの不足が残る。2 回目の後は、溜まった分を加工せずにそのまま保つ。
+  const protectedFrames = frames.filter(
+    (frame) => frame.arrivalMs >= 8_195 && frame.arrivalMs < 24_200,
+  );
+  assert.isTrue(protectedFrames.every((frame) => frame.stretchMs === 0));
+  assert.closeTo(Math.max(...frames.map((frame) => frame.budgetMs)), 214, 1e-3);
+  assert.closeTo(Math.max(...frames.map((frame) => frame.delayMs)), 214, 1e-3);
+  // 通常の到着へ戻った後まで待ちを引き延ばさない。
+  assert.equal(frames.at(-1)?.budgetMs, AUDIO_PLAYOUT_DELAY_FLOOR_MS);
+  assert.closeTo(frames.at(-1)?.delayMs ?? Infinity, AUDIO_PLAYOUT_DELAY_FLOOR_MS, 5);
 });

@@ -548,6 +548,7 @@ export class AudioPlayoutSession {
       const mediaTimestamp = request.ambiguousTimestamp ? null : mediaTimestampMicroseconds;
       const decision = this.playout.schedule(contextNowSeconds, mediaTimestamp, durationSeconds, {
         targetStartSeconds,
+        holdCompression: request.timeline.awaitingAudioBurstRepeat,
         // 低遅延の指定より大きい不感帯で、停止後の余分な待ちを固定しない。
         // 学習が揃う前も指定下限の半分までとし、5 ms 未満の常時加工は避ける。
         stretchMinSeconds: request.timeline.compressionDeadbandSeconds(
@@ -601,7 +602,7 @@ export class AudioPlayoutSession {
         startAt: playResult.startAtSeconds,
         playedSeconds: playResult.playedSeconds,
       });
-      this.reservations.commitAppend(
+      const mediaGapMs = this.reservations.commitAppend(
         orderedMedia === null
           ? null
           : { ...orderedMedia, epoch: request.timeline.audioPresentationEpoch },
@@ -609,6 +610,8 @@ export class AudioPlayoutSession {
         playResult.playedSeconds,
         decision.basis,
       );
+      // 予約の空白は計画時点で測る。投入中に生じた押し直しと、後からの差し込みは別に数える。
+      this.timing.recordReservationGap(mediaGapMs, decision.totalGapSeconds * 1_000);
       played = true;
       const rebased = this.playout.rebases !== rebasesBefore;
       // 鳴り始める時刻 (performance 軸)。開始を押し直したときは押し直した後の時刻を使う。

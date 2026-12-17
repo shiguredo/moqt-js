@@ -330,6 +330,41 @@ test("出力の通知から未補間区間と段差を集計する", () => {
   assert.equal(snapshot.boundaryStepMax, 0.3, "段差の最大は残すこと");
 });
 
+test("媒体時刻の欠けと、連続した音の予約切れと、出力の未補間を分ける", () => {
+  const stats = new AudioPlayoutTimingStats(AUDIO_PLAYOUT_TIMING_WINDOW_MS, 0);
+  // 媒体の欠けは出力に穴を作らないこともある。両方が空いても遅着と重ねて数えない。
+  stats.recordReservationGap(20, 0);
+  stats.recordReservationGap(40, 35);
+  // 連続した音でも、先行量が足りなくなれば予約が切れる。まだ補間の成否は分からない。
+  stats.recordReservationGap(0, 0);
+  stats.recordReservationGap(0, 164);
+  stats.recordReservationGap(0, 162);
+  // 初回や時刻が曖昧な場合は、予約の穴だけから欠けと遅着を推定しない。
+  stats.recordReservationGap(null, 200);
+  stats.recordReservationGap(Number.NaN, 20);
+  stats.recordReservationGap(-5, 20);
+  // 予約の秒単位の加減算で生じる 1 ns 以下の誤差は穴にしない。
+  stats.recordReservationGap(0, 1e-6);
+  const planned = stats.snapshot(0);
+  assert.equal(planned.mediaIntervalCount, 6);
+  assert.equal(planned.mediaGapCount, 2);
+  assert.equal(planned.mediaGapMs, 60);
+  assert.equal(planned.lateReservationGapCount, 2);
+  assert.equal(planned.lateReservationGapMs, 326);
+  assert.equal(planned.gapCount, 0);
+  assert.equal(planned.gapMs, 0);
+  assert.equal(planned.missedFrames, 0);
+  // 描画報告や、投入時に開始を押し直した分は予約時の集計に混ぜない。
+  stats.recordRenderedGap(126, 2, 64);
+  stats.recordLateStart(3);
+  const rendered = stats.snapshot(0);
+  assert.equal(rendered.gapMs, 126);
+  assert.equal(rendered.mediaGapMs, 60);
+  assert.equal(rendered.lateReservationGapMs, 326);
+  stats.reset();
+  assert.deepEqual(stats.snapshot(0), EMPTY_AUDIO_PLAYOUT_TIMING);
+});
+
 /**
  * 完了条件: AudioContext と復号フレームのサンプルレートの食い違いを数え、直近の値を残す。
  * レートの不一致はブラウザのリサンプルが入る条件であり、この計器はその条件を数える。

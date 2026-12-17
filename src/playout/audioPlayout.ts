@@ -53,6 +53,8 @@ export interface AudioPlayoutTarget {
   arrivalDelaySeconds: number;
   presentationDelaySeconds: number;
   stretchMinSeconds?: number;
+  /** 一括遅着の反復かを判別している間、時刻基準で追いついてきた音を圧縮しない。 */
+  holdCompression?: boolean;
 }
 export type AudioPlayoutBasis = "timestamp" | "arrival";
 /** PCM の加工と投入に必要な計画だけを返す。補間の予約は作らない。 */
@@ -314,7 +316,10 @@ export class AudioPlayoutScheduler {
       durationSeconds,
       slackSeconds: Math.max(0, (previousEnd ?? -Infinity) - nowSeconds - this.minLeadSeconds),
       roomSeconds: Math.max(0, nowSeconds + limit - startAt - durationSeconds),
-      mayCompress: basis === "timestamp" || totalGapSeconds <= EPSILON_SECONDS,
+      // 一括遅着の途中で削ると、予算が広がっても伸長の不感帯の分だけ浅いままになる。
+      // 到着基準の再生は共有の予算へ合わせないため、判別を待たない。
+      mayCompress:
+        basis === "timestamp" ? !target.holdCompression : totalGapSeconds <= EPSILON_SECONDS,
       // 時刻基準では、穴を空けずに終端へつないだ音と、供給不足の間の音だけが合わせ先より
       // 早くなる。
       mayExpand: basis === "arrival" || continuous || protectsDepth,
