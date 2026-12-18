@@ -109,8 +109,9 @@ test("デバッグパネルがログを新しい順に表示し、展開と折�
   await page.getByRole("button", { name: "Collapse All" }).click();
   await expect(page.locator('[data-testid="debug-log-row"] pre')).toHaveCount(0);
 
-  // Clear で空に戻る
-  await page.getByRole("button", { name: "Clear" }).click();
+  // Clear で空に戻る。接続設定の ClearKey 欄にも "Clear" を含むボタンがあるため、
+  // デバッグパネルの中に絞って押す
+  await page.getByTestId("debug-panel").getByRole("button", { name: "Clear" }).click();
   await expect(page.getByTestId("debug-log-list")).toContainText("No logs yet.");
   await expect(page.getByTestId("debug-log-count")).toHaveText("Logs: 0");
 });
