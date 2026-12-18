@@ -123,13 +123,6 @@ export interface SubscriberInstance {
   catalogSubscriber: Signal<Subscriber | null>;
   // MSF の Catalog と CMSF の CmsfCatalog のどちらも受信する
   catalog: Signal<MediaSubscriberCatalog | null>;
-  /**
-   * 画面で入力された ClearKey の KID:KEY テキスト (1 行に 1 組)
-   *
-   * 鍵は catalog に載らないため画面で入力する。メモリ上だけで保持し、ログ・エラー・
-   * 共有 URL には載せない。購読の開始時に解釈し、LOCMAF track の復号へ渡す。
-   */
-  clearKeysText: Signal<string>;
   decoder: Signal<DecoderWrapper | null>;
   // 状態フィールド
   decoderConfigured: Signal<boolean>;
@@ -367,7 +360,6 @@ export function createSubscriberInstance(id: string): SubscriberInstance {
     subscriber: signal<Subscriber | null>(null),
     catalogSubscriber: signal<Subscriber | null>(null),
     catalog: signal<MediaSubscriberCatalog | null>(null),
-    clearKeysText: signal(""),
     decoder: signal<DecoderWrapper | null>(null),
     decoderConfigured: signal(false),
     status: signal<StatusType>("disconnected"),

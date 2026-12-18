@@ -10,10 +10,12 @@
 import { LOCMAF } from "moqt-js";
 import type {
   CmafTrackInfo,
+  LocmafSampleCencInput,
   LocmafSampleInput,
   LocmafSampleTimingState,
 } from "../../../src/locmaf/index.ts";
 import type { GroupState } from "../../../src/locmaf/state.ts";
+import { encryptCencSample } from "../../../src/cenc/index.ts";
 import type { AudioCodecType } from "../types";
 
 /**
@@ -88,6 +90,34 @@ export function encodeLocmafMediaSample(
       timing: built.nextState,
     },
   };
+}
+
+/**
+ * 暗号化した LOCMAF の 1 sample と CENC メタデータ
+ */
+export interface EncryptedLocmafSample {
+  /** 暗号文 */
+  readonly data: Uint8Array;
+  /** chunk に載せる per-sample IV */
+  readonly cenc: LocmafSampleCencInput;
+}
+
+/**
+ * LOCMAF の 1 sample を ClearKey (cenc) で暗号化する
+ *
+ * per-sample IV は 8 バイトまたは 16 バイトの乱数を生成する。呼び出し側の trackInfo の
+ * tenc が指定する IV サイズと一致させる必要がある。暗号化には Web Crypto API を使い、
+ * 鍵の値をエラーに含めない。
+ */
+export async function encryptLocmafSample(
+  key: CryptoKey,
+  ivSize: 8 | 16,
+  data: Uint8Array,
+): Promise<EncryptedLocmafSample> {
+  const iv = new Uint8Array(ivSize);
+  globalThis.crypto.getRandomValues(iv);
+  const encrypted = await encryptCencSample(key, data, iv);
+  return { data: encrypted, cenc: { iv } };
 }
 
 /**

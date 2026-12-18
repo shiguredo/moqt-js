@@ -116,6 +116,10 @@ const CONNECTION_SETTINGS_COVERAGE: CoverageExpectation = {
     authorizationTokenBase64: "authorizationTokenFromC4m",
   },
   excluded: {
+    clearKeyEntries:
+      "接続設定で入力した ClearKey の KID と鍵の組。ログ・エラー・コピー本文に含めない (メモリ上だけで扱う)",
+    publisherClearKeyKid:
+      "Publisher の暗号化に使う ClearKey の KID。ClearKey の鍵と組で扱い、ログ・エラー・コピー本文に含めない",
     serverUrlCandidates:
       "接続先の候補一覧。実際に使った接続先は PublisherStats / SubscriberStats の serverUrl と各パネルに出る",
     enabledServerUrlCandidateUrls:
@@ -271,8 +275,6 @@ const SUBSCRIBER_COVERAGE: CoverageExpectation = {
     subscribeTracksEnabled: "subscribeTracksEnabled",
   },
   excluded: {
-    clearKeysText:
-      "画面で入力した ClearKey の鍵そのもの。ログ・エラー・コピー本文に含めない (メモリ上だけで扱う)",
     candidateSelection:
       "購読ごとの接続先の選び方の UI 状態で、実際に使った接続先は serverUrl として出す",
     session: "Session の実体。制御ストリームとデータストリームの統計は sessionStatistics に出す",

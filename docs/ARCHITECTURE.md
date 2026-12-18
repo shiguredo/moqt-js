@@ -53,7 +53,7 @@ Group の到着順と参照の欠落は `VideoDecodeOrder` と `GroupSwitchGate`
 LOCMAF の track は `src/mediaSubscriber/locmafPlayback.ts` が CMSF catalog から CMAF Header と
 CENC の保護情報を解決し、Group ごとの `LocmafTrackReceiver` で LOCMAF Object を sample に戻す。
 sample の抽出、key/delta、presentation time、per-sample CENC 情報は
-`src/mediaSubscriber/locmafFrames.ts` が扱う。CENC の AES-128-CTR 復号と ClearKey の鍵解決は
+`src/mediaSubscriber/locmafFrames.ts` が扱う。CENC の AES-128-CTR 暗号化と復号、ClearKey の鍵解決は
 `src/cenc/` が担い、鍵の値はログや例外に含めない。音声と映像の LOCMAF sample は共通のメディア
 時刻を持つため、`LocmafWallClockMapper` で共通のオフセットを使って壁時計へ写し、既存の
 `MediaPlayout` の A/V 同期へ渡す。

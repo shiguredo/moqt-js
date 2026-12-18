@@ -29,6 +29,7 @@ import {
 import { isResolution } from "../utils/codec";
 import { KEYFRAME_INTERVAL_OPTIONS } from "../utils/keyframeInterval";
 import { parseMsfFragmentFromInput } from "../utils/msfFragment";
+import { EMPTY_CLEAR_KEY_ENTRY, type ClearKeyEntry } from "../utils/clearKey";
 import { resolveMsfAuthorizationToken } from "../../../src/msf/c4mAuthorization.ts";
 import { normalizeMoqtUri, type MoqtFragment } from "../../../src/moqtUri.ts";
 import { AUTO_CANDIDATE_SELECTION, type CandidateSelection } from "../utils/candidateSelection";
@@ -390,6 +391,23 @@ export const renderGroup = signal<number | null>(null);
 // Catalog 取得時のタイムアウト（ミリ秒）
 // デフォルト: 5000ms (5秒)
 export const catalogSubscriptionTimeout = signal(5000);
+/**
+ * LOCMAF の ClearKey で使う KID と content key の組 (画面の行)
+ *
+ * ClearKey の content key は catalog に載らないため、保護された LOCMAF track を
+ * 復号するときに接続設定から使う。KID と鍵の組を行ごとに持ち、値はメモリ上だけで
+ * 保持する。ログ・エラー・共有 URL・Copy for LLM の設定一覧には載せない。
+ * 購読の開始時に解釈し、LOCMAF track の復号へ渡す。購読の開始時に読むため、
+ * 接続中でも編集でき、変更は次の購読から反映する。
+ */
+export const clearKeyEntries = signal<readonly ClearKeyEntry[]>([EMPTY_CLEAR_KEY_ENTRY]);
+/**
+ * Publisher が LOCMAF の暗号化に使う ClearKey の KID (小文字 32 桁の 16 進数)
+ *
+ * 空文字列は ClearKey で暗号化しない。画面の ClearKey の行に登録された KID から選ぶ。
+ * ログ・共有 URL・Copy for LLM の設定一覧には載せない。
+ */
+export const publisherClearKeyKid = signal("");
 
 // WebCodecs Worker 設定
 // true: Dedicated Worker で Encoder/Decoder を実行（デフォルト）

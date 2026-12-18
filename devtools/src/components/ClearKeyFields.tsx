@@ -1,0 +1,94 @@
+import { EMPTY_CLEAR_KEY_ENTRY, type ClearKeyEntry } from "../utils/clearKey";
+
+interface ClearKeyFieldsProps {
+  /** 画面の行 (KID と content key の組の一覧) */
+  entries: readonly ClearKeyEntry[];
+  /** 行の追加・削除・編集で新しい一覧を受け取る */
+  onChange: (entries: readonly ClearKeyEntry[]) => void;
+  /** 説明文の id。入力欄の aria-describedby に付ける */
+  describedBy?: string;
+}
+
+const INPUT_CLASS =
+  "w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500";
+
+// 行は KID、Key、Remove を横に並べる。幅が足りない場合は折り返し、KID と Key の
+// 入力欄が UUID を表示できる幅より狭くならないようにする
+const ROW_CLASS = "flex flex-wrap items-end gap-2";
+
+const BUTTON_CLASS =
+  "h-9 px-3 text-sm rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50";
+
+/**
+ * ClearKey の KID と content key を 1 行ずつ入力する欄
+ *
+ * moqt-devtools の Connection Settings と Shaka Player の接続フォームで共有する。
+ * 複数の KID に対応するため、行の追加と削除ができる。鍵は入力欄にだけ保持し、
+ * ログやエラーには含めない。
+ */
+export function ClearKeyFields({ entries, onChange, describedBy }: ClearKeyFieldsProps) {
+  const updateEntry = (index: number, field: "kid" | "key", value: string): void => {
+    onChange(
+      entries.map((entry, currentIndex) =>
+        currentIndex === index ? { ...entry, [field]: value } : entry,
+      ),
+    );
+  };
+
+  return (
+    <div class="space-y-2" data-testid="clear-keys">
+      {entries.map((entry, index) => (
+        <div class={ROW_CLASS} key={index}>
+          <label class="block min-w-[min(100%,18rem)] flex-1">
+            <span class="block text-xs text-slate-500 mb-1">KID</span>
+            <input
+              type="text"
+              data-testid={`clear-key-kid-${index}`}
+              aria-label={`KID ${index + 1}`}
+              aria-describedby={describedBy}
+              class={INPUT_CLASS}
+              value={entry.kid}
+              placeholder="01234567-89ab-cdef-0123-456789abcdef"
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(event) => updateEntry(index, "kid", event.currentTarget.value)}
+            />
+          </label>
+          <label class="block min-w-[min(100%,18rem)] flex-1">
+            <span class="block text-xs text-slate-500 mb-1">Key</span>
+            <input
+              type="text"
+              data-testid={`clear-key-key-${index}`}
+              aria-label={`Key ${index + 1}`}
+              aria-describedby={describedBy}
+              class={INPUT_CLASS}
+              value={entry.key}
+              placeholder="00112233445566778899aabbccddeeff"
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(event) => updateEntry(index, "key", event.currentTarget.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-testid={`clear-key-remove-${index}`}
+            aria-label={`Remove ClearKey key ${index + 1}`}
+            onClick={() => onChange(entries.filter((_, currentIndex) => currentIndex !== index))}
+            class={BUTTON_CLASS}
+          >
+            Remove
+          </button>
+        </div>
+      ))}
+      {entries.length === 0 && <p class="text-xs text-slate-500">No ClearKey keys.</p>}
+      <button
+        type="button"
+        data-testid="clear-key-add"
+        onClick={() => onChange([...entries, EMPTY_CLEAR_KEY_ENTRY])}
+        class={BUTTON_CLASS}
+      >
+        Add key
+      </button>
+    </div>
+  );
+}

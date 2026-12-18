@@ -12,6 +12,7 @@ import {
 import { isConnectionSettingsOpen, toggleConnectionSettings } from "../signals/layout";
 import { TrackDeclaration } from "./TrackDeclaration";
 import { CopyButton } from "./CopyButton";
+import { ClearKeySettings } from "./ClearKeySettings";
 import { ServerUrlCandidatesModal } from "./ServerUrlCandidatesModal";
 import {
   resolveAudioAdvertisement,
@@ -1220,6 +1221,11 @@ export function ConnectionSettings() {
             Video and audio, for both the encoder and the decoder
           </p>
         </div>
+
+        {/* ClearKey は Publisher の LOCMAF 暗号化と Subscriber の LOCMAF 復号の両方で使う。
+            設定の実装は ClearKeySettings に置く。値はメモリ上だけで保持し、ログ・エラー・
+            共有 URL には載せない */}
+        <ClearKeySettings />
 
         {/* Publisher。subscriber モードでは配信しないので出さない */}
         {currentMode !== "subscriber" && (

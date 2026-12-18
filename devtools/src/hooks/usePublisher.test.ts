@@ -447,6 +447,29 @@ test("buildLocmafVideoSendPlan: デルタフレームは同じ Group の続き�
   assert.equal(decoded.chunk?.sequenceNumber, 1);
 });
 
+// 保護された LOCMAF track では sample の暗号文と per-sample IV を chunk に載せる。
+// IV の長さと有無は CMAF Header の tenc と一致していなければならない。
+test("buildLocmafVideoSendPlan: 保護された track の chunk に per-sample IV を載せる", () => {
+  const trackInfo: CmafTrackInfo = {
+    ...makeCmafTrackInfo(true),
+    tenc: { defaultIsProtected: true, defaultPerSampleIvSize: 8 },
+  };
+  const iv = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  const plan = buildLocmafVideoSendPlan(
+    { groupId: 1000, objectId: 0 },
+    makeChunk({ type: "key", timestamp: 0 }),
+    createLocmafMediaEncoderState(),
+    trackInfo,
+    33_333,
+    { iv },
+  );
+
+  const decoded = LOCMAF.decodeObject(plan.plan.payload, new LOCMAF.GroupState(), trackInfo);
+  assert.equal(decoded.object.kind, "chunk");
+  assert.equal(decoded.chunk?.cenc?.perSampleIvSize, 8);
+  assert.deepEqual(decoded.chunk?.cenc?.initializationVectors, iv);
+});
+
 test("buildLocmafVideoSendPlan: Group の先頭にあるデルタも full header にする", () => {
   const trackInfo = makeCmafTrackInfo(true);
   // keyframe でない先頭 chunk でも、Group の先頭 Object なら full header で参照を作る。
@@ -843,6 +866,48 @@ test("startPublishing: event timeline と同名のトラック名は接続の前
     assert.equal(pub.pubSession.value, null);
     assert.isFalse(settings.settingsDisabled.value);
   } finally {
+    resetCatalogSettings();
+    resetSettingsUsage();
+  }
+});
+
+// Publisher の ClearKey が不正なら、relay へ接続する前に止める。鍵の値をエラーに含めない。
+// 配信開始時に選んだ KID の鍵を解決できないまま接続すると、catalog と CMAF Header を
+// 作れない中途半端な配信になる。
+test("startPublishing: 選んだ Publisher の ClearKey が不正なら接続の前に拒否する", async () => {
+  resetPublisherSignals();
+  resetSettingsUsage();
+  resetCatalogSettings();
+  const publisher = usePublisher();
+
+  const previousCodec = settings.codec.value;
+  const previousPackaging = settings.packaging.value;
+  const previousEntries = settings.clearKeyEntries.value;
+  const previousKid = settings.publisherClearKeyKid.value;
+  const keyId = "0123456789abcdef0123456789abcdef";
+  const invalidKey = "invalid-key";
+  settings.packaging.value = "locmaf";
+  settings.codec.value = "vp9";
+  settings.publisherClearKeyKid.value = keyId;
+  settings.clearKeyEntries.value = [{ kid: keyId, key: invalidKey }];
+  try {
+    await publisher.startPublishing();
+
+    assert.equal(pub.pubStatus.value, "error");
+    assert.match(
+      pub.pubStatusMessage.value,
+      /^Failed: invalid ClearKey key on row 1: expected 32 hexadecimal digits/,
+    );
+    assert.notInclude(pub.pubStatusMessage.value, invalidKey);
+    assert.isFalse(pub.isStarting.value);
+    // 接続していない (接続の前に検証している)
+    assert.equal(pub.pubSession.value, null);
+    assert.isFalse(settings.settingsDisabled.value);
+  } finally {
+    settings.packaging.value = previousPackaging;
+    settings.codec.value = previousCodec;
+    settings.clearKeyEntries.value = previousEntries;
+    settings.publisherClearKeyKid.value = previousKid;
     resetCatalogSettings();
     resetSettingsUsage();
   }
@@ -1886,6 +1951,59 @@ test("buildPublisherLocmafCatalog: 送る bytes を CMSF decoder で読み、ini
       : decoded.initDataList?.find((entry) => entry.id === videoTrack.initRef)?.data,
     CMSF.encodeInlineInitData(videoHeader),
   );
+});
+
+// ClearKey で LOCMAF を暗号化して配信するときは、CMAF Header に cenc の保護ボックスと
+// tenc.default_KID を書き、catalog の contentProtections と track の参照を同じ KID に
+// 揃える。defaultKID は tenc では 16 バイト、catalog では UUID 表記で持つ
+// (draft-ietf-moq-cmsf-02 §5.2 / §5.4)。
+test("buildPublisherLocmafCatalog: ClearKey を渡すと CMAF Header と catalog を cenc で保護する", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const defaultKIDUuid = "01020304-0506-0708-090a-0b0c0d0e0f10";
+  const result = buildPublisherLocmafCatalog(
+    { video: makeVideoCatalogOptions(), audio: makeAudioCatalogOptions() },
+    undefined,
+    { defaultKID, defaultKIDUuid },
+  );
+
+  assert.deepEqual(result.catalog.contentProtections, [
+    {
+      refID: "clearkey",
+      defaultKID: [defaultKIDUuid],
+      scheme: "cenc",
+      drmSystem: { systemID: CMSF.CMSF_CLEARKEY_SYSTEM_ID },
+    },
+  ]);
+  for (const track of result.catalog.tracks.filter(
+    (candidate) => candidate.packaging === "locmaf",
+  )) {
+    assert.deepEqual(track.contentProtectionRefIDs, ["clearkey"]);
+  }
+  // event timeline は暗号化しない track なので contentProtectionRefIDs を載せない
+  const eventTrack = result.catalog.tracks.find((track) => track.role === "eventtimeline");
+  assert.isUndefined(eventTrack?.contentProtectionRefIDs);
+
+  for (const initRef of ["init-audio", "init-video"]) {
+    const header = CMAF.parseCmafPlaybackHeader(
+      CMSF.resolveCmsfInlineInitData(result.catalog, initRef),
+    );
+    assert.equal(header.protection?.schemeType, "cenc");
+    assert.equal(header.protection?.defaultIsProtected, true);
+    assert.equal(header.protection?.defaultPerSampleIvSize, 8);
+    assert.deepEqual(header.protection?.defaultKID, defaultKID);
+  }
+  assert.deepEqual(result.audioTrackInfo?.tenc, {
+    defaultIsProtected: true,
+    defaultPerSampleIvSize: 8,
+  });
+  assert.deepEqual(result.videoTrackInfo?.tenc, {
+    defaultIsProtected: true,
+    defaultPerSampleIvSize: 8,
+  });
+
+  // 送信する bytes を CMSF decoder で読み戻しても contentProtections が残る
+  const decoded = CMSF.decodeCmsfCatalog(result.bytes);
+  assert.deepEqual(decoded.contentProtections, result.catalog.contentProtections);
 });
 
 test("buildPublisherLocmafCatalog: AV1 と H.265 の CMAF Header を作り、未対応の codec を拒否する", () => {

@@ -13,8 +13,8 @@
 
 import { MAX_MDAT_PAYLOAD } from "./constants";
 import { LocmafError } from "./errors";
-import { validateCmafTrackInfo } from "./track";
-import type { CmafTrackInfo, LocmafChunk } from "./types";
+import { isProtectedTrack, validateCmafTrackInfo } from "./track";
+import type { CmafTrackInfo, LocmafCenc, LocmafChunk } from "./types";
 
 /** 映像の同期 sample (キーフレーム) の sample flags */
 const VIDEO_KEY_SAMPLE_FLAGS = 0x0200_0000;
@@ -45,6 +45,19 @@ export interface LocmafSampleInput {
   timestamp: number;
   /** sample の duration (track timescale 単位)。不明なら null */
   duration: number | null;
+  /** CENC の per-sample 情報。保護された track では必須 */
+  cenc?: LocmafSampleCencInput;
+}
+
+/**
+ * 1 sample の CENC 情報
+ *
+ * 保護された track の sample を暗号化したときに、その per-sample IV を渡す。
+ * publisher が full-sample 暗号化を行う場合は IV だけを指定する。
+ */
+export interface LocmafSampleCencInput {
+  /** per-sample IV (8 バイトまたは 16 バイト)。track の tenc の既定値と長さを合わせる */
+  readonly iv: Uint8Array;
 }
 
 /**
@@ -147,6 +160,7 @@ export function buildLocmafChunkFromSample(
       `invalid LOCMAF sample: data length ${sample.data.length} exceeds ${MAX_MDAT_PAYLOAD}`,
     );
   }
+  const cenc = resolveSampleCenc(sample, options.trackInfo);
 
   const originTimestamp = state.originTimestamp ?? sample.timestamp;
   const presentationTime = sample.timestamp - originTimestamp;
@@ -182,6 +196,7 @@ export function buildLocmafChunkFromSample(
     compositionTimeOffsets: [compositionTimeOffset],
     genBoxes: [],
     mdatPayload: sample.data,
+    ...(cenc === undefined ? {} : { cenc }),
   };
   const nextState: LocmafSampleTimingState = {
     originTimestamp,
@@ -189,4 +204,46 @@ export function buildLocmafChunkFromSample(
     sequenceNumber: (state.sequenceNumber + 1) >>> 0,
   };
   return { chunk, nextState };
+}
+
+/**
+ * sample の CENC 情報を chunk の cenc へ変換する
+ *
+ * 保護された track で per-sample IV を使う場合、sample に IV が無ければ再構成できない
+ * (§13.1, §15.8)。tenc の既定 IV サイズと sample の IV の長さが一致しない場合も拒否する。
+ * 保護されていない track に CENC 情報が付いている場合は拒否する。
+ */
+function resolveSampleCenc(
+  sample: LocmafSampleInput,
+  trackInfo: CmafTrackInfo,
+): LocmafCenc | undefined {
+  const protectedTrack = isProtectedTrack(trackInfo);
+  const defaultIvSize = protectedTrack ? (trackInfo.tenc?.defaultPerSampleIvSize ?? 0) : 0;
+  if (sample.cenc === undefined) {
+    if (protectedTrack && defaultIvSize > 0) {
+      throw new LocmafError(
+        `invalid LOCMAF sample: protected track requires CENC information with per-sample IV size ${defaultIvSize}`,
+      );
+    }
+    return undefined;
+  }
+  if (!protectedTrack) {
+    throw new LocmafError(
+      "invalid LOCMAF sample: CENC information is not allowed on an unprotected track",
+    );
+  }
+  if (sample.cenc.iv.length !== defaultIvSize) {
+    throw new LocmafError(
+      `invalid LOCMAF sample: CENC IV length ${sample.cenc.iv.length} does not match tenc default_Per_Sample_IV_Size ${defaultIvSize}`,
+    );
+  }
+  if (defaultIvSize !== 8 && defaultIvSize !== 16) {
+    throw new LocmafError(
+      `invalid LOCMAF sample: CENC per-sample IV size must be 8 or 16, got ${defaultIvSize}`,
+    );
+  }
+  return {
+    perSampleIvSize: defaultIvSize,
+    initializationVectors: sample.cenc.iv.slice(),
+  };
 }

@@ -10,8 +10,14 @@ import { test, assert } from "vite-plus/test";
 import { LOCMAF } from "moqt-js";
 import type { CmafTrackInfo } from "../../../src/locmaf/index.ts";
 import {
+  decryptCencSample,
+  importCencEncryptionKey,
+  importCencKey,
+} from "../../../src/cenc/index.ts";
+import {
   createLocmafMediaEncoderState,
   encodeLocmafMediaSample,
+  encryptLocmafSample,
   resolveLocmafAudioDefaultDuration,
   resolveLocmafVideoDefaultDuration,
 } from "./locmafPublisher";
@@ -135,6 +141,25 @@ test("encodeLocmafMediaSample keeps decode time when a new group starts", () => 
   }
   assert.equal(decoded.chunk?.baseMediaDecodeTime, 66_666n);
   assert.equal(decoded.chunk?.sequenceNumber, 2);
+});
+
+// Publisher は sample ごとに乱数 IV を生成して AES-128-CTR で暗号化し、その IV を
+// LOCMAF chunk の cenc に載せる。暗号文は元の平文と異なり、同じ KID / Key で復号すると
+// 平文へ戻ることを固定する。
+test("encryptLocmafSample: per-sample IV を付けて暗号化し、復号で平文に戻せる", async () => {
+  const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const plaintext = Uint8Array.of(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff);
+  const encryptionKey = await importCencEncryptionKey(keyBytes);
+  const decryptionKey = await importCencKey(keyBytes);
+
+  for (const ivSize of [8, 16] as const) {
+    const encrypted = await encryptLocmafSample(encryptionKey, ivSize, plaintext);
+    assert.equal(encrypted.cenc.iv.length, ivSize);
+    assert.equal(encrypted.data.length, plaintext.length);
+    assert.notDeepEqual(Array.from(encrypted.data), Array.from(plaintext));
+    const decrypted = await decryptCencSample(decryptionKey, encrypted.data, encrypted.cenc.iv);
+    assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
+  }
 });
 
 test("encodeLocmafMediaSample sends audio with zero sample flags", () => {

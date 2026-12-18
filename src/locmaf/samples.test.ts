@@ -51,6 +51,14 @@ function audioTrackInfo(): CmafTrackInfo {
   };
 }
 
+/** 保護された映像の track 情報を返す */
+function protectedVideoTrackInfo(defaultPerSampleIvSize: number): CmafTrackInfo {
+  return {
+    ...videoTrackInfo(),
+    tenc: { defaultIsProtected: true, defaultPerSampleIvSize },
+  };
+}
+
 /** テスト用の 1 sample を作る */
 function sample(
   type: "key" | "delta",
@@ -212,6 +220,57 @@ test("buildLocmafChunkFromSample rejects invalid timing values", () => {
         defaultDuration: 1,
       }),
     /invalid CmafTrackInfo: timescale/,
+  );
+});
+
+test("buildLocmafChunkFromSample adds the per-sample IV for a protected track", () => {
+  const trackInfo = protectedVideoTrackInfo(8);
+  const iv = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  const result = buildLocmafChunkFromSample(
+    { ...sample("key", 0, 33_333), cenc: { iv } },
+    createLocmafSampleTimingState(),
+    { trackInfo, defaultDuration: 33_333 },
+  );
+  assert.deepEqual(result.chunk.cenc, {
+    perSampleIvSize: 8,
+    initializationVectors: iv,
+  });
+  // CENC 情報は full Object を encode / decode しても保たれる
+  const encoded = encodeFullObject(result.chunk, new GroupState(), trackInfo);
+  const decoded = decodeObject(encodeObject(encoded.object), new GroupState(), trackInfo);
+  assert.deepEqual(decoded.chunk?.cenc?.initializationVectors, iv);
+});
+
+test("buildLocmafChunkFromSample rejects inconsistent CENC information", () => {
+  const state = createLocmafSampleTimingState();
+  const protectedOptions = {
+    trackInfo: protectedVideoTrackInfo(8),
+    defaultDuration: 33_333,
+  };
+  // 保護された track で per-sample IV が必要なのに CENC 情報が無い
+  assert.throws(
+    () => buildLocmafChunkFromSample(sample("key", 0, 33_333), state, protectedOptions),
+    /protected track requires CENC information with per-sample IV size 8/,
+  );
+  // 保護されていない track に CENC 情報を付けた
+  assert.throws(
+    () =>
+      buildLocmafChunkFromSample(
+        { ...sample("key", 0, 33_333), cenc: { iv: new Uint8Array(8) } },
+        state,
+        { trackInfo: videoTrackInfo(), defaultDuration: 33_333 },
+      ),
+    /CENC information is not allowed on an unprotected track/,
+  );
+  // tenc の既定 IV サイズと IV の長さが合わない
+  assert.throws(
+    () =>
+      buildLocmafChunkFromSample(
+        { ...sample("key", 0, 33_333), cenc: { iv: new Uint8Array(16) } },
+        state,
+        protectedOptions,
+      ),
+    /CENC IV length 16 does not match tenc default_Per_Sample_IV_Size 8/,
   );
 });
 

@@ -45,6 +45,7 @@ export { LocmafTrackReceiver, type LocmafReceiveResult } from "./receiver";
 export {
   buildLocmafChunkFromSample,
   createLocmafSampleTimingState,
+  type LocmafSampleCencInput,
   type LocmafSampleBuildOptions,
   type LocmafSampleBuildResult,
   type LocmafSampleInput,

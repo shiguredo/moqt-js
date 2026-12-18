@@ -197,3 +197,74 @@ test("Shaka Player は LOCMAF preset の AV1 映像と Opus 音声を再生で�
   assert.ok(state.videoDecodedFrames > 0, "映像がデコードされること");
   assert.ok(state.audioDecodedBytes > 0, "音声がデコードされること");
 });
+
+// Publisher の ClearKey (cenc) で保護した LOCMAF を Shaka Player が drm.clearKeys で
+// 復号して再生できることを確認する。Publisher は CMAF Header の tenc.default_KID と
+// catalog の contentProtections に同じ KID を載せ、sample は per-sample IV で暗号化する。
+test("Shaka Player は ClearKey で保護された LOCMAF の VP9 映像と Opus 音声を再生できる", async ({
+  page: publisher,
+  context,
+}) => {
+  test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
+  const relayUri = requireRelayUri();
+  if (relayUri === null) return;
+  const namespace = createTestNamespace();
+  const keyId = "01234567-89ab-cdef-0123-456789abcdef";
+  const key = "00112233445566778899aabbccddeeff";
+  // URL では LOC / AV1 / AAC / datagram を選んでおき、Shaka Player preset で
+  // LOCMAF / VP9 / Opus / Subgroup に切り替える。
+  const publisherQuery = new URLSearchParams({
+    mode: "publisher",
+    namespace: formatTrackNamespace(namespace),
+    videoSource: "dummy",
+    audioSource: "dummy",
+    codec: "av1",
+    audioCodec: "aac",
+    audioDelivery: "datagram",
+    resolution: "320x240",
+  });
+  await publisher.goto(`${DEVTOOLS_URL}?${publisherQuery.toString()}`);
+  await setMoqtUri(publisher, relayUri);
+  await applyShakaPlayerPreset(publisher, "locmaf");
+  await publisher.getByTestId("clear-key-kid-0").fill(keyId);
+  await publisher.getByTestId("clear-key-key-0").fill(key);
+  await publisher.getByTestId("publisher-clear-key-kid").selectOption({ label: keyId });
+  await publisher.getByTestId("publisher-publish-button").click();
+  await publisher.waitForFunction(() => {
+    const keyframes = document.querySelector('[data-testid="publisher-video-keyframes"]');
+    return Number(keyframes?.textContent) > 0;
+  });
+
+  const player = await context.newPage();
+  const playerQuery = new URLSearchParams({ namespace: namespace.join("/"), version: "draft-23" });
+  await player.goto(`${SHAKA_PLAYER_URL}?${playerQuery.toString()}`);
+  await player.getByTestId("relay-url").fill(relayUri);
+  await player.getByTestId("clear-key-kid-0").fill(keyId);
+  await player.getByTestId("clear-key-key-0").fill(key);
+  await player.getByTestId("load").click();
+  await player.waitForFunction(() => {
+    const video = document.querySelector("video") as
+      | (HTMLVideoElement & { webkitAudioDecodedByteCount: number })
+      | null;
+    return (
+      video !== null &&
+      video.getVideoPlaybackQuality().totalVideoFrames > 0 &&
+      video.webkitAudioDecodedByteCount > 0
+    );
+  });
+  // 音声トラックが active になっており、音声なしのフォールバックへ落ちていないこと。
+  await player.waitForFunction(() => document.body.textContent?.includes("Audio: opus") ?? false);
+  const state = await player.evaluate(() => {
+    const video = document.querySelector("video") as
+      | (HTMLVideoElement & { webkitAudioDecodedByteCount: number })
+      | null;
+    if (video === null) throw new Error("再生を観測する映像要素が見つからない");
+    return {
+      audioDecodedBytes: video.webkitAudioDecodedByteCount,
+      videoDecodedFrames: video.getVideoPlaybackQuality().totalVideoFrames,
+    };
+  });
+  assert.ok(state.videoDecodedFrames > 0, "映像がデコードされること");
+  assert.ok(state.audioDecodedBytes > 0, "音声がデコードされること");
+});

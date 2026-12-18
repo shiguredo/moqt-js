@@ -13,7 +13,12 @@ import type { CmafTrackInfo } from "../locmaf/types";
 import { concatBytes } from "./bytes";
 import { CmafError } from "./errors";
 import { buildFtypBox, buildMoovBox } from "./movie";
-import type { CmafHeaderOptions, CmafHeaderResult, CmafTrackConfig } from "./types";
+import type {
+  CmafHeaderOptions,
+  CmafHeaderResult,
+  CmafProtectionOptions,
+  CmafTrackConfig,
+} from "./types";
 import { assertIntegerInRange } from "./validation";
 
 /**
@@ -30,6 +35,32 @@ function validateTrackKind(track: CmafTrackConfig): void {
 }
 
 /**
+ * CENC 保護設定を実行時に検証する
+ *
+ * 型では cenc、16 バイトの default_KID、8 または 16 バイトの per-sample IV に限定されるが、
+ * JavaScript からは任意の値が来るため境界で確認する。
+ */
+function validateProtection(protection: CmafProtectionOptions): void {
+  const scheme: unknown = protection.scheme;
+  if (scheme !== "cenc") {
+    throw new CmafError(
+      `unsupported CENC protection scheme: expected "cenc", got ${String(scheme)}`,
+    );
+  }
+  const defaultKID: unknown = protection.defaultKID;
+  if (!(defaultKID instanceof Uint8Array) || defaultKID.length !== 16) {
+    throw new CmafError(
+      `invalid CENC defaultKID: expected 16 bytes, got ${defaultKID instanceof Uint8Array ? `${defaultKID.length} bytes` : typeof defaultKID}`,
+    );
+  }
+  if (protection.defaultPerSampleIvSize !== 8 && protection.defaultPerSampleIvSize !== 16) {
+    throw new CmafError(
+      `invalid CENC default_Per_Sample_IV_Size: expected 8 or 16, got ${String(protection.defaultPerSampleIvSize)}`,
+    );
+  }
+}
+
+/**
  * 単一 trak の CMAF Header (ftyp + moov) を生成する
  *
  * - ftyp: major brand `cmfc`、compatible brands `cmfc` / `iso5` / `iso6` / `mp41`
@@ -38,11 +69,16 @@ function validateTrackKind(track: CmafTrackConfig): void {
  *   VisualSampleEntry + `av1C` + `colr`、H.265 の VisualSampleEntry + `hvcC`
  * - 音声は Opus (`Opus`) + `dOps` と AAC-LC (`mp4a`) + `esds`
  *
- * `edts` と `tenc` は出力しない。返す `trackInfo` は生成した Header の
- * `track_ID`、`mdhd.timescale`、`hdlr` の映像判定、`trex` の既定値を表す。
+ * `edts` は出力しない。`protection` を指定した場合は sample entry を `encv` / `enca` に
+ * して `sinf` (`frma` / `schm` / `schi` > `tenc`) を付け、`trackInfo.tenc` に保護の既定値を
+ * 入れる。返す `trackInfo` は生成した Header の `track_ID`、`mdhd.timescale`、`hdlr` の
+ * 映像判定、`trex` の既定値を表す。
  */
 export function buildCmafHeader(options: CmafHeaderOptions): CmafHeaderResult {
   validateTrackKind(options.track);
+  if (options.protection !== undefined) {
+    validateProtection(options.protection);
+  }
   assertIntegerInRange(options.trackId, 1, 0xffff_ffff, "trackId");
   if (options.trackId === 0xffff_ffff) {
     throw new CmafError(
@@ -62,7 +98,7 @@ export function buildCmafHeader(options: CmafHeaderOptions): CmafHeaderResult {
     options.track.kind === "video" && options.track.codec.startsWith("av01") ? ["av01"] : [];
   const bytes = concatBytes([
     buildFtypBox(extraCompatibleBrands),
-    buildMoovBox(options.track, options.trackId, options.timescale),
+    buildMoovBox(options.track, options.trackId, options.timescale, options.protection),
   ]);
   const trackInfo: CmafTrackInfo = {
     trackId: options.trackId,
@@ -76,5 +112,11 @@ export function buildCmafHeader(options: CmafHeaderOptions): CmafHeaderResult {
       defaultSampleFlags: 0,
     },
   };
+  if (options.protection !== undefined) {
+    trackInfo.tenc = {
+      defaultIsProtected: true,
+      defaultPerSampleIvSize: options.protection.defaultPerSampleIvSize,
+    };
+  }
   return { bytes, trackInfo };
 }

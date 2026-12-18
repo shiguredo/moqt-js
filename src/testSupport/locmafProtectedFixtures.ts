@@ -22,7 +22,6 @@ import {
   encodeFullObject,
   encodeObject,
   type CmafTrackInfo,
-  type LocmafChunk,
 } from "../locmaf";
 import { parseCmafPlaybackHeader } from "../cmaf";
 import { MSF_VERSION } from "../msf";
@@ -135,30 +134,24 @@ export async function makeLocmafProtectedVideoFixture(): Promise<LocmafProtected
       type: "key",
       timestamp: 0,
       duration: LOCMAF_VIDEO_SAMPLE_DURATION,
+      cenc: { iv: FIRST_VIDEO_IV },
     },
     createLocmafSampleTimingState(),
     { trackInfo, defaultDuration: LOCMAF_VIDEO_SAMPLE_DURATION },
   );
-  const firstEncoded = encodeFullObject(
-    addCencMetadata(firstChunk.chunk, FIRST_VIDEO_IV),
-    new GroupState(),
-    trackInfo,
-  );
+  const firstEncoded = encodeFullObject(firstChunk.chunk, new GroupState(), trackInfo);
   const secondChunk = buildLocmafChunkFromSample(
     {
       data: secondCiphertext,
       type: "delta",
       timestamp: LOCMAF_VIDEO_SAMPLE_DURATION,
       duration: LOCMAF_VIDEO_SAMPLE_DURATION,
+      cenc: { iv: SECOND_VIDEO_IV },
     },
     firstChunk.nextState,
     { trackInfo, defaultDuration: LOCMAF_VIDEO_SAMPLE_DURATION },
   );
-  const secondEncoded = encodeDeltaObject(
-    addCencMetadata(secondChunk.chunk, SECOND_VIDEO_IV),
-    firstEncoded.nextState,
-    trackInfo,
-  );
+  const secondEncoded = encodeDeltaObject(secondChunk.chunk, firstEncoded.nextState, trackInfo);
   return {
     catalog,
     track,
@@ -194,15 +187,12 @@ export async function makeLocmafProtectedAudioFixture(): Promise<LocmafProtected
       type: "key",
       timestamp: 0,
       duration: LOCMAF_AUDIO_SAMPLE_DURATION,
+      cenc: { iv: AUDIO_IV },
     },
     createLocmafSampleTimingState(),
     { trackInfo, defaultDuration: LOCMAF_AUDIO_SAMPLE_DURATION },
   );
-  const encoded = encodeFullObject(
-    addCencMetadata(chunk.chunk, AUDIO_IV),
-    new GroupState(),
-    trackInfo,
-  );
+  const encoded = encodeFullObject(chunk.chunk, new GroupState(), trackInfo);
   return {
     catalog,
     track,
@@ -226,19 +216,6 @@ export async function makeLocmafProtectedMediaFixtures(): Promise<LocmafProtecte
     contentProtections: [makeClearKeyContentProtection()],
   };
   return { catalog, video, audio, clearKeys: makeLocmafClearKeyMap() };
-}
-
-/**
- * LOCMAF chunk に full-sample 暗号化の CENC metadata を付ける
- */
-function addCencMetadata(chunk: LocmafChunk, iv: Uint8Array): LocmafChunk {
-  return {
-    ...chunk,
-    cenc: {
-      perSampleIvSize: iv.length,
-      initializationVectors: iv,
-    },
-  };
 }
 
 /**

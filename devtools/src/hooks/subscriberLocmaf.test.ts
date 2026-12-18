@@ -628,9 +628,9 @@ test("decodeLocmafVideoObject: 参照のない先着 delta は静かに捨て、
 
 test("LOCMAF の保護された映像と音声は ClearKey で復号し、鍵が足りなければ鍵の値を含まずに失敗する", async () => {
   const fixtures = await makeLocmafProtectedMediaFixtures();
-  const entered = resolveSubscriberClearKeys(
-    `${LOCMAF_CLEARKEY_KEY_ID_UUID}:${LOCMAF_CLEARKEY_KEY_HEX}`,
-  );
+  const entered = resolveSubscriberClearKeys([
+    { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: LOCMAF_CLEARKEY_KEY_HEX },
+  ]);
   if (!entered.ok) {
     assert.fail(entered.message);
   }
@@ -671,9 +671,9 @@ test("LOCMAF の保護された映像と音声は ClearKey で復号し、鍵が
 
 test("decodeLocmafVideoObject: 保護された sample を復号器へ平文で渡す", async () => {
   const fixtures = await makeLocmafProtectedMediaFixtures();
-  const entered = resolveSubscriberClearKeys(
-    `${LOCMAF_CLEARKEY_KEY_ID_UUID}:${LOCMAF_CLEARKEY_KEY_HEX}`,
-  );
+  const entered = resolveSubscriberClearKeys([
+    { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: LOCMAF_CLEARKEY_KEY_HEX },
+  ]);
   if (!entered.ok) {
     assert.fail(entered.message);
   }
@@ -812,9 +812,9 @@ test("decodeLocmafAudioObject: 音声 sample を壁時計の時刻で復号し�
 
 test("decodeLocmafAudioObject: 保護された音声 sample を ClearKey で平文にして復号器へ渡す", async () => {
   const fixtures = await makeLocmafProtectedMediaFixtures();
-  const entered = resolveSubscriberClearKeys(
-    `${LOCMAF_CLEARKEY_KEY_ID_UUID}:${LOCMAF_CLEARKEY_KEY_HEX}`,
-  );
+  const entered = resolveSubscriberClearKeys([
+    { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: LOCMAF_CLEARKEY_KEY_HEX },
+  ]);
   if (!entered.ok) {
     assert.fail(entered.message);
   }

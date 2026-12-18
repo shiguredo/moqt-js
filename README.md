@@ -48,7 +48,7 @@ Please read <https://github.com/shiguredo/oss/blob/master/README.en.md> before u
 - CMSF / LOCMAF 対応
   - [CMAF compliant MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-02)
   - [Low Overhead CMAF for Media over QUIC](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02)
-  - LOCMAF の配信と購読、ClearKey (CENC) の復号
+  - LOCMAF の配信と購読、ClearKey (CENC) の暗号化と復号
 - C4M (CAT-4-MOQT) 対応
   - [C4M](https://datatracker.ietf.org/doc/html/draft-ietf-moq-c4m-02)
   - `draft-02` 対応
@@ -267,7 +267,7 @@ shaka-player を使った MSF の再生確認ページです。moqt-devtools の
 - MOQT URI と Track Namespace を指定して MSF を読み込む
 - Draft の選択 (auto / draft-23 / 22 / 21 / 20 / 18)
 - 自己署名証明書の fingerprint URI と Authorization Token の指定
-- ClearKey の生鍵 (`KID:KEY`) を `drm.clearKeys` として指定
+- ClearKey の KID と content key を KID / Key の行で指定し、`drm.clearKeys` として渡す。moqt-devtools の Publisher が LOCMAF を ClearKey (cenc) で暗号化した場合も再生できる
 - 映像 / 音声トラック、解像度、コーデック、帯域幅、ライブ遅延、フレーム数の表示
 - Buffer Eviction Goal (秒) の指定。既定は 8 秒で、キーフレーム間隔が 10 秒の LOC 映像で、再生中のバッファを早期に削除しないための設定。変更は Load で適用する
 - Copy URL による接続設定と既定以外の `evictionGoal` の共有 (Authorization Token と ClearKey の鍵は URL に載せない)
@@ -308,7 +308,7 @@ moqt-js を利用した MOQT の動作確認ツールです。
   - ヘッダーの副題のリンクから、他のモードのページを今の接続設定を載せた URL で新しいタブに開ける
 - 複数 Subscriber の同時接続
 - CMSF catalog の購読と LOCMAF の再生 (映像 / 音声)
-- ClearKey の入力 (LOCMAF の `cenc` で保護された track 用。KID:KEY を 1 行に 1 組、メモリ上だけで保持)
+- ClearKey の設定 (Connection Settings の ClearKey 節。KID と content key を 1 行ずつ入力して複数 KID に対応し、Publisher と Subscriber で共有する。Subscriber は全 KID を LOCMAF の復号に使う。Publisher は Publisher KID で選んだ 1 つの KID と鍵を LOCMAF の暗号化に使い、catalog の `contentProtections` と CMAF Header の `tenc.default_KID` に同じ KID を載せる。暗号化しない場合は None を選ぶ。KID は catalog の `defaultKID` または CMAF Header の `tenc.default_KID`、鍵は配信元から渡された content key。値はメモリ上だけで保持し、ログ・エラー・共有 URL には載せない)
 - 音声の入力元の選択 (ダミー音声 / マイク / 音声なし) とマイクのデバイス選択
 - 音声の配送経路の選択 (Subgroup / Datagram)
 - 映像の入力元の選択 (ダミー映像 / カメラ映像 / 映像なし) とカメラのデバイス選択
