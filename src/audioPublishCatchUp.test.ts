@@ -18,6 +18,7 @@ import { test, assert } from "vite-plus/test";
 import {
   AUDIO_PUBLISH_CATCH_UP_GROWTH_MS,
   AUDIO_PUBLISH_CATCH_UP_MIN_MS,
+  AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS,
   AudioPublishCatchUp,
 } from "./audioPublishCatchUp";
 
@@ -387,24 +388,26 @@ test("AudioPublishCatchUp: 読み出しの遅れが続いたときは、確認�
   assert.strictEqual(catchUp.snapshot().catchUpStarts, 1, "確認の時間の後に始めていない");
 });
 
-test("AudioPublishCatchUp: 読み出しがまとめて行われた分では追いつきを始めない", () => {
+test("AudioPublishCatchUp: メインスレッドの短い停止でまとめて読まれたフレームは捨てない", () => {
   // 実測 (実リレー、メインスレッドを 60 ms 占有して 40 ms 明け渡す負荷) では、負荷の間に
   // 届いたフレームが止まった後にまとめて読まれ、1 回の読み出しの中で読み出しの遅れが
   // 61 ms から 3 ms へ減り、符号化のキューが 0 ms から 60 ms へ増えた。和は 53〜71 ms で
   // 上限 (60 ms) をまたぐが、この状態は読み出しが済むまでの数 ms しか続かない (実測の
-  // 継続時間は p50 が 1 ms、最長が 18 ms)。ここで追いつきを始めると、遅れが減らないまま
-  // 開始と再開が負荷の周期 (100 ms) ごとに往復し、捨てた音だけが増える (実測: 開始 69 回、
-  // 捨てたフレーム 113)
+  // 継続時間は p50 が 1 ms、最長が 18 ms)。ここで 1 つ目のフレームだけを読み出しの遅れで
+  // 捨てると、10 ms の穴と符号化器へ渡す音声の不連続ができる。読み出しの遅れが
+  // 200 ms 以下なら捨てずに送り、受信側の一括遅着と補間へ渡す。まとめて読まれた分で
+  // 追いつきを始めると、遅れが減らないまま開始と再開が負荷の周期 (100 ms) ごとに往復して
+  // 捨てた音だけが増える (実測: 開始 69 回、捨てたフレーム 113) ため、確認も始めない
   const catchUp = new AudioPublishCatchUp();
   // フレームの長さは実測と同じ 10 ms (devtools の音声) にする
   const frameMicros = 10_000;
   const frameMs = 10;
   let timestampMicros = WALL_CLOCK_EPOCH_MICROS;
-  /** まとめて読まれた 1 回分。読み出しの遅れは 61 ms から 10 ms ずつ減る (実測と同じ形) */
+  /** まとめて読まれた 1 回分。100 ms の停止で 10 フレームが溜まり、読み出しの遅れは 101 ms から 10 ms ずつ減る */
   const readBurst = (nowMs: number): boolean[] => {
     const results: boolean[] = [];
-    for (let index = 0; index < 6; index++) {
-      const readLagMs = 61 - index * 10;
+    for (let index = 0; index < 10; index++) {
+      const readLagMs = 101 - index * 10;
       const readWallClockMicros = timestampMicros + Math.round(readLagMs * 1_000);
       results.push(
         catchUp.evaluate({
@@ -461,19 +464,21 @@ test("AudioPublishCatchUp: 読み出しがまとめて行われた分では追�
   for (let cycle = 0; cycle < 5; cycle++) {
     const nowMs = 2_000 + cycle * 100;
     const results = readBurst(nowMs);
-    // まとめて読まれた 1 つ目は読み出しの遅れだけで上限を超えるため、その場で捨てる
-    assert.isFalse(results[0], "読み出しの遅れが上限を超えたフレームを捨てていない");
-    drain(nowMs + 50, 6);
+    // 1 つ目は読み出しの遅れが上限を超えるが、200 ms 以下なので捨てない。読み出した分で
+    // キューが一時的に 100 ms まで増えても、まとめて読んでいる間は符号化の遅れとみなさない
+    assert.isTrue(results[0], "まとめて読まれたフレームを読み出しの遅れだけで捨てていない");
+    assert.isTrue(results.every(Boolean), "まとめて読まれたフレームの一部を捨てている");
+    drain(nowMs + 50, 10);
   }
   const stats = catchUp.snapshot();
   assert.strictEqual(stats.catchUpStarts, 0, "まとめて読まれた分で追いつきを始めている");
   assert.isFalse(stats.catchingUp, "まとめて読まれた分で追いつき中になっている");
-  assert.isAbove(stats.droppedFrames, 0, "読み出しの遅れが上限を超えたフレームを捨てていない");
-  // 遅れは上限の近くで止まる (実測の 910 ms のように伸び続けない)
+  assert.strictEqual(stats.droppedFrames, 0, "まとめて読まれたフレームを捨てている");
+  // まとめて読んだ分の読み出しの遅れは、確認を待たずに捨てる上限の内側に収まる
   assert.isAtMost(
     stats.maxLagMs ?? Number.POSITIVE_INFINITY,
-    AUDIO_PUBLISH_CATCH_UP_MIN_MS + 2 * frameMs,
-    "遅れが上限を超えて伸び続けている",
+    AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS,
+    "まとめて読んだ分の遅れが上限を超えている",
   );
 });
 

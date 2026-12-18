@@ -87,7 +87,9 @@ function startCatchUps(catchUp: AudioPublishCatchUp, count: number): number {
         // 補正がまだ決まっていない状態と同じにする (読み出しの遅れは 0 とみなす)
         appliedOffsetMicros: null,
         durationMicros: AUDIO_FRAME_MS * 1_000,
-        nowMs: 0,
+        // 読み出しは 20 ms ごとに続いている。まとめて読んだ状態ではないので、
+        // 符号化のキューの超過を追いつきの根拠にする
+        nowMs: timestampMicros / 1_000,
       });
       timestampMicros += AUDIO_FRAME_MS * 1_000;
     }
@@ -97,7 +99,7 @@ function startCatchUps(catchUp: AudioPublishCatchUp, count: number): number {
       catchUp.recordEncodedChunk({
         timestampMicros,
         durationMicros: AUDIO_FRAME_MS * 1_000,
-        nowMs: 0,
+        nowMs: timestampMicros / 1_000,
       });
     }
   }
