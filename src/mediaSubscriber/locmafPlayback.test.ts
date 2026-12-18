@@ -407,6 +407,22 @@ test("LocmafWallClockMapper: 音声と映像で共有するオフセットでメ
   assert.equal(mapper.toWallClockMicros(2_000_000, 9_000_000), 9_000_000);
 });
 
+// WebCodecs の timestamp は整数のマイクロ秒であり、小数の timestamp を復号へ渡すと
+// 復号器の出力と対応表の入力記録が一致しなくなる (整数へ丸める必要がある)。
+// 到着壁時計の小数部を含むオフセットでも、写した結果が整数になることを固定する。
+test("LocmafWallClockMapper: 写した壁時計は整数のマイクロ秒になる", () => {
+  const mapper = new LocmafWallClockMapper();
+  const arrival = 1_780_000_000_123_456.8;
+  const first = mapper.toWallClockMicros(1_000_000, arrival);
+  assert.isTrue(Number.isInteger(first), "最初の写像が整数であること");
+  assert.equal(first, 1_780_000_000_123_457);
+
+  // オフセットが小数を持つため、2 つ目の media 時刻でも結果が整数であること
+  const second = mapper.toWallClockMicros(1_033_333, arrival);
+  assert.isTrue(Number.isInteger(second), "2 つ目の写像が整数であること");
+  assert.equal(second, 1_780_000_000_156_790);
+});
+
 test("LocmafTrackPlayback.create: catalog codec と CMAF Header の sample entry が不一致なら拒否する", async () => {
   const header = buildCmafHeader({
     trackId: 1,

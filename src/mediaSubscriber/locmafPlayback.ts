@@ -84,13 +84,17 @@ export class LocmafWallClockMapper {
   /**
    * メディア時刻 (マイクロ秒) を購読側の壁時計 (マイクロ秒) へ写す
    *
+   * WebCodecs の timestamp は整数のマイクロ秒であり、小数のまま渡すと復号器の
+   * 出力で丸められて入力記録の位置と一致しなくなる (受信から表示の対応が引けず、
+   * 追いつきの境界を越えたと判定できなくなる)。写した結果は整数へ丸める。
+   *
    * @param mediaTimestampMicros - LOCMAF sample の presentation time (マイクロ秒)
    * @param arrivalWallClockMicros - その sample を含む Object の到着壁時計 (マイクロ秒)
    * @returns 再生の時間軸へ渡す壁時計のタイムスタンプ (マイクロ秒)
    */
   toWallClockMicros(mediaTimestampMicros: number, arrivalWallClockMicros: number): number {
     this.offsetMicros ??= arrivalWallClockMicros - mediaTimestampMicros;
-    return mediaTimestampMicros + this.offsetMicros;
+    return Math.round(mediaTimestampMicros + this.offsetMicros);
   }
 }
 
