@@ -98,6 +98,21 @@ test("一括遅着の反復は小さい方の遅れまでを一時的に覆い�
   assert.equal(estimator.targetMs(), 0, "分位の重みを増やして長く待たせないこと");
 });
 
+test("一括遅着が続く間に遅れの大きさが変わっても、最初の 2 回で決めた予算を維持する", () => {
+  const estimator = new AudioJitterEstimator(500);
+  estimator.observe(0, LEVEL_MS, true);
+  burst(estimator, 499, 200);
+  burst(estimator, 4_499, 160);
+  assert.equal(estimator.targetMs(), 160, "最初の反復を覆うこと");
+
+  // 反復の最中に大きい遅着が来ても予算を増やさない。増減を繰り返すと、目標が上下する
+  // たびに再生側が時間伸縮と圧縮を行い、音質を落とすためである。
+  burst(estimator, 6_000, 320);
+  assert.equal(estimator.targetMs(), 160, "反復中は大きい遅着で予算を増やさないこと");
+  burst(estimator, 7_500, 120);
+  assert.equal(estimator.targetMs(), 160, "反復中は小さい遅着で予算を下げないこと");
+});
+
 test("補間の範囲内と予算の上限を超える停滞、遅すぎる追いつきでは予算を先に広げない", () => {
   // 反復を 2 回で学習するのは、補間で覆えず、かつ待ちを増やせば覆える遅れに限る。
   for (const delayMs of [100, 520]) {
