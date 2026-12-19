@@ -353,6 +353,11 @@ test("負数・非整数・オーバーフローする subsample を Error で�
     [{ clearBytes: 1, protectedBytes: Number.NaN }],
     [{ clearBytes: 1, protectedBytes: Number.POSITIVE_INFINITY }],
     [{ clearBytes: Number.MAX_SAFE_INTEGER, protectedBytes: 1 }],
+    // ISO/IEC 23001-7 §9.5.1: clear と protected の両方が 0 バイトの subsample は不可
+    [
+      { clearBytes: 0, protectedBytes: 0 },
+      { clearBytes: 1, protectedBytes: 3 },
+    ],
   ];
 
   for (const subsamples of invalidSubsamples) {

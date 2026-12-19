@@ -47,9 +47,12 @@ export function App() {
     });
   }, []);
 
-  const handleChange = useCallback((field: keyof FormState, value: string) => {
-    setForm((current) => ({ ...current, [field]: value }));
-  }, []);
+  const handleChange = useCallback(
+    (field: Exclude<keyof FormState, "clearKeys">, value: string) => {
+      setForm((current) => ({ ...current, [field]: value }));
+    },
+    [],
+  );
 
   const handleClearKeysChange = useCallback((clearKeys: readonly ClearKeyEntry[]) => {
     setForm((current) => ({ ...current, clearKeys }));

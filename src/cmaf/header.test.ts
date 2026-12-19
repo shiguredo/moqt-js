@@ -2536,7 +2536,7 @@ test("buildCmafHeader: writes CENC protection boxes for video and audio", () => 
     assert.deepEqual(
       Array.from(tenc.body.subarray(0, 4)),
       [0, 0, 1, 8],
-      "tenc の reserved / default_isProtected / default_Per_Sample_IV_Size が 0 / 0 / 1 / 8 であること",
+      "tenc の reserved 2 バイト / default_isProtected / default_Per_Sample_IV_Size が 0 / 0 / 1 / 8 であること",
     );
     assert.deepEqual(
       Array.from(tenc.body.subarray(4)),
@@ -2567,6 +2567,27 @@ test("buildCmafHeader: parseCmafPlaybackHeader reads the generated ClearKey prot
   assert.deepEqual(parseCmafHeader(result.bytes).tenc, result.trackInfo.tenc);
 });
 
+// 16 バイトの per-sample IV を指定した保護音声の Header も生成し、読み戻したときに
+// tenc の既定値と default_KID が一致することを固定する。
+test("buildCmafHeader: writes and parses a 16 byte per-sample IV for protected audio", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 0x80);
+  const result = buildCmafHeader({
+    trackId: 2,
+    timescale: 48_000,
+    track: { kind: "audio", codec: "opus", sampleRate: 48_000, channelCount: 2 },
+    protection: { scheme: "cenc", defaultKID, defaultPerSampleIvSize: 16 },
+  });
+  const playback = parseCmafPlaybackHeader(result.bytes);
+  assert.equal(playback.codec.sampleEntryType, "Opus");
+  assert.equal(playback.protection?.schemeType, "cenc");
+  assert.equal(playback.protection?.defaultPerSampleIvSize, 16);
+  assert.deepEqual(playback.protection?.defaultKID, defaultKID);
+  assert.deepEqual(result.trackInfo.tenc, {
+    defaultIsProtected: true,
+    defaultPerSampleIvSize: 16,
+  });
+});
+
 test("buildCmafHeader: rejects invalid CENC protection options with CmafError", () => {
   const defaultKID = new Uint8Array(16);
   const cases: {
@@ -2588,6 +2609,21 @@ test("buildCmafHeader: rejects invalid CENC protection options with CmafError", 
       protection: { scheme: "cenc", defaultKID, defaultPerSampleIvSize: 0 },
       expectedParts: ["invalid CENC default_Per_Sample_IV_Size", "8 or 16", "0"],
       message: "per-sample IV の長さが 8 でも 16 でもない",
+    },
+    {
+      protection: { scheme: "cenc", defaultKID: "not-a-kid", defaultPerSampleIvSize: 16 },
+      expectedParts: ["invalid CENC defaultKID", "expected 16 bytes", "got string"],
+      message: "default_KID が Uint8Array でない",
+    },
+    {
+      protection: null,
+      expectedParts: ["invalid CENC protection options", "expected an object", "null"],
+      message: "CENC 保護設定が null",
+    },
+    {
+      protection: [defaultKID],
+      expectedParts: ["invalid CENC protection options", "expected an object", "array"],
+      message: "CENC 保護設定が配列",
     },
   ];
   for (const testCase of cases) {

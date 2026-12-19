@@ -15,7 +15,7 @@ import type {
   LocmafSampleTimingState,
 } from "../../../src/locmaf/index.ts";
 import type { GroupState } from "../../../src/locmaf/state.ts";
-import { encryptCencSample } from "../../../src/cenc/index.ts";
+import { encryptCencSample, type CencSubsample } from "../../../src/cenc/index.ts";
 import type { AudioCodecType } from "../types";
 
 /**
@@ -107,17 +107,32 @@ export interface EncryptedLocmafSample {
  *
  * per-sample IV は 8 バイトまたは 16 バイトの乱数を生成する。呼び出し側の trackInfo の
  * tenc が指定する IV サイズと一致させる必要がある。暗号化には Web Crypto API を使い、
- * 鍵の値をエラーに含めない。
+ * 鍵の値をエラーに含めない。`subsamples` を渡すと、その clear / protected の範囲で
+ * subsample 暗号化を行い、LOCMAF chunk に載せる subsample map も返す。
  */
 export async function encryptLocmafSample(
   key: CryptoKey,
   ivSize: 8 | 16,
   data: Uint8Array,
+  subsamples?: readonly CencSubsample[],
 ): Promise<EncryptedLocmafSample> {
   const iv = new Uint8Array(ivSize);
   globalThis.crypto.getRandomValues(iv);
-  const encrypted = await encryptCencSample(key, data, iv);
-  return { data: encrypted, cenc: { iv } };
+  const encrypted = await encryptCencSample(key, data, iv, subsamples);
+  if (subsamples === undefined) {
+    return { data: encrypted, cenc: { iv } };
+  }
+  return {
+    data: encrypted,
+    cenc: {
+      iv,
+      subsampleMap: {
+        counts: [subsamples.length],
+        bytesOfClearData: subsamples.map((subsample) => subsample.clearBytes),
+        bytesOfProtectedData: subsamples.map((subsample) => subsample.protectedBytes),
+      },
+    },
+  };
 }
 
 /**

@@ -5,6 +5,13 @@ interface ClearKeyFieldsProps {
   entries: readonly ClearKeyEntry[];
   /** 行の追加・削除・編集で新しい一覧を受け取る */
   onChange: (entries: readonly ClearKeyEntry[]) => void;
+  /**
+   * 行の削除を通知する
+   *
+   * 入力途中の編集と削除を区別するために使う。呼び出し側は削除された行の KID が
+   * 選択中の Publisher KID と一致するときだけ選択を解除する。
+   */
+  onRemove?: (removed: ClearKeyEntry, remaining: readonly ClearKeyEntry[]) => void;
   /** 説明文の id。入力欄の aria-describedby に付ける */
   describedBy?: string;
 }
@@ -26,7 +33,7 @@ const BUTTON_CLASS =
  * 複数の KID に対応するため、行の追加と削除ができる。鍵は入力欄にだけ保持し、
  * ログやエラーには含めない。
  */
-export function ClearKeyFields({ entries, onChange, describedBy }: ClearKeyFieldsProps) {
+export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: ClearKeyFieldsProps) {
   const updateEntry = (index: number, field: "kid" | "key", value: string): void => {
     onChange(
       entries.map((entry, currentIndex) =>
@@ -73,7 +80,11 @@ export function ClearKeyFields({ entries, onChange, describedBy }: ClearKeyField
             type="button"
             data-testid={`clear-key-remove-${index}`}
             aria-label={`Remove ClearKey key ${index + 1}`}
-            onClick={() => onChange(entries.filter((_, currentIndex) => currentIndex !== index))}
+            onClick={() => {
+              const remaining = entries.filter((_, currentIndex) => currentIndex !== index);
+              onChange(remaining);
+              onRemove?.(entry, remaining);
+            }}
             class={BUTTON_CLASS}
           >
             Remove

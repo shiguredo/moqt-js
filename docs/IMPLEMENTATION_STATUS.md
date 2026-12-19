@@ -233,7 +233,9 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
 - LOCMAF Object
   - full header / delta header / rawBoxes の受信と canonical CMAF chunk の再構成
   - sample ごとの presentation time、duration、key/delta、CENC の per-sample IV と subsample map の抽出
-  - 保護された track では sample に CENC 情報 (per-sample IV) を必須にし、LOCMAF の chunk に載せる
+  - per-sample IV を使う保護された track では sample に CENC 情報 (per-sample IV、subsample 暗号化では subsample map) を必須にし、LOCMAF の chunk に載せる
+  - LOCMAF Publisher は sample の subsample map を VP9 の uncompressed header / AV1 の OBU / H.265 の NAL と slice header の解析から生成する。解析できない入力は、不正な CENC metadata を作らずエラーにする
+  - subsample map の protected 長は 16 バイトの倍数へ揃える (ISO/IEC 23001-7:2023 §9.5.1 の SHOULD、FFmpeg の CENC 復号との互換性)
 - 再生
   - 高レベル `createMediaSubscriber` と moqt-devtools の Subscriber が CMSF の `locmaf` track を購読し、音声と映像を WebCodecs で再生する
   - LOCMAF の共通メディア時刻を、音声と映像で共有するオフセットにより壁時計へ写して A/V 同期する
@@ -241,19 +243,21 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
   - `cenc` scheme の full-sample / subsample 暗号化と復号を AES-128-CTR で行う
   - CMSF の `contentProtections` と `tenc.default_KID` を照合し、`clearKeys` の KID から content key を選ぶ
   - `ClearKeyMap` (KID は 32 桁の 16 進数または UUID、鍵は 32 桁の 16 進数) を公開する
-  - moqt-devtools の Publisher は Connection Settings の ClearKey 節にある Publisher KID で選んだ KID と鍵を使い、LOCMAF の音声 / 映像 track を `cenc` で暗号化する。CMAF Header に `sinf` と `tenc.default_KID` を書き、catalog に ClearKey の `contentProtections` と track の `contentProtectionRefIDs` を載せる。KID を選ばない場合は暗号化しない
-  - moqt-devtools の Subscriber は同じ ClearKey 節の全 KID を LOCMAF の復号に使う。複数 KID に対応し、KID は catalog の `defaultKID` または CMAF Header の `tenc.default_KID` を使う
-  - ClearKey の KID と鍵はメモリ上だけで扱い、ログ、エラー、共有 URL に載せない
+  - moqt-devtools の Publisher は Connection Settings の ClearKey 節にある Publisher KID で選んだ KID と content key を使い、LOCMAF の音声 / 映像 track を `cenc` で暗号化する。映像は codec binding が要求する subsample 暗号化を行い、音声は full-sample 暗号化を行う。CMAF Header に `sinf` と `tenc.default_KID` を書き、catalog に ClearKey の `contentProtections` と track の `contentProtectionRefIDs` を載せる。KID を選ばない場合は暗号化しない
+  - moqt-devtools の Subscriber は登録した複数 KID のうち、track の `tenc.default_KID` と catalog の `contentProtections` の `defaultKID` が一致する KID の content key を LOCMAF の復号に使う
+  - content key はメモリ上だけで扱い、ログ、エラー、共有 URL に載せない。KID は CMSF catalog の `defaultKID` と CMAF Header の `tenc.default_KID` に載る公開情報であり、復号に使う KID のエラーには含まれることがある
 - 検証
-  - CMAF Header の生成と解析、CENC 暗号化と復号、CMSF catalog、LOCMAF sample 抽出、高レベル購読と moqt-devtools Subscriber の単体テスト
+  - CMAF Header の生成と解析、CENC 暗号化と復号、VP9 / AV1 / H.265 の subsample map 生成、CMSF catalog、LOCMAF sample 抽出、高レベル購読と moqt-devtools Subscriber / Publisher の単体テスト
+  - moqt-devtools の ClearKey UI (行の追加・削除、Publisher KID の選択と解除) の E2E テスト
   - 実リレー経由の moqt-devtools Subscriber LOCMAF 再生 E2E テスト (CI で実行)
-  - 実リレー経由の moqt-devtools Publisher ClearKey 暗号化と Shaka Player の ClearKey 再生 E2E テスト (CI で実行)
+  - 実リレー経由の VP9 / AV1 の ClearKey 保護 LOCMAF 配信と再生 E2E テスト (CI で実行)
+  - H.265 の subsample 範囲は hvcC と NAL / slice header の単体テストで検証する。WebCodecs の HEVC encoder は実行環境に依存するため、実リレー経由の H.265 ClearKey 再生 E2E は行わない
 
 ### 未対応
 
-- CENC の `cbcs` scheme (constant IV と pattern 暗号) の復号
+- CENC の `cbcs` scheme (constant IV と pattern 暗号) の暗号化と復号
 - ClearKey 以外の DRM
-- ClearKey の `pssh` と `laURL` の生成 (moqt-devtools Publisher は raw key を指定するクライアント向けに `contentProtections` の `systemID` と `defaultKID` だけを生成する)
+- ClearKey の `pssh` と `laURL` の生成 (moqt-devtools Publisher は raw key を指定するクライアント向けに `contentProtections` の `systemID` と `defaultKID` だけを生成する。CMSF §5.4 の `laURL` と `pssh` の SHOULD は満たさない)
 - 高レベル `createMediaPublisher` の LOCMAF ClearKey 暗号化オプション (moqt-devtools Publisher が低レベル API で暗号化する)
 - `cmaf` packaging の購読再生
 - SAP Type timeline の更新ルールの適用 (独立 timeline と増分更新)

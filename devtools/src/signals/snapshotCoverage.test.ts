@@ -117,9 +117,9 @@ const CONNECTION_SETTINGS_COVERAGE: CoverageExpectation = {
   },
   excluded: {
     clearKeyEntries:
-      "接続設定で入力した ClearKey の KID と鍵の組。ログ・エラー・コピー本文に含めない (メモリ上だけで扱う)",
+      "接続設定で入力した ClearKey の KID と content key の組。content key をログ・エラー・コピー本文に含めない (メモリ上だけで扱う)",
     publisherClearKeyKid:
-      "Publisher の暗号化に使う ClearKey の KID。ClearKey の鍵と組で扱い、ログ・エラー・コピー本文に含めない",
+      "Publisher の暗号化に使う ClearKey の KID。KID は catalog と CMAF Header に載るが、ClearKey 設定の一部としてスナップショットには含めない",
     serverUrlCandidates:
       "接続先の候補一覧。実際に使った接続先は PublisherStats / SubscriberStats の serverUrl と各パネルに出る",
     enabledServerUrlCandidateUrls:

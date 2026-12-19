@@ -9,8 +9,6 @@
 
 import { importAesCtrKey, transformCencSample, type CencSubsample } from "./ctr";
 
-export { type CencSubsample, expandCencIv } from "./ctr";
-
 /**
  * CENC の AES-128-CTR 復号用に 16 バイトの鍵を Web Crypto API へ import する
  *

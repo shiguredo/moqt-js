@@ -5,8 +5,11 @@
  * constant IV) は対象外である。
  */
 
-export { type CencSubsample, decryptCencSample, expandCencIv, importCencKey } from "./decrypt";
+export { type CencSubsample, expandCencIv } from "./ctr";
+export { decryptCencSample, importCencKey } from "./decrypt";
 export { encryptCencSample, importCencEncryptionKey } from "./encrypt";
+export { createVideoCencSubsampleMapper, type VideoCencSubsampleCodec } from "./subsamples/index";
+export type { CencSubsampleMapper, CencSubsampleMapperConfig } from "./subsamples/types";
 export {
   clearKeyIdToHex,
   normalizeClearKeyId,

@@ -270,7 +270,7 @@ shaka-player を使った MSF の再生確認ページです。moqt-devtools の
 - ClearKey の KID と content key を KID / Key の行で指定し、`drm.clearKeys` として渡す。moqt-devtools の Publisher が LOCMAF を ClearKey (cenc) で暗号化した場合も再生できる
 - 映像 / 音声トラック、解像度、コーデック、帯域幅、ライブ遅延、フレーム数の表示
 - Buffer Eviction Goal (秒) の指定。既定は 8 秒で、キーフレーム間隔が 10 秒の LOC 映像で、再生中のバッファを早期に削除しないための設定。変更は Load で適用する
-- Copy URL による接続設定と既定以外の `evictionGoal` の共有 (Authorization Token と ClearKey の鍵は URL に載せない)
+- Copy URL による接続設定と既定以外の `evictionGoal` の共有 (Authorization Token と ClearKey の KID / content key は URL に載せない)
 
 次の制限があります。
 
@@ -308,7 +308,7 @@ moqt-js を利用した MOQT の動作確認ツールです。
   - ヘッダーの副題のリンクから、他のモードのページを今の接続設定を載せた URL で新しいタブに開ける
 - 複数 Subscriber の同時接続
 - CMSF catalog の購読と LOCMAF の再生 (映像 / 音声)
-- ClearKey の設定 (Connection Settings の ClearKey 節。KID と content key を 1 行ずつ入力して複数 KID に対応し、Publisher と Subscriber で共有する。Subscriber は全 KID を LOCMAF の復号に使う。Publisher は Publisher KID で選んだ 1 つの KID と鍵を LOCMAF の暗号化に使い、catalog の `contentProtections` と CMAF Header の `tenc.default_KID` に同じ KID を載せる。暗号化しない場合は None を選ぶ。KID は catalog の `defaultKID` または CMAF Header の `tenc.default_KID`、鍵は配信元から渡された content key。値はメモリ上だけで保持し、ログ・エラー・共有 URL には載せない)
+- ClearKey の設定 (Connection Settings の ClearKey 節。KID と content key を 1 行ずつ入力して複数 KID に対応し、Publisher と Subscriber で共有する。Subscriber は track の `tenc.default_KID` と catalog の `contentProtections` の `defaultKID` が一致する KID の content key を LOCMAF の復号に使う。Publisher は Publisher KID で選んだ 1 つの KID と content key を LOCMAF の暗号化に使い、catalog の `contentProtections` と CMAF Header の `tenc.default_KID` に同じ KID を載せる。暗号化しない場合は None を選ぶ。KID は catalog の `contentProtections` に載る公開情報であり、content key は配信元から渡された値である。content key はメモリ上だけで保持し、ログ・エラー・共有 URL には載せない)
 - 音声の入力元の選択 (ダミー音声 / マイク / 音声なし) とマイクのデバイス選択
 - 音声の配送経路の選択 (Subgroup / Datagram)
 - 映像の入力元の選択 (ダミー映像 / カメラ映像 / 映像なし) とカメラのデバイス選択

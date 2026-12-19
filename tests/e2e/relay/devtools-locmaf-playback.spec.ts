@@ -175,16 +175,57 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
       framesDecoded: subscriber.framesDecoded,
       audioChunksDecoded: subscriber.audio.chunksDecoded,
       catalog: JSON.stringify(subscriber.catalog),
+      subscriberId: subscriber.id,
     };
   });
 
   expect(stats.decodeErrors).toBe(0);
   expect(stats.framesDecoded).toBeGreaterThan(10);
   expect(stats.audioChunksDecoded).toBeGreaterThan(0);
-  // 購読した catalog が ClearKey の contentProtection を含むことを確かめる
-  expect(stats.catalog).toContain('"contentProtections"');
-  expect(stats.catalog).toContain('"scheme":"cenc"');
-  expect(stats.catalog).toContain('"systemID":"e2719d58-a985-b3c9-781a-b030af78d30e"');
+  // 購読した catalog の contentProtection が、Publisher で選んだ KID と cenc を指すことを
+  // オブジェクトとして確かめる。JSON 文字列の部分一致では KID の一致を確認できない
+  const catalog = JSON.parse(stats.catalog) as {
+    contentProtections?: {
+      defaultKID?: string[];
+      scheme?: string;
+      drmSystem?: { systemID?: string };
+    }[];
+    tracks?: { packaging?: string; contentProtectionRefIDs?: string[] }[];
+  };
+  expect(catalog.contentProtections?.[0]?.defaultKID).toEqual([keyId]);
+  expect(catalog.contentProtections?.[0]?.scheme).toBe("cenc");
+  expect(catalog.contentProtections?.[0]?.drmSystem?.systemID).toBe(
+    "e2719d58-a985-b3c9-781a-b030af78d30e",
+  );
+  const protectedTracks = catalog.tracks?.filter((track) => track.packaging === "locmaf") ?? [];
+  expect(protectedTracks.length).toBeGreaterThan(0);
+  for (const track of protectedTracks) {
+    expect(track.contentProtectionRefIDs).toEqual(["clearkey"]);
+  }
+
+  // 音声を再生し、映像が実際に表示されたことも連続性の計器で確かめる
+  await page.getByTestId("subscriber-audio-playback-toggle").click();
+  await page.waitForFunction(
+    () => {
+      const api = (window as unknown as { moqtDevTools: MoqtDevToolsApi }).moqtDevTools;
+      const subscriber = api.getSubscribers()[0];
+      return (
+        subscriber !== undefined &&
+        subscriber.audio.playbackEnabled &&
+        subscriber.audio.playoutTiming.playedFrames > 0
+      );
+    },
+    undefined,
+    { timeout: 30_000 },
+  );
+  await page.waitForFunction(
+    (subscriberId) => {
+      const api = (window as unknown as { moqtDevTools: MoqtDevToolsApi }).moqtDevTools;
+      return (api.getVideoContinuity(subscriberId, 0)?.display.count ?? 0) > 0;
+    },
+    stats.subscriberId,
+    { timeout: 30_000 },
+  );
 
   await page.getByTestId("subscriber-stop-button").click();
   await page.getByTestId("publisher-stop-button").click();

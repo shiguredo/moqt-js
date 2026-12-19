@@ -5,6 +5,8 @@
  * catalog に載らない。画面では KID と content key の組を入力し、Shaka Player の
  * `drm.clearKeys` と moqt-js の `clearKeys` へ渡す。この module は画面の行入力を
  * その形式へ変換し、形式の誤りを接続の前に見つける。
+ * KID と contentProtection の形式は draft-ietf-moq-cmsf-02 §5.2.1 / §5.4 に基づく。
+ * 仕様の改訂で変わる可能性がある。
  */
 
 import { normalizeClearKeyId } from "../../../src/cenc/clearKey.ts";
@@ -23,11 +25,9 @@ export interface ClearKeyEntry {
 /** 空の ClearKey の行。画面の初期行と追加行に使う */
 export const EMPTY_CLEAR_KEY_ENTRY: ClearKeyEntry = { kid: "", key: "" };
 
-// KID と鍵はともに 16 バイト (32 桁の 16 進数) である。UUID は CMSF の defaultKID と
-// 同じ 8-4-4-4-12 区切りの表記で、入力の利便性のために受け付ける。
+// 鍵は 16 バイト (32 桁の 16 進数) である。KID の正規化は core の
+// normalizeClearKeyId を正本とし、行番号付きのエラーだけをここで付ける。
 const SIXTEEN_BYTE_HEX_PATTERN = /^[0-9a-fA-F]{32}$/;
-const UUID_PATTERN =
-  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /**
  * 画面の行入力 (KID と content key の組) を ClearKeyMap へ変換する
@@ -66,15 +66,34 @@ export function parseClearKeyEntries(entries: readonly ClearKeyEntry[]): ClearKe
  * ClearKey の KID を 32 桁の小文字 16 進数へ正規化する
  */
 function normalizeKeyId(value: string, rowNumber: number): string {
-  if (UUID_PATTERN.test(value)) {
-    return value.replaceAll("-", "").toLowerCase();
+  try {
+    return normalizeClearKeyId(value);
+  } catch {
+    throw new Error(
+      `invalid ClearKey key ID on row ${rowNumber}: expected 32 hexadecimal digits or a UUID`,
+    );
   }
-  if (SIXTEEN_BYTE_HEX_PATTERN.test(value)) {
-    return value.toLowerCase();
+}
+
+/**
+ * 画面の入力値から ClearKey の KID を正規化する
+ *
+ * 空文字列や形式が不正な値は null を返す。入力途中の値をそのまま扱う画面側で、
+ * 選択中の KID が現在の行に存在するかを安全に判定するために使う。
+ *
+ * @param value - 入力された KID (前後の空白を含んでよい)
+ * @returns 32 桁の小文字 16 進数、不正なら null
+ */
+export function normalizeClearKeyKeyId(value: string): string | null {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return null;
   }
-  throw new Error(
-    `invalid ClearKey key ID on row ${rowNumber}: expected 32 hexadecimal digits or a UUID`,
-  );
+  try {
+    return normalizeClearKeyId(trimmed);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -143,7 +162,7 @@ export function resolvePublisherClearKey(
   if (contentKeyHex === undefined) {
     return {
       ok: false,
-      message: `selected publisher ClearKey KID is not configured: ${trimmed}`,
+      message: "selected publisher ClearKey KID is not configured",
     };
   }
   return {

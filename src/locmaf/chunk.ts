@@ -157,18 +157,24 @@ function validateSubsampleMap(
     );
   }
   for (let index = 0; index < totalSubsamples; index++) {
-    assertIntegerInRange(
-      numberAt(map.bytesOfClearData, index, "subsampleMap.bytesOfClearData"),
-      0,
-      0xffff,
-      `subsampleMap.bytesOfClearData[${index}]`,
+    const clearBytes = numberAt(map.bytesOfClearData, index, "subsampleMap.bytesOfClearData");
+    const protectedBytes = numberAt(
+      map.bytesOfProtectedData,
+      index,
+      "subsampleMap.bytesOfProtectedData",
     );
+    assertIntegerInRange(clearBytes, 0, 0xffff, `subsampleMap.bytesOfClearData[${index}]`);
     assertIntegerInRange(
-      numberAt(map.bytesOfProtectedData, index, "subsampleMap.bytesOfProtectedData"),
+      protectedBytes,
       0,
       0xffff_ffff,
       `subsampleMap.bytesOfProtectedData[${index}]`,
     );
+    if (clearBytes === 0 && protectedBytes === 0) {
+      throw new LocmafCodecError(
+        `invalid LOCMAF chunk: subsample ${index} must not have both clear and protected lengths zero`,
+      );
+    }
   }
   let flatIndex = 0;
   for (let index = 0; index < sampleCount; index++) {

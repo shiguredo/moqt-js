@@ -1956,12 +1956,12 @@ test("buildPublisherLocmafCatalog: 送る bytes を CMSF decoder で読み、ini
 // ClearKey で LOCMAF を暗号化して配信するときは、CMAF Header に cenc の保護ボックスと
 // tenc.default_KID を書き、catalog の contentProtections と track の参照を同じ KID に
 // 揃える。defaultKID は tenc では 16 バイト、catalog では UUID 表記で持つ
-// (draft-ietf-moq-cmsf-02 §5.2 / §5.4)。
+// (draft-ietf-moq-cmsf-02 §5.2 / §5.3 / §5.4)。
 test("buildPublisherLocmafCatalog: ClearKey を渡すと CMAF Header と catalog を cenc で保護する", () => {
   const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
   const defaultKIDUuid = "01020304-0506-0708-090a-0b0c0d0e0f10";
   const result = buildPublisherLocmafCatalog(
-    { video: makeVideoCatalogOptions(), audio: makeAudioCatalogOptions() },
+    { video: { ...makeVideoCatalogOptions(), codec: "vp9" }, audio: makeAudioCatalogOptions() },
     undefined,
     { defaultKID, defaultKIDUuid },
   );
@@ -1989,16 +1989,16 @@ test("buildPublisherLocmafCatalog: ClearKey を渡すと CMAF Header と catalog
     );
     assert.equal(header.protection?.schemeType, "cenc");
     assert.equal(header.protection?.defaultIsProtected, true);
-    assert.equal(header.protection?.defaultPerSampleIvSize, 8);
+    assert.equal(header.protection?.defaultPerSampleIvSize, 16);
     assert.deepEqual(header.protection?.defaultKID, defaultKID);
   }
   assert.deepEqual(result.audioTrackInfo?.tenc, {
     defaultIsProtected: true,
-    defaultPerSampleIvSize: 8,
+    defaultPerSampleIvSize: 16,
   });
   assert.deepEqual(result.videoTrackInfo?.tenc, {
     defaultIsProtected: true,
-    defaultPerSampleIvSize: 8,
+    defaultPerSampleIvSize: 16,
   });
 
   // 送信する bytes を CMSF decoder で読み戻しても contentProtections が残る

@@ -205,12 +205,14 @@ test("buildConnectionSettingsSnapshot: ClearKey の KID と鍵の値は入れな
   const clearKeyId = "01234567-89ab-cdef-0123-456789abcdef";
   const clearKey = "00112233445566778899aabbccddeeff";
   settings.clearKeyEntries.value = [{ kid: clearKeyId, key: clearKey }];
+  settings.publisherClearKeyKid.value = "0123456789abcdef0123456789abcdef";
 
   try {
     const snapshot = buildConnectionSettingsSnapshot();
     const serialized = JSON.stringify(snapshot);
     assert.notInclude(serialized, clearKeyId);
     assert.notInclude(serialized, clearKey);
+    assert.notInclude(serialized, settings.publisherClearKeyKid.value);
   } finally {
     resetSettingSignals();
   }

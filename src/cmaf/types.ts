@@ -99,8 +99,11 @@ export type CmafTrackConfig = CmafVideoConfig | CmafAudioConfig;
  * CMAF Header に書き込む CENC 保護設定
  *
  * ISO/IEC 23001-7 の `sinf` > `frma` / `schm` / `schi` > `tenc` を生成する。
- * 生成で対応するのは `cenc` のみであり、`default_isProtected` は 1 固定である。
- * 仕様の改訂で scheme_type や tenc のフィールドが変わる可能性がある。
+ * 保護された CMAF track の Header に `sinf` を置く MUST は
+ * draft-ietf-moq-cmsf-02 §5.3 にあり、LOCMAF の scheme 識別は
+ * draft-einarsson-moq-locmaf-02 §13.1 による。生成で対応するのは `cenc` のみであり、
+ * `default_isProtected` は 1 固定である。仕様の改訂で scheme_type や tenc のフィールドが
+ * 変わる可能性がある。
  */
 export interface CmafProtectionOptions {
   /** schm.scheme_type。生成で対応するのは cenc のみ */

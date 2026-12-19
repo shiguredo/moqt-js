@@ -12,10 +12,11 @@
  * - ISO/IEC 23001-7:2023 9.3 (AES-CTR mode counter operation): counter block の下位
  *   8 バイト (bytes 8..15) を 64 bit big-endian のブロックカウンタとして使う
  * - ISO/IEC 23001-7:2023 9.4.2 (Full sample encryption using AES-CTR mode) /
- *   9.5.1 (Subsample encryption definition): full-sample と subsample の暗号化
+ *   9.5.1 (Definition): full-sample と subsample の暗号化
  *
  * 仕様の節番号や counter の扱いは改訂で変わる可能性がある。subsample の protected 範囲は
- * 連結して 1 本の CTR ストリームとして処理する (moqt-rs の CENC 実装と同じ規則)。
+ * 論理的に連続した 1 本の CTR ストリームとして処理する (ISO/IEC 23001-7:2023 §9.3 /
+ * §9.5.1)。
  */
 
 /** CENC の per-sample IV 長として受け付ける短い方のバイト数 (ISO/IEC 23001-7:2023 9.2) */
@@ -115,7 +116,7 @@ export function expandCencIv(iv: Uint8Array): Uint8Array {
  * - `subsamples` が無い、または空なら `data` 全体を protected 範囲として変換する
  * - `subsamples` がある場合は clear 範囲をそのままコピーし、protected 範囲を連結して
  *   1 本の CTR ストリームで変換してから元の位置へ戻す。clear 範囲を挟んでも counter は
- *   戻さず、subsample をまたいで継続する (moqt-rs の CENC 実装と同じ規則)
+ *   戻さず、subsample をまたいで継続する (ISO/IEC 23001-7:2023 §9.3 / §9.5.1)
  * - `subsamples` の合計が `data.length` と一致しない場合、負数・安全でない整数・
  *   加算のオーバーフローがある場合は Error を投げる
  * - エラーメッセージに鍵の値を含めない
@@ -239,6 +240,13 @@ function subsampleProtectedRanges(
   for (const [index, subsample] of subsamples.entries()) {
     const clearBytes = requireSubsampleBytes(subsample.clearBytes, index, "clearBytes");
     const protectedBytes = requireSubsampleBytes(subsample.protectedBytes, index, "protectedBytes");
+    // ISO/IEC 23001-7 §9.5.1: 各 Subsample は clear と protected の片方だけが 0 バイトで
+    // あってよく、両方が 0 バイトのエントリは許されない。
+    if (clearBytes === 0 && protectedBytes === 0) {
+      throw new Error(
+        `invalid CENC subsample at index ${index}: clearBytes and protectedBytes must not both be zero`,
+      );
+    }
     const clearEnd = addSubsampleBytes(offset, clearBytes, index);
     const protectedEnd = addSubsampleBytes(clearEnd, protectedBytes, index);
     if (protectedBytes > 0) {

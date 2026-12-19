@@ -78,6 +78,20 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
   await expect(clearKeys.getByTestId("clear-key-key-0")).toHaveValue("");
 });
 
+// ClearKey の行追加と削除は Shaka Player のフォームでも同じ共通コンポーネントを使う。
+// 削除で行が消え、最後の行を消すと空の表示になることを確認する。
+test("shaka-player の ClearKey 欄は行を追加・削除できる", async ({ page }) => {
+  await page.goto(SHAKA_PLAYER_URL);
+
+  const clearKeys = page.getByTestId("clear-keys");
+  await clearKeys.getByTestId("clear-key-add").click();
+  await expect(clearKeys.getByTestId("clear-key-kid-1")).toBeVisible();
+  await clearKeys.getByTestId("clear-key-remove-1").click();
+  await expect(clearKeys.getByTestId("clear-key-kid-1")).toHaveCount(0);
+  await clearKeys.getByTestId("clear-key-remove-0").click();
+  await expect(clearKeys.getByText("No ClearKey keys.")).toBeVisible();
+});
+
 // devtools の shaka-player.html から Shaka Player の画面へ移動できること。
 test("devtools の Shaka Player リンクで shaka アプリへ移動する", async ({ page }) => {
   await page.goto("/");

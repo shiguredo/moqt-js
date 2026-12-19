@@ -7,7 +7,7 @@
  *
  * 仕様根拠: ISO/IEC 23001-7:2023 9.2 (Initialization vectors) / 9.3 (AES-CTR mode
  * counter operation) / 9.4.2 (Full sample encryption using AES-CTR mode) / 9.5.1
- * (Subsample encryption definition)、NIST SP 800-38A F.5.1。
+ * (Definition)、NIST SP 800-38A F.5.1。
  */
 
 import { test, assert } from "vite-plus/test";

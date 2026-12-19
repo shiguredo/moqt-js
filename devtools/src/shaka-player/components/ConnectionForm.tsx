@@ -15,7 +15,7 @@ interface ConnectionFormProps {
   status: ConnectionStatus;
   copied: boolean;
   shakaAvailable: boolean;
-  onChange: (field: keyof FormState, value: string) => void;
+  onChange: (field: Exclude<keyof FormState, "clearKeys">, value: string) => void;
   onClearKeysChange: (entries: readonly ClearKeyEntry[]) => void;
   onLoad: () => void;
   onStop: () => void;
@@ -209,10 +209,10 @@ export function ConnectionForm({
           <p id="clear-keys-help" class="mt-2 text-xs text-slate-500">
             Optional. Each row is one KID and content key pair. KID is the key ID used to encrypt
             the track: use the CMSF catalog defaultKID from the publisher or the CMAF header
-            tenc.default_KID. Key is the 16-byte content key from the publisher or ClearKey license
-            server. KID is 32 hexadecimal digits or a UUID; Key is 32 hexadecimal digits. Passed to
-            Shaka Player as drm.clearKeys. Keys are kept in memory and are never written to the
-            shared URL.
+            tenc.default_KID. Key is the 16-byte content key from the publisher or a ClearKey
+            license server. KID is 32 hexadecimal digits or a UUID; Key is 32 hexadecimal digits.
+            Passed to Shaka Player as drm.clearKeys. Content keys are kept in memory and are never
+            written to the shared URL.
           </p>
         </fieldset>
 

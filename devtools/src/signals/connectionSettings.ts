@@ -396,7 +396,9 @@ export const catalogSubscriptionTimeout = signal(5000);
  *
  * ClearKey の content key は catalog に載らないため、保護された LOCMAF track を
  * 復号するときに接続設定から使う。KID と鍵の組を行ごとに持ち、値はメモリ上だけで
- * 保持する。ログ・エラー・共有 URL・Copy for LLM の設定一覧には載せない。
+ * 保持する。content key はログ・エラー・共有 URL・Copy for LLM の設定一覧には載せない。
+ * KID は CMSF catalog の defaultKID と CMAF Header の tenc.default_KID に載る公開情報で、
+ * 復号に使う KID のエラーには含まれることがある。
  * 購読の開始時に解釈し、LOCMAF track の復号へ渡す。購読の開始時に読むため、
  * 接続中でも編集でき、変更は次の購読から反映する。
  */
@@ -405,7 +407,7 @@ export const clearKeyEntries = signal<readonly ClearKeyEntry[]>([EMPTY_CLEAR_KEY
  * Publisher が LOCMAF の暗号化に使う ClearKey の KID (小文字 32 桁の 16 進数)
  *
  * 空文字列は ClearKey で暗号化しない。画面の ClearKey の行に登録された KID から選ぶ。
- * ログ・共有 URL・Copy for LLM の設定一覧には載せない。
+ * 共有 URL と Copy for LLM の設定一覧には載せない。
  */
 export const publisherClearKeyKid = signal("");
 

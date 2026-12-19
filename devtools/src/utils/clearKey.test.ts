@@ -1,6 +1,7 @@
 import { assert, test } from "vite-plus/test";
 import {
   listPublisherClearKeyKeyIdOptions,
+  normalizeClearKeyKeyId,
   parseClearKeyEntries,
   resolvePublisherClearKey,
   type ClearKeyEntry,
@@ -150,6 +151,7 @@ test("resolvePublisherClearKey: 未登録の KID と不正な行を鍵の値を�
   if (!missing.ok) {
     assert.match(missing.message, /selected publisher ClearKey KID is not configured/);
     assert.notInclude(missing.message, KEY_HEX);
+    assert.notInclude(missing.message, "fedcba98-7654-3210-fedc-ba9876543210");
   }
 
   const invalidKey = "not-a-valid-key";
@@ -180,6 +182,16 @@ test("listPublisherClearKeyKeyIdOptions: 形式を満たす KID だけを重複�
     { keyId: KEY_ID_HEX, label: KEY_ID_UUID },
     { keyId: "fedcba9876543210fedcba9876543210", label: otherKeyId },
   ]);
+});
+
+// 入力途中の KID を画面側で判定するためのヘルパー。空文字や形式の不正な値は
+// 例外にせず null を返し、正規化できる値だけを 32 桁の小文字 16 進数にする。
+test("normalizeClearKeyKeyId: 空文字と不正な値を null にし、有効な KID を正規化する", () => {
+  assert.isNull(normalizeClearKeyKeyId(""));
+  assert.isNull(normalizeClearKeyKeyId("   "));
+  assert.isNull(normalizeClearKeyKeyId("not-a-kid"));
+  assert.equal(normalizeClearKeyKeyId(`  ${KEY_ID_UUID.toUpperCase()}  `), KEY_ID_HEX);
+  assert.equal(normalizeClearKeyKeyId(KEY_ID_HEX.toUpperCase()), KEY_ID_HEX);
 });
 
 /** 16 進文字列をバイト列へ変換する (期待値の固定用) */

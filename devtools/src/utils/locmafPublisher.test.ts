@@ -162,6 +162,33 @@ test("encryptLocmafSample: per-sample IV を付けて暗号化し、復号で平
   }
 });
 
+// subsample を渡すと、clear 範囲を平文のまま残し、protected 範囲だけを暗号化し、
+// LOCMAF chunk に載せる subsample map を返す。
+test("encryptLocmafSample: subsample の clear 範囲を残し、subsample map を返す", async () => {
+  const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const plaintext = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const encryptionKey = await importCencEncryptionKey(keyBytes);
+  const decryptionKey = await importCencKey(keyBytes);
+  const subsamples = [
+    { clearBytes: 4, protectedBytes: 12 },
+    { clearBytes: 0, protectedBytes: 16 },
+  ];
+  const encrypted = await encryptLocmafSample(encryptionKey, 8, plaintext, subsamples);
+  assert.deepEqual(Array.from(encrypted.data.subarray(0, 4)), [0, 1, 2, 3]);
+  assert.deepEqual(encrypted.cenc.subsampleMap, {
+    counts: [2],
+    bytesOfClearData: [4, 0],
+    bytesOfProtectedData: [12, 16],
+  });
+  const decrypted = await decryptCencSample(
+    decryptionKey,
+    encrypted.data,
+    encrypted.cenc.iv,
+    subsamples,
+  );
+  assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
+});
+
 test("encodeLocmafMediaSample sends audio with zero sample flags", () => {
   const trackInfo = audioTrackInfo();
   const state = createLocmafMediaEncoderState();

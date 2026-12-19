@@ -42,6 +42,7 @@ import {
   namespaceLocked,
   namespaceProblem,
   packaging,
+  publisherClearKeyKid,
   refreshMsfFragmentSettings,
   renderGroup,
   requireConnectNamespace,
@@ -584,13 +585,16 @@ test("buildQueryString: ClearKey の鍵は共有 URL に載せない", () => {
   const clearKeyId = "01234567-89ab-cdef-0123-456789abcdef";
   const clearKey = "00112233445566778899aabbccddeeff";
   clearKeyEntries.value = [{ kid: clearKeyId, key: clearKey }];
+  publisherClearKeyKid.value = "0123456789abcdef0123456789abcdef";
   try {
     const query = buildQueryString();
     assert.notInclude(query, clearKeyId);
     assert.notInclude(query, clearKey);
+    assert.notInclude(query, publisherClearKeyKid.value);
     assert.isFalse(new URLSearchParams(query).has("clearKeys"));
   } finally {
     clearKeyEntries.value = [EMPTY_CLEAR_KEY_ENTRY];
+    publisherClearKeyKid.value = "";
   }
 });
 
