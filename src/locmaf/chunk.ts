@@ -128,8 +128,9 @@ function coveredSampleFlags(chunk: LocmafChunk): number | undefined {
  * CENC の sub-sample map を検証する
  *
  * draft-einarsson-moq-locmaf-02 §15.8: saiz の aux_size は
- * perSampleIvSize + 2 + 6 × subsample 数で 255 以下、各 sub-sample の
- * clear + protected の合計は sample size と一致しなければならない。
+ * perSampleIvSize + 2 + 6 × subsample 数で 255 以下でなければならない。
+ * 同 draft §18: 各 sub-sample の clear + protected の合計は sample size と一致しなければ
+ * ならず、BytesOfClearData は 16 bit、BytesOfProtectedData は 32 bit に収まる必要がある。
  */
 function validateSubsampleMap(
   map: LocmafSubsampleMap,

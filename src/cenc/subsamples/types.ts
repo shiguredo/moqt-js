@@ -20,9 +20,9 @@ export interface CencSubsampleMapper {
   /**
    * 1 sample の subsample 範囲を返す
    *
-   * @param sample - 符号化された 1 sample のバイト列
+   * @param sample - 符号化された 1 sample のバイト列。空の sample は不正
    * @returns sample 全体を覆う clear / protected の組
-   * @throws bitstream が想定外の形式の場合
+   * @throws bitstream が想定外の形式、または sample が空の場合
    */
   subsamples(sample: Uint8Array): readonly CencSubsample[];
 }

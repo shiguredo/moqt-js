@@ -20,7 +20,7 @@ export type VideoCencSubsampleCodec = "vp9" | "av1" | "h265";
  *
  * @param codec - 映像 codec
  * @param config - H.265 では hvcC、AV1 では av1C を含む設定
- * @throws 未対応の codec、または H.265 で hvcC が無いとき
+ * @throws 未対応の codec、H.265 で hvcC が無いとき、または av1C / hvcC が不正・未対応のとき
  */
 export function createVideoCencSubsampleMapper(
   codec: VideoCencSubsampleCodec,
@@ -39,5 +39,3 @@ export function createVideoCencSubsampleMapper(
     }
   }
 }
-
-export type { CencSubsampleMapper, CencSubsampleMapperConfig } from "./types";

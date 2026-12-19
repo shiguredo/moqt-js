@@ -868,7 +868,7 @@ function createLocmafVideoSubsampleMapper(
     return null;
   }
   const codec = options.video.codec;
-  if (codec !== "vp9" && codec !== "av1" && codec !== "h265") {
+  if (!isLocmafVideoCodec(codec)) {
     throw new Error(
       `LOCMAF ClearKey video encryption does not support video codec '${codec}'; supported codecs are VP9, AV1, and H.265`,
     );
@@ -1010,7 +1010,7 @@ export function resolveAudioPublishable(audioSource: AudioSourceType): boolean {
  * H.264 は CMAF Header の生成が未対応である。そのため devtools の LOCMAF 配信では
  * VP9 / AV1 / H.265 を受理する。
  */
-export function isLocmafVideoCodec(codec: CodecType): boolean {
+export function isLocmafVideoCodec(codec: CodecType): codec is "vp9" | "av1" | "h265" {
   return codec === "vp9" || codec === "av1" || codec === "h265";
 }
 

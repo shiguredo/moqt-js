@@ -2407,6 +2407,22 @@ test("CENC rejects subsample sums that do not match sample sizes", () => {
   expectLocmafError(() => reconstructCanonicalChunk(chunk, protectedAudioTrackInfo(8)));
 });
 
+// §9.5.1: BytesOfClearData と BytesOfProtectedData が同時に 0 の subsample は
+// 許可されない。decoder と再構成の両方の入口で拒否する。
+test("CENC rejects a subsample with zero clear and protected bytes", () => {
+  const block = minimalFullBlock(1, 0);
+  pushListField(block, LocmafFieldId.TRUN_SAMPLE_SIZES, [1]);
+  pushBytesField(block, LocmafFieldId.SENC_INITIALIZATION_VECTOR, range(1, 16));
+  pushListField(block, LocmafFieldId.SENC_SUBSAMPLE_COUNT, [1]);
+  pushListField(block, LocmafFieldId.SENC_BYTES_OF_CLEAR_DATA, [0]);
+  pushListField(block, LocmafFieldId.SENC_BYTES_OF_PROTECTED_DATA, [0]);
+  expectMalformed(() => decodeFresh(fullObject(block, [0xab]), protectedAudioTrackInfo(8)));
+
+  const chunk = audioChunk([1], [1024]);
+  chunk.cenc = makeCenc(8, range(1, 16), makeSubsampleMap([1], [0], [0]));
+  expectLocmafError(() => reconstructCanonicalChunk(chunk, protectedAudioTrackInfo(8)));
+});
+
 // §15.8 / §18: saiz の sample_info_size は 8 bit なので、aux_size が 255 を超える
 // chunk は拒否する。n = 1、IV size = 8、subsample_count = 43 のとき
 // aux = 8 + 2 + 6 x 43 = 268 > 255。

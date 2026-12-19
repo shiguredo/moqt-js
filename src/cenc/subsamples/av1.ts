@@ -1909,13 +1909,11 @@ function readFilmGrainParams(
   }
   let numCbPoints = 0;
   let numCrPoints = 0;
-  if (
-    !(
-      sequence.monoChrome ||
-      chromaScalingFromLuma ||
-      (sequence.subsamplingX && sequence.subsamplingY && numYPoints === 0)
-    )
-  ) {
+  const hasChromaPoints =
+    sequence.monoChrome ||
+    chromaScalingFromLuma ||
+    (sequence.subsamplingX && sequence.subsamplingY && numYPoints === 0);
+  if (!hasChromaPoints) {
     numCbPoints = reader.readBits(4);
     reader.skipBits(16 * numCbPoints);
     numCrPoints = reader.readBits(4);
@@ -2529,7 +2527,9 @@ export class Av1SubsampleMapper implements CencSubsampleMapper {
   subsamples(sample: Uint8Array): readonly CencSubsample[] {
     const workingState = cloneParserState(this.state);
     const ranges = parseSample(sample, workingState);
+    // 範囲の組み立てに失敗した sample では、解析で進めた状態を確定させない
+    const subsamples = buildSubsamples(sample.length, ranges);
     this.state = workingState;
-    return buildSubsamples(sample.length, ranges);
+    return subsamples;
   }
 }

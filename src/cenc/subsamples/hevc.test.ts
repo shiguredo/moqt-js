@@ -209,8 +209,13 @@ function buildHvcC(arrays: readonly HvcCNalUnitArrayInput[], lengthSizeMinusOne 
 
 /** SPS の合成オプション */
 interface SpsRbspOptions {
-  /** 未対応 extension の拒否を確認するための指定 */
-  readonly extension?: "none" | "scc";
+  /**
+   * SPS extension の指定
+   *
+   * "omitted" は sps_extension_present_flag 自体を省略し、VUI の直後を
+   * rbsp_trailing_bits にする (ITU-T H.265 §7.3.2.2.1 の more_rbsp_data() 経路)。
+   */
+  readonly extension?: "none" | "omitted" | "scc";
 }
 
 /** PPS の合成オプション */
@@ -411,7 +416,7 @@ function buildSpsRbsp(options: SpsRbspOptions = {}): Uint8Array {
     writer.writeBit(0);
     writer.writeBit(1);
     writer.writeBits(0, 4);
-  } else {
+  } else if (extension === "none") {
     // sps_extension_present_flag = 0
     writer.writeBit(0);
   }
@@ -658,22 +663,38 @@ function buildDependentIdrSliceHeaderRbsp(sliceSegmentAddress: number): Uint8Arr
 function assertCoversSample(subsamples: readonly CencSubsample[], sample: Uint8Array): void {
   let total = 0;
   for (const [index, subsample] of subsamples.entries()) {
-    assert.isAtLeast(subsample.clearBytes, 0, `subsample ${index} clearBytes`);
-    assert.isAtMost(subsample.clearBytes, 0xffff, `subsample ${index} clearBytes`);
-    assert.isAtLeast(subsample.protectedBytes, 0, `subsample ${index} protectedBytes`);
-    assert.isAtMost(subsample.protectedBytes, 0xffff_fff0, `subsample ${index} protectedBytes`);
+    assert.isAtLeast(
+      subsample.clearBytes,
+      0,
+      `subsample ${index} の clearBytes が 0 以上であること`,
+    );
+    assert.isAtMost(
+      subsample.clearBytes,
+      0xffff,
+      `subsample ${index} の clearBytes が 65535 以下であること`,
+    );
+    assert.isAtLeast(
+      subsample.protectedBytes,
+      0,
+      `subsample ${index} の protectedBytes が 0 以上であること`,
+    );
+    assert.isAtMost(
+      subsample.protectedBytes,
+      0xffff_fff0,
+      `subsample ${index} の protectedBytes が 4294967280 以下であること`,
+    );
     assert.equal(
       subsample.protectedBytes % 16,
       0,
-      `subsample ${index} protectedBytes must be a multiple of 16`,
+      `subsample ${index} の protectedBytes が 16 の倍数であること`,
     );
     assert.isFalse(
       subsample.clearBytes === 0 && subsample.protectedBytes === 0,
-      `subsample ${index} must not have both clearBytes and protectedBytes equal to 0`,
+      `subsample ${index} の clearBytes と protectedBytes が同時に 0 でないこと`,
     );
     total += subsample.clearBytes + subsample.protectedBytes;
   }
-  assert.equal(total, sample.length, "subsamples must cover the whole sample");
+  assert.equal(total, sample.length, "subsample の合計が sample 全体を覆うこと");
 }
 
 test("IDR の単一 VCL NAL で slice data を 16 バイト単位で protected にし、端数を clear に回す", () => {
@@ -782,8 +803,8 @@ test("VCL NAL の無い sample や slice data が 16 バイト未満の VCL NAL 
   ]);
   assertCoversSample(shortDataSubsamples, shortDataSample);
 
-  // 空の sample は 0 バイトを覆うので、空配列を返す
-  assert.deepEqual(mapper.subsamples(new Uint8Array(0)), []);
+  // 空の sample は映像 sample として不正なので拒否する
+  assert.throws(() => mapper.subsamples(new Uint8Array(0)), /sample is empty/);
 });
 
 test("hvcC の lengthSizeMinusOne に従って NAL unit の長さフィールドを読む", () => {
@@ -808,6 +829,20 @@ test("hvcC の lengthSizeMinusOne に従って NAL unit の長さフィールド
     },
   ]);
   assertCoversSample(subsamples, sample);
+});
+
+// ITU-T H.265 §7.3.2.2.1: sps_extension_present_flag は more_rbsp_data() が真のときだけ
+// 現れる。VUI の直後が rbsp_trailing_bits だけの SPS では、このフラグを読まずに解析を
+// 完了しなければならない。
+test("SPS の sps_extension_present_flag が省略された hvcC を解析する", () => {
+  const { hvcC } = buildParameterSets({
+    spsRbsp: buildSpsRbsp({ extension: "omitted" }),
+  });
+  const mapper = new HevcSubsampleMapper({ description: hvcC });
+  const sliceHeader = buildIdrSliceHeaderRbsp();
+  const sliceData = buildSliceData(16);
+  const sample = buildSample([buildNalUnit(19, concatBytes([sliceHeader, sliceData]))], 4);
+  assertCoversSample(mapper.subsamples(sample), sample);
 });
 
 test("P slice の RPS・参照リスト変更・重み付き予測・entry point を含む slice header の長さを求める", () => {
