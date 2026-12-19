@@ -9,7 +9,7 @@
 
 import { ByteWriter, concatBytes, makeBox, makeFullBox } from "./bytes";
 import { buildSampleEntry } from "./sampleEntry";
-import type { CmafTrackConfig } from "./types";
+import type { CmafProtectionOptions, CmafTrackConfig } from "./types";
 
 /**
  * ISO/IEC 14496-12 の unity matrix
@@ -197,10 +197,11 @@ function buildEmptyEntryCountBox(type: "stts" | "stsc" | "stco"): Uint8Array {
  *
  * `stsd` は version 0 flags 0、entry_count 1 で、track に対応するサンプル
  * エントリーを 1 つ持つ。`stts` / `stsc` / `stsz` / `stco` は空 (sample_count 0)
- * である。`edts` と `tenc` は出力しない。
+ * である。`edts` は出力しない。保護設定がある場合は sample entry に `sinf`
+ * (`tenc` を含む) を付ける。
  */
-function buildStblBox(track: CmafTrackConfig): Uint8Array {
-  const sampleEntry = buildSampleEntry(track);
+function buildStblBox(track: CmafTrackConfig, protection?: CmafProtectionOptions): Uint8Array {
+  const sampleEntry = buildSampleEntry(track, protection);
   const stsdWriter = new ByteWriter();
   stsdWriter.writeUint32(1, "stsd entry_count");
   stsdWriter.writeBytes(sampleEntry);
@@ -220,19 +221,26 @@ function buildStblBox(track: CmafTrackConfig): Uint8Array {
  *
  * 映像は `vmhd`、音声は `smhd` を持ち、続けて `dinf` と `stbl` を置く。
  */
-function buildMinfBox(track: CmafTrackConfig): Uint8Array {
+function buildMinfBox(track: CmafTrackConfig, protection?: CmafProtectionOptions): Uint8Array {
   const mediaHeaderBox = track.kind === "video" ? buildVmhdBox() : buildSmhdBox();
-  return makeBox("minf", concatBytes([mediaHeaderBox, buildDinfBox(), buildStblBox(track)]));
+  return makeBox(
+    "minf",
+    concatBytes([mediaHeaderBox, buildDinfBox(), buildStblBox(track, protection)]),
+  );
 }
 
 /**
  * mdia (Media Box) を生成する
  */
-function buildMdiaBox(track: CmafTrackConfig, timescale: number): Uint8Array {
+function buildMdiaBox(
+  track: CmafTrackConfig,
+  timescale: number,
+  protection?: CmafProtectionOptions,
+): Uint8Array {
   const isVideo = track.kind === "video";
   return makeBox(
     "mdia",
-    concatBytes([buildMdhdBox(timescale), buildHdlrBox(isVideo), buildMinfBox(track)]),
+    concatBytes([buildMdhdBox(timescale), buildHdlrBox(isVideo), buildMinfBox(track, protection)]),
   );
 }
 
@@ -241,10 +249,15 @@ function buildMdiaBox(track: CmafTrackConfig, timescale: number): Uint8Array {
  *
  * 単一 trak の CMAF Header では `tkhd` と `mdia` だけを持ち、`edts` は置かない。
  */
-function buildTrakBox(track: CmafTrackConfig, trackId: number, timescale: number): Uint8Array {
+function buildTrakBox(
+  track: CmafTrackConfig,
+  trackId: number,
+  timescale: number,
+  protection?: CmafProtectionOptions,
+): Uint8Array {
   return makeBox(
     "trak",
-    concatBytes([buildTkhdBox(track, trackId), buildMdiaBox(track, timescale)]),
+    concatBytes([buildTkhdBox(track, trackId), buildMdiaBox(track, timescale, protection)]),
   );
 }
 
@@ -274,19 +287,20 @@ function buildMvexBox(trackId: number): Uint8Array {
 /**
  * moov (Movie Box) を生成する
  *
- * 子 box は `mvhd`、単一の `trak`、`mvex` の順に並べる。`pssh` と `tenc` は
- * 保護しない track のため出力しない。
+ * 子 box は `mvhd`、単一の `trak`、`mvex` の順に並べる。`pssh` は出力しない。
+ * 保護設定がある場合は `trak` の sample entry に `sinf` (`tenc` を含む) を付ける。
  */
 export function buildMoovBox(
   track: CmafTrackConfig,
   trackId: number,
   timescale: number,
+  protection?: CmafProtectionOptions,
 ): Uint8Array {
   return makeBox(
     "moov",
     concatBytes([
       buildMvhdBox(trackId),
-      buildTrakBox(track, trackId, timescale),
+      buildTrakBox(track, trackId, timescale, protection),
       buildMvexBox(trackId),
     ]),
   );

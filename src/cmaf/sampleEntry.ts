@@ -13,7 +13,14 @@
 import { ByteWriter, concatBytes, makeBox, makeFullBox } from "./bytes";
 import { CmafError } from "./errors";
 import { deriveHevcCodecString, type HevcSampleEntryType } from "./hevc";
-import type { CmafAudioConfig, CmafColorSpace, CmafTrackConfig, CmafVideoConfig } from "./types";
+import { buildProtectionSchemeInfoBox } from "./protection";
+import type {
+  CmafAudioConfig,
+  CmafColorSpace,
+  CmafProtectionOptions,
+  CmafTrackConfig,
+  CmafVideoConfig,
+} from "./types";
 import { assertBoolean, assertIntegerInRange, assertString } from "./validation";
 
 /** vpcC の chroma_subsampling。1 は 4:2:0 (VP8 と VP9 profile 0 / 2) */
@@ -102,8 +109,40 @@ interface OpusHeadFields {
 
 /**
  * track に対応するサンプルエントリーを生成する
+ *
+ * 保護設定がある場合は `encv` / `enca` の sample entry にし、元の codec の設定 box の後に
+ * `sinf` (frma / schm / schi > tenc) を置く。保護されていない場合はそのままの
+ * sample entry を返す。
  */
-export function buildSampleEntry(track: CmafTrackConfig): Uint8Array {
+export function buildSampleEntry(
+  track: CmafTrackConfig,
+  protection?: CmafProtectionOptions,
+): Uint8Array {
+  const inner = buildSampleEntryParts(track);
+  if (protection === undefined) {
+    return makeBox(inner.type, inner.payload);
+  }
+  const protectedType = track.kind === "video" ? "encv" : "enca";
+  return makeBox(
+    protectedType,
+    concatBytes([inner.payload, buildProtectionSchemeInfoBox(inner.type, protection)]),
+  );
+}
+
+/**
+ * 保護前の sample entry の 4CC と payload
+ */
+interface SampleEntryParts {
+  /** 保護前の sample entry の 4CC */
+  readonly type: string;
+  /** sample entry の固定部と codec 設定 box */
+  readonly payload: Uint8Array;
+}
+
+/**
+ * 保護前の sample entry を作る
+ */
+function buildSampleEntryParts(track: CmafTrackConfig): SampleEntryParts {
   if (track.kind === "video") {
     return buildVisualSampleEntry(track);
   }
@@ -429,7 +468,7 @@ function buildColrBox(colorSpace: ResolvedColorSpace): Uint8Array {
  * 86 バイト) である。width / height はここに書き、同じ値を tkhd にも書く。
  * codec ごとに初期化 box を付ける。
  */
-function buildVisualSampleEntry(config: CmafVideoConfig): Uint8Array {
+function buildVisualSampleEntry(config: CmafVideoConfig): SampleEntryParts {
   assertString(config.codec, "video codec");
   assertIntegerInRange(config.width, 1, 0xffff, "width");
   assertIntegerInRange(config.height, 1, 0xffff, "height");
@@ -439,23 +478,27 @@ function buildVisualSampleEntry(config: CmafVideoConfig): Uint8Array {
     writeVisualSampleEntryHeader(writer, vpCodec.sampleEntryType, config.width, config.height);
     // vpcC は VisualSampleEntry の固定部の直後に置く。description は使わない
     // (VP8 / VP9 の vpcC は初期化データを持たない)。
-    return makeBox(
-      vpCodec.sampleEntryType,
-      concatBytes([
+    return {
+      type: vpCodec.sampleEntryType,
+      payload: concatBytes([
         writer.toUint8Array(),
         buildVpcCBox(vpCodec, resolveColorSpace(config.colorSpace)),
       ]),
-    );
+    };
   }
   if (config.codec.startsWith("av01")) {
     const av1Codec = parseAv1Codec(config.codec);
     writeVisualSampleEntryHeader(writer, av1Codec.sampleEntryType, config.width, config.height);
     const colorSpace =
       config.colorSpace === undefined ? av1Codec.colorSpace : resolveColorSpace(config.colorSpace);
-    return makeBox(
-      av1Codec.sampleEntryType,
-      concatBytes([writer.toUint8Array(), buildAv1CBox(av1Codec), buildColrBox(colorSpace)]),
-    );
+    return {
+      type: av1Codec.sampleEntryType,
+      payload: concatBytes([
+        writer.toUint8Array(),
+        buildAv1CBox(av1Codec),
+        buildColrBox(colorSpace),
+      ]),
+    };
   }
   if (config.codec.startsWith("hvc1") || config.codec.startsWith("hev1")) {
     let sampleEntryType: HevcSampleEntryType;
@@ -480,10 +523,10 @@ function buildVisualSampleEntry(config: CmafVideoConfig): Uint8Array {
       );
     }
     writeVisualSampleEntryHeader(writer, sampleEntryType, config.width, config.height);
-    return makeBox(
-      sampleEntryType,
-      concatBytes([writer.toUint8Array(), makeBox("hvcC", config.description)]),
-    );
+    return {
+      type: sampleEntryType,
+      payload: concatBytes([writer.toUint8Array(), makeBox("hvcC", config.description)]),
+    };
   }
   throw new CmafError(
     `unsupported video codec "${config.codec}": expected "vp8", "vp09.PP.LL.DD", "av01.P.LLT.DD", "hvc1..." or "hev1..."`,
@@ -521,7 +564,7 @@ function writeAudioSampleEntryHeader(
  * sampleRate は codec に関係なく正の整数 (u32) であることを確認する。
  * channelCount の上限は codec ごとに異なるため、codec の判別後に行う。
  */
-function buildAudioSampleEntry(config: CmafAudioConfig): Uint8Array {
+function buildAudioSampleEntry(config: CmafAudioConfig): SampleEntryParts {
   assertString(config.codec, "audio codec");
   assertIntegerInRange(config.sampleRate, 1, 0xffff_ffff, "sampleRate");
   if (config.codec === "opus") {
@@ -658,7 +701,7 @@ function buildDopsBox(
  * description が無い場合は preSkip 312 / inputSampleRate = sampleRate /
  * outputGain 0 の dOps を生成する。
  */
-function buildOpusSampleEntry(config: CmafAudioConfig): Uint8Array {
+function buildOpusSampleEntry(config: CmafAudioConfig): SampleEntryParts {
   const opusHead =
     config.description === undefined
       ? undefined
@@ -675,7 +718,10 @@ function buildOpusSampleEntry(config: CmafAudioConfig): Uint8Array {
     OPUS_SAMPLE_RATE_FIXED,
   );
   const dopsBox = buildDopsBox(outputChannelCount, preSkip, inputSampleRate, outputGain);
-  return makeBox("Opus", concatBytes([sampleEntryWriter.toUint8Array(), dopsBox]));
+  return {
+    type: "Opus",
+    payload: concatBytes([sampleEntryWriter.toUint8Array(), dopsBox]),
+  };
 }
 
 /**
@@ -808,7 +854,7 @@ function buildEsdsBox(audioSpecificConfig: Uint8Array): Uint8Array {
  * sample entry の samplerate は 16.16 固定小数点なので、65535 Hz を超える
  * sampleRate は 0 を書き、実際の値は ASC に任せる。
  */
-function buildAacLcSampleEntry(config: CmafAudioConfig): Uint8Array {
+function buildAacLcSampleEntry(config: CmafAudioConfig): SampleEntryParts {
   const audioSpecificConfig =
     config.description === undefined
       ? buildAacLcAudioSpecificConfig(config.sampleRate, config.channelCount)
@@ -817,5 +863,8 @@ function buildAacLcSampleEntry(config: CmafAudioConfig): Uint8Array {
   const sampleEntryWriter = new ByteWriter();
   writeAudioSampleEntryHeader(sampleEntryWriter, "mp4a", config.channelCount, sampleRateFixed);
   const esdsBox = buildEsdsBox(audioSpecificConfig);
-  return makeBox("mp4a", concatBytes([sampleEntryWriter.toUint8Array(), esdsBox]));
+  return {
+    type: "mp4a",
+    payload: concatBytes([sampleEntryWriter.toUint8Array(), esdsBox]),
+  };
 }

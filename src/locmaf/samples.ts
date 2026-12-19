@@ -7,14 +7,15 @@
  *
  * 時刻と duration は track の timescale の単位で渡す。CMAF Header の
  * mdhd.timescale が 1,000,000 なら、WebCodecs のマイクロ秒をそのまま渡せる。
- * この関数は draft-einarsson-moq-locmaf-02 ではなく ISOBMFF の sample flags と
- * 一般的な CMAF sample の構成に基づく。仕様の改訂で sample の扱いが変わる可能性がある。
+ * sample flags と一般的な CMAF sample の構成は ISOBMFF に基づき、CENC の
+ * per-sample 情報は draft-einarsson-moq-locmaf-02 §13.1 / §15.8 に従う。
+ * 仕様の改訂で sample の扱いが変わる可能性がある。
  */
 
 import { MAX_MDAT_PAYLOAD } from "./constants";
 import { LocmafError } from "./errors";
-import { validateCmafTrackInfo } from "./track";
-import type { CmafTrackInfo, LocmafChunk } from "./types";
+import { isProtectedTrack, validateCmafTrackInfo } from "./track";
+import type { CmafTrackInfo, LocmafCenc, LocmafChunk, LocmafSubsampleMap } from "./types";
 
 /** 映像の同期 sample (キーフレーム) の sample flags */
 const VIDEO_KEY_SAMPLE_FLAGS = 0x0200_0000;
@@ -45,6 +46,28 @@ export interface LocmafSampleInput {
   timestamp: number;
   /** sample の duration (track timescale 単位)。不明なら null */
   duration: number | null;
+  /** CENC の per-sample 情報。per-sample IV を使う保護 track では必須 */
+  cenc?: LocmafSampleCencInput;
+}
+
+/**
+ * 1 sample の CENC 情報
+ *
+ * per-sample IV を使う cenc scheme 向けの情報を渡す。full-sample 暗号化では IV だけを
+ * 指定し、subsample 暗号化では IV と subsampleMap を指定する。subsampleMap が無い場合は
+ * full-sample 暗号化になる。cbcs の constant IV や per_sample_IV_size = 0 の subsample map は
+ * この型では表現しない。
+ */
+export interface LocmafSampleCencInput {
+  /** per-sample IV (8 バイトまたは 16 バイト)。track の tenc の既定値と長さを合わせる */
+  readonly iv: Uint8Array;
+  /**
+   * この sample の subsample map
+   *
+   * CENC の subsample 暗号化を行った場合に、1 sample 分の clear / protected
+   * バイト数を指定する。省略時は full-sample 暗号化として扱う。
+   */
+  readonly subsampleMap?: LocmafSubsampleMap;
 }
 
 /**
@@ -147,6 +170,7 @@ export function buildLocmafChunkFromSample(
       `invalid LOCMAF sample: data length ${sample.data.length} exceeds ${MAX_MDAT_PAYLOAD}`,
     );
   }
+  const cenc = resolveSampleCenc(sample, options.trackInfo);
 
   const originTimestamp = state.originTimestamp ?? sample.timestamp;
   const presentationTime = sample.timestamp - originTimestamp;
@@ -182,6 +206,7 @@ export function buildLocmafChunkFromSample(
     compositionTimeOffsets: [compositionTimeOffset],
     genBoxes: [],
     mdatPayload: sample.data,
+    ...(cenc === undefined ? {} : { cenc }),
   };
   const nextState: LocmafSampleTimingState = {
     originTimestamp,
@@ -189,4 +214,133 @@ export function buildLocmafChunkFromSample(
     sequenceNumber: (state.sequenceNumber + 1) >>> 0,
   };
   return { chunk, nextState };
+}
+
+/**
+ * sample の CENC 情報を chunk の cenc へ変換する
+ *
+ * 保護された track で per-sample IV を使う場合、sample に IV が無ければ再構成できない
+ * (§13.1, §15.8)。tenc の既定 IV サイズと sample の IV の長さが一致しない場合も拒否する。
+ * subsampleMap を渡した場合は、1 sample 分の clear / protected の合計が sample の
+ * 長さと一致することを確認する。
+ * 保護されていない track に CENC 情報が付いている場合は拒否する。
+ */
+function resolveSampleCenc(
+  sample: LocmafSampleInput,
+  trackInfo: CmafTrackInfo,
+): LocmafCenc | undefined {
+  const protectedTrack = isProtectedTrack(trackInfo);
+  const defaultIvSize = protectedTrack ? (trackInfo.tenc?.defaultPerSampleIvSize ?? 0) : 0;
+  if (protectedTrack && defaultIvSize !== 0 && defaultIvSize !== 8 && defaultIvSize !== 16) {
+    throw new LocmafError(
+      `invalid LOCMAF sample: CENC per-sample IV size must be 0, 8, or 16, got ${defaultIvSize}`,
+    );
+  }
+  if (sample.cenc === undefined) {
+    if (protectedTrack && defaultIvSize > 0) {
+      throw new LocmafError(
+        `invalid LOCMAF sample: protected track requires CENC information with per-sample IV size ${defaultIvSize}`,
+      );
+    }
+    return undefined;
+  }
+  if (!protectedTrack) {
+    throw new LocmafError(
+      "invalid LOCMAF sample: CENC information is not allowed on an unprotected track",
+    );
+  }
+  if (defaultIvSize !== 8 && defaultIvSize !== 16) {
+    throw new LocmafError(
+      `invalid LOCMAF sample: CENC per-sample IV size must be 8 or 16 when CENC information is present, got ${defaultIvSize}`,
+    );
+  }
+  if (sample.cenc.iv.length !== defaultIvSize) {
+    throw new LocmafError(
+      `invalid LOCMAF sample: CENC IV length ${sample.cenc.iv.length} does not match tenc default_Per_Sample_IV_Size ${defaultIvSize}`,
+    );
+  }
+  const subsampleMap = resolveSampleSubsampleMap(sample.cenc.subsampleMap, sample.data.length);
+  return {
+    perSampleIvSize: defaultIvSize,
+    initializationVectors: sample.cenc.iv.slice(),
+    ...(subsampleMap === undefined ? {} : { subsampleMap }),
+  };
+}
+
+/**
+ * sample の subsample map を検証して chunk 用のコピーを作る
+ *
+ * CENC の subsample は clear の後に protected が続き、全 subsample の合計が
+ * sample の長さと一致しなければならない。LOCMAF の chunk に載せる値域
+ * (clear は u16、protected は u32) も確認する。
+ */
+function resolveSampleSubsampleMap(
+  map: LocmafSubsampleMap | undefined,
+  sampleLength: number,
+): LocmafSubsampleMap | undefined {
+  if (map === undefined) {
+    return undefined;
+  }
+  if (map.counts.length !== 1) {
+    throw new LocmafError(
+      `invalid LOCMAF sample subsampleMap: counts length ${map.counts.length} must be 1 for one sample`,
+    );
+  }
+  const count = map.counts[0];
+  if (count === undefined || !Number.isInteger(count) || count < 0 || count > 0xffff) {
+    throw new LocmafError(
+      `invalid LOCMAF sample subsampleMap: counts[0] must be an integer in 0-65535, got ${String(count)}`,
+    );
+  }
+  if (map.bytesOfClearData.length !== count || map.bytesOfProtectedData.length !== count) {
+    throw new LocmafError(
+      `invalid LOCMAF sample subsampleMap: clear and protected lengths must equal count ${count}, got ${map.bytesOfClearData.length} and ${map.bytesOfProtectedData.length}`,
+    );
+  }
+  let total = 0;
+  const bytesOfClearData: number[] = [];
+  const bytesOfProtectedData: number[] = [];
+  for (let index = 0; index < count; index++) {
+    const clearBytes = map.bytesOfClearData[index];
+    const protectedBytes = map.bytesOfProtectedData[index];
+    if (
+      clearBytes === undefined ||
+      !Number.isInteger(clearBytes) ||
+      clearBytes < 0 ||
+      clearBytes > 0xffff
+    ) {
+      throw new LocmafError(
+        `invalid LOCMAF sample subsampleMap: bytesOfClearData[${index}] must be an integer in 0-65535, got ${String(clearBytes)}`,
+      );
+    }
+    if (
+      protectedBytes === undefined ||
+      !Number.isInteger(protectedBytes) ||
+      protectedBytes < 0 ||
+      protectedBytes > 0xffff_ffff
+    ) {
+      throw new LocmafError(
+        `invalid LOCMAF sample subsampleMap: bytesOfProtectedData[${index}] must be an integer in 0-4294967295, got ${String(protectedBytes)}`,
+      );
+    }
+    if (clearBytes === 0 && protectedBytes === 0) {
+      throw new LocmafError(
+        `invalid LOCMAF sample subsampleMap: subsample ${index} must not have both clear and protected lengths zero`,
+      );
+    }
+    total += clearBytes + protectedBytes;
+    if (total > sampleLength) {
+      throw new LocmafError(
+        `invalid LOCMAF sample subsampleMap: subsample lengths exceed sample length ${sampleLength}`,
+      );
+    }
+    bytesOfClearData.push(clearBytes);
+    bytesOfProtectedData.push(protectedBytes);
+  }
+  if (total !== sampleLength) {
+    throw new LocmafError(
+      `invalid LOCMAF sample subsampleMap: subsample lengths total ${total}, expected sample length ${sampleLength}`,
+    );
+  }
+  return { counts: [count], bytesOfClearData, bytesOfProtectedData };
 }

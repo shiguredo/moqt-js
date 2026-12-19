@@ -155,7 +155,7 @@ import {
   decodeLocmafVideoObject,
   isLocmafTrack,
 } from "./subscriberLocmaf";
-import { parseClearKeys } from "../shaka-player/utils/clearKey";
+import { parseClearKeyEntries, type ClearKeyEntry } from "../utils/clearKey";
 
 // 通常は cache からの FETCH か配信の一時停止解除で届く。どちらも届かないときだけ、
 // 既定の取得期限 (5 秒) 内に新しい Group が届く余裕を残して 1 回要求する。
@@ -290,20 +290,22 @@ export function decodeSubscriberCatalogPayload(payload: Uint8Array): SubscriberC
   return { kind: "full", catalog: message };
 }
 
-/** 画面の ClearKey 入力の解釈結果 */
+/** 接続設定の ClearKey 行入力の解釈結果 */
 export type SubscriberClearKeysResult =
   | { readonly ok: true; readonly clearKeys: ClearKeyMap }
   | { readonly ok: false; readonly message: string };
 
 /**
- * 画面の ClearKey 入力 (KID:KEY を 1 行に 1 組) を ClearKeyMap へ変換する
+ * 接続設定の ClearKey 行入力 (KID と content key の組) を ClearKeyMap へ変換する
  *
  * 形式の誤りは例外にせず結果で返し、購読の開始前に画面のエラーとして示せるようにする。
- * 鍵の値はエラーメッセージに含めない (`parseClearKeys` の契約)。
+ * 鍵の値はエラーメッセージに含めない (`parseClearKeyEntries` の契約)。
  */
-export function resolveSubscriberClearKeys(input: string): SubscriberClearKeysResult {
+export function resolveSubscriberClearKeys(
+  entries: readonly ClearKeyEntry[],
+): SubscriberClearKeysResult {
   try {
-    return { ok: true, clearKeys: parseClearKeys(input) };
+    return { ok: true, clearKeys: parseClearKeyEntries(entries) };
   } catch (error) {
     return {
       ok: false,
@@ -313,12 +315,12 @@ export function resolveSubscriberClearKeys(input: string): SubscriberClearKeysRe
 }
 
 /**
- * 購読の開始前に画面の ClearKey 入力を解釈する
+ * 購読の開始前に接続設定の ClearKey 入力を解釈する
  *
  * 形式が誤っている場合は画面のエラー表示だけを更新し、null を返して接続へ進ませない。
  */
 export function resolveStartClearKeys(instance: sub.SubscriberInstance): ClearKeyMap | null {
-  const result = resolveSubscriberClearKeys(instance.clearKeysText.value);
+  const result = resolveSubscriberClearKeys(settings.clearKeyEntries.value);
   if (!result.ok) {
     instance.status.value = "error";
     instance.statusMessage.value = `Failed: ${result.message}`;
@@ -3767,7 +3769,7 @@ export function useSubscriber(
     )
       return;
 
-    // ClearKey の入力形式は接続の前に確かめる。誤りは画面のエラーとして示し、
+    // 接続設定の ClearKey の入力形式は接続の前に確かめる。誤りは画面のエラーとして示し、
     // 接続や既存のセッションへは触らない。鍵の値はエラーメッセージに含めない
     const clearKeys = resolveStartClearKeys(instance);
     if (clearKeys === null) return;

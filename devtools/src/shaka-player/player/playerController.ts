@@ -5,7 +5,7 @@ import type {
   ShakaStats,
   ShakaVariantTrack,
 } from "../shaka";
-import type { ClearKeyMap } from "../utils/clearKey";
+import type { ClearKeyMap } from "../../utils/clearKey";
 import { formatShakaError } from "../utils/error";
 
 export interface PlayerCallbacks {

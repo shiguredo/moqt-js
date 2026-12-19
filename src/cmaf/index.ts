@@ -23,6 +23,7 @@ export type {
   CmafPlaybackCodec,
   CmafPlaybackHeader,
   CmafPlaybackProtection,
+  CmafProtectionOptions,
   CmafTrackConfig,
   CmafVideoConfig,
 } from "./types";

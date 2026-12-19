@@ -35,9 +35,19 @@ import type {
   VideoSourceType,
 } from "../types";
 import type { CmsfCatalog, CmsfCatalogTrack } from "../../../src/cmsf/index.ts";
-import type { CmafTrackInfo } from "../../../src/locmaf/index.ts";
+import type { CmafTrackInfo, LocmafSampleCencInput } from "../../../src/locmaf/index.ts";
+import {
+  clearKeyIdToHex,
+  createVideoCencSubsampleMapper,
+  importCencEncryptionKey,
+  type CencSubsampleMapper,
+  type VideoCencSubsampleCodec,
+} from "../../../src/cenc/index.ts";
 import { createDummyVideoStream } from "../webcodecs-devtools/utils/dummyVideo";
-import { createDummyAudioStream } from "../webcodecs-devtools/utils/dummyAudio";
+import {
+  createDummyAudioStream,
+  type ToneAudioLevel,
+} from "../webcodecs-devtools/utils/dummyAudio";
 import { readAllAudioSamples } from "../utils/audioLevel";
 import { AudioLevelTimeline } from "../utils/audioLevelTimeline";
 import { AudioTimestampClock } from "../../../src/audioTimestampClock";
@@ -83,10 +93,13 @@ import { shouldSendAudioAsDatagram } from "../utils/audioDelivery";
 import {
   createLocmafMediaEncoderState,
   encodeLocmafMediaSample,
+  encryptLocmafSample,
   resolveLocmafAudioDefaultDuration,
   resolveLocmafVideoDefaultDuration,
   type LocmafMediaEncoderState,
 } from "../utils/locmafPublisher";
+import { LocmafEncryptionQueue } from "../utils/locmafEncryptionQueue";
+import { resolvePublisherClearKey, type ClearKeyEntry } from "../utils/clearKey";
 import { shouldRequestKeyFrame } from "../utils/keyframeInterval";
 import {
   appendMessageEventEntry,
@@ -134,11 +147,44 @@ const LOCMAF_TRACK_ID = 1;
 const EMPTY_PROPERTIES = new Uint8Array(0);
 
 /**
+ * LOCMAF の ClearKey (cenc) で使う per-sample IV の長さ (バイト)
+ *
+ * 8 バイトの乱数 IV をサンプルごとに独立生成すると、同一鍵での衝突確率が
+ * 長時間の配信で無視できなくなる。衝突すると AES-CTR の鍵ストリームが再利用される
+ * ため、16 バイトの乱数 IV を使う。
+ */
+const LOCMAF_CLEARKEY_PER_SAMPLE_IV_SIZE = 16 as const;
+
+/** LOCMAF の catalog で ClearKey の contentProtection を参照する refID */
+const CLEARKEY_CONTENT_PROTECTION_REF_ID = "clearkey";
+
+/**
+ * LOCMAF の track を暗号化する ClearKey の設定
+ *
+ * trackInfo の tenc が示す per-sample IV の長さは、この設定を渡すときに
+ * LOCMAF_CLEARKEY_PER_SAMPLE_IV_SIZE と一致させている。
+ */
+interface LocmafTrackEncryption {
+  readonly key: CryptoKey;
+  readonly ivSize: 8 | 16;
+}
+
+/**
  * LOCMAF 配信の track ごとの状態
  */
 interface LocmafPublishTrackState {
   /** 対象 track の CMAF Header 情報 */
   readonly trackInfo: CmafTrackInfo;
+  /** ClearKey で暗号化する場合の鍵。保護しない track では null */
+  readonly encryption: LocmafTrackEncryption | null;
+  /**
+   * 映像の subsample 範囲を生成する mapper
+   *
+   * 映像の subsample 暗号化を行う場合だけ設定する。音声と平文の track では null。
+   */
+  readonly subsampleMapper: CencSubsampleMapper | null;
+  /** 符号化・暗号化・解析の失敗後は、同じ配信でそれ以降の sample を送らない */
+  failed: boolean;
   /** LOCMAF のエンコード状態。Object を送るたびに次の状態へ進める */
   encoder: LocmafMediaEncoderState;
   /** duration が null のときのフォールバック (track timescale 単位) */
@@ -589,6 +635,16 @@ export interface PublisherLocmafVideoInit {
 }
 
 /**
+ * LOCMAF の Publisher が ClearKey で暗号化するときの KID 情報
+ */
+export interface PublisherLocmafClearKeyProtection {
+  /** tenc.default_KID (16 バイト) */
+  readonly defaultKID: Uint8Array;
+  /** catalog の contentProtections に載せる defaultKID の UUID 表記 */
+  readonly defaultKIDUuid: string;
+}
+
+/**
  * LOCMAF の CMSF catalog を組み立てる
  *
  * 音声 / 映像 track の packaging を "locmaf" にした CMSF catalog を作り、各 track の
@@ -602,18 +658,47 @@ export interface PublisherLocmafVideoInit {
  *
  * 返す catalog は CMSF の検証にも通す。映像トラックと音声トラックのどちらか一方だけでも
  * よい (存在する track の Header だけを initDataList に載せる)。
+ * `clearKey` を渡すと、音声 / 映像の CMAF Header に cenc の保護ボックスと tenc.default_KID を
+ * 書き、catalog に ClearKey の contentProtections と track の contentProtectionRefIDs を
+ * 追加する (draft-ietf-moq-cmsf-02 §5.2 / §5.3 / §5.4)。CMSF §5.4 は `laURL` と `pssh` を
+ * SHOULD とするが、raw key を指定するクライアント向けに refID・scheme・
+ * drmSystem.systemID・defaultKID を生成し、laURL と pssh は生成しない。
  */
 export function buildPublisherLocmafCatalog(
   options: PublisherCatalogOptions,
   videoInit?: PublisherLocmafVideoInit,
+  clearKey: PublisherLocmafClearKeyProtection | null = null,
 ): PublisherLocmafCatalogResult {
+  if (
+    clearKey !== null &&
+    clearKeyIdToHex(clearKey.defaultKID) !==
+      clearKey.defaultKIDUuid.replaceAll("-", "").toLowerCase()
+  ) {
+    throw new Error("ClearKey defaultKID and defaultKIDUuid must identify the same key ID");
+  }
   const builtTracks = buildPublisherCatalogTracks({ ...options, packaging: "locmaf" });
-  const tracks =
+  const videoAdjustedTracks =
     videoInit === undefined
       ? builtTracks.tracks
       : builtTracks.tracks.map((track) =>
           track.role === "video" ? { ...track, codec: videoInit.codecString } : track,
         );
+  const tracks =
+    clearKey === null
+      ? videoAdjustedTracks
+      : videoAdjustedTracks.map((track) =>
+          track.packaging === "locmaf"
+            ? { ...track, contentProtectionRefIDs: [CLEARKEY_CONTENT_PROTECTION_REF_ID] }
+            : track,
+        );
+  const protection =
+    clearKey === null
+      ? undefined
+      : {
+          scheme: "cenc" as const,
+          defaultKID: clearKey.defaultKID,
+          defaultPerSampleIvSize: LOCMAF_CLEARKEY_PER_SAMPLE_IV_SIZE,
+        };
   const initDataList: InitDataEntry[] = [];
   let videoTrackInfo: CmafTrackInfo | null = null;
   let audioTrackInfo: CmafTrackInfo | null = null;
@@ -634,6 +719,7 @@ export function buildPublisherLocmafCatalog(
         sampleRate: audioOptions.sampleRate,
         channelCount: audioOptions.channels,
       },
+      ...(protection === undefined ? {} : { protection }),
     });
     audioTrackInfo = header.trackInfo;
     initDataList.push({
@@ -654,6 +740,7 @@ export function buildPublisherLocmafCatalog(
         height: videoOptions.height,
         ...(videoInit === undefined ? {} : { description: videoInit.description }),
       },
+      ...(protection === undefined ? {} : { protection }),
     });
     videoTrackInfo = header.trackInfo;
     initDataList.push({
@@ -666,6 +753,18 @@ export function buildPublisherLocmafCatalog(
     version: MSF_VERSION,
     tracks: tracks.map((track) => track as CmsfCatalogTrack),
     initDataList,
+    ...(clearKey === null
+      ? {}
+      : {
+          contentProtections: [
+            {
+              refID: CLEARKEY_CONTENT_PROTECTION_REF_ID,
+              defaultKID: [clearKey.defaultKIDUuid],
+              scheme: "cenc" as const,
+              drmSystem: { systemID: CMSF.CMSF_CLEARKEY_SYSTEM_ID },
+            },
+          ],
+        }),
   };
   const bytes = CMSF.encodeCmsfCatalog(catalog);
   return { catalog, bytes, videoTrackInfo, audioTrackInfo };
@@ -693,7 +792,8 @@ export function encodePublisherCatalog(catalog: Catalog | CmsfCatalog): Uint8Arr
  * LOCMAF 配信の track 状態を作る
  *
  * 映像 / 音声のどちらも CMAF Header が無ければ null を返す。audioTrackInfo があるのに
- * audioFormat が無いのは配信の組み立てとして不正なので throw する。
+ * audioFormat が無い場合、または ClearKey で暗号化する映像 track に subsample mapper が
+ * 無い場合は配信の組み立てとして不正なので throw する。
  */
 function createLocmafPublishState(
   videoTrackInfo: CmafTrackInfo | null,
@@ -701,16 +801,39 @@ function createLocmafPublishState(
   framerate: number,
   audioCodec: AudioCodecType,
   audioFormat: AudioFormat | null,
+  encryptionKey: CryptoKey | null,
+  videoSubsampleMapper: CencSubsampleMapper | null = null,
 ): LocmafPublishState | null {
   if (videoTrackInfo === null && audioTrackInfo === null) return null;
+  const resolveEncryption = (trackInfo: CmafTrackInfo): LocmafTrackEncryption | null => {
+    if (encryptionKey === null) return null;
+    const ivSize = trackInfo.tenc?.defaultPerSampleIvSize;
+    if (
+      trackInfo.tenc === undefined ||
+      !trackInfo.tenc.defaultIsProtected ||
+      (ivSize !== 8 && ivSize !== 16)
+    ) {
+      throw new Error(
+        "LOCMAF ClearKey encryption requires a protected CMAF track with an 8 or 16 byte per-sample IV",
+      );
+    }
+    return { key: encryptionKey, ivSize };
+  };
   let audio: LocmafPublishTrackState | null = null;
   if (audioTrackInfo !== null) {
     if (audioFormat === null) throw new Error("LOCMAF audio track requires an audio format");
     audio = {
       trackInfo: audioTrackInfo,
+      encryption: resolveEncryption(audioTrackInfo),
+      subsampleMapper: null,
+      failed: false,
       encoder: createLocmafMediaEncoderState(),
       defaultDuration: resolveLocmafAudioDefaultDuration(audioCodec, audioFormat.sampleRate),
     };
+  }
+  const videoEncryption = videoTrackInfo === null ? null : resolveEncryption(videoTrackInfo);
+  if (videoEncryption !== null && videoSubsampleMapper === null) {
+    throw new Error("LOCMAF ClearKey video encryption requires a per-codec subsample mapper");
   }
   return {
     video:
@@ -718,6 +841,9 @@ function createLocmafPublishState(
         ? null
         : {
             trackInfo: videoTrackInfo,
+            encryption: videoEncryption,
+            subsampleMapper: videoEncryption === null ? null : videoSubsampleMapper,
+            failed: false,
             encoder: createLocmafMediaEncoderState(),
             defaultDuration: resolveLocmafVideoDefaultDuration(framerate),
           },
@@ -736,6 +862,34 @@ interface PublisherCatalogForPublishing {
 }
 
 /**
+ * LOCMAF の映像暗号化に使う subsample mapper を作る
+ *
+ * 暗号化しない場合と映像トラックが無い場合は null を返す。映像 codec が
+ * VP9 / AV1 / H.265 以外、または H.265 で必要な hvcC が無い場合は例外にする。
+ * codec ごとの解析器は sequence header や参照フレームの状態を持つため、配信ごとに
+ * 新しい mapper を作る。
+ */
+function createLocmafVideoSubsampleMapper(
+  options: PublisherCatalogOptions,
+  encryptionKey: CryptoKey | null,
+  videoInit?: PublisherLocmafVideoInit,
+): CencSubsampleMapper | null {
+  if (encryptionKey === null || options.video === undefined) {
+    return null;
+  }
+  const codec = options.video.codec;
+  if (!isLocmafVideoCodec(codec)) {
+    throw new Error(
+      `LOCMAF ClearKey video encryption does not support video codec '${codec}'; supported codecs are VP9, AV1, and H.265`,
+    );
+  }
+  return createVideoCencSubsampleMapper(
+    codec,
+    videoInit?.description === undefined ? {} : { description: videoInit.description },
+  );
+}
+
+/**
  * 設定から配信開始時に送る catalog と payload を用意する
  *
  * LOC では MSF catalog を作り、LOCMAF では CMSF catalog と CMAF Header の track 情報を
@@ -747,9 +901,16 @@ function preparePublisherCatalogForPublishing(
   audioCodec: AudioCodecType,
   audioFormat: AudioFormat | null,
   videoInit?: PublisherLocmafVideoInit,
+  clearKey: PublisherLocmafClearKeyProtection | null = null,
+  encryptionKey: CryptoKey | null = null,
 ): PublisherCatalogForPublishing {
   if (options.packaging === "locmaf") {
-    const locmaf = buildPublisherLocmafCatalog(options, videoInit);
+    const locmaf = buildPublisherLocmafCatalog(options, videoInit, clearKey);
+    const videoSubsampleMapper = createLocmafVideoSubsampleMapper(
+      options,
+      encryptionKey,
+      videoInit,
+    );
     return {
       catalog: locmaf.catalog,
       payload: locmaf.bytes,
@@ -760,6 +921,8 @@ function preparePublisherCatalogForPublishing(
         framerate,
         audioCodec,
         audioFormat,
+        encryptionKey,
+        videoSubsampleMapper,
       ),
     };
   }
@@ -769,6 +932,40 @@ function preparePublisherCatalogForPublishing(
     payload: encodeCatalog(catalog),
     packaging: "loc",
     locmafState: null,
+  };
+}
+
+/**
+ * Publisher の LOCMAF 暗号化に使う ClearKey の設定を解決する
+ *
+ * packaging が locmaf でない場合と KID を選んでいない場合は暗号化しない (どちらも null)。
+ * KID を選んでいるときは画面の ClearKey の行を検証し、選んだ KID の鍵を import する。
+ * 行の形式が不正なら例外にする。例外のメッセージには鍵の値を含めない。
+ */
+async function resolvePublisherLocmafEncryption(
+  packaging: PublisherPackaging,
+  selectedKeyId: string,
+  entries: readonly ClearKeyEntry[],
+): Promise<{
+  readonly protection: PublisherLocmafClearKeyProtection | null;
+  readonly encryptionKey: CryptoKey | null;
+}> {
+  if (packaging !== "locmaf" || selectedKeyId === "") {
+    return { protection: null, encryptionKey: null };
+  }
+  const resolved = resolvePublisherClearKey(entries, selectedKeyId);
+  if (!resolved.ok) {
+    throw new Error(resolved.message);
+  }
+  if (resolved.clearKey === null) {
+    return { protection: null, encryptionKey: null };
+  }
+  return {
+    protection: {
+      defaultKID: resolved.clearKey.defaultKID,
+      defaultKIDUuid: resolved.clearKey.defaultKIDUuid,
+    },
+    encryptionKey: await importCencEncryptionKey(resolved.clearKey.contentKey),
   };
 }
 
@@ -823,7 +1020,7 @@ export function resolveAudioPublishable(audioSource: AudioSourceType): boolean {
  * H.264 は CMAF Header の生成が未対応である。そのため devtools の LOCMAF 配信では
  * VP9 / AV1 / H.265 を受理する。
  */
-export function isLocmafVideoCodec(codec: CodecType): boolean {
+export function isLocmafVideoCodec(codec: CodecType): codec is VideoCencSubsampleCodec {
   return codec === "vp9" || codec === "av1" || codec === "h265";
 }
 
@@ -904,14 +1101,14 @@ function assertPublisherTrackSetup(
  * LOCMAF のサンプルを Object にできなかったときのエラーを画面とログへ出す
  *
  * WebCodecs の出力 callback から例外を投げると、EncoderWrapper のエラー経路に
- * 乗らずに未処理の例外になる。LOCMAF のサンプル / 状態の不整合はここで受け止め、
- * 配信の状態をエラーにして理由を見せる。
+ * 乗らずに未処理の例外になる。LOCMAF のサンプル / 状態の不整合や暗号化の失敗は
+ * ここで受け止め、配信の状態をエラーにして理由を見せる。
  */
-function reportLocmafEncodingError(track: "video" | "audio", error: unknown): void {
+function reportLocmafSampleError(track: "video" | "audio", error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  console.error(`LOCMAF ${track} encoding error: ${message}`);
+  console.error(`LOCMAF ${track} sample processing error: ${message}`);
   pub.pubStatus.value = "error";
-  pub.pubStatusMessage.value = `LOCMAF ${track} encoding error: ${message}`;
+  pub.pubStatusMessage.value = `LOCMAF ${track} sample processing error: ${message}`;
 }
 
 /**
@@ -1088,6 +1285,7 @@ export interface LocmafVideoSendPlan {
  * @param state - LOCMAF のエンコード状態。変更しない
  * @param trackInfo - 対象 track の CMAF Header 情報
  * @param defaultDuration - chunk.duration が null のときの duration (track timescale 単位)
+ * @param cenc - ClearKey (cenc) で暗号化した sample の per-sample IV
  */
 export function buildLocmafVideoSendPlan(
   location: { groupId: number; objectId: number },
@@ -1095,6 +1293,7 @@ export function buildLocmafVideoSendPlan(
   state: LocmafMediaEncoderState,
   trackInfo: CmafTrackInfo,
   defaultDuration: number,
+  cenc?: LocmafSampleCencInput,
 ): LocmafVideoSendPlan {
   const allocation = allocateObjectSendLocation(location, chunk.type === "key");
   const encoded = encodeLocmafMediaSample(
@@ -1104,6 +1303,7 @@ export function buildLocmafVideoSendPlan(
       type: chunk.type,
       timestamp: chunk.timestamp,
       duration: chunk.duration,
+      ...(cenc === undefined ? {} : { cenc }),
     },
     { trackInfo, defaultDuration },
     allocation.objectId === 0,
@@ -1938,6 +2138,34 @@ export async function startEventPublisherAndAnnounceNamespace(
   return "started";
 }
 
+/**
+ * 暗号化待ちの LOCMAF track を現在の配信として送信・エラー報告してよいか
+ *
+ * Publisher の同一性、state、停止状態、packaging、track 状態、失敗フラグをまとめて
+ * 判定する。hook の閉包内の値は video / audio のラッパーが渡し、この純関数で条件を
+ * テストできるようにする。
+ */
+export function isCurrentLocmafTrackState<T>(state: {
+  readonly currentPublisher: Publisher | null;
+  readonly publisherInstance: Publisher;
+  readonly isStopping: boolean;
+  readonly sendingStopped: boolean;
+  readonly packaging: PublisherPackaging;
+  readonly currentTrackState: T | null;
+  readonly trackState: T;
+  readonly failed: boolean;
+}): boolean {
+  return (
+    state.currentPublisher === state.publisherInstance &&
+    state.publisherInstance.state === "active" &&
+    !state.isStopping &&
+    !state.sendingStopped &&
+    state.packaging === "locmaf" &&
+    state.currentTrackState === state.trackState &&
+    !state.failed
+  );
+}
+
 export function usePublisher() {
   /**
    * 音声設定に従って音声のストリームを用意し、取れた音の形式を返す
@@ -2374,37 +2602,24 @@ export function usePublisher() {
     }
   }
 
-  function handleEncodedChunk(chunk: EncodedChunkData, fromInitBuffer = false): void {
-    // 送信を止めた後に届いた出力は送らない (Encoder を閉じた後も emit 済みの出力は届き得る)。
-    // 対応する記録が無い出力も送らない (配信を始める前の出力、記録を消した後の出力)
-    if (!fromInitBuffer) {
-      if (!shouldSendEncodedChunk(encodeState.records, encodeState.generation, chunk.timestamp)) {
-        return;
-      }
-    }
-
-    const publisherInstance = pub.publisher.value;
-    if (!publisherInstance || publisherInstance.state !== "active") return;
-    if (locmafHevcInit !== null) {
-      enqueueLocmafHevcChunk(chunk);
-      return;
-    }
-
-    pub.chunksEncoded.value++;
-    const publishTimingStats = pub.publishTimingStats.value;
-    const encodedAtMs = performance.now();
-    publishTimingStats.recordEncoded(chunk.timestamp, encodedAtMs);
-    if (encodedAtMs - pub.publishTimingUpdatedAtMs.value >= PUBLISH_TIMING_UPDATE_INTERVAL_MS) {
-      pub.publishTimingUpdatedAtMs.value = encodedAtMs;
-      pub.publishTiming.value = publishTimingStats.snapshot(encodedAtMs);
-    }
-
-    // 送信する Object の内容 (Group / Object ID・payload・Properties・優先度) を組み立てる。
-    // LOCMAF では wallclock の TIMESTAMP を使わないため、壁時計への換算は LOC の経路でだけ行う
+  /**
+   * エンコード済みの映像 chunk を LOCMAF / LOC の Object にして送る
+   *
+   * 送信する Object の内容 (Group / Object ID・payload・Properties・優先度) を組み立てる。
+   * LOCMAF では wallclock の TIMESTAMP を使わないため、壁時計への換算は LOC の経路でだけ
+   * 行う。ClearKey で暗号化した sample では cenc に per-sample IV を載せる。
+   */
+  function sendEncodedVideoChunk(
+    publisherInstance: Publisher,
+    chunk: EncodedChunkData,
+    publishTimingStats: PublishTimingStats,
+    cenc?: LocmafSampleCencInput,
+  ): void {
     let plan: ObjectSendPlan;
     if (publisherPackaging === "locmaf") {
       const videoState = locmafPublishState?.video ?? null;
       if (videoState === null) return;
+      if (videoState.failed) return;
       try {
         const locmafPlan = buildLocmafVideoSendPlan(
           { groupId: pub.pubCurrentGroup.value, objectId: pub.pubCurrentObjectId.value },
@@ -2412,11 +2627,13 @@ export function usePublisher() {
           videoState.encoder,
           videoState.trackInfo,
           videoState.defaultDuration,
+          cenc,
         );
         videoState.encoder = locmafPlan.nextState;
         plan = locmafPlan.plan;
       } catch (error) {
-        reportLocmafEncodingError("video", error);
+        videoState.failed = true;
+        reportLocmafSampleError("video", error);
         return;
       }
     } else {
@@ -2465,6 +2682,81 @@ export function usePublisher() {
       });
 
     pub.objectsSent.value++;
+  }
+
+  /**
+   * 暗号化待ちの LOCMAF 映像の送信を、今の配信のものとして続けてよいか
+   */
+  function isCurrentLocmafVideoState(
+    publisherInstance: Publisher,
+    videoState: LocmafPublishTrackState,
+  ): boolean {
+    return isCurrentLocmafTrackState({
+      currentPublisher: pub.publisher.value,
+      publisherInstance,
+      isStopping: pub.isStopping.value,
+      sendingStopped: pub.sendingStopped.value,
+      packaging: publisherPackaging,
+      currentTrackState: locmafPublishState?.video ?? null,
+      trackState: videoState,
+      failed: videoState.failed,
+    });
+  }
+
+  function handleEncodedChunk(chunk: EncodedChunkData, fromInitBuffer = false): void {
+    // 送信を止めた後に届いた出力は送らない (Encoder を閉じた後も emit 済みの出力は届き得る)。
+    // 対応する記録が無い出力も送らない (配信を始める前の出力、記録を消した後の出力)
+    if (!fromInitBuffer) {
+      if (!shouldSendEncodedChunk(encodeState.records, encodeState.generation, chunk.timestamp)) {
+        return;
+      }
+    }
+
+    const publisherInstance = pub.publisher.value;
+    if (!publisherInstance || publisherInstance.state !== "active") return;
+    if (locmafHevcInit !== null) {
+      enqueueLocmafHevcChunk(chunk);
+      return;
+    }
+
+    pub.chunksEncoded.value++;
+    const publishTimingStats = pub.publishTimingStats.value;
+    const encodedAtMs = performance.now();
+    publishTimingStats.recordEncoded(chunk.timestamp, encodedAtMs);
+    if (encodedAtMs - pub.publishTimingUpdatedAtMs.value >= PUBLISH_TIMING_UPDATE_INTERVAL_MS) {
+      pub.publishTimingUpdatedAtMs.value = encodedAtMs;
+      pub.publishTiming.value = publishTimingStats.snapshot(encodedAtMs);
+    }
+
+    const videoState = publisherPackaging === "locmaf" ? (locmafPublishState?.video ?? null) : null;
+    if (videoState !== null && videoState.encryption !== null) {
+      const encryption = videoState.encryption;
+      locmafVideoSendQueue.enqueue({
+        isCurrent: () => isCurrentLocmafVideoState(publisherInstance, videoState),
+        encrypt: async () => {
+          if (videoState.subsampleMapper === null) {
+            throw new Error("LOCMAF ClearKey video encryption requires a subsample mapper");
+          }
+          const subsamples = videoState.subsampleMapper.subsamples(chunk.data);
+          return encryptLocmafSample(encryption.key, encryption.ivSize, chunk.data, subsamples);
+        },
+        send: (encrypted) => {
+          sendEncodedVideoChunk(
+            publisherInstance,
+            { ...chunk, data: encrypted.data },
+            publishTimingStats,
+            encrypted.cenc,
+          );
+        },
+        onError: (error) => {
+          videoState.failed = true;
+          reportLocmafSampleError("video", error);
+        },
+      });
+      return;
+    }
+
+    sendEncodedVideoChunk(publisherInstance, chunk, publishTimingStats);
   }
 
   async function processAudioFrames(): Promise<void> {
@@ -2743,6 +3035,9 @@ export function usePublisher() {
   // LOCMAF 配信の状態。LOC のときは null で、映像 / 音声のハンドラは LOC 経路を通る
   let publisherPackaging: PublisherPackaging = "loc";
   let locmafPublishState: LocmafPublishState | null = null;
+  // ClearKey で暗号化した LOCMAF Object の送信順を保つキュー
+  const locmafVideoSendQueue = new LocmafEncryptionQueue();
+  const locmafAudioSendQueue = new LocmafEncryptionQueue();
   // LOCMAF H.265 の hvcC を最初のキーフレームから得るまで catalog を遅らせる間の状態。
   let locmafHevcInit: LocmafHevcInitState | null = null;
 
@@ -2759,6 +3054,10 @@ export function usePublisher() {
     }
     publisherPackaging = "loc";
     locmafPublishState = null;
+    // 暗号化待ちの Object は古い publisher のものとして後で破棄される。新しい配信の
+    // 順序待ちに持ち越さない
+    locmafVideoSendQueue.reset();
+    locmafAudioSendQueue.reset();
   }
 
   /**
@@ -2795,29 +3094,35 @@ export function usePublisher() {
     pub.eventMessagesSent.value = 0;
   }
 
-  function handleAudioEncodedChunk(chunk: AudioEncodedChunkData): void {
-    // キューに溜まっている音声の長さを測り、この chunk が覆う最初の投入の timestamp を
-    // 受け取る。送らない chunk でも測るため、送信の可否より先に記録する
-    // (src/audioPublishCatchUp.ts)
-    const { timestampMicros, generation: encodedGeneration } =
-      pub.audioCatchUp.value.recordEncodedChunk({
-        timestampMicros: chunk.timestamp,
-        durationMicros: chunk.duration,
-        nowMs: performance.now(),
-      });
-    // 送信を止めた後に届いた出力は送らない。対応する記録が無い出力も送らない
-    // 送らない出力でも description は失わない (次に送る Object で載せる)
-    if (chunk.description !== undefined && chunk.description.length > 0) {
-      pendingAudioConfig = chunk.description;
-    }
-    if (timestampMicros === null || encodedGeneration !== encodeState.generation) return;
-    // フレームを捨てると、符号化の出力の timestamp は投入したフレームの timestamp より
-    // 古くなる。LOC TIMESTAMP と Audio Level は、送るサンプルの取得時刻で引く
-    const capturedTimestampMicros = timestampMicros;
-    const audioPublisherInstance = pub.audioPublisher.value;
-    if (!audioPublisherInstance || audioPublisherInstance.state !== "active") return;
-    pub.audioChunksEncoded.value++;
+  /**
+   * LOCMAF / LOC の音声 chunk を送信するときの入力
+   */
+  interface SendAudioEncodedChunkOptions {
+    readonly publisherInstance: Publisher;
+    readonly chunk: AudioEncodedChunkData;
+    readonly capturedTimestampMicros: number;
+    readonly audioLevel: ToneAudioLevel;
+    readonly audioConfig: Uint8Array | undefined;
+    readonly locTimestampMicros: bigint;
+    readonly cenc?: LocmafSampleCencInput;
+  }
 
+  /**
+   * LOCMAF / LOC の音声 chunk を Object にして送る
+   *
+   * Group の割り当てと送信、Audio Level / Audio Config / TIMESTAMP の LOC Properties の
+   * 組み立てを行う。ClearKey で暗号化した sample では cenc に per-sample IV を載せる。
+   */
+  function sendAudioEncodedChunk(options: SendAudioEncodedChunkOptions): void {
+    const {
+      publisherInstance,
+      chunk,
+      capturedTimestampMicros,
+      audioLevel,
+      audioConfig,
+      locTimestampMicros,
+      cenc,
+    } = options;
     // LOC draft-ietf-moq-loc-05 §4.1 (Application with one audio track):
     // 音声 chunk 1 つ = Object 1 つ = Group 1 つ。2 つ目以降は Group を進め、
     // Object ID は常に 0 にする (ライブラリの allocateAudioObject と同じ規則)
@@ -2831,38 +3136,9 @@ export function usePublisher() {
       noteGroupId(allocation.state.groupId);
     }
 
-    // LOC Audio Level (draft-ietf-moq-loc-05 §2.3.3.2) は RFC 6464 §3 に従い、
-    // chunk が符号化するサンプル列の RMS から -dBov を求める。符号化へ渡したときに
-    // 記録したサンプルのうち、chunk の時間の範囲に重なる分を使う (processAudioFrames)
-    const audioLevel = pub.audioLevelTimeline.value.levelFor(
-      capturedTimestampMicros,
-      chunk.duration,
-    );
-    // 配信側のメーターに、直近に送った LOC Audio Level を出す
-    pub.audioMeterLevel.value = audioLevel;
-
-    // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config): AAC の AudioSpecificConfig は
-    // 同じ値を毎 Object 送らない
-    const {
-      config: audioConfig,
-      next: nextAudioConfig,
-      resendNext,
-    } = resolveAudioConfigToSend(
-      pub.lastSentAudioConfig.value,
-      selectCodecDescription(chunk.description, pendingAudioConfig),
-      pub.audioConfigResendRequested.value,
-    );
-    pub.lastSentAudioConfig.value = nextAudioConfig;
-    pub.audioConfigResendRequested.value = resendNext;
-    // 解決に使った保留値は消す (次に同じ値を載せない)
-    pendingAudioConfig = null;
-
     // TIMESTAMP は Unix epoch マイクロ秒 (壁時計) で送る (draft-ietf-moq-loc-05 §2.3.1.1)。
     // `AudioData.timestamp` は壁時計ではないため、読み出した壁時計との差の
     // 最小値で原点を合わせる。まだ観測が無いときだけ従来の換算へ落とす
-    const locTimestampMicros =
-      pub.audioTimestampClock.value.apply(capturedTimestampMicros) ??
-      LOC.toUnixEpochMicroseconds(BigInt(capturedTimestampMicros), performance.timeOrigin);
     let properties = LOC.encodeAudioProperties({
       timestamp: locTimestampMicros,
       audioLevel,
@@ -2876,6 +3152,7 @@ export function usePublisher() {
     if (publisherPackaging === "locmaf") {
       const audioState = locmafPublishState?.audio ?? null;
       if (audioState === null) return;
+      if (audioState.failed) return;
       try {
         const locmafSample = encodeLocmafMediaSample(
           audioState.encoder,
@@ -2884,6 +3161,7 @@ export function usePublisher() {
             type: chunk.type,
             timestamp: chunk.timestamp,
             duration: chunk.duration,
+            ...(cenc === undefined ? {} : { cenc }),
           },
           {
             trackInfo: audioState.trackInfo,
@@ -2895,7 +3173,8 @@ export function usePublisher() {
         payload = locmafSample.payload;
         properties = EMPTY_PROPERTIES;
       } catch (error) {
-        reportLocmafEncodingError("audio", error);
+        audioState.failed = true;
+        reportLocmafSampleError("audio", error);
         return;
       }
     }
@@ -2951,7 +3230,7 @@ export function usePublisher() {
         // 64〜67 ms から 120〜122 ms へ上がった。位置の順序で除く案でも改善しなかったため、
         // 続けて送る (docs/archive/playout/AUDIO_PLAYOUT_LATENCY.md)
         for (let copy = 0; copy < sendCopyPlan.copies; copy++) {
-          void audioPublisherInstance.sendDatagram(sendParams);
+          void publisherInstance.sendDatagram(sendParams);
           pub.audioBytesSent.value += sendCopyPlan.bytesPerCopy;
         }
         // 送信の遅れを記録する。送信の完了を待たず、投入の直後を記録する
@@ -2994,7 +3273,7 @@ export function usePublisher() {
       // 音声は 1 Object = 1 Group なので、この Object で Subgroup を閉じる
       // (draft-ietf-moq-transport-23 §11.3.2)。sendDatagram には渡さない
       // (構造的部分型で通ってしまい、Datagram では読まれないフィールドになるため)
-      sendResult = audioPublisherInstance.sendObject({ ...sendParams, endOfSubgroup: true });
+      sendResult = publisherInstance.sendObject({ ...sendParams, endOfSubgroup: true });
     } catch (error) {
       console.error("Failed to send audio object:", error);
       return;
@@ -3016,6 +3295,114 @@ export function usePublisher() {
     };
     // 送信完了は待たない (完了待ちは stopPublishing の done() で行う)。失敗しても記録を消す
     void sendResult.then(complete, complete);
+  }
+
+  /**
+   * 暗号化待ちの LOCMAF 音声の送信を、今の配信のものとして続けてよいか
+   */
+  function isCurrentLocmafAudioState(
+    publisherInstance: Publisher,
+    audioState: LocmafPublishTrackState,
+  ): boolean {
+    return isCurrentLocmafTrackState({
+      currentPublisher: pub.audioPublisher.value,
+      publisherInstance,
+      isStopping: pub.isStopping.value,
+      sendingStopped: pub.sendingStopped.value,
+      packaging: publisherPackaging,
+      currentTrackState: locmafPublishState?.audio ?? null,
+      trackState: audioState,
+      failed: audioState.failed,
+    });
+  }
+
+  function handleAudioEncodedChunk(chunk: AudioEncodedChunkData): void {
+    // キューに溜まっている音声の長さを測り、この chunk が覆う最初の投入の timestamp を
+    // 受け取る。送らない chunk でも測るため、送信の可否より先に記録する
+    // (src/audioPublishCatchUp.ts)
+    const { timestampMicros, generation: encodedGeneration } =
+      pub.audioCatchUp.value.recordEncodedChunk({
+        timestampMicros: chunk.timestamp,
+        durationMicros: chunk.duration,
+        nowMs: performance.now(),
+      });
+    // 送信を止めた後に届いた出力は送らない。対応する記録が無い出力も送らない
+    // 送らない出力でも description は失わない (次に送る Object で載せる)
+    if (chunk.description !== undefined && chunk.description.length > 0) {
+      pendingAudioConfig = chunk.description;
+    }
+    if (timestampMicros === null || encodedGeneration !== encodeState.generation) return;
+    // フレームを捨てると、符号化の出力の timestamp は投入したフレームの timestamp より
+    // 古くなる。LOC TIMESTAMP と Audio Level は、送るサンプルの取得時刻で引く
+    const capturedTimestampMicros = timestampMicros;
+    const audioPublisherInstance = pub.audioPublisher.value;
+    if (!audioPublisherInstance || audioPublisherInstance.state !== "active") return;
+    pub.audioChunksEncoded.value++;
+
+    // LOC Audio Level (draft-ietf-moq-loc-05 §2.3.3.2) は RFC 6464 §3 に従い、
+    // chunk が符号化するサンプル列の RMS から -dBov を求める。符号化へ渡したときに
+    // 記録したサンプルのうち、chunk の時間の範囲に重なる分を使う (processAudioFrames)
+    const audioLevel = pub.audioLevelTimeline.value.levelFor(
+      capturedTimestampMicros,
+      chunk.duration,
+    );
+    // 配信側のメーターに、直近に送った LOC Audio Level を出す
+    pub.audioMeterLevel.value = audioLevel;
+
+    // draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config): AAC の AudioSpecificConfig は
+    // 同じ値を毎 Object 送らない
+    const {
+      config: audioConfig,
+      next: nextAudioConfig,
+      resendNext,
+    } = resolveAudioConfigToSend(
+      pub.lastSentAudioConfig.value,
+      selectCodecDescription(chunk.description, pendingAudioConfig),
+      pub.audioConfigResendRequested.value,
+    );
+    pub.lastSentAudioConfig.value = nextAudioConfig;
+    pub.audioConfigResendRequested.value = resendNext;
+    // 解決に使った保留値は消す (次に同じ値を載せない)
+    pendingAudioConfig = null;
+
+    // TIMESTAMP は Unix epoch マイクロ秒 (壁時計) で送る (draft-ietf-moq-loc-05 §2.3.1.1)。
+    // `AudioData.timestamp` は壁時計ではないため、読み出した壁時計との差の
+    // 最小値で原点を合わせる。まだ観測が無いときだけ従来の換算へ落とす
+    const locTimestampMicros =
+      pub.audioTimestampClock.value.apply(capturedTimestampMicros) ??
+      LOC.toUnixEpochMicroseconds(BigInt(capturedTimestampMicros), performance.timeOrigin);
+    const audioState = publisherPackaging === "locmaf" ? (locmafPublishState?.audio ?? null) : null;
+    if (audioState !== null && audioState.encryption !== null) {
+      const encryption = audioState.encryption;
+      locmafAudioSendQueue.enqueue({
+        isCurrent: () => isCurrentLocmafAudioState(audioPublisherInstance, audioState),
+        encrypt: () => encryptLocmafSample(encryption.key, encryption.ivSize, chunk.data),
+        send: (encrypted) => {
+          sendAudioEncodedChunk({
+            publisherInstance: audioPublisherInstance,
+            chunk: { ...chunk, data: encrypted.data },
+            capturedTimestampMicros,
+            audioLevel,
+            audioConfig,
+            locTimestampMicros,
+            cenc: encrypted.cenc,
+          });
+        },
+        onError: (error) => {
+          audioState.failed = true;
+          reportLocmafSampleError("audio", error);
+        },
+      });
+      return;
+    }
+    sendAudioEncodedChunk({
+      publisherInstance: audioPublisherInstance,
+      chunk,
+      capturedTimestampMicros,
+      audioLevel,
+      audioConfig,
+      locTimestampMicros,
+    });
   }
 
   // Catalog を新しい Group で送り直す
@@ -3353,6 +3740,14 @@ export function usePublisher() {
         audioCodecValue,
       );
 
+      // ClearKey で LOCMAF を暗号化する設定を接続の前に解決する。鍵の import もここで
+      // 済ませ、失敗した場合は relay へ接続しない
+      const locmafEncryption = await resolvePublisherLocmafEncryption(
+        packagingValue,
+        settings.publisherClearKeyKid.value,
+        settings.clearKeyEntries.value,
+      );
+
       const session =
         pub.pubSession.value ??
         (connectSettings === null ? null : await connectPublisherSession(connectSettings));
@@ -3467,6 +3862,8 @@ export function usePublisher() {
         audioCodecValue,
         audioFormat,
         locmafVideoInit,
+        locmafEncryption.protection,
+        locmafEncryption.encryptionKey,
       );
       const createdCatalog = preparedCatalog.catalog;
       const catalogPayload = preparedCatalog.payload;

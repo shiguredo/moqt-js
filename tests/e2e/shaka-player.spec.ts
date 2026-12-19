@@ -48,12 +48,14 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
   const clearKeys = page.getByTestId("clear-keys");
   const clearKeyId = "01234567-89ab-cdef-0123-456789abcdef";
   const clearKey = "00112233445566778899aabbccddeeff";
-  await clearKeys.fill("not-a-kid:not-a-key");
+  await clearKeys.getByTestId("clear-key-kid-0").fill("not-a-kid");
+  await clearKeys.getByTestId("clear-key-key-0").fill("not-a-key");
   await page.getByTestId("load").click();
 
-  await expect(page.getByTestId("error")).toContainText("invalid ClearKey key ID on line 1");
+  await expect(page.getByTestId("error")).toContainText("invalid ClearKey key ID on row 1");
 
-  await clearKeys.fill(`${clearKeyId}:${clearKey}`);
+  await clearKeys.getByTestId("clear-key-kid-0").fill(clearKeyId);
+  await clearKeys.getByTestId("clear-key-key-0").fill(clearKey);
 
   // Copy URL は token と ClearKey の鍵を載せず、URL、namespace、変更したしきい値を共有する。
   await page.getByTestId("authorization-token").fill("secret-token");
@@ -72,7 +74,8 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
   await page.goto(clipboard);
 
   await expect(evictionGoal).toHaveValue("12");
-  await expect(clearKeys).toHaveValue("");
+  await expect(clearKeys.getByTestId("clear-key-kid-0")).toHaveValue("");
+  await expect(clearKeys.getByTestId("clear-key-key-0")).toHaveValue("");
 });
 
 // devtools の shaka-player.html から Shaka Player の画面へ移動できること。

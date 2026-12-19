@@ -15,6 +15,8 @@ import {
   CmafError,
   buildCmafHeader,
   deriveHevcCodecString,
+  parseCmafHeader,
+  parseCmafPlaybackHeader,
   type CmafAudioConfig,
   type CmafColorSpace,
   type CmafTrackConfig,
@@ -2440,4 +2442,201 @@ test("buildCmafHeader: rejects invalid AAC-LC inputs with CmafError", () => {
     ["invalid AAC-LC sampleRate", "44101", "96000", "7350"],
     "標準表にない sampleRate",
   );
+});
+
+test("buildCmafHeader: writes CENC protection boxes for video and audio", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const cases: {
+    readonly track: CmafTrackConfig;
+    readonly protectedType: string;
+    readonly innerCodec: string;
+    readonly codecBoxes: readonly string[];
+    readonly isVideo: boolean;
+  }[] = [
+    {
+      track: { kind: "video", codec: "vp09.00.10.08", width: 640, height: 480 },
+      protectedType: "encv",
+      innerCodec: "vp09",
+      codecBoxes: ["vpcC"],
+      isVideo: true,
+    },
+    {
+      track: { kind: "audio", codec: "opus", sampleRate: 48_000, channelCount: 2 },
+      protectedType: "enca",
+      innerCodec: "Opus",
+      codecBoxes: ["dOps"],
+      isVideo: false,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const result = buildCmafHeader({
+      trackId: 3,
+      timescale: 1_000_000,
+      track: testCase.track,
+      protection: { scheme: "cenc", defaultKID, defaultPerSampleIvSize: 8 },
+    });
+    // trackInfo には parseCmafHeader と同じ tenc の既定値が入る
+    assert.deepEqual(result.trackInfo.tenc, {
+      defaultIsProtected: true,
+      defaultPerSampleIvSize: 8,
+    });
+
+    const header = parseHeader(result.bytes);
+    const expectedLabel = testCase.isVideo ? "映像" : "音声";
+    assert.equal(
+      header.sampleEntry.type,
+      testCase.protectedType,
+      `${expectedLabel}の sample entry type が ${testCase.protectedType} であること`,
+    );
+    const sampleEntry = testCase.isVideo
+      ? parseVisualSampleEntry(header.sampleEntry)
+      : parseAudioSampleEntry(header.sampleEntry);
+    assert.deepEqual(
+      sampleEntry.children.map((box) => box.type),
+      [...testCase.codecBoxes, "sinf"],
+      `${expectedLabel}の sample entry の子 box が codec 設定と sinf であること`,
+    );
+
+    // sinf は frma / schm / schi を持ち、frma に保護前の codec、schi > tenc に
+    // cenc の保護情報と default_KID が入る
+    const sinf = expectBox(sampleEntry.children, "sinf", `${expectedLabel} sample entry`);
+    const sinfChildren = parseBoxes(sinf.payload, "sinf");
+    assert.deepEqual(
+      sinfChildren.map((box) => box.type),
+      ["frma", "schm", "schi"],
+      "sinf の子 box が frma / schm / schi の順であること",
+    );
+    const frma = expectBox(sinfChildren, "frma", "sinf");
+    assert.equal(
+      readAscii(frma.payload, 0, 4, "frma"),
+      testCase.innerCodec,
+      "frma が保護前の sample entry の 4CC を示すこと",
+    );
+    const schm = parseFullBox(expectBox(sinfChildren, "schm", "sinf"), "schm");
+    assert.equal(schm.version, 0, "schm の version が 0 であること");
+    assert.equal(schm.flags, 0, "schm の flags が 0 であること");
+    assert.equal(readAscii(schm.body, 0, 4, "schm"), "cenc", "scheme_type が cenc であること");
+    assert.equal(readUint32(schm.body, 4, "schm"), 0x0001_0000, "scheme_version が 1.0 であること");
+    const schi = expectBox(sinfChildren, "schi", "sinf");
+    const schiChildren = parseBoxes(schi.payload, "schi");
+    assert.deepEqual(
+      schiChildren.map((box) => box.type),
+      ["tenc"],
+      "schi の子 box が tenc であること",
+    );
+    const tenc = parseFullBox(expectBox(schiChildren, "tenc", "schi"), "tenc");
+    assert.equal(tenc.version, 0, "tenc の version が 0 であること");
+    assert.equal(tenc.flags, 0, "tenc の flags が 0 であること");
+    assert.equal(
+      tenc.body.length,
+      20,
+      "tenc の payload が reserved 2 + isProtected 1 + IV サイズ 1 + KID 16 であること",
+    );
+    assert.deepEqual(
+      Array.from(tenc.body.subarray(0, 4)),
+      [0, 0, 1, 8],
+      "tenc の reserved 2 バイト / default_isProtected / default_Per_Sample_IV_Size が 0 / 0 / 1 / 8 であること",
+    );
+    assert.deepEqual(
+      Array.from(tenc.body.subarray(4)),
+      Array.from(defaultKID),
+      "tenc の default_KID が指定した KID であること",
+    );
+  }
+});
+
+test("buildCmafHeader: parseCmafPlaybackHeader reads the generated ClearKey protection", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => 0xf0 - index);
+  const result = buildCmafHeader({
+    trackId: 1,
+    timescale: 1_000_000,
+    track: { kind: "video", codec: "vp09.00.10.08", width: 640, height: 480 },
+    protection: { scheme: "cenc", defaultKID, defaultPerSampleIvSize: 8 },
+  });
+  const playback = parseCmafPlaybackHeader(result.bytes);
+  assert.equal(playback.codec.sampleEntryType, "vp09", "内側の codec が vp09 であること");
+  assert.equal(playback.protection?.schemeType, "cenc", "scheme_type が cenc であること");
+  assert.isTrue(playback.protection?.defaultIsProtected, "default_isProtected が true であること");
+  assert.equal(
+    playback.protection?.defaultPerSampleIvSize,
+    8,
+    "default_Per_Sample_IV_Size が 8 であること",
+  );
+  assert.deepEqual(playback.protection?.defaultKID, defaultKID, "default_KID が一致すること");
+  assert.deepEqual(parseCmafHeader(result.bytes).tenc, result.trackInfo.tenc);
+});
+
+// 16 バイトの per-sample IV を指定した保護音声の Header も生成し、読み戻したときに
+// tenc の既定値と default_KID が一致することを固定する。
+test("buildCmafHeader: writes and parses a 16 byte per-sample IV for protected audio", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 0x80);
+  const result = buildCmafHeader({
+    trackId: 2,
+    timescale: 48_000,
+    track: { kind: "audio", codec: "opus", sampleRate: 48_000, channelCount: 2 },
+    protection: { scheme: "cenc", defaultKID, defaultPerSampleIvSize: 16 },
+  });
+  const playback = parseCmafPlaybackHeader(result.bytes);
+  assert.equal(playback.codec.sampleEntryType, "Opus");
+  assert.equal(playback.protection?.schemeType, "cenc");
+  assert.equal(playback.protection?.defaultPerSampleIvSize, 16);
+  assert.deepEqual(playback.protection?.defaultKID, defaultKID);
+  assert.deepEqual(result.trackInfo.tenc, {
+    defaultIsProtected: true,
+    defaultPerSampleIvSize: 16,
+  });
+});
+
+test("buildCmafHeader: rejects invalid CENC protection options with CmafError", () => {
+  const defaultKID = new Uint8Array(16);
+  const cases: {
+    readonly protection: unknown;
+    readonly expectedParts: readonly string[];
+    readonly message: string;
+  }[] = [
+    {
+      protection: { scheme: "cbcs", defaultKID, defaultPerSampleIvSize: 8 },
+      expectedParts: ["unsupported CENC protection scheme", "cenc", "cbcs"],
+      message: "cenc 以外の scheme",
+    },
+    {
+      protection: { scheme: "cenc", defaultKID: new Uint8Array(15), defaultPerSampleIvSize: 8 },
+      expectedParts: ["invalid CENC defaultKID", "16 bytes", "15 bytes"],
+      message: "default_KID の長さが 16 バイトでない",
+    },
+    {
+      protection: { scheme: "cenc", defaultKID, defaultPerSampleIvSize: 0 },
+      expectedParts: ["invalid CENC default_Per_Sample_IV_Size", "8 or 16", "0"],
+      message: "per-sample IV の長さが 8 でも 16 でもない",
+    },
+    {
+      protection: { scheme: "cenc", defaultKID: "not-a-kid", defaultPerSampleIvSize: 16 },
+      expectedParts: ["invalid CENC defaultKID", "expected 16 bytes", "got string"],
+      message: "default_KID が Uint8Array でない",
+    },
+    {
+      protection: null,
+      expectedParts: ["invalid CENC protection options", "expected an object", "null"],
+      message: "CENC 保護設定が null",
+    },
+    {
+      protection: [defaultKID],
+      expectedParts: ["invalid CENC protection options", "expected an object", "array"],
+      message: "CENC 保護設定が配列",
+    },
+  ];
+  for (const testCase of cases) {
+    expectCmafError(
+      () =>
+        buildCmafHeader({
+          trackId: 1,
+          timescale: 1_000_000,
+          track: { kind: "video", codec: "vp09.00.10.08", width: 640, height: 480 },
+          protection: testCase.protection as never,
+        }),
+      testCase.expectedParts,
+      testCase.message,
+    );
+  }
 });

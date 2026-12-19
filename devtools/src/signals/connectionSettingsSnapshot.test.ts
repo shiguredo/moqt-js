@@ -1,6 +1,7 @@
 import { test, assert } from "vite-plus/test";
 import * as settings from "./connectionSettings";
 import { buildConnectionSettingsSnapshot } from "./connectionSettingsSnapshot";
+import { EMPTY_CLEAR_KEY_ENTRY } from "../utils/clearKey";
 
 // テストで書き換える設定を既定値へ戻す。set 系の signal は同じファイルの他のテストへ
 // 持ち越したくない
@@ -41,6 +42,8 @@ function resetSettingSignals(): void {
   settings.authorizationTokenType.value = "0";
   settings.authorizationTokenAliasType.value = "useValue";
   settings.authorizationTokenAlias.value = "0";
+  settings.clearKeyEntries.value = [EMPTY_CLEAR_KEY_ENTRY];
+  settings.publisherClearKeyKid.value = "";
   settings.useDedicatedWorker.value = true;
   settings.jitterBufferEnabled.value = true;
   settings.preDecodeDelayMs.value = 0;
@@ -191,6 +194,25 @@ test("buildConnectionSettingsSnapshot: c4m から取り込んだトークンも�
     const withFragment = buildConnectionSettingsSnapshot();
     assert.equal(withFragment.fragment, "msf:room-123--video&cat=<redacted>");
     assert.notInclude(JSON.stringify(withFragment), c4mBase64);
+  } finally {
+    resetSettingSignals();
+  }
+});
+
+test("buildConnectionSettingsSnapshot: ClearKey の KID と鍵の値は入れない", () => {
+  // コピーしたテキストは外部 (LLM など) へ渡す前提のため、鍵の値そのものは入れない
+  resetSettingSignals();
+  const clearKeyId = "01234567-89ab-cdef-0123-456789abcdef";
+  const clearKey = "00112233445566778899aabbccddeeff";
+  settings.clearKeyEntries.value = [{ kid: clearKeyId, key: clearKey }];
+  settings.publisherClearKeyKid.value = "0123456789abcdef0123456789abcdef";
+
+  try {
+    const snapshot = buildConnectionSettingsSnapshot();
+    const serialized = JSON.stringify(snapshot);
+    assert.notInclude(serialized, clearKeyId);
+    assert.notInclude(serialized, clearKey);
+    assert.notInclude(serialized, settings.publisherClearKeyKid.value);
   } finally {
     resetSettingSignals();
   }

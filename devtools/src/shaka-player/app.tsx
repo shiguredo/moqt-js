@@ -5,7 +5,7 @@ import { StatusPanel } from "./components/StatusPanel";
 import { PlayerController } from "./player/playerController";
 import { statusBadgeClass, statusLabel, type ConnectionStatus } from "./status";
 import type { ShakaStats, ShakaVariantTrack } from "./shaka";
-import { parseClearKeys } from "./utils/clearKey";
+import { EMPTY_CLEAR_KEY_ENTRY, parseClearKeyEntries, type ClearKeyEntry } from "../utils/clearKey";
 import { formatError } from "./utils/error";
 import { describeShakaVersion } from "./utils/version";
 import {
@@ -19,7 +19,7 @@ import {
 const initialFormState = (): FormState => ({
   ...parseShareQuery(window.location.search),
   authorizationToken: "",
-  clearKeysText: "",
+  clearKeys: [EMPTY_CLEAR_KEY_ENTRY],
 });
 
 export function App() {
@@ -47,8 +47,15 @@ export function App() {
     });
   }, []);
 
-  const handleChange = useCallback((field: keyof FormState, value: string) => {
-    setForm((current) => ({ ...current, [field]: value }));
+  const handleChange = useCallback(
+    (field: Exclude<keyof FormState, "clearKeys">, value: string) => {
+      setForm((current) => ({ ...current, [field]: value }));
+    },
+    [],
+  );
+
+  const handleClearKeysChange = useCallback((clearKeys: readonly ClearKeyEntry[]) => {
+    setForm((current) => ({ ...current, clearKeys }));
   }, []);
 
   const clearFallbackTimer = useCallback(() => {
@@ -81,7 +88,7 @@ export function App() {
       const relayUrl = normalizeRelayUrl(form.relayUrl);
       const namespaces = parseNamespace(form.namespaceText);
       const evictionGoalSeconds = parseEvictionGoalSeconds(form.evictionGoal);
-      const clearKeys = parseClearKeys(form.clearKeysText);
+      const clearKeys = parseClearKeyEntries(form.clearKeys);
       if (!shakaAvailable) {
         throw new Error("shaka-player is not loaded; the experimental build is missing");
       }
@@ -149,7 +156,7 @@ export function App() {
       appendLog,
       clearFallbackTimer,
       form.authorizationToken,
-      form.clearKeysText,
+      form.clearKeys,
       form.evictionGoal,
       form.fingerprintUri,
       form.namespaceText,
@@ -281,6 +288,7 @@ export function App() {
               copied={copied}
               shakaAvailable={shakaAvailable}
               onChange={handleChange}
+              onClearKeysChange={handleClearKeysChange}
               onLoad={handleLoad}
               onStop={handleStop}
               onCopy={handleCopy}
@@ -294,8 +302,8 @@ export function App() {
                 </li>
                 <li>Draft-23 needs the shaka-player experimental build built from main.</li>
                 <li>
-                  ClearKey playback uses KID:KEY keys entered above as drm.clearKeys, or a ClearKey
-                  license URL from the catalog. Entered keys take precedence.
+                  ClearKey playback uses the KID and key pairs entered above as drm.clearKeys, or a
+                  ClearKey license URL from the catalog. Entered keys take precedence.
                 </li>
                 <li>LOC playback supports h264, hevc, and av01. VP8 LOC is not supported.</li>
                 <li>If an audio LOC track does not start, playback retries without audio.</li>

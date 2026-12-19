@@ -6,7 +6,7 @@
  * 暗号化した sample から作る。鍵はテスト専用の固定値であり、実環境の鍵ではない。
  */
 
-import { expandCencIv } from "../cenc";
+import { encryptCencSample, importCencEncryptionKey } from "../cenc";
 import {
   CMSF_CLEARKEY_SYSTEM_ID,
   encodeInlineInitData,
@@ -22,7 +22,6 @@ import {
   encodeFullObject,
   encodeObject,
   type CmafTrackInfo,
-  type LocmafChunk,
 } from "../locmaf";
 import { parseCmafPlaybackHeader } from "../cmaf";
 import { MSF_VERSION } from "../msf";
@@ -127,38 +126,35 @@ export async function makeLocmafProtectedVideoFixture(): Promise<LocmafProtected
 
   const firstPlaintext = Uint8Array.of(0xaa, 0xbb, 0xcc);
   const secondPlaintext = Uint8Array.of(0xdd, 0xee);
-  const firstCiphertext = await encryptCencSample(KEY_BYTES, FIRST_VIDEO_IV, firstPlaintext);
-  const secondCiphertext = await encryptCencSample(KEY_BYTES, SECOND_VIDEO_IV, secondPlaintext);
+  // fixture の暗号化には本番の cenc 暗号化 API を使い、受信テストが実際の暗号化実装と
+  // 同じ AES-CTR の出力を扱うようにする
+  const encryptionKey = await importCencEncryptionKey(KEY_BYTES);
+  const firstCiphertext = await encryptCencSample(encryptionKey, firstPlaintext, FIRST_VIDEO_IV);
+  const secondCiphertext = await encryptCencSample(encryptionKey, secondPlaintext, SECOND_VIDEO_IV);
   const firstChunk = buildLocmafChunkFromSample(
     {
       data: firstCiphertext,
       type: "key",
       timestamp: 0,
       duration: LOCMAF_VIDEO_SAMPLE_DURATION,
+      cenc: { iv: FIRST_VIDEO_IV },
     },
     createLocmafSampleTimingState(),
     { trackInfo, defaultDuration: LOCMAF_VIDEO_SAMPLE_DURATION },
   );
-  const firstEncoded = encodeFullObject(
-    addCencMetadata(firstChunk.chunk, FIRST_VIDEO_IV),
-    new GroupState(),
-    trackInfo,
-  );
+  const firstEncoded = encodeFullObject(firstChunk.chunk, new GroupState(), trackInfo);
   const secondChunk = buildLocmafChunkFromSample(
     {
       data: secondCiphertext,
       type: "delta",
       timestamp: LOCMAF_VIDEO_SAMPLE_DURATION,
       duration: LOCMAF_VIDEO_SAMPLE_DURATION,
+      cenc: { iv: SECOND_VIDEO_IV },
     },
     firstChunk.nextState,
     { trackInfo, defaultDuration: LOCMAF_VIDEO_SAMPLE_DURATION },
   );
-  const secondEncoded = encodeDeltaObject(
-    addCencMetadata(secondChunk.chunk, SECOND_VIDEO_IV),
-    firstEncoded.nextState,
-    trackInfo,
-  );
+  const secondEncoded = encodeDeltaObject(secondChunk.chunk, firstEncoded.nextState, trackInfo);
   return {
     catalog,
     track,
@@ -187,22 +183,20 @@ export async function makeLocmafProtectedAudioFixture(): Promise<LocmafProtected
   };
 
   const plaintext = Uint8Array.of(0x11, 0x22, 0x33);
-  const ciphertext = await encryptCencSample(KEY_BYTES, AUDIO_IV, plaintext);
+  const encryptionKey = await importCencEncryptionKey(KEY_BYTES);
+  const ciphertext = await encryptCencSample(encryptionKey, plaintext, AUDIO_IV);
   const chunk = buildLocmafChunkFromSample(
     {
       data: ciphertext,
       type: "key",
       timestamp: 0,
       duration: LOCMAF_AUDIO_SAMPLE_DURATION,
+      cenc: { iv: AUDIO_IV },
     },
     createLocmafSampleTimingState(),
     { trackInfo, defaultDuration: LOCMAF_AUDIO_SAMPLE_DURATION },
   );
-  const encoded = encodeFullObject(
-    addCencMetadata(chunk.chunk, AUDIO_IV),
-    new GroupState(),
-    trackInfo,
-  );
+  const encoded = encodeFullObject(chunk.chunk, new GroupState(), trackInfo);
   return {
     catalog,
     track,
@@ -226,47 +220,6 @@ export async function makeLocmafProtectedMediaFixtures(): Promise<LocmafProtecte
     contentProtections: [makeClearKeyContentProtection()],
   };
   return { catalog, video, audio, clearKeys: makeLocmafClearKeyMap() };
-}
-
-/**
- * LOCMAF chunk に full-sample 暗号化の CENC metadata を付ける
- */
-function addCencMetadata(chunk: LocmafChunk, iv: Uint8Array): LocmafChunk {
-  return {
-    ...chunk,
-    cenc: {
-      perSampleIvSize: iv.length,
-      initializationVectors: iv,
-    },
-  };
-}
-
-/**
- * AES-128-CTR で sample を暗号化する (テスト fixture の暗号文を作る)
- */
-async function encryptCencSample(
-  keyBytes: Uint8Array,
-  iv: Uint8Array,
-  plaintext: Uint8Array,
-): Promise<Uint8Array> {
-  // WebCrypto の BufferSource 型は ArrayBuffer を要求するため、共有バッファを避けて
-  // 独立した ArrayBuffer のビューを作る
-  const keyMaterial = new Uint8Array(keyBytes);
-  const counter = new Uint8Array(expandCencIv(iv));
-  const plain = new Uint8Array(plaintext);
-  const key = await globalThis.crypto.subtle.importKey(
-    "raw",
-    keyMaterial,
-    { name: "AES-CTR" },
-    false,
-    ["encrypt"],
-  );
-  const ciphertext = await globalThis.crypto.subtle.encrypt(
-    { name: "AES-CTR", counter, length: 64 },
-    key,
-    plain,
-  );
-  return new Uint8Array(ciphertext);
 }
 
 /**

@@ -2,10 +2,12 @@ import { useState } from "preact/hooks";
 import { statusBadgeClass, statusLabel, type ConnectionStatus } from "../status";
 import type { ShareState } from "../utils/relay";
 import { maskRelayUrl, VERSION_OPTIONS } from "../utils/relay";
+import type { ClearKeyEntry } from "../../utils/clearKey";
+import { ClearKeyFields } from "../../components/ClearKeyFields";
 
 export interface FormState extends ShareState {
   authorizationToken: string;
-  clearKeysText: string;
+  clearKeys: readonly ClearKeyEntry[];
 }
 
 interface ConnectionFormProps {
@@ -13,7 +15,8 @@ interface ConnectionFormProps {
   status: ConnectionStatus;
   copied: boolean;
   shakaAvailable: boolean;
-  onChange: (field: keyof FormState, value: string) => void;
+  onChange: (field: Exclude<keyof FormState, "clearKeys">, value: string) => void;
+  onClearKeysChange: (entries: readonly ClearKeyEntry[]) => void;
   onLoad: () => void;
   onStop: () => void;
   onCopy: () => void;
@@ -25,6 +28,7 @@ export function ConnectionForm({
   copied,
   shakaAvailable,
   onChange,
+  onClearKeysChange,
   onLoad,
   onStop,
   onCopy,
@@ -193,26 +197,25 @@ export function ConnectionForm({
 
         {/* ClearKey の鍵は catalog に載らないため、Shaka Player に drm.clearKeys で渡す。
             Authorization Token と同じく、入力値は共有 URL には載せない */}
-        <label class="mt-4 block text-sm font-medium text-slate-700" for="clear-keys">
-          ClearKey Keys
-        </label>
-        <textarea
-          id="clear-keys"
-          data-testid="clear-keys"
-          aria-describedby="clear-keys-help"
-          class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-          rows={3}
-          value={state.clearKeysText}
-          placeholder="01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff"
-          autocomplete="off"
-          spellcheck={false}
-          onInput={(event) => onChange("clearKeysText", event.currentTarget.value)}
-        />
-        <p id="clear-keys-help" class="mt-1 text-xs text-slate-500">
-          Optional. One KID:KEY pair per line. Both are 32 hexadecimal digits; a UUID KID is
-          accepted. Passed to Shaka Player as drm.clearKeys. Keys are kept in memory and are never
-          written to the shared URL.
-        </p>
+        <fieldset class="mt-4">
+          <legend class="block text-sm font-medium text-slate-700">ClearKey</legend>
+          <div class="mt-1">
+            <ClearKeyFields
+              entries={state.clearKeys}
+              onChange={onClearKeysChange}
+              describedBy="clear-keys-help"
+              disabled={loading}
+            />
+          </div>
+          <p id="clear-keys-help" class="mt-2 text-xs text-slate-500">
+            Optional. Each row is one KID and content key pair. KID is the key ID used to encrypt
+            the track: use a KID that matches both the CMSF catalog defaultKID and the CMAF header
+            tenc.default_KID. Key is the 16-byte content key from the publisher or a ClearKey
+            license server. KID is 32 hexadecimal digits or a UUID; Key is 32 hexadecimal digits.
+            Passed to Shaka Player as drm.clearKeys. Content keys are kept in memory and are never
+            written to the shared URL. Applies on Load.
+          </p>
+        </fieldset>
 
         <label class="mt-4 block text-sm font-medium text-slate-700" for="eviction-goal">
           Buffer Eviction Goal (seconds)

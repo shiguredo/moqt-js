@@ -68,7 +68,8 @@ import { createSubscriberInstance, subscriberInstances } from "../signals/subscr
 import { releaseSubscriberResources } from "../utils/subscriberResourceRelease";
 import { __resetLogStateForTest, getLogBuffer } from "../signals/debugLog";
 import * as pub from "../signals/publisher";
-import { settingsDisabled } from "../signals/connectionSettings";
+import { clearKeyEntries, settingsDisabled } from "../signals/connectionSettings";
+import { EMPTY_CLEAR_KEY_ENTRY } from "../utils/clearKey";
 import {
   FakeSession,
   FakeSubscriber,
@@ -146,6 +147,8 @@ test("createAttemptGuard: 中断した AbortController でも今のものなら�
 function resetTestEnvironment(): void {
   subscriberInstances.value = new Map();
   settingsDisabled.value = false;
+  // ClearKey は接続設定で共有するため、テストごとに初期の空行へ戻す
+  clearKeyEntries.value = [EMPTY_CLEAR_KEY_ENTRY];
   // resetSubscriberState は Publisher が接続設定を使っているか (pub.hasActivePublisher) も読む。
   // Publisher は配信していない状態から始める
   pub.pubSession.value = null;
@@ -1056,35 +1059,45 @@ test("decodeSubscriberCatalogPayload: CMSF の delta update は未対応の delt
   assert.deepEqual(decodeSubscriberCatalogPayload(cmsfDelta), { kind: "delta", cmsf: true });
 });
 
-test("resolveSubscriberClearKeys: 画面の KID:KEY 入力を ClearKeyMap へ変換し、誤りは鍵の値を含まずに返す", () => {
-  const valid = resolveSubscriberClearKeys(
-    `\n${LOCMAF_CLEARKEY_KEY_ID_UUID}:${LOCMAF_CLEARKEY_KEY_HEX}\r\n`,
-  );
+test("resolveSubscriberClearKeys: 画面の KID と Key の行入力を ClearKeyMap へ変換し、誤りは鍵の値を含まずに返す", () => {
+  const valid = resolveSubscriberClearKeys([
+    { kid: `  ${LOCMAF_CLEARKEY_KEY_ID_UUID}  `, key: `  ${LOCMAF_CLEARKEY_KEY_HEX}  ` },
+  ]);
   if (!valid.ok) {
-    assert.fail(valid.message);
+    assert.fail("有効な ClearKey 行の解釈に失敗した");
   }
   assert.isTrue(valid.ok);
   assert.deepEqual(valid.clearKeys, {
     [LOCMAF_CLEARKEY_KEY_ID_UUID.replaceAll("-", "")]: LOCMAF_CLEARKEY_KEY_HEX,
   });
-  assert.deepEqual(resolveSubscriberClearKeys("  \n"), { ok: true, clearKeys: {} });
+  assert.deepEqual(resolveSubscriberClearKeys([]), { ok: true, clearKeys: {} });
+  assert.deepEqual(resolveSubscriberClearKeys([EMPTY_CLEAR_KEY_ENTRY]), {
+    ok: true,
+    clearKeys: {},
+  });
 
   // 鍵の値そのもの (content key) はエラーメッセージに含めない
   const invalidKey = "not-a-valid-content-key-value";
-  const invalid = resolveSubscriberClearKeys(`${LOCMAF_CLEARKEY_KEY_ID_UUID}:${invalidKey}`);
+  const invalid = resolveSubscriberClearKeys([
+    { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: invalidKey },
+  ]);
   assert.isFalse(invalid.ok);
   if (!invalid.ok) {
-    assert.match(invalid.message, /invalid ClearKey key on line 1/);
+    assert.match(invalid.message, /invalid ClearKey key on row 1/);
     assert.notInclude(invalid.message, invalidKey);
   }
 
-  const missingSeparator = resolveSubscriberClearKeys(
-    `${LOCMAF_CLEARKEY_KEY_ID_UUID}${LOCMAF_CLEARKEY_KEY_HEX}`,
-  );
-  assert.isFalse(missingSeparator.ok);
-  if (!missingSeparator.ok) {
-    assert.match(missingSeparator.message, /expected KID:KEY/);
-    assert.notInclude(missingSeparator.message, LOCMAF_CLEARKEY_KEY_HEX);
+  // KID だけ、または鍵だけの行も開始前の誤りにする
+  const missingKey = resolveSubscriberClearKeys([{ kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: "" }]);
+  assert.isFalse(missingKey.ok);
+  if (!missingKey.ok) {
+    assert.match(missingKey.message, /invalid ClearKey key on row 1/);
+  }
+  const missingKeyId = resolveSubscriberClearKeys([{ kid: "", key: LOCMAF_CLEARKEY_KEY_HEX }]);
+  assert.isFalse(missingKeyId.ok);
+  if (!missingKeyId.ok) {
+    assert.match(missingKeyId.message, /invalid ClearKey key ID on row 1/);
+    assert.notInclude(missingKeyId.message, LOCMAF_CLEARKEY_KEY_HEX);
   }
 });
 
@@ -1092,20 +1105,24 @@ test("resolveStartClearKeys: 入力形式が不正なら開始前に status と 
   resetTestEnvironment();
   const instance = createSubscriberInstance("invalid-clear-keys");
   const invalidKey = "not-a-valid-content-key-value";
-  instance.clearKeysText.value = `${LOCMAF_CLEARKEY_KEY_ID_UUID}:${invalidKey}`;
+  clearKeyEntries.value = [{ kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: invalidKey }];
   instance.status.value = "disconnected";
   instance.statusMessage.value = "Ready to subscribe";
 
-  const clearKeys = resolveStartClearKeys(instance);
+  try {
+    const clearKeys = resolveStartClearKeys(instance);
 
-  assert.isNull(clearKeys);
-  assert.equal(instance.status.value, "error");
-  assert.match(instance.statusMessage.value, /^Failed: invalid ClearKey key on line 1/);
-  // 鍵の値を画面の status に含めない
-  assert.notInclude(instance.statusMessage.value, invalidKey);
-  // 開始前の検証なので接続設定は有効のままで、接続の状態も作らない
-  assert.isFalse(instance.isStarting.value);
-  assert.isNull(instance.session.value);
+    assert.isNull(clearKeys);
+    assert.equal(instance.status.value, "error");
+    assert.match(instance.statusMessage.value, /^Failed: invalid ClearKey key on row 1/);
+    // 鍵の値を画面の status に含めない
+    assert.notInclude(instance.statusMessage.value, invalidKey);
+    // 開始前の検証なので接続設定は有効のままで、接続の状態も作らない
+    assert.isFalse(instance.isStarting.value);
+    assert.isNull(instance.session.value);
+  } finally {
+    clearKeyEntries.value = [EMPTY_CLEAR_KEY_ENTRY];
+  }
 });
 
 // 非同期の CENC 復号でも Object の順序を守り、世代の切り替えで古い Object を復号しない

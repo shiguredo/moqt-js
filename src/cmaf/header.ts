@@ -13,6 +13,7 @@ import type { CmafTrackInfo } from "../locmaf/types";
 import { concatBytes } from "./bytes";
 import { CmafError } from "./errors";
 import { buildFtypBox, buildMoovBox } from "./movie";
+import { validateCmafProtection } from "./protection";
 import type { CmafHeaderOptions, CmafHeaderResult, CmafTrackConfig } from "./types";
 import { assertIntegerInRange } from "./validation";
 
@@ -38,11 +39,16 @@ function validateTrackKind(track: CmafTrackConfig): void {
  *   VisualSampleEntry + `av1C` + `colr`、H.265 の VisualSampleEntry + `hvcC`
  * - 音声は Opus (`Opus`) + `dOps` と AAC-LC (`mp4a`) + `esds`
  *
- * `edts` と `tenc` は出力しない。返す `trackInfo` は生成した Header の
- * `track_ID`、`mdhd.timescale`、`hdlr` の映像判定、`trex` の既定値を表す。
+ * `edts` は出力しない。`protection` を指定した場合は sample entry を `encv` / `enca` に
+ * して `sinf` (`frma` / `schm` / `schi` > `tenc`) を付け、`trackInfo.tenc` に保護の既定値を
+ * 入れる。返す `trackInfo` は生成した Header の `track_ID`、`mdhd.timescale`、`hdlr` の
+ * 映像判定、`trex` の既定値、保護時の `tenc` の既定値を表す。
  */
 export function buildCmafHeader(options: CmafHeaderOptions): CmafHeaderResult {
   validateTrackKind(options.track);
+  if (options.protection !== undefined) {
+    validateCmafProtection(options.protection);
+  }
   assertIntegerInRange(options.trackId, 1, 0xffff_ffff, "trackId");
   if (options.trackId === 0xffff_ffff) {
     throw new CmafError(
@@ -62,7 +68,7 @@ export function buildCmafHeader(options: CmafHeaderOptions): CmafHeaderResult {
     options.track.kind === "video" && options.track.codec.startsWith("av01") ? ["av01"] : [];
   const bytes = concatBytes([
     buildFtypBox(extraCompatibleBrands),
-    buildMoovBox(options.track, options.trackId, options.timescale),
+    buildMoovBox(options.track, options.trackId, options.timescale, options.protection),
   ]);
   const trackInfo: CmafTrackInfo = {
     trackId: options.trackId,
@@ -76,5 +82,11 @@ export function buildCmafHeader(options: CmafHeaderOptions): CmafHeaderResult {
       defaultSampleFlags: 0,
     },
   };
+  if (options.protection !== undefined) {
+    trackInfo.tenc = {
+      defaultIsProtected: true,
+      defaultPerSampleIvSize: options.protection.defaultPerSampleIvSize,
+    };
+  }
   return { bytes, trackInfo };
 }

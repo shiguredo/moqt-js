@@ -47,6 +47,7 @@ export {
   createLocmafSampleTimingState,
   type LocmafSampleBuildOptions,
   type LocmafSampleBuildResult,
+  type LocmafSampleCencInput,
   type LocmafSampleInput,
   type LocmafSampleTimingState,
 } from "./samples";

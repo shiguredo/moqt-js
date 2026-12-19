@@ -128,8 +128,11 @@ function coveredSampleFlags(chunk: LocmafChunk): number | undefined {
  * CENC の sub-sample map を検証する
  *
  * draft-einarsson-moq-locmaf-02 §15.8: saiz の aux_size は
- * perSampleIvSize + 2 + 6 × subsample 数で 255 以下、各 sub-sample の
- * clear + protected の合計は sample size と一致しなければならない。
+ * perSampleIvSize + 2 + 6 × subsample 数で 255 以下でなければならない。
+ * 同 draft §18: subsample count が 0 でない sample では、各 sub-sample の
+ * clear + protected の合計が sample size と一致しなければならない。BytesOfClearData は
+ * 16 bit、BytesOfProtectedData は 32 bit に収まる必要がある。0/0 の sub-sample は
+ * ISO/IEC 23001-7:2023 §9.5.1 により許可されない。
  */
 function validateSubsampleMap(
   map: LocmafSubsampleMap,
@@ -157,18 +160,24 @@ function validateSubsampleMap(
     );
   }
   for (let index = 0; index < totalSubsamples; index++) {
-    assertIntegerInRange(
-      numberAt(map.bytesOfClearData, index, "subsampleMap.bytesOfClearData"),
-      0,
-      0xffff,
-      `subsampleMap.bytesOfClearData[${index}]`,
+    const clearBytes = numberAt(map.bytesOfClearData, index, "subsampleMap.bytesOfClearData");
+    const protectedBytes = numberAt(
+      map.bytesOfProtectedData,
+      index,
+      "subsampleMap.bytesOfProtectedData",
     );
+    assertIntegerInRange(clearBytes, 0, 0xffff, `subsampleMap.bytesOfClearData[${index}]`);
     assertIntegerInRange(
-      numberAt(map.bytesOfProtectedData, index, "subsampleMap.bytesOfProtectedData"),
+      protectedBytes,
       0,
       0xffff_ffff,
       `subsampleMap.bytesOfProtectedData[${index}]`,
     );
+    if (clearBytes === 0 && protectedBytes === 0) {
+      throw new LocmafCodecError(
+        `invalid LOCMAF chunk: subsample ${index} must not have both clear and protected lengths zero`,
+      );
+    }
   }
   let flatIndex = 0;
   for (let index = 0; index < sampleCount; index++) {

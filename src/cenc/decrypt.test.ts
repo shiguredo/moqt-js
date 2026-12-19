@@ -7,7 +7,7 @@
  *
  * 仕様根拠: ISO/IEC 23001-7:2023 9.2 (Initialization vectors) / 9.3 (AES-CTR mode
  * counter operation) / 9.4.2 (Full sample encryption using AES-CTR mode) / 9.5.1
- * (Subsample encryption definition)、NIST SP 800-38A F.5.1。
+ * (Definition)、NIST SP 800-38A F.5.1。
  */
 
 import { test, assert } from "vite-plus/test";
@@ -353,6 +353,11 @@ test("負数・非整数・オーバーフローする subsample を Error で�
     [{ clearBytes: 1, protectedBytes: Number.NaN }],
     [{ clearBytes: 1, protectedBytes: Number.POSITIVE_INFINITY }],
     [{ clearBytes: Number.MAX_SAFE_INTEGER, protectedBytes: 1 }],
+    // ISO/IEC 23001-7 §9.5.1: clear と protected の両方が 0 バイトの subsample は不可
+    [
+      { clearBytes: 0, protectedBytes: 0 },
+      { clearBytes: 1, protectedBytes: 3 },
+    ],
   ];
 
   for (const subsamples of invalidSubsamples) {

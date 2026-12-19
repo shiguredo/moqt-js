@@ -21,6 +21,7 @@ import {
   catalogSubscriptionTimeout,
   CATALOG_SUBSCRIPTION_TIMEOUTS,
   clearImportedC4mToken,
+  clearKeyEntries,
   codec,
   discardImportedC4mToken,
   enabledServerUrlCandidateUrls,
@@ -41,6 +42,7 @@ import {
   namespaceLocked,
   namespaceProblem,
   packaging,
+  publisherClearKeyKid,
   refreshMsfFragmentSettings,
   renderGroup,
   requireConnectNamespace,
@@ -88,6 +90,7 @@ import {
   buildCatWithoutMoqtClaim,
 } from "../utils/c4mTestSupport";
 import { KEYFRAME_INTERVAL_OPTIONS } from "../utils/keyframeInterval";
+import { EMPTY_CLEAR_KEY_ENTRY } from "../utils/clearKey";
 
 // 接続設定の Keyframe Interval の初期値 (秒)。signal の初期値と一致していなければ
 // ならない (既定値を変えるときは両方を直す)
@@ -574,6 +577,25 @@ test("buildQueryString: 音声出力デバイスを URL で往復できる", () 
   initFromUrl(params.toString());
   assert.equal(selectedAudioOutputDeviceId.value, "speaker-1");
   selectedAudioOutputDeviceId.value = "";
+});
+
+// ClearKey の鍵は relay へ接続する各利用者が設定するものであり、共有 URL に含めると
+// 外部へ漏れる。Copy URL の対象にしない
+test("buildQueryString: ClearKey の鍵は共有 URL に載せない", () => {
+  const clearKeyId = "01234567-89ab-cdef-0123-456789abcdef";
+  const clearKey = "00112233445566778899aabbccddeeff";
+  clearKeyEntries.value = [{ kid: clearKeyId, key: clearKey }];
+  publisherClearKeyKid.value = "0123456789abcdef0123456789abcdef";
+  try {
+    const query = buildQueryString();
+    assert.notInclude(query, clearKeyId);
+    assert.notInclude(query, clearKey);
+    assert.notInclude(query, publisherClearKeyKid.value);
+    assert.isFalse(new URLSearchParams(query).has("clearKeys"));
+  } finally {
+    clearKeyEntries.value = [EMPTY_CLEAR_KEY_ENTRY];
+    publisherClearKeyKid.value = "";
+  }
 });
 
 // 音声の送り方。既定の datagram は URL に載せず、subgroup だけ往復する

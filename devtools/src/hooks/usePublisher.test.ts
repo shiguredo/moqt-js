@@ -22,6 +22,7 @@ import {
   buildPublisherTrackDeclarations,
   encodePublisherCatalog,
   isCmsfCatalog,
+  isCurrentLocmafTrackState,
   isLocmafAudioCodec,
   isLocmafVideoCodec,
   LOCMAF_TRACK_TIMESCALE,
@@ -47,6 +48,7 @@ import { AudioPublishCatchUp } from "../../../src/audioPublishCatchUp";
 import { allocateInitialGroupId } from "../../../src/createMediaPublisher";
 import { resolveDeclarationAudioFormat } from "../utils/publishTracks";
 import { createLocmafMediaEncoderState } from "../utils/locmafPublisher";
+import { LocmafEncryptionQueue } from "../utils/locmafEncryptionQueue";
 import { MESSAGES_EVENT_TYPE, EVENT_TRACK_NAME } from "../utils/eventTimeline";
 import type { EncodedChunkData } from "../utils/EncoderWrapper";
 import * as pub from "../signals/publisher";
@@ -55,6 +57,7 @@ import { __resetLogStateForTest, getLogBuffer } from "../signals/debugLog";
 import { createSubscriberInstance, subscriberInstances } from "../signals/subscriber";
 import {
   FakeNamespacePublication,
+  FakePublisher,
   FakeSession,
   createFakeDeferred,
   type FakeCallLog,
@@ -445,6 +448,29 @@ test("buildLocmafVideoSendPlan: デルタフレームは同じ Group の続き�
   }
   assert.equal(decoded.chunk?.baseMediaDecodeTime, 33_333n);
   assert.equal(decoded.chunk?.sequenceNumber, 1);
+});
+
+// 保護された LOCMAF track では sample の暗号文と per-sample IV を chunk に載せる。
+// IV の長さと有無は CMAF Header の tenc と一致していなければならない。
+test("buildLocmafVideoSendPlan: 保護された track の chunk に per-sample IV を載せる", () => {
+  const trackInfo: CmafTrackInfo = {
+    ...makeCmafTrackInfo(true),
+    tenc: { defaultIsProtected: true, defaultPerSampleIvSize: 8 },
+  };
+  const iv = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  const plan = buildLocmafVideoSendPlan(
+    { groupId: 1000, objectId: 0 },
+    makeChunk({ type: "key", timestamp: 0 }),
+    createLocmafMediaEncoderState(),
+    trackInfo,
+    33_333,
+    { iv },
+  );
+
+  const decoded = LOCMAF.decodeObject(plan.plan.payload, new LOCMAF.GroupState(), trackInfo);
+  assert.equal(decoded.object.kind, "chunk");
+  assert.equal(decoded.chunk?.cenc?.perSampleIvSize, 8);
+  assert.deepEqual(decoded.chunk?.cenc?.initializationVectors, iv);
 });
 
 test("buildLocmafVideoSendPlan: Group の先頭にあるデルタも full header にする", () => {
@@ -843,6 +869,48 @@ test("startPublishing: event timeline と同名のトラック名は接続の前
     assert.equal(pub.pubSession.value, null);
     assert.isFalse(settings.settingsDisabled.value);
   } finally {
+    resetCatalogSettings();
+    resetSettingsUsage();
+  }
+});
+
+// Publisher の ClearKey が不正なら、relay へ接続する前に止める。鍵の値をエラーに含めない。
+// 配信開始時に選んだ KID の鍵を解決できないまま接続すると、catalog と CMAF Header を
+// 作れない中途半端な配信になる。
+test("startPublishing: 選んだ Publisher の ClearKey が不正なら接続の前に拒否する", async () => {
+  resetPublisherSignals();
+  resetSettingsUsage();
+  resetCatalogSettings();
+  const publisher = usePublisher();
+
+  const previousCodec = settings.codec.value;
+  const previousPackaging = settings.packaging.value;
+  const previousEntries = settings.clearKeyEntries.value;
+  const previousKid = settings.publisherClearKeyKid.value;
+  const keyId = "0123456789abcdef0123456789abcdef";
+  const invalidKey = "invalid-key";
+  settings.packaging.value = "locmaf";
+  settings.codec.value = "vp9";
+  settings.publisherClearKeyKid.value = keyId;
+  settings.clearKeyEntries.value = [{ kid: keyId, key: invalidKey }];
+  try {
+    await publisher.startPublishing();
+
+    assert.equal(pub.pubStatus.value, "error");
+    assert.match(
+      pub.pubStatusMessage.value,
+      /^Failed: invalid ClearKey key on row 1: expected 32 hexadecimal digits/,
+    );
+    assert.notInclude(pub.pubStatusMessage.value, invalidKey);
+    assert.isFalse(pub.isStarting.value);
+    // 接続していない (接続の前に検証している)
+    assert.equal(pub.pubSession.value, null);
+    assert.isFalse(settings.settingsDisabled.value);
+  } finally {
+    settings.packaging.value = previousPackaging;
+    settings.codec.value = previousCodec;
+    settings.clearKeyEntries.value = previousEntries;
+    settings.publisherClearKeyKid.value = previousKid;
     resetCatalogSettings();
     resetSettingsUsage();
   }
@@ -1888,6 +1956,75 @@ test("buildPublisherLocmafCatalog: 送る bytes を CMSF decoder で読み、ini
   );
 });
 
+// ClearKey で LOCMAF を暗号化して配信するときは、CMAF Header に cenc の保護ボックスと
+// tenc.default_KID を書き、catalog の contentProtections と track の参照を同じ KID に
+// 揃える。defaultKID は tenc では 16 バイト、catalog では UUID 表記で持つ
+// (draft-ietf-moq-cmsf-02 §5.2 / §5.3 / §5.4)。
+test("buildPublisherLocmafCatalog: ClearKey を渡すと CMAF Header と catalog を cenc で保護する", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const defaultKIDUuid = "01020304-0506-0708-090a-0b0c0d0e0f10";
+  const result = buildPublisherLocmafCatalog(
+    { video: { ...makeVideoCatalogOptions(), codec: "vp9" }, audio: makeAudioCatalogOptions() },
+    undefined,
+    { defaultKID, defaultKIDUuid },
+  );
+
+  assert.deepEqual(result.catalog.contentProtections, [
+    {
+      refID: "clearkey",
+      defaultKID: [defaultKIDUuid],
+      scheme: "cenc",
+      drmSystem: { systemID: CMSF.CMSF_CLEARKEY_SYSTEM_ID },
+    },
+  ]);
+  for (const track of result.catalog.tracks.filter(
+    (candidate) => candidate.packaging === "locmaf",
+  )) {
+    assert.deepEqual(track.contentProtectionRefIDs, ["clearkey"]);
+  }
+  // event timeline は暗号化しない track なので contentProtectionRefIDs を載せない
+  const eventTrack = result.catalog.tracks.find((track) => track.role === "eventtimeline");
+  assert.isUndefined(eventTrack?.contentProtectionRefIDs);
+
+  for (const initRef of ["init-audio", "init-video"]) {
+    const header = CMAF.parseCmafPlaybackHeader(
+      CMSF.resolveCmsfInlineInitData(result.catalog, initRef),
+    );
+    assert.equal(header.protection?.schemeType, "cenc");
+    assert.equal(header.protection?.defaultIsProtected, true);
+    assert.equal(header.protection?.defaultPerSampleIvSize, 16);
+    assert.deepEqual(header.protection?.defaultKID, defaultKID);
+  }
+  assert.deepEqual(result.audioTrackInfo?.tenc, {
+    defaultIsProtected: true,
+    defaultPerSampleIvSize: 16,
+  });
+  assert.deepEqual(result.videoTrackInfo?.tenc, {
+    defaultIsProtected: true,
+    defaultPerSampleIvSize: 16,
+  });
+
+  // 送信する bytes を CMSF decoder で読み戻しても contentProtections が残る
+  const decoded = CMSF.decodeCmsfCatalog(result.bytes);
+  assert.deepEqual(decoded.contentProtections, result.catalog.contentProtections);
+});
+
+test("buildPublisherLocmafCatalog: defaultKID と defaultKIDUuid が食い違うと拒否する", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  assert.throws(
+    () =>
+      buildPublisherLocmafCatalog(
+        { video: { ...makeVideoCatalogOptions(), codec: "vp9" } },
+        undefined,
+        {
+          defaultKID,
+          defaultKIDUuid: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        },
+      ),
+    /must identify the same key ID/,
+  );
+});
+
 test("buildPublisherLocmafCatalog: AV1 と H.265 の CMAF Header を作り、未対応の codec を拒否する", () => {
   // AV1 は av01 sample entry と av1C を作れるため、catalog を作成できる
   const av1 = buildPublisherLocmafCatalog({
@@ -2533,4 +2670,84 @@ test("stopPublishing: REQUEST_OK 待ちの Stop (stop-sending) はセッショ�
   // Stop の後から REQUEST_OK が届いた告知は done() で閉じる
   const publication = new FakeNamespacePublication({ namespace: ["live"], calls });
   await waitForLatePublicationClosed(deferred, publication);
+});
+
+// 暗号化待ちの task を続けてよいかの判定条件を純関数で固定する。停止中・停止後・
+// 失敗後・別 publisher・別 packaging・別 track 状態では送信しない。
+test("isCurrentLocmafTrackState: 現在の配信と track の条件を判定する", async () => {
+  const publisher = new FakePublisher();
+  const closedPublisher = new FakePublisher();
+  await closedPublisher.done();
+  const track = { id: 1 };
+  const base = {
+    currentPublisher: publisher,
+    publisherInstance: publisher,
+    isStopping: false,
+    sendingStopped: false,
+    packaging: "locmaf" as const,
+    currentTrackState: track,
+    trackState: track,
+    failed: false,
+  };
+
+  assert.isTrue(isCurrentLocmafTrackState(base));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, isStopping: true }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, sendingStopped: true }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, packaging: "loc" as const }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, failed: true }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, currentPublisher: null }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, currentPublisher: new FakePublisher() }));
+  assert.isFalse(
+    isCurrentLocmafTrackState({
+      ...base,
+      currentPublisher: closedPublisher,
+      publisherInstance: closedPublisher,
+    }),
+  );
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, currentTrackState: { id: 2 } }));
+});
+
+// 暗号化待ちの task が停止開始時に送信もエラー報告もせずに破棄されることを、
+// 現在の配信の判定と queue を組み合わせて確認する。
+test("isCurrentLocmafTrackState: 停止中の暗号化待ちタスクを送信しない", async () => {
+  const publisher = new FakePublisher();
+  const track = { id: 1 };
+  let isStopping = false;
+  const queue = new LocmafEncryptionQueue();
+  const pending = createFakeDeferred<string>();
+  const events: string[] = [];
+  queue.enqueue({
+    isCurrent: () =>
+      isCurrentLocmafTrackState({
+        currentPublisher: publisher,
+        publisherInstance: publisher,
+        isStopping,
+        sendingStopped: false,
+        packaging: "locmaf",
+        currentTrackState: track,
+        trackState: track,
+        failed: false,
+      }),
+    encrypt: () => {
+      events.push("encrypt");
+      return pending.promise;
+    },
+    send: () => {
+      events.push("send");
+    },
+    onError: () => {
+      events.push("error");
+    },
+  });
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  assert.deepEqual(events, ["encrypt"]);
+
+  isStopping = true;
+  pending.resolve("value");
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  assert.deepEqual(events, ["encrypt"]);
 });

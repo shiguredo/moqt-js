@@ -10,8 +10,14 @@ import { test, assert } from "vite-plus/test";
 import { LOCMAF } from "moqt-js";
 import type { CmafTrackInfo } from "../../../src/locmaf/index.ts";
 import {
+  decryptCencSample,
+  importCencEncryptionKey,
+  importCencKey,
+} from "../../../src/cenc/index.ts";
+import {
   createLocmafMediaEncoderState,
   encodeLocmafMediaSample,
+  encryptLocmafSample,
   resolveLocmafAudioDefaultDuration,
   resolveLocmafVideoDefaultDuration,
 } from "./locmafPublisher";
@@ -135,6 +141,71 @@ test("encodeLocmafMediaSample keeps decode time when a new group starts", () => 
   }
   assert.equal(decoded.chunk?.baseMediaDecodeTime, 66_666n);
   assert.equal(decoded.chunk?.sequenceNumber, 2);
+});
+
+// Publisher は sample ごとに乱数 IV を生成して AES-128-CTR で暗号化し、その IV を
+// LOCMAF chunk の cenc に載せる。暗号文は元の平文と異なり、同じ KID / Key で復号すると
+// 平文へ戻ることを固定する。
+test("encryptLocmafSample: per-sample IV を付けて暗号化し、復号で平文に戻せる", async () => {
+  const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const plaintext = Uint8Array.of(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff);
+  const encryptionKey = await importCencEncryptionKey(keyBytes);
+  const decryptionKey = await importCencKey(keyBytes);
+
+  for (const ivSize of [8, 16] as const) {
+    const encrypted = await encryptLocmafSample(encryptionKey, ivSize, plaintext);
+    assert.equal(encrypted.cenc.iv.length, ivSize);
+    assert.equal(encrypted.data.length, plaintext.length);
+    assert.notDeepEqual(Array.from(encrypted.data), Array.from(plaintext));
+    const decrypted = await decryptCencSample(decryptionKey, encrypted.data, encrypted.cenc.iv);
+    assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
+  }
+});
+
+// subsample を渡すと、clear 範囲を平文のまま残し、protected 範囲だけを暗号化し、
+// LOCMAF chunk に載せる subsample map を返す。
+test("encryptLocmafSample: subsample の clear 範囲を残し、subsample map を返す", async () => {
+  const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const plaintext = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const encryptionKey = await importCencEncryptionKey(keyBytes);
+  const decryptionKey = await importCencKey(keyBytes);
+  const subsamples = [
+    { clearBytes: 4, protectedBytes: 12 },
+    { clearBytes: 0, protectedBytes: 16 },
+  ];
+  const encrypted = await encryptLocmafSample(encryptionKey, 8, plaintext, subsamples);
+  assert.deepEqual(Array.from(encrypted.data.subarray(0, 4)), [0, 1, 2, 3]);
+  assert.deepEqual(encrypted.cenc.subsampleMap, {
+    counts: [2],
+    bytesOfClearData: [4, 0],
+    bytesOfProtectedData: [12, 16],
+  });
+  const decrypted = await decryptCencSample(
+    decryptionKey,
+    encrypted.data,
+    encrypted.cenc.iv,
+    subsamples,
+  );
+  assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
+});
+
+// 空の subsample 一覧は full-sample とみなさず拒否する。full-sample は subsamples を
+// 省略して表す。
+test("encryptLocmafSample: 空の subsample 一覧を拒否する", async () => {
+  const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const plaintext = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const encryptionKey = await importCencEncryptionKey(keyBytes);
+  let caught: unknown;
+  try {
+    await encryptLocmafSample(encryptionKey, 16, plaintext, []);
+  } catch (error) {
+    caught = error;
+  }
+  assert.instanceOf(caught, Error, "空の subsample 一覧で Error になること");
+  assert.equal(
+    (caught as Error).message,
+    "LOCMAF sample encryption requires at least one subsample",
+  );
 });
 
 test("encodeLocmafMediaSample sends audio with zero sample flags", () => {
