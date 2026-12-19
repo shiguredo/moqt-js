@@ -76,3 +76,21 @@ test("ClearKey 欄は複数の KID を追加・削除でき、Publisher KID の�
   await expect(publisherKid).toHaveValue("");
   await expect(page.getByText("No ClearKey keys.")).toBeVisible();
 });
+
+// Subscriber は Publisher KID の選択や packaging に関係なく全行の ClearKey を検証する。
+// 不正な行があれば Subscribe が失敗することを、subscriber 単独モードと both モードで固定する。
+test("ClearKey 欄は Subscriber の行検証を画面に警告する", async ({ page }) => {
+  const key = "00112233445566778899aabbccddeeff";
+  const kid = "01234567-89ab-cdef-0123-456789abcdef";
+
+  await page.goto(`${DEVTOOLS_URL}?mode=subscriber`);
+  await expect(page.getByTestId("publisher-clear-key-kid")).toHaveCount(0);
+  await page.getByTestId("clear-key-key-0").fill(key);
+  await expect(page.getByText("Subscribe will fail until every row has a valid KID")).toBeVisible();
+  await page.getByTestId("clear-key-kid-0").fill(kid);
+  await expect(page.getByText("Subscribe will fail until every row has a valid KID")).toBeHidden();
+
+  await page.goto(DEVTOOLS_URL);
+  await page.getByTestId("clear-key-key-0").fill(key);
+  await expect(page.getByText("Subscribe will fail until every row has a valid KID")).toBeVisible();
+});

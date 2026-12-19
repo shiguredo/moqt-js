@@ -11,7 +11,7 @@ interface ClearKeyFieldsProps {
    * 入力途中の編集と削除を区別するために使う。呼び出し側は選択中の Publisher KID が
    * 残りの行に無いときだけ選択を解除する。
    */
-  onRemove?: (removed: ClearKeyEntry, remaining: readonly ClearKeyEntry[]) => void;
+  onRemove?: (remaining: readonly ClearKeyEntry[]) => void;
   /** 説明文の id。入力欄の aria-describedby に付ける */
   describedBy?: string;
   /** 接続中などで入力を無効にする */
@@ -19,14 +19,14 @@ interface ClearKeyFieldsProps {
 }
 
 const INPUT_CLASS =
-  "w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500";
+  "w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed";
 
 // 行は KID、Key、Remove を横に並べる。幅が足りない場合は折り返し、KID と Key の
 // 入力欄が UUID を表示できる幅より狭くならないようにする
 const ROW_CLASS = "flex flex-wrap items-end gap-2";
 
 const BUTTON_CLASS =
-  "h-9 px-3 text-sm rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50";
+  "h-9 px-3 text-sm rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed";
 
 /**
  * ClearKey の KID と content key を 1 行ずつ入力する欄
@@ -94,7 +94,7 @@ export function ClearKeyFields({
             onClick={() => {
               const remaining = entries.filter((_, currentIndex) => currentIndex !== index);
               onChange(remaining);
-              onRemove?.(entry, remaining);
+              onRemove?.(remaining);
             }}
             class={BUTTON_CLASS}
           >

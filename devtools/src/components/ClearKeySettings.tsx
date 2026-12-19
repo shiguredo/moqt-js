@@ -25,20 +25,24 @@ export function ClearKeySettings() {
     settings.clearKeyEntries.value,
   );
   const selectedPublisherClearKeyKid = settings.publisherClearKeyKid.value;
+  const subscriberMode = settings.mode.value !== "publisher";
   const publisherMode = settings.mode.value !== "subscriber";
   const publisherClearKeyVisible = publisherMode && settings.packaging.value === "locmaf";
   const selectedPublisherClearKeyAvailable = publisherClearKeyOptions.some(
-    (option) => option.keyId === settings.publisherClearKeyKid.value,
+    (option) => option.keyId === selectedPublisherClearKeyKid,
   );
-  // 選択中の KID が形式を満たしていても、別の行が不正または重複していれば Publish は
-  // 全行の検証で失敗する。画面の警告と実際の検証範囲を揃える
-  let publisherClearKeyRowsValid = true;
-  if (selectedPublisherClearKeyKid !== "") {
-    try {
-      parseClearKeyEntries(settings.clearKeyEntries.value);
-    } catch {
-      publisherClearKeyRowsValid = false;
-    }
+  // 行の検証は Subscriber と Publisher の両方が行う。Subscriber は Publisher KID の
+  // 選択や packaging に関係なく全行を検証するため、画面の警告も全行の検証結果に従う
+  let clearKeyRowsValid = true;
+  try {
+    parseClearKeyEntries(settings.clearKeyEntries.value);
+  } catch {
+    clearKeyRowsValid = false;
+  }
+  const clearKeyFailureActions: string[] = [];
+  if (subscriberMode) clearKeyFailureActions.push("Subscribe");
+  if (publisherMode && selectedPublisherClearKeyKid !== "") {
+    clearKeyFailureActions.push("Publish");
   }
 
   return (
@@ -55,7 +59,7 @@ export function ClearKeySettings() {
           onChange={(entries) => {
             settings.clearKeyEntries.value = entries;
           }}
-          onRemove={(_removed, remaining) => {
+          onRemove={(remaining) => {
             // 選択中の KID が残りの行に無いときだけ解除する。編集で KID が変わった
             // 行を削除した場合も、選択中の KID が残っていなければ解除する
             if (!isPublisherClearKeyKidPresent(settings.publisherClearKeyKid.value, remaining)) {
@@ -87,6 +91,13 @@ export function ClearKeySettings() {
             </p>
           )}
         </div>
+        {!clearKeyRowsValid && clearKeyFailureActions.length > 0 && (
+          <p class="mt-3 text-xs text-amber-700" role="alert">
+            Some ClearKey rows are invalid (incomplete rows or duplicate KIDs).{" "}
+            {clearKeyFailureActions.join(" and ")} will fail until every row has a valid KID and
+            key, with no duplicate KIDs, or is empty.
+          </p>
+        )}
         {publisherMode &&
           settings.packaging.value !== "locmaf" &&
           selectedPublisherClearKeyKid !== "" && (
@@ -110,7 +121,7 @@ export function ClearKeySettings() {
               onChange={(event) => {
                 settings.publisherClearKeyKid.value = event.currentTarget.value;
               }}
-              class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
+              class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
             >
               <option value="">None (unencrypted)</option>
               {publisherClearKeyOptions.map((option) => (
@@ -130,14 +141,6 @@ export function ClearKeySettings() {
                 are valid or None is selected.
               </p>
             )}
-            {selectedPublisherClearKeyKid !== "" &&
-              selectedPublisherClearKeyAvailable &&
-              !publisherClearKeyRowsValid && (
-                <p class="mt-1 text-xs text-amber-700" role="alert">
-                  Some ClearKey rows are invalid. Publish will fail until every row has a valid KID
-                  and key or is empty.
-                </p>
-              )}
             <p id="publisher-clear-key-help" class="mt-1 text-xs text-slate-500">
               LOCMAF tracks are encrypted with ClearKey (cenc) using the selected KID and its
               content key. The same KID is written to the catalog content protection and the CMAF

@@ -258,8 +258,8 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
 
 - CENC の `cbcs` scheme (constant IV と pattern 暗号) の暗号化と復号
 - ClearKey 以外の DRM
-- ClearKey の `pssh` と `laURL` の生成 (moqt-devtools Publisher は raw key を指定するクライアント向けに `contentProtections` の `systemID` と `defaultKID` だけを生成する。CMSF §5.4 の `laURL` と `pssh` の SHOULD は満たさない)
-- 高レベル `createMediaPublisher` の LOCMAF ClearKey 暗号化オプション (暗号化は moqt-devtools Publisher が内部の CENC 実装を直接利用する)
+- ClearKey の `pssh` と `laURL` の生成 (moqt-devtools の Publisher は raw key を指定するクライアント向けに `refID`・`scheme`・`drmSystem.systemID`・`defaultKID` を生成し、`laURL` と `pssh` は生成しない。CMSF §5.4 の `laURL` と `pssh` の SHOULD を満たさない)
+- 高レベル `createMediaPublisher` の LOCMAF ClearKey 暗号化オプション (暗号化は moqt-devtools の Publisher が内部の CENC 実装を直接利用する)
 - `cmaf` packaging の購読再生
 - SAP Type timeline の更新ルールの適用 (独立 timeline と増分更新)
 - 高レベル LOCMAF 再生経路での `track-property` 型初期化データの解決

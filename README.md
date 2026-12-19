@@ -267,7 +267,7 @@ shaka-player を使った MSF の再生確認ページです。moqt-devtools の
 - MOQT URI と Track Namespace を指定して MSF を読み込む
 - Draft の選択 (auto / draft-23 / 22 / 21 / 20 / 18)
 - 自己署名証明書の fingerprint URI と Authorization Token の指定
-- ClearKey の KID と content key を KID / Key の行で指定し、`drm.clearKeys` として渡す。moqt-devtools の Publisher が LOCMAF を ClearKey (cenc) で暗号化した場合も再生できる
+- ClearKey の KID と content key を KID / Key の行で指定し、`drm.clearKeys` として渡す。moqt-devtools の Publisher が LOCMAF を ClearKey (cenc) で暗号化した場合も再生できる (実リレー E2E で確認しているのは VP9 と AV1、H.265 は CENC mapper の単体テストのみ)
 - 映像 / 音声トラック、解像度、コーデック、帯域幅、ライブ遅延、フレーム数の表示
 - Buffer Eviction Goal (秒) の指定。既定は 8 秒で、キーフレーム間隔が 10 秒の LOC 映像で、再生中のバッファを早期に削除しないための設定。変更は Load で適用する
 - Copy URL による接続設定と既定以外の `evictionGoal` の共有 (Authorization Token と ClearKey の KID / content key は URL に載せない)
@@ -277,7 +277,7 @@ shaka-player を使った MSF の再生確認ページです。moqt-devtools の
 - LOC の映像コーデックは avc / hevc / av01 に対応し、VP8 は再生できない
 - 音声 LOC が開始しない場合は、5 秒後に音声なしで再試行する
 - datagram の音声は再生できない。音声も再生する場合は Publisher の Audio delivery を subgroup にする
-- ClearKey の鍵を指定しない場合、catalog の ClearKey license URL が必要。moqt-devtools Publisher は license URL を生成しないため、その配信では鍵の入力が必須
+- ClearKey の鍵を指定しない場合、catalog の ClearKey license URL が必要。moqt-devtools の Publisher は license URL を生成しないため、その配信では鍵の入力が必須
 - Track Namespace の自動発見が無いため、指定が必要
 
 experimental build は pinned commit から作ります。
