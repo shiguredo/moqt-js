@@ -632,7 +632,7 @@ test("LOCMAF の保護された映像と音声は ClearKey で復号し、鍵が
     { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: LOCMAF_CLEARKEY_KEY_HEX },
   ]);
   if (!entered.ok) {
-    assert.fail(entered.message);
+    assert.fail("テスト用 ClearKey 行の解釈に失敗した");
   }
 
   const videoPlayback = await createLocmafPlayback(
@@ -675,7 +675,7 @@ test("decodeLocmafVideoObject: 保護された sample を復号器へ平文で�
     { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: LOCMAF_CLEARKEY_KEY_HEX },
   ]);
   if (!entered.ok) {
-    assert.fail(entered.message);
+    assert.fail("テスト用 ClearKey 行の解釈に失敗した");
   }
   const playback = await createLocmafPlayback(
     fixtures.catalog,
@@ -816,7 +816,7 @@ test("decodeLocmafAudioObject: 保護された音声 sample を ClearKey で平�
     { kid: LOCMAF_CLEARKEY_KEY_ID_UUID, key: LOCMAF_CLEARKEY_KEY_HEX },
   ]);
   if (!entered.ok) {
-    assert.fail(entered.message);
+    assert.fail("テスト用 ClearKey 行の解釈に失敗した");
   }
   const playback = await createLocmafPlayback(
     fixtures.catalog,

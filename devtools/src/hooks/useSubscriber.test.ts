@@ -1064,7 +1064,7 @@ test("resolveSubscriberClearKeys: 画面の KID と Key の行入力を ClearKey
     { kid: `  ${LOCMAF_CLEARKEY_KEY_ID_UUID}  `, key: `  ${LOCMAF_CLEARKEY_KEY_HEX}  ` },
   ]);
   if (!valid.ok) {
-    assert.fail(valid.message);
+    assert.fail("有効な ClearKey 行の解釈に失敗した");
   }
   assert.isTrue(valid.ok);
   assert.deepEqual(valid.clearKeys, {

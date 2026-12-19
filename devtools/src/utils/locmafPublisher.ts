@@ -119,7 +119,9 @@ export async function encryptLocmafSample(
   const iv = new Uint8Array(ivSize);
   globalThis.crypto.getRandomValues(iv);
   const encrypted = await encryptCencSample(key, data, iv, subsamples);
-  if (subsamples === undefined) {
+  // transformCencSample は空の subsample 一覧を full-sample と同じ扱いをするため、
+  // CENC metadata も full-sample (subsample map なし) に揃える
+  if (subsamples === undefined || subsamples.length === 0) {
     return { data: encrypted, cenc: { iv } };
   }
   return {

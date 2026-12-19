@@ -147,3 +147,74 @@ test("LocmafEncryptionQueue: reset 後の古い失敗は onError を呼ばない
   await flushMicrotasks();
   assert.isFalse(errorReported);
 });
+
+// task.isCurrent が暗号化の前に false なら、encrypt 自体を実行しない。
+test("LocmafEncryptionQueue: task.isCurrent が false なら encrypt を実行しない", async () => {
+  const queue = new LocmafEncryptionQueue();
+  const events: string[] = [];
+  queue.enqueue({
+    isCurrent: () => false,
+    encrypt: async () => {
+      events.push("encrypt");
+      return "value";
+    },
+    send: () => {
+      events.push("send");
+    },
+    onError: () => {
+      events.push("error");
+    },
+  });
+  await flushMicrotasks();
+  assert.deepEqual(events, []);
+});
+
+// 暗号化の待機中に isCurrent が false (停止・再配信・失敗) になった場合は送信しない。
+test("LocmafEncryptionQueue: encrypt 中に isCurrent が false なら send しない", async () => {
+  const queue = new LocmafEncryptionQueue();
+  const pending = createDeferred<string>();
+  let current = true;
+  const events: string[] = [];
+  queue.enqueue({
+    isCurrent: () => current,
+    encrypt: () => {
+      events.push("encrypt");
+      return pending.promise;
+    },
+    send: () => {
+      events.push("send");
+    },
+    onError: () => {
+      events.push("error");
+    },
+  });
+  await flushMicrotasks();
+  assert.deepEqual(events, ["encrypt"]);
+  current = false;
+  pending.resolve("value");
+  await flushMicrotasks();
+  assert.deepEqual(events, ["encrypt"]);
+});
+
+// 失敗した時点で isCurrent が false なら、古い処理のエラーとして報告しない。
+test("LocmafEncryptionQueue: 失敗時に isCurrent が false なら onError を呼ばない", async () => {
+  const queue = new LocmafEncryptionQueue();
+  const pending = createDeferred<string>();
+  let current = true;
+  const events: string[] = [];
+  queue.enqueue({
+    isCurrent: () => current,
+    encrypt: () => pending.promise,
+    send: () => {
+      events.push("send");
+    },
+    onError: () => {
+      events.push("error");
+    },
+  });
+  await flushMicrotasks();
+  current = false;
+  pending.reject(new Error("failure"));
+  await flushMicrotasks();
+  assert.deepEqual(events, []);
+});

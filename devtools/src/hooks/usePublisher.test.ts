@@ -2006,6 +2006,22 @@ test("buildPublisherLocmafCatalog: ClearKey を渡すと CMAF Header と catalog
   assert.deepEqual(decoded.contentProtections, result.catalog.contentProtections);
 });
 
+test("buildPublisherLocmafCatalog: defaultKID と defaultKIDUuid が食い違うと拒否する", () => {
+  const defaultKID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  assert.throws(
+    () =>
+      buildPublisherLocmafCatalog(
+        { video: { ...makeVideoCatalogOptions(), codec: "vp9" } },
+        undefined,
+        {
+          defaultKID,
+          defaultKIDUuid: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        },
+      ),
+    /must identify the same key ID/,
+  );
+});
+
 test("buildPublisherLocmafCatalog: AV1 と H.265 の CMAF Header を作り、未対応の codec を拒否する", () => {
   // AV1 は av01 sample entry と av1C を作れるため、catalog を作成できる
   const av1 = buildPublisherLocmafCatalog({

@@ -124,7 +124,7 @@ test("resolvePublisherClearKey: 選んだ KID から暗号化用の KID と鍵�
   // UUID 表記の KID は 32 桁の 16 進数と UUID 表記の両方を受ける
   const resolved = resolvePublisherClearKey(entries, KEY_ID_UUID);
   if (!resolved.ok || resolved.clearKey === null) {
-    assert.fail(resolved.ok ? "ClearKey が null になった" : resolved.message);
+    assert.fail("ClearKey の解決に失敗した");
   }
   assert.deepEqual(
     Array.from(resolved.clearKey.defaultKID),
@@ -139,7 +139,7 @@ test("resolvePublisherClearKey: 選んだ KID から暗号化用の KID と鍵�
   // 正規化前の 16 進数 KID でも同じ組が解決できる
   const hexResolved = resolvePublisherClearKey(entries, KEY_ID_HEX.toUpperCase());
   if (!hexResolved.ok || hexResolved.clearKey === null) {
-    assert.fail(hexResolved.ok ? "ClearKey が null になった" : hexResolved.message);
+    assert.fail("16 進数 KID の ClearKey 解決に失敗した");
   }
   assert.equal(hexResolved.clearKey.defaultKIDUuid, KEY_ID_UUID);
 });

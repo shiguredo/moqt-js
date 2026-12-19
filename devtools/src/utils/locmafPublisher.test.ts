@@ -189,6 +189,18 @@ test("encryptLocmafSample: subsample の clear 範囲を残し、subsample map �
   assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
 });
 
+// 空の subsample 一覧は full-sample 暗号化として扱い、counts: [0] の map を付けない。
+test("encryptLocmafSample: 空の subsample 一覧は full-sample として暗号化する", async () => {
+  const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+  const plaintext = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const encryptionKey = await importCencEncryptionKey(keyBytes);
+  const decryptionKey = await importCencKey(keyBytes);
+  const encrypted = await encryptLocmafSample(encryptionKey, 16, plaintext, []);
+  assert.isUndefined(encrypted.cenc.subsampleMap);
+  const decrypted = await decryptCencSample(decryptionKey, encrypted.data, encrypted.cenc.iv);
+  assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
+});
+
 test("encodeLocmafMediaSample sends audio with zero sample flags", () => {
   const trackInfo = audioTrackInfo();
   const state = createLocmafMediaEncoderState();

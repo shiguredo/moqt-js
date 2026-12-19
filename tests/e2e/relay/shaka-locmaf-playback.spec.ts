@@ -1,11 +1,45 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
-import { test } from "@playwright/test";
+import { test, type Page } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import type { MoqtDevToolsApi } from "../../../devtools/src/testApi";
 import { DEVTOOLS_URL, SHAKA_PLAYER_URL } from "../urls";
 import { createTestNamespace, requireRelayUri, setMoqtUri, RELAY_TEST_TIMEOUT_MS } from "./support";
 import { applyShakaPlayerPreset } from "./shakaPresets";
+
+/**
+ * Publisher の catalog が ClearKey の保護情報を持つことを確認する
+ *
+ * Shaka Player は平文の LOCMAF も再生できるため、保護情報の検査がないと
+ * ClearKey の選択や暗号化が無効なままでも再生テストが成功してしまう。
+ */
+async function assertPublisherCatalogProtected(page: Page, keyId: string): Promise<void> {
+  const catalog = await page.evaluate(() => {
+    const api = (window as unknown as { moqtDevTools: MoqtDevToolsApi }).moqtDevTools;
+    return api.getPublisher().catalog;
+  });
+  assert.ok(catalog !== null, "Publisher の catalog が取得できること");
+  const catalogShape = catalog as {
+    contentProtections?: {
+      defaultKID?: string[];
+      scheme?: string;
+      drmSystem?: { systemID?: string };
+    }[];
+    tracks?: { packaging?: string; contentProtectionRefIDs?: string[] }[];
+  };
+  assert.equal(catalogShape.contentProtections?.[0]?.scheme, "cenc");
+  assert.deepEqual(catalogShape.contentProtections?.[0]?.defaultKID, [keyId]);
+  assert.equal(
+    catalogShape.contentProtections?.[0]?.drmSystem?.systemID,
+    "e2719d58-a985-b3c9-781a-b030af78d30e",
+  );
+  const protectedTracks =
+    catalogShape.tracks?.filter((track) => track.packaging === "locmaf") ?? [];
+  assert.ok(protectedTracks.length > 0, "保護された LOCMAF track があること");
+  for (const track of protectedTracks) {
+    assert.deepEqual(track.contentProtectionRefIDs, ["clearkey"]);
+  }
+}
 
 test("Shaka Player は LOCMAF の VP9 映像を再生し続ける", async ({ page: publisher, context }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
@@ -236,34 +270,7 @@ test("Shaka Player は ClearKey で保護された LOCMAF の VP9 映像と Opus
     const keyframes = document.querySelector('[data-testid="publisher-video-keyframes"]');
     return Number(keyframes?.textContent) > 0;
   });
-  // Publisher が実際に ClearKey の保護情報を catalog へ載せていることを確認する。
-  // 平文のまま配信されても Shaka Player は再生できてしまうため、このテスト単体で
-  // 保護された配信であることを固定する
-  const catalog = await publisher.evaluate(() => {
-    const api = (window as unknown as { moqtDevTools: MoqtDevToolsApi }).moqtDevTools;
-    return api.getPublisher().catalog;
-  });
-  assert.ok(catalog !== null, "Publisher の catalog が取得できること");
-  const catalogShape = catalog as {
-    contentProtections?: {
-      defaultKID?: string[];
-      scheme?: string;
-      drmSystem?: { systemID?: string };
-    }[];
-    tracks?: { packaging?: string; contentProtectionRefIDs?: string[] }[];
-  };
-  assert.equal(catalogShape.contentProtections?.[0]?.scheme, "cenc");
-  assert.deepEqual(catalogShape.contentProtections?.[0]?.defaultKID, [keyId]);
-  assert.equal(
-    catalogShape.contentProtections?.[0]?.drmSystem?.systemID,
-    "e2719d58-a985-b3c9-781a-b030af78d30e",
-  );
-  const protectedTracks =
-    catalogShape.tracks?.filter((track) => track.packaging === "locmaf") ?? [];
-  assert.ok(protectedTracks.length > 0, "保護された LOCMAF track があること");
-  for (const track of protectedTracks) {
-    assert.deepEqual(track.contentProtectionRefIDs, ["clearkey"]);
-  }
+  await assertPublisherCatalogProtected(publisher, keyId);
 
   const player = await context.newPage();
   const playerQuery = new URLSearchParams({ namespace: namespace.join("/"), version: "draft-23" });
@@ -331,6 +338,7 @@ test("Shaka Player は ClearKey で保護された LOCMAF の AV1 映像を再�
     const keyframes = document.querySelector('[data-testid="publisher-video-keyframes"]');
     return Number(keyframes?.textContent) > 0;
   });
+  await assertPublisherCatalogProtected(publisher, keyId);
 
   const player = await context.newPage();
   const playerQuery = new URLSearchParams({ namespace: namespace.join("/"), version: "draft-23" });

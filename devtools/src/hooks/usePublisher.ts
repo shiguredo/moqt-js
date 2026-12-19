@@ -37,6 +37,7 @@ import type {
 import type { CmsfCatalog, CmsfCatalogTrack } from "../../../src/cmsf/index.ts";
 import type { CmafTrackInfo, LocmafSampleCencInput } from "../../../src/locmaf/index.ts";
 import {
+  clearKeyIdToHex,
   createVideoCencSubsampleMapper,
   importCencEncryptionKey,
   type CencSubsampleMapper,
@@ -667,6 +668,13 @@ export function buildPublisherLocmafCatalog(
   videoInit?: PublisherLocmafVideoInit,
   clearKey: PublisherLocmafClearKeyProtection | null = null,
 ): PublisherLocmafCatalogResult {
+  if (
+    clearKey !== null &&
+    clearKeyIdToHex(clearKey.defaultKID) !==
+      clearKey.defaultKIDUuid.replaceAll("-", "").toLowerCase()
+  ) {
+    throw new Error("ClearKey defaultKID and defaultKIDUuid must identify the same key ID");
+  }
   const builtTracks = buildPublisherCatalogTracks({ ...options, packaging: "locmaf" });
   const videoAdjustedTracks =
     videoInit === undefined
@@ -2656,6 +2664,7 @@ export function usePublisher() {
     return (
       pub.publisher.value === publisherInstance &&
       publisherInstance.state === "active" &&
+      !pub.isStopping.value &&
       !pub.sendingStopped.value &&
       publisherPackaging === "locmaf" &&
       locmafPublishState?.video === videoState
@@ -3267,6 +3276,7 @@ export function usePublisher() {
     return (
       pub.audioPublisher.value === publisherInstance &&
       publisherInstance.state === "active" &&
+      !pub.isStopping.value &&
       !pub.sendingStopped.value &&
       publisherPackaging === "locmaf" &&
       locmafPublishState?.audio === audioState
