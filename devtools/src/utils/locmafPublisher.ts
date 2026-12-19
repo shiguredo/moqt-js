@@ -108,7 +108,10 @@ export interface EncryptedLocmafSample {
  * per-sample IV は 8 バイトまたは 16 バイトの乱数を生成する。呼び出し側の trackInfo の
  * tenc が指定する IV サイズと一致させる必要がある。暗号化には Web Crypto API を使い、
  * 鍵の値をエラーに含めない。`subsamples` を渡すと、その clear / protected の範囲で
- * subsample 暗号化を行い、LOCMAF chunk に載せる subsample map も返す。
+ * subsample 暗号化を行い、LOCMAF chunk に載せる subsample map も返す。空の
+ * `subsamples` は拒否し、full-sample 暗号化は `subsamples` を省略して表す。
+ *
+ * @throws subsamples が空の配列のとき
  */
 export async function encryptLocmafSample(
   key: CryptoKey,

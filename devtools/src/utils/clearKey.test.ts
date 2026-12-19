@@ -185,8 +185,6 @@ test("listPublisherClearKeyKeyIdOptions: 形式を満たす KID だけを重複�
   ]);
 });
 
-// 入力途中の KID を画面側で判定するためのヘルパー。空文字や形式の不正な値は
-// 例外にせず null を返し、正規化できる値だけを 32 桁の小文字 16 進数にする。
 // 行の削除後に Publisher KID の選択を解除してよいかは、削除された行の KID ではなく
 // 残りの行に選択中の KID が存在するかで決める。KID を編集した行を削除する場合や、
 // 同じ KID の行が残る場合もこの判定で扱う。
@@ -204,6 +202,8 @@ test("isPublisherClearKeyKidPresent: 選択中 KID が残りの行に存在す�
   assert.isFalse(isPublisherClearKeyKidPresent(KEY_ID_HEX, []));
 });
 
+// 入力途中の KID を画面側で判定するためのヘルパー。空文字や形式の不正な値は
+// 例外にせず null を返し、正規化できる値だけを 32 桁の小文字 16 進数にする。
 test("normalizeClearKeyKeyId: 空文字と不正な値を null にし、有効な KID を正規化する", () => {
   assert.isNull(normalizeClearKeyKeyId(""));
   assert.isNull(normalizeClearKeyKeyId("   "));

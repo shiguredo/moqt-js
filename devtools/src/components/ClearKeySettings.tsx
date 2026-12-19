@@ -41,7 +41,11 @@ export function ClearKeySettings() {
   }
   const clearKeyFailureActions: string[] = [];
   if (subscriberMode) clearKeyFailureActions.push("Subscribe");
-  if (publisherMode && selectedPublisherClearKeyKid !== "") {
+  if (
+    publisherClearKeyVisible &&
+    selectedPublisherClearKeyKid !== "" &&
+    selectedPublisherClearKeyAvailable
+  ) {
     clearKeyFailureActions.push("Publish");
   }
 
@@ -76,7 +80,7 @@ export function ClearKeySettings() {
             kept in memory and are never logged, written to the shared URL, or copied to the
             settings snapshot.
           </p>
-          {settings.mode.value !== "publisher" && (
+          {subscriberMode && (
             <p>
               Subscriber: decrypts ClearKey-protected LOCMAF tracks using a KID that matches both
               the CMSF catalog defaultKID and the CMAF Header tenc.default_KID; changes apply when
@@ -93,7 +97,7 @@ export function ClearKeySettings() {
         </div>
         {!clearKeyRowsValid && clearKeyFailureActions.length > 0 && (
           <p class="mt-3 text-xs text-amber-700" role="alert">
-            Some ClearKey rows are invalid (incomplete rows or duplicate KIDs).{" "}
+            Some ClearKey rows are invalid (incomplete or malformed rows, or duplicate KIDs).{" "}
             {clearKeyFailureActions.join(" and ")} will fail until every row has a valid KID and
             key, with no duplicate KIDs, or is empty.
           </p>

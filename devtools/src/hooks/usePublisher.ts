@@ -661,8 +661,8 @@ export interface PublisherLocmafClearKeyProtection {
  * `clearKey` を渡すと、音声 / 映像の CMAF Header に cenc の保護ボックスと tenc.default_KID を
  * 書き、catalog に ClearKey の contentProtections と track の contentProtectionRefIDs を
  * 追加する (draft-ietf-moq-cmsf-02 §5.2 / §5.3 / §5.4)。CMSF §5.4 は `laURL` と `pssh` を
- * SHOULD とするが、raw key を指定するクライアント向けに systemID と defaultKID だけを
- * 生成し、license acquisition metadata は生成しない。
+ * SHOULD とするが、raw key を指定するクライアント向けに refID・scheme・
+ * drmSystem.systemID・defaultKID を生成し、laURL と pssh は生成しない。
  */
 export function buildPublisherLocmafCatalog(
   options: PublisherCatalogOptions,

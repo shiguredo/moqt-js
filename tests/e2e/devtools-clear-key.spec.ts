@@ -56,6 +56,13 @@ test("ClearKey 欄は複数の KID を追加・削除でき、Publisher KID の�
   // 残ったまま無言で暗号化が外れないよう、警告を表示する
   await page.getByTestId("packaging").selectOption("loc");
   await expect(page.getByText("Publishing as LOC will not encrypt")).toBeVisible();
+  // LOC では Publish は ClearKey を検証しないが、Subscriber は検証する。不正な行は
+  // Subscribe の失敗として警告し、Publish の失敗と誤って表示しない
+  await page.getByTestId("clear-key-key-1").fill("invalid");
+  await expect(page.getByText("Subscribe will fail until every row has a valid KID")).toBeVisible();
+  await expect(page.getByText("Publish will fail until every row has a valid KID")).toHaveCount(0);
+  await page.getByTestId("clear-key-key-1").fill(secondKey);
+  await expect(page.getByText("Subscribe will fail until every row has a valid KID")).toBeHidden();
   await page.getByTestId("packaging").selectOption("locmaf");
   await expect(page.getByText("Publishing as LOC will not encrypt")).toBeHidden();
   await expect(publisherKid).toHaveValue(secondKidHex);

@@ -243,7 +243,7 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
   - `cenc` scheme の full-sample / subsample 暗号化と復号を AES-128-CTR で行う
   - CMSF の `contentProtections` と `tenc.default_KID` を照合し、`clearKeys` の KID から content key を選ぶ
   - `ClearKeyMap` (KID は 32 桁の 16 進数または UUID、鍵は 32 桁の 16 進数) を公開する
-  - moqt-devtools の Publisher は Connection Settings の ClearKey 節にある Publisher KID で選んだ KID と content key を使い、LOCMAF の音声 / 映像 track を `cenc` で暗号化する。映像は codec binding が要求する subsample 暗号化を行い、音声は full-sample 暗号化を行う。CMAF Header に `sinf` と `tenc.default_KID` を書き、catalog に ClearKey の `contentProtections` と track の `contentProtectionRefIDs` を載せる。KID を選ばない場合は暗号化しない
+  - moqt-devtools の Publisher は Connection Settings の ClearKey 節にある Publisher KID で選んだ KID と content key を使い、LOCMAF の音声 / 映像 track を `cenc` で暗号化する。映像は codec binding が要求する subsample 暗号化を行い、音声は full-sample 暗号化を行う。CMAF Header に `sinf` と `tenc.default_KID` を書き、catalog に ClearKey の `contentProtections` と track の `contentProtectionRefIDs` を載せる。KID を選ばない場合と Packaging が LOC の場合は暗号化しない
   - moqt-devtools の Subscriber は登録した複数 KID のうち、track の `tenc.default_KID` と catalog の `contentProtections` の `defaultKID` が一致する KID の content key を LOCMAF の復号に使う
   - content key はメモリ上だけで扱い、ログ、エラー、共有 URL に載せない。KID は CMSF catalog の `defaultKID` と CMAF Header の `tenc.default_KID` に載る公開情報であり、復号に使う KID のエラーには含まれることがある
   - 16 バイトの per-sample IV では、LOCMAF の `saiz` の `aux_size` 上限 (255) から 1 sample あたり 39 subsample が上限になる。これを超える tile や slice を持つ映像は、不正な CENC metadata を送らずに処理を停止する
