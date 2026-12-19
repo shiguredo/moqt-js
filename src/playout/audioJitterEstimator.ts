@@ -44,7 +44,8 @@
  * - 直近 4 秒で 3 区間に現れた遅着は、減衰で分位にわずかに届かなくても覆う。逆に通常の
  *   出力が 32 秒分続いて一度も現れない大きさは、古い経路の遅れとして忘れる
  * - 補間の上限を超えて遅れた音に後続が一気に追いつく場合は、段差と区別できる。
- *   短時間に 2 回確認したら、分位の重みを増やさずに次の停滞に備える
+ *   短時間に 2 回確認したら、分位の重みを増やさずに次の停滞に備える。反復が続く間は
+ *   最初に確認した値を保ち、遅着の大きさが変わっても予算を上下させない
  *
  * ブラウザ API に依存せず、時刻は引数で受ける。
  */
@@ -192,7 +193,11 @@ export class AudioJitterEstimator {
     }
     // 次の通常出力までに、まとめて届いた後続が元の水準へ刻み 1 つ以内まで戻る必要がある。
     if (Math.abs(offsetMs - pending.baselineMs) > AUDIO_JITTER_STEP_MS) return;
-    if (this.lastBurst !== null) {
+    // 反復の最中に遅着の大きさが変わっても、予算を毎回 min(lastBurst, pending) で
+    // 更新しない。隣り合う 2 回の大きい方が入れ替わるたびに目標が上下し、そのたびに
+    // 再生側が時間伸縮と圧縮を繰り返して音質を落とすためである。最初に反復を確認した
+    // 2 回に共通する遅れで予算を決め、4.5 秒の窓が切れるまでは同じ値を使う。
+    if (this.lastBurst !== null && this.repeatedBurstMs === 0) {
       this.repeatedBurstMs = Math.min(this.lastBurst.jitterMs, pending.jitterMs);
     }
     this.lastBurst = pending;

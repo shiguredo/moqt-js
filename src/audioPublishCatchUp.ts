@@ -142,6 +142,28 @@ export const AUDIO_PUBLISH_CATCH_UP_RESUME_MS = 20;
 export const AUDIO_PUBLISH_CATCH_UP_CONFIRM_MS = 100;
 
 /**
+ * 確認を待たずに読み出しの遅れだけで捨てる上限 (ミリ秒)
+ *
+ * メインスレッドが 60〜120 ms 止まると、止まっている間に届いた `AudioData` を再開後に
+ * まとめて読む。このとき先頭のフレームの読み出しの遅れだけが上限を超えるが、そのフレームを
+ * 捨てると 10 ms の穴ができ、続くフレームも穴の前後で符号化器へ渡す音声が不連続になる。
+ * 受信側は 100 ms を超える遅着を一括遅着として学習し、短い欠落を補間するため、ここでは
+ * 遅れが大きすぎて音声と映像のずれが目立つ場合だけ捨てる。この値は健全時の遅れが小さい
+ * 環境に対する下限であり、上限がこれより大きい環境では上限の 2 倍を超えたときに捨てる
+ */
+export const AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS = 200;
+
+/**
+ * 上限を超えた状態が続いているとみなす観測間隔 (ミリ秒)
+ *
+ * メインスレッドが止まっている間は観測自体が届かない。再開後にまとめて読んだフレームで、
+ * 止まる前の超過をそのまま続いていると扱うと、確認時間を満たしたことになり再び捨てる。
+ * 1 フレームの間隔 (通常 10〜20 ms) より十分大きく、音声の到着が続いている間は
+ * 超えない値を境界にする。実際のフレーム長がこれより長い場合は、その 2 倍を境界にする
+ */
+export const AUDIO_PUBLISH_CATCH_UP_OBSERVATION_GAP_MS = 50;
+
+/**
  * 符号化のキューが単独で上限を超えた状態が続くことを要求するフレーム数
  *
  * 実時間に追いつかない状態 (このクラスが追いつくべき状態) では、キューに溜まった分は
@@ -446,6 +468,8 @@ export class AudioPublishCatchUp {
   private catchingUp = false;
   /** 上限を超えた状態が始まった時刻 (ミリ秒)。超えていなければ null */
   private overLimitSinceMs: number | null = null;
+  /** 直前の evaluate() を呼ばれた時刻 (ミリ秒)。まだ呼ばれていなければ null */
+  private lastEvaluateAtMs: number | null = null;
   /** 符号化のキューが単独で上限を超えた状態が続いたフレームの数 */
   private queueOverFrames = 0;
   /** 直近に追いつきをやめた時刻 (ミリ秒)。まだやめていなければ null */
@@ -488,7 +512,7 @@ export class AudioPublishCatchUp {
     // 送信が終わらなかった記録も同じく捨てる
     this.prunePendingSends(input.nowMs);
 
-    if (this.shouldDrop(lagMs, readLagMs, input.nowMs)) {
+    if (this.shouldDrop(lagMs, readLagMs, durationMs, input.nowMs)) {
       this.droppedFrames++;
       this.droppedMs += durationMs;
       return false;
@@ -706,6 +730,7 @@ export class AudioPublishCatchUp {
     this.maxSendLagMs = null;
     this.catchingUp = false;
     this.overLimitSinceMs = null;
+    this.lastEvaluateAtMs = null;
     this.queueOverFrames = 0;
     this.resumedAtMs = null;
     this.catchUpStarts = 0;
@@ -719,9 +744,10 @@ export class AudioPublishCatchUp {
    *
    * 3 つの規則を持つ。
    *
-   * - 読み出しの遅れが上限を超えたフレームは、その場で捨てる。受信側の基準の遅れに
-   *   そのまま出るためであり、キューに溜まっていないため状態は持ち越さない (1 フレーム
-   *   捨てれば、次に読むフレームは新しくなっている)
+   * - 読み出しの遅れが非常に大きいフレームは、その場で捨てる。メインスレッドの短い停止で
+   *   まとめて読まれた 1 フレームは残し、受信側の一括遅着と補間へ渡す。読み出しの遅れが
+   *   `AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS` (または上限の 2 倍) を超える場合は、
+   *   待つと音声と映像のずれが目立つため、確認を待たずに捨てる
    * - 符号化のキューに溜まっている音声が上限を超えたら、1 パケット
    *   (`AUDIO_PUBLISH_CATCH_UP_RESUME_MS`) 以下まで減る間は捨て続ける。減る前に再開すると、
    *   キューに残った分がはけないまま次のフレームが入り、捨てるかどうかが往復して音声が
@@ -738,12 +764,21 @@ export class AudioPublishCatchUp {
    * 空になったときもやめる (追いつきの間は投入しないため、集計がずれたまま残ると
    * 解除できず、そのまま音声が一切送られなくなる)
    */
-  private shouldDrop(lagMs: number, readLagMs: number, nowMs: number): boolean {
+  private shouldDrop(lagMs: number, readLagMs: number, durationMs: number, nowMs: number): boolean {
     if (this.policy === "keep") {
       return false;
     }
     // 上限は、健全時の遅れ (床) からの増加と、絶対値の下限の大きい方にする
     const startMs = Math.max(this.minMs, (this.floorMs ?? 0) + this.growthMs);
+    // 前回の観測から時間が空いた場合、その間の遅れは分からない。止まる前の超過を
+    // 続いていると扱わないよう、確認の途中経過を捨てる。音声が届き続けている通常の
+    // 間隔は、フレーム長の 2 倍 (10 ms の入力なら 20 ms) より短い
+    const observationGapMs =
+      this.lastEvaluateAtMs === null ? Number.POSITIVE_INFINITY : nowMs - this.lastEvaluateAtMs;
+    this.lastEvaluateAtMs = nowMs;
+    if (observationGapMs > Math.max(AUDIO_PUBLISH_CATCH_UP_OBSERVATION_GAP_MS, durationMs * 2)) {
+      this.overLimitSinceMs = null;
+    }
     // 上限を超えた状態がいつから続いているかを記録する (始めるかどうかは続いた時間で決める)
     if (lagMs > startMs) {
       this.overLimitSinceMs ??= nowMs;
@@ -752,8 +787,13 @@ export class AudioPublishCatchUp {
     }
     // 符号化のキューが単独で上限を超えているか (読み出しの遅れによらない、実時間に
     // 追いつかない状態の証拠)
-    this.queueOverFrames = this.pendingMs > startMs ? this.queueOverFrames + 1 : 0;
-    if (readLagMs > startMs) {
+    // 止まった後にまとめて読んでいる最中は、キューが増えるのが読み出しの速さだけで
+    // 決まる。符号化が実時間に追いつかない証拠にするのは、通常の到着間隔で観測した
+    // フレームだけにする。まとめて読む間隔 (1 ms 程度) はフレーム長の半分より短い
+    const normalCadence =
+      observationGapMs >= Math.min(durationMs, AUDIO_PUBLISH_CATCH_UP_OBSERVATION_GAP_MS) / 2;
+    this.queueOverFrames = normalCadence && this.pendingMs > startMs ? this.queueOverFrames + 1 : 0;
+    if (readLagMs > Math.max(AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS, startMs * 2)) {
       return true;
     }
     if (this.catchingUp) {
