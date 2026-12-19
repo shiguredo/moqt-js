@@ -1222,11 +1222,6 @@ export function ConnectionSettings() {
           </p>
         </div>
 
-        {/* ClearKey は Publisher の LOCMAF 暗号化と Subscriber の LOCMAF 復号の両方で使う。
-            設定の実装は ClearKeySettings に置く。content key はメモリ上だけで保持し、
-            ログ、エラー、共有 URL には載せない */}
-        <ClearKeySettings />
-
         {/* Publisher。subscriber モードでは配信しないので出さない */}
         {currentMode !== "subscriber" && (
           <RoleSettings title="Publisher" tone="publisher">
@@ -2006,6 +2001,12 @@ export function ConnectionSettings() {
             </div>
           </RoleSettings>
         )}
+
+        {/* ClearKey は Publisher の LOCMAF 暗号化と Subscriber の LOCMAF 復号の両方で使う。
+            Publisher / Subscriber の設定の後、接続設定の一番下に置く。設定の実装は
+            ClearKeySettings に置く。content key はメモリ上だけで保持し、ログ、エラー、
+            共有 URL には載せない */}
+        <ClearKeySettings />
       </div>
     </div>
   );
