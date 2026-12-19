@@ -25,6 +25,8 @@ export function ClearKeySettings() {
     settings.clearKeyEntries.value,
   );
   const selectedPublisherClearKeyKid = settings.publisherClearKeyKid.value;
+  const publisherMode = settings.mode.value !== "subscriber";
+  const publisherClearKeyVisible = publisherMode && settings.packaging.value === "locmaf";
   const selectedPublisherClearKeyAvailable = publisherClearKeyOptions.some(
     (option) => option.keyId === settings.publisherClearKeyKid.value,
   );
@@ -77,7 +79,7 @@ export function ClearKeySettings() {
               the next Subscribe starts.
             </p>
           )}
-          {settings.mode.value !== "subscriber" && settings.packaging.value === "locmaf" && (
+          {publisherClearKeyVisible && (
             <p>
               Publisher: when a Publisher KID is selected, encrypts LOCMAF tracks with that KID and
               its content key; the same KID is written to the catalog content protection and the
@@ -85,7 +87,16 @@ export function ClearKeySettings() {
             </p>
           )}
         </div>
-        {settings.mode.value !== "subscriber" && settings.packaging.value === "locmaf" && (
+        {publisherMode &&
+          settings.packaging.value !== "locmaf" &&
+          selectedPublisherClearKeyKid !== "" && (
+            <p class="mt-3 text-xs text-amber-700" role="alert">
+              ClearKey encryption applies only to LOCMAF packaging. Publishing as LOC will not
+              encrypt samples even though a Publisher KID is selected. Switch Packaging to LOCMAF to
+              encrypt, or continue with LOC unencrypted.
+            </p>
+          )}
+        {publisherClearKeyVisible && (
           <div class="mt-4 max-w-sm">
             <label for="publisherClearKeyKid" class="block text-xs text-slate-500 mb-1">
               Publisher KID

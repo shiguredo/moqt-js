@@ -52,6 +52,14 @@ test("ClearKey 欄は複数の KID を追加・削除でき、Publisher KID の�
   await publisherKid.selectOption({ label: secondKid });
   await expect(publisherKid).toHaveValue(secondKidHex);
 
+  // Packaging を LOC に変えると Publisher KID は暗号化に使われなくなる。選択が
+  // 残ったまま無言で暗号化が外れないよう、警告を表示する
+  await page.getByTestId("packaging").selectOption("loc");
+  await expect(page.getByText("Publishing as LOC will not encrypt")).toBeVisible();
+  await page.getByTestId("packaging").selectOption("locmaf");
+  await expect(page.getByText("Publishing as LOC will not encrypt")).toBeHidden();
+  await expect(publisherKid).toHaveValue(secondKidHex);
+
   // 選択中の行を削除すると、同じ KID の行が残っていないので選択は None に戻る
   await page.getByTestId("clear-key-remove-1").click();
   await expect(page.getByTestId("clear-key-kid-1")).toHaveCount(0);
