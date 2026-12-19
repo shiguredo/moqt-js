@@ -3,6 +3,7 @@ import {
   isPublisherClearKeyKidPresent,
   listPublisherClearKeyKeyIdOptions,
   parseClearKeyEntries,
+  SAMPLE_CLEAR_KEY_KID_HEX,
 } from "../utils/clearKey";
 import { ClearKeyFields } from "./ClearKeyFields";
 
@@ -69,6 +70,11 @@ export function ClearKeySettings() {
             if (!isPublisherClearKeyKidPresent(settings.publisherClearKeyKid.value, remaining)) {
               settings.publisherClearKeyKid.value = "";
             }
+          }}
+          onUseSample={() => {
+            // サンプルを入れたら Publisher でもそのまま使えるよう選択を合わせる。
+            // Subscriber モードでは Publisher KID は表示されないが、値は保持される
+            settings.publisherClearKeyKid.value = SAMPLE_CLEAR_KEY_KID_HEX;
           }}
           describedBy="clear-keys-help"
           disabled={settings.settingsDisabled.value}

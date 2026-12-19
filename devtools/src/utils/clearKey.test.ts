@@ -1,10 +1,15 @@
 import { assert, test } from "vite-plus/test";
 import {
+  applySampleClearKeyEntry,
   isPublisherClearKeyKidPresent,
   listPublisherClearKeyKeyIdOptions,
   normalizeClearKeyKeyId,
   parseClearKeyEntries,
   resolvePublisherClearKey,
+  SAMPLE_CLEAR_KEY_ENTRY,
+  SAMPLE_CLEAR_KEY_KID,
+  SAMPLE_CLEAR_KEY_KID_HEX,
+  SAMPLE_CLEAR_KEY_KEY,
   type ClearKeyEntry,
 } from "./clearKey";
 
@@ -41,6 +46,46 @@ test("ClearKey の複数の行と空の行を受理する", () => {
     [KEY_ID_HEX]: KEY_HEX,
     fedcba9876543210fedcba9876543210: otherKey,
   });
+});
+
+// 画面のサンプルボタンで入れる値は、実際に parseClearKeyEntries が受理する有効な
+// KID と鍵の組でなければならない。KID の正規化結果と Publisher KID の選択値が
+// ずれないことも固定する。
+test("ClearKey のサンプル値は有効な KID と鍵の組である", () => {
+  assert.equal(normalizeClearKeyKeyId(SAMPLE_CLEAR_KEY_KID), SAMPLE_CLEAR_KEY_KID_HEX);
+  assert.equal(SAMPLE_CLEAR_KEY_ENTRY.kid, SAMPLE_CLEAR_KEY_KID);
+  assert.equal(SAMPLE_CLEAR_KEY_ENTRY.key, SAMPLE_CLEAR_KEY_KEY);
+  assert.deepEqual(parseClearKeyEntries([SAMPLE_CLEAR_KEY_ENTRY]), {
+    [SAMPLE_CLEAR_KEY_KID_HEX]: SAMPLE_CLEAR_KEY_KEY,
+  });
+});
+
+// サンプルは空き行を埋め、空き行が無ければ末尾へ足す。既に同じ KID の行があれば
+// 重複させず、鍵だけが空のときは補う。
+test("applySampleClearKeyEntry: 空き行を埋め、無ければ追加し、同じ KID を重複させない", () => {
+  const other: ClearKeyEntry = {
+    kid: "fedcba98-7654-3210-fedc-ba9876543210",
+    key: "ffeeddccbbaa99887766554433221100",
+  };
+  assert.deepEqual(applySampleClearKeyEntry([]), [SAMPLE_CLEAR_KEY_ENTRY]);
+  assert.deepEqual(applySampleClearKeyEntry([{ kid: "", key: "" }]), [SAMPLE_CLEAR_KEY_ENTRY]);
+  assert.deepEqual(applySampleClearKeyEntry([{ kid: " ", key: " " }, other]), [
+    SAMPLE_CLEAR_KEY_ENTRY,
+    other,
+  ]);
+  assert.deepEqual(applySampleClearKeyEntry([other, { kid: "", key: "" }]), [
+    other,
+    SAMPLE_CLEAR_KEY_ENTRY,
+  ]);
+  assert.deepEqual(applySampleClearKeyEntry([other]), [other, SAMPLE_CLEAR_KEY_ENTRY]);
+
+  const existingSample = [{ kid: SAMPLE_CLEAR_KEY_KID, key: SAMPLE_CLEAR_KEY_KEY }];
+  assert.strictEqual(applySampleClearKeyEntry(existingSample), existingSample);
+  const existingSampleHex = [{ kid: SAMPLE_CLEAR_KEY_KID_HEX, key: SAMPLE_CLEAR_KEY_KEY }];
+  assert.strictEqual(applySampleClearKeyEntry(existingSampleHex), existingSampleHex);
+  assert.deepEqual(applySampleClearKeyEntry([{ kid: SAMPLE_CLEAR_KEY_KID, key: "" }]), [
+    SAMPLE_CLEAR_KEY_ENTRY,
+  ]);
 });
 
 test("ClearKey の入力が空なら空のマップを返す", () => {

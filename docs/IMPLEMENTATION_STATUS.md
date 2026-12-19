@@ -246,10 +246,11 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
   - moqt-devtools の Publisher は Connection Settings の ClearKey 節にある Publisher KID で選んだ KID と content key を使い、LOCMAF の音声 / 映像 track を `cenc` で暗号化する。映像は codec binding が要求する subsample 暗号化を行い、音声は full-sample 暗号化を行う。CMAF Header に `sinf` と `tenc.default_KID` を書き、catalog に ClearKey の `contentProtections` と track の `contentProtectionRefIDs` を載せる。KID を選ばない場合と Packaging が LOC の場合は暗号化しない
   - moqt-devtools の Subscriber は登録した複数 KID のうち、track の `tenc.default_KID` と catalog の `contentProtections` の `defaultKID` が一致する KID の content key を LOCMAF の復号に使う
   - content key はメモリ上だけで扱い、ログ、エラー、共有 URL に載せない。KID は CMSF catalog の `defaultKID` と CMAF Header の `tenc.default_KID` に載る公開情報であり、復号に使う KID のエラーには含まれることがある
+  - moqt-devtools の ClearKey UI の Use sample ボタンは、空き行へテスト用の KID と content key を入れ、Publisher KID の選択もサンプルの KID に合わせる。サンプル値は公開のテスト用であり、本番の鍵には使わない
   - 16 バイトの per-sample IV では、LOCMAF の `saiz` の `aux_size` 上限 (255) から 1 sample あたり 39 subsample が上限になる。これを超える tile や slice を持つ映像は、不正な CENC metadata を送らずに処理を停止する
 - 検証
   - CMAF Header の生成と解析、CENC 暗号化と復号、VP9 / AV1 / H.265 の subsample map 生成、CMSF catalog、LOCMAF sample 抽出、高レベル購読と moqt-devtools Subscriber / Publisher の単体テスト
-  - moqt-devtools の ClearKey UI (行の追加と削除、Publisher KID の選択と解除) の E2E テスト
+  - moqt-devtools の ClearKey UI (行の追加と削除、Publisher KID の選択と解除、サンプル値の入力) の E2E テスト
   - 実リレー経由の moqt-devtools Subscriber LOCMAF 再生 E2E テスト (CI で実行)
   - 実リレー経由の VP9 / AV1 の ClearKey 保護 LOCMAF 配信と再生 E2E テスト (CI で実行)
   - H.265 の subsample 範囲は hvcC と NAL / slice header の単体テストで検証する。WebCodecs の HEVC encoder は実行環境に依存するため、実リレー経由の H.265 ClearKey 再生 E2E は行わない

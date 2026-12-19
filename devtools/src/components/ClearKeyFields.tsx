@@ -1,4 +1,8 @@
-import { EMPTY_CLEAR_KEY_ENTRY, type ClearKeyEntry } from "../utils/clearKey";
+import {
+  applySampleClearKeyEntry,
+  EMPTY_CLEAR_KEY_ENTRY,
+  type ClearKeyEntry,
+} from "../utils/clearKey";
 
 interface ClearKeyFieldsProps {
   /** 画面の行 (KID と content key の組の一覧) */
@@ -12,6 +16,8 @@ interface ClearKeyFieldsProps {
    * 残りの行に無いときだけ選択を解除する。
    */
   onRemove?: (remaining: readonly ClearKeyEntry[]) => void;
+  /** サンプル値を入れたときの通知。Publisher KID の選択など、呼び出し側の後処理に使う */
+  onUseSample?: (entries: readonly ClearKeyEntry[]) => void;
   /** 説明文の id。入力欄の aria-describedby に付ける */
   describedBy?: string;
   /** 接続中などで入力を無効にする */
@@ -39,6 +45,7 @@ export function ClearKeyFields({
   entries,
   onChange,
   onRemove,
+  onUseSample,
   describedBy,
   disabled = false,
 }: ClearKeyFieldsProps) {
@@ -103,15 +110,32 @@ export function ClearKeyFields({
         </div>
       ))}
       {entries.length === 0 && <p class="text-xs text-slate-500">No ClearKey keys.</p>}
-      <button
-        type="button"
-        data-testid="clear-key-add"
-        disabled={disabled}
-        onClick={() => onChange([...entries, EMPTY_CLEAR_KEY_ENTRY])}
-        class={BUTTON_CLASS}
-      >
-        Add key
-      </button>
+      <div class="flex flex-wrap gap-2">
+        <button
+          type="button"
+          data-testid="clear-key-add"
+          disabled={disabled}
+          onClick={() => onChange([...entries, EMPTY_CLEAR_KEY_ENTRY])}
+          class={BUTTON_CLASS}
+        >
+          Add key
+        </button>
+        <button
+          type="button"
+          data-testid="clear-key-use-sample"
+          title="Fill a testing KID and content key"
+          disabled={disabled}
+          onClick={() => {
+            const nextEntries = applySampleClearKeyEntry(entries);
+            onChange(nextEntries);
+            onUseSample?.(nextEntries);
+          }}
+          class={BUTTON_CLASS}
+        >
+          Use sample
+        </button>
+      </div>
+      <p class="text-xs text-slate-500">Sample values are for testing only.</p>
     </div>
   );
 }

@@ -101,3 +101,26 @@ test("ClearKey 欄は Subscriber の行検証を画面に警告する", async ({
   await page.getByTestId("clear-key-key-0").fill(key);
   await expect(page.getByText("Subscribe will fail until every row has a valid KID")).toBeVisible();
 });
+
+// サンプルボタンは値の準備を省くためのテスト用の入力である。空の行へ入り、
+// Publisher の LOCMAF 暗号化にそのまま使えるよう KID の選択も合わせ、連打で
+// 同じ行を増やさないことを固定する。
+test("ClearKey 欄はサンプル値を入力でき、Publisher KID の選択も合わせる", async ({ page }) => {
+  await page.goto(DEVTOOLS_URL);
+  await page.getByTestId("shaka-player-preset").selectOption("locmaf");
+
+  const publisherKid = page.getByTestId("publisher-clear-key-kid");
+  await expect(publisherKid).toHaveValue("");
+
+  await page.getByTestId("clear-key-use-sample").click();
+  await expect(page.getByTestId("clear-key-kid-0")).toHaveValue(
+    "01234567-89ab-cdef-0123-456789abcdef",
+  );
+  await expect(page.getByTestId("clear-key-key-0")).toHaveValue("00112233445566778899aabbccddeeff");
+  await expect(publisherKid).toHaveValue("0123456789abcdef0123456789abcdef");
+
+  // 同じ KID の行を二重に作らず、選択も保つ
+  await page.getByTestId("clear-key-use-sample").click();
+  await expect(page.getByTestId("clear-key-kid-1")).toHaveCount(0);
+  await expect(publisherKid).toHaveValue("0123456789abcdef0123456789abcdef");
+});

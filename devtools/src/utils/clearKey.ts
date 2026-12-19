@@ -25,6 +25,21 @@ export interface ClearKeyEntry {
 /** 空の ClearKey の行。画面の初期行と追加行に使う */
 export const EMPTY_CLEAR_KEY_ENTRY: ClearKeyEntry = { kid: "", key: "" };
 
+/** 動作確認用の ClearKey の KID (UUID 表記) */
+export const SAMPLE_CLEAR_KEY_KID = "01234567-89ab-cdef-0123-456789abcdef";
+
+/** 動作確認用の ClearKey の KID を正規化した 32 桁の 16 進数 */
+export const SAMPLE_CLEAR_KEY_KID_HEX = "0123456789abcdef0123456789abcdef";
+
+/** 動作確認用の ClearKey の content key (32 桁の 16 進数) */
+export const SAMPLE_CLEAR_KEY_KEY = "00112233445566778899aabbccddeeff";
+
+/** 入力欄へ入れる動作確認用の ClearKey の行。本番の鍵には使わない */
+export const SAMPLE_CLEAR_KEY_ENTRY: ClearKeyEntry = {
+  kid: SAMPLE_CLEAR_KEY_KID,
+  key: SAMPLE_CLEAR_KEY_KEY,
+};
+
 // 鍵は 16 バイト (32 桁の 16 進数) である。KID の正規化は core の
 // normalizeClearKeyId を正本とし、行番号付きのエラーだけをここで付ける。
 const SIXTEEN_BYTE_HEX_PATTERN = /^[0-9a-fA-F]{32}$/;
@@ -94,6 +109,37 @@ export function normalizeClearKeyKeyId(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * ClearKey の動作確認用サンプルを入力欄へ入れられるようにする
+ *
+ * 同じ KID の行が既にあれば、鍵が空のときだけサンプルの鍵を補う。空の行 (KID と鍵の
+ * 両方が空) があれば最初の空き行へ入れ、空き行が無ければ末尾へ追加する。サンプル値は
+ * 公開されたテスト用の値であり、本番の鍵として使わない。
+ */
+export function applySampleClearKeyEntry(
+  entries: readonly ClearKeyEntry[],
+): readonly ClearKeyEntry[] {
+  const sampleIndex = entries.findIndex(
+    (entry) => normalizeClearKeyKeyId(entry.kid) === SAMPLE_CLEAR_KEY_KID_HEX,
+  );
+  if (sampleIndex !== -1) {
+    const sampleEntry = entries[sampleIndex];
+    if (sampleEntry === undefined || sampleEntry.key.trim() !== "") {
+      return entries;
+    }
+    return entries.map((entry, index) =>
+      index === sampleIndex ? { ...entry, key: SAMPLE_CLEAR_KEY_KEY } : entry,
+    );
+  }
+  const emptyIndex = entries.findIndex(
+    (entry) => entry.kid.trim() === "" && entry.key.trim() === "",
+  );
+  if (emptyIndex === -1) {
+    return [...entries, SAMPLE_CLEAR_KEY_ENTRY];
+  }
+  return entries.map((entry, index) => (index === emptyIndex ? SAMPLE_CLEAR_KEY_ENTRY : entry));
 }
 
 /**
