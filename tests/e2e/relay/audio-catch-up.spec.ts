@@ -4,7 +4,8 @@ import { AUDIO_PUBLISH_CATCH_UP_GROWTH_MS } from "../../../src/audioPublishCatch
 import { DEVTOOLS_URL } from "../urls";
 
 /**
- * 実リレー経由で配信し、負荷で音声が遅れた状態を作って、遅れが解消されることを確かめる。
+ * 実リレー経由で配信し、メインスレッドを短く止める負荷で音声を遅らせ、フレームを捨てずに
+ * 遅れが解消されることを確かめる。
  *
  * 音声は、符号化が実時間に追いつかなくなるとキューに溜まった分だけ遅れが固定される
  * (映像は encodeQueueSize が上限を超えたフレームを捨てるが、音声には同じ仕組みが無かった)。
@@ -14,11 +15,17 @@ import { DEVTOOLS_URL } from "../urls";
  *
  * 実装 (src/audioPublishCatchUp.ts) は、配信側が足した遅れ (読み出しの遅れ + 符号化の
  * キューに溜まっている音声) が健全時の値から一定を超えたら、読んだフレームを符号化せずに
- * 捨てて live へ追いつく。このテストは次の不変条件を判定する。
+ * 捨てて live へ追いつく。ただし、メインスレッドが短く止まってからまとめて読んだフレームは、
+ * 読み出しの遅れが AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS (200 ms) 以下なら捨てずに送る
+ * (受信側の一括遅着と補間へ渡すため)。このテストの負荷 (60 ms 占有 / 40 ms 明け渡しを
+ * 10 秒) はその範囲に収まる。
  *
- * 1. 負荷の後に、配信側の遅れが健全時の値の近くへ戻る (戻らなければ捨てていない)
- * 2. 追いつくために捨てたフレームがあること (捨てずに戻ることは無い)
+ * このテストは次の不変条件を判定する。
+ *
+ * 1. 負荷の後に、配信側の遅れが健全時の値の近くへ戻る (戻らなければ追いついていない)
+ * 2. この短い負荷では追いつきを開始せず、フレームを捨てない
  * 3. 戻った後に、遅れが再び伸びないこと
+ * 4. 戻った後も音声を送り続けていること
  *
  * 判定に使う値は配信側の統計 (window.moqtDevTools の getPublisher().audio.catchUp) だけ
  * であり、音声の経路そのものを測る。受信側の基準の遅れは、窓の最小値で動くためすぐには
@@ -44,17 +51,19 @@ const BASELINE_SETTLE_MS = 5_000;
 /**
  * 負荷をかける時間 (ミリ秒)
  *
- * メインスレッドを 1 回に 2 秒占有する。実測では、メインスレッドを 1 秒止めると、以降の
- * 符号化の遅れが 10 ms から 910 ms へ伸び、負荷をやめて 10 秒たっても戻らなかった。
- * 短い周期の負荷 (60 ms 占有 / 40 ms 明け渡し) では読み出しの遅れが 1 フレームだけ上限を
- * 超えることがあり、実装は追いつきの開始に 100 ms の確認と、符号化のキューが 2 フレーム
- * 超え続けることを要求する (`AUDIO_PUBLISH_CATCH_UP_CONFIRM_MS`)。このテストはその確認を
- * 満たす状態を確実に作るため、メインスレッドを続けて占有する
+ * メインスレッドを 60 ms 占有して 40 ms 明け渡すことを 10 秒繰り返す。実測 (実リレー) では、
+ * 上限を超えた状態は 66 回現れたが、いずれも読み出しがまとめて行われた数 ms の超過で、
+ * 追いつきの確認 (100 ms) を満たさない。読み出しの遅れは最大でも 76 ms 程度であり、
+ * AUDIO_PUBLISH_CATCH_UP_READ_LAG_LIMIT_MS (200 ms) を超えない
  */
-const LOAD_MS = 2_000;
+const LOAD_MS = 10_000;
 
-/** 負荷の間にメインスレッドを 1 回に占有する長さ (ミリ秒) */
-const LOAD_SPIN_MS = 2_000;
+/**
+ * 負荷の間にメインスレッドを占有する割合と、1 回に占有する長さ (ミリ秒)
+ *
+ * 1 回の処理が 60 ms 続くと、その間に届いた音声のフレームがまとめて読まれる
+ */
+const LOAD_SPIN_MS = 60;
 
 /** 負荷の間に明け渡す時間 (ミリ秒) */
 const LOAD_YIELD_MS = 40;
@@ -206,7 +215,7 @@ function formatReport(observations: readonly CatchUpObservation[]): string {
   ].join("\n");
 }
 
-test("実リレー経由で負荷により遅れた音声が live へ追いつく", async ({ page }) => {
+test("実リレー経由で短い負荷により遅れた音声が、フレームを捨てずに遅れを戻す", async ({ page }) => {
   // 配信と購読の確立、定常までの待ち、負荷、追いつきの待ち、後始末を見込む
   test.setTimeout(RELAY_TEST_TIMEOUT_MS + RECOVERY_TIMEOUT_MS + 60_000);
   const moqtUri = requireRelayUri();
@@ -306,8 +315,8 @@ test("実リレー経由で負荷により遅れた音声が live へ追いつ�
 ${formatReport(observations)}`,
   ).not.toBeNull();
 
-  // 遅れが健全時の値の近くへ戻るのを待つ。捨てずにいれば、キューに溜まった分は実時間と
-  // 同じ速さでしかはけず、遅れは戻らない (実測: 910 ms のまま 10 秒以上戻らなかった)
+  // 遅れが健全時の値の近くへ戻るのを待つ。この短い負荷ではフレームを捨てずに送り、
+  // 読み出しがまとめて行われた分が解消するのを待つ
   const recoveryDeadlineMs = performance.now() + RECOVERY_TIMEOUT_MS;
   let recovered: CatchUpObservation | null = null;
   while (performance.now() < recoveryDeadlineMs) {
@@ -327,15 +336,21 @@ ${formatReport(observations)}`,
 ${formatReport(observations)}`,
   ).not.toBeNull();
 
-  // 追いつくために捨てたフレームがあること。まだ観測していないだけで、捨てずに遅れが
-  // 戻ることは無い (戻ったなら捨てていない)
+  // メインスレッドの短い停止でまとめて読まれたフレームは、読み出しの遅れが 200 ms 以下なら
+  // 捨てずに送る。この負荷で追いつきを始めたりフレームを捨てたりすると、受信側に短い
+  // 欠落を作る
   expect(
-    recovered?.droppedFrames ?? 0,
-    `追いつくために捨てたフレームの数 (捨てずに遅れが戻ることは無い)
+    recovered?.droppedFrames ?? -1,
+    `短い負荷で捨てたフレームの数 (捨てない)
 ${formatReport(observations)}`,
-  ).toBeGreaterThan(0);
+  ).toBe(0);
+  expect(
+    recovered?.catchUpStarts ?? -1,
+    `短い負荷で追いつきを始めた回数 (始めない)
+${formatReport(observations)}`,
+  ).toBe(0);
 
-  // 追いついた後も音声を送り続けていること。捨てるのをやめないまま (遅れを戻せないまま)
+  // 遅れが戻った後も音声を送り続けていること。追いつきの最中に送信が止まったまま
   // 音声が送られなくなる状態を捕まえる
   const rest: CatchUpObservation[] = [];
   for (let index = 0; index < 10; index++) {
@@ -345,7 +360,7 @@ ${formatReport(observations)}`,
   const stalled = rest.find((observation) => observation.objectsSent === 0);
   expect(
     stalled,
-    `追いついた後に音声の Object を送り続けている
+    `遅れが戻った後に音声の Object を送り続けている
 ${formatReport(observations)}`,
   ).toBeUndefined();
   let sentGrowth = (rest[rest.length - 1]?.objectsSent ?? 0) - (recovered?.objectsSent ?? 0);
@@ -378,7 +393,7 @@ ${formatReport(observations)}`,
   }
   expect(
     maxOverflowRun,
-    `追いついた後に、遅れが上限 (健全時の値 + ${AUDIO_PUBLISH_CATCH_UP_GROWTH_MS} ms = ${overflowLimitMs.toFixed(1)} ms) を超えた状態が続かない (最長 ${maxOverflowRun} 回 = ${maxOverflowRun * SAMPLE_INTERVAL_MS} ms、許す上限 4 回 = 2000 ms)
+    `遅れが戻った後に、遅れが上限 (健全時の値 + ${AUDIO_PUBLISH_CATCH_UP_GROWTH_MS} ms = ${overflowLimitMs.toFixed(1)} ms) を超えた状態が続かない (最長 ${maxOverflowRun} 回 = ${maxOverflowRun * SAMPLE_INTERVAL_MS} ms、許す上限 4 回 = 2000 ms)
 ${formatReport(observations)}`,
   ).toBeLessThanOrEqual(4);
 
