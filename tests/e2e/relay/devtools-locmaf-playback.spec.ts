@@ -186,12 +186,14 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
   // オブジェクトとして確かめる。JSON 文字列の部分一致では KID の一致を確認できない
   const catalog = JSON.parse(stats.catalog) as {
     contentProtections?: {
+      refID?: string;
       defaultKID?: string[];
       scheme?: string;
       drmSystem?: { systemID?: string };
     }[];
     tracks?: { packaging?: string; contentProtectionRefIDs?: string[] }[];
   };
+  expect(catalog.contentProtections?.[0]?.refID).toBe("clearkey");
   expect(catalog.contentProtections?.[0]?.defaultKID).toEqual([keyId]);
   expect(catalog.contentProtections?.[0]?.scheme).toBe("cenc");
   expect(catalog.contentProtections?.[0]?.drmSystem?.systemID).toBe(

@@ -1224,7 +1224,7 @@ export function ConnectionSettings() {
 
         {/* ClearKey は Publisher の LOCMAF 暗号化と Subscriber の LOCMAF 復号の両方で使う。
             設定の実装は ClearKeySettings に置く。content key はメモリ上だけで保持し、
-            ログ・エラー・共有 URL には載せない */}
+            ログ、エラー、共有 URL には載せない */}
         <ClearKeySettings />
 
         {/* Publisher。subscriber モードでは配信しないので出さない */}

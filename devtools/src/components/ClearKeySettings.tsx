@@ -1,5 +1,9 @@
 import * as settings from "../signals/connectionSettings";
-import { listPublisherClearKeyKeyIdOptions, normalizeClearKeyKeyId } from "../utils/clearKey";
+import {
+  isPublisherClearKeyKidPresent,
+  listPublisherClearKeyKeyIdOptions,
+  parseClearKeyEntries,
+} from "../utils/clearKey";
 import { ClearKeyFields } from "./ClearKeyFields";
 
 /**
@@ -8,9 +12,9 @@ import { ClearKeyFields } from "./ClearKeyFields";
  * ClearKey の KID と content key の組は Publisher の LOCMAF 暗号化と Subscriber の
  * LOCMAF 復号の両方で使う。Publisher では暗号化に使う KID を明示的に選び、選んだ KID と
  * 鍵を CMAF Header の tenc.default_KID、catalog の contentProtections、per-sample 暗号化に
- * 使う。content key はメモリ上だけで保持し、ログ・エラー・共有 URL には載せない。
+ * 使う。content key はメモリ上だけで保持し、ログ、エラー、共有 URL には載せない。
  * KID は CMSF catalog の defaultKID と CMAF Header の tenc.default_KID に載る公開情報である。
- * 仕様の根拠は draft-ietf-moq-cmsf-02 §5.2 / §5.4 と
+ * 仕様の根拠は draft-ietf-moq-cmsf-02 §5.2 / §5.3 / §5.4 と
  * draft-einarsson-moq-locmaf-02 §13 であり、改訂で変わる可能性がある。
  */
 export function ClearKeySettings() {
@@ -24,11 +28,20 @@ export function ClearKeySettings() {
   const selectedPublisherClearKeyAvailable = publisherClearKeyOptions.some(
     (option) => option.keyId === settings.publisherClearKeyKid.value,
   );
+  // 選択中の KID が形式を満たしていても、別の行が不正または重複していれば Publish は
+  // 全行の検証で失敗する。画面の警告と実際の検証範囲を揃える
+  let publisherClearKeyRowsValid = true;
+  if (selectedPublisherClearKeyKid !== "") {
+    try {
+      parseClearKeyEntries(settings.clearKeyEntries.value);
+    } catch {
+      publisherClearKeyRowsValid = false;
+    }
+  }
 
   return (
     <section
       class="mt-6 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-4"
-      data-testid="clearkey-settings"
       aria-labelledby="clear-key-settings-heading"
     >
       <h3 id="clear-key-settings-heading" class="text-sm font-semibold text-slate-800 mb-4">
@@ -40,32 +53,38 @@ export function ClearKeySettings() {
           onChange={(entries) => {
             settings.clearKeyEntries.value = entries;
           }}
-          onRemove={(removed, remaining) => {
-            // 選択中の行を削除したときだけ Publisher KID の選択を解除する。
-            // 同じ KID の行が残っていれば、その行を引き続き選択する
-            const removedKeyId = normalizeClearKeyKeyId(removed.kid);
-            if (removedKeyId === null || removedKeyId !== settings.publisherClearKeyKid.value) {
-              return;
-            }
-            const stillPresent = remaining.some(
-              (entry) => normalizeClearKeyKeyId(entry.kid) === removedKeyId,
-            );
-            if (!stillPresent) {
+          onRemove={(_removed, remaining) => {
+            // 選択中の KID が残りの行に無いときだけ解除する。編集で KID が変わった
+            // 行を削除した場合も、選択中の KID が残っていなければ解除する
+            if (!isPublisherClearKeyKidPresent(settings.publisherClearKeyKid.value, remaining)) {
               settings.publisherClearKeyKid.value = "";
             }
           }}
           describedBy="clear-keys-help"
+          disabled={settings.settingsDisabled.value}
         />
-        <p id="clear-keys-help" class="mt-2 text-xs text-slate-500">
-          Optional. Each row is one KID and content key pair. KID is 32 hexadecimal digits or a
-          UUID; Key is the 16-byte content key written as 32 hexadecimal digits. Content keys are
-          kept in memory and are never logged, written to the shared URL, or copied to the settings
-          snapshot. Subscriber: decrypts ClearKey-protected LOCMAF tracks using the KID from the
-          CMSF catalog defaultKID or the CMAF Header tenc.default_KID; changes apply when the next
-          Subscribe starts. Publisher: when a Publisher KID is selected below, encrypts LOCMAF
-          tracks with that KID and its content key; the same KID is written to the catalog content
-          protection and the CMAF Header tenc.default_KID.
-        </p>
+        <div id="clear-keys-help" class="mt-2 space-y-1 text-xs text-slate-500">
+          <p>
+            Optional. Each row is one KID and content key pair. KID is 32 hexadecimal digits or a
+            UUID; Key is the 16-byte content key written as 32 hexadecimal digits. Content keys are
+            kept in memory and are never logged, written to the shared URL, or copied to the
+            settings snapshot.
+          </p>
+          {settings.mode.value !== "publisher" && (
+            <p>
+              Subscriber: decrypts ClearKey-protected LOCMAF tracks using a KID that matches both
+              the CMSF catalog defaultKID and the CMAF Header tenc.default_KID; changes apply when
+              the next Subscribe starts.
+            </p>
+          )}
+          {settings.mode.value !== "subscriber" && settings.packaging.value === "locmaf" && (
+            <p>
+              Publisher: when a Publisher KID is selected, encrypts LOCMAF tracks with that KID and
+              its content key; the same KID is written to the catalog content protection and the
+              CMAF Header tenc.default_KID; changes apply when Publish starts.
+            </p>
+          )}
+        </div>
         {settings.mode.value !== "subscriber" && settings.packaging.value === "locmaf" && (
           <div class="mt-4 max-w-sm">
             <label for="publisherClearKeyKid" class="block text-xs text-slate-500 mb-1">
@@ -76,6 +95,7 @@ export function ClearKeySettings() {
               data-testid="publisher-clear-key-kid"
               value={selectedPublisherClearKeyKid}
               aria-describedby="publisher-clear-key-help"
+              disabled={settings.settingsDisabled.value}
               onChange={(event) => {
                 settings.publisherClearKeyKid.value = event.currentTarget.value;
               }}
@@ -95,10 +115,18 @@ export function ClearKeySettings() {
             </select>
             {selectedPublisherClearKeyKid !== "" && !selectedPublisherClearKeyAvailable && (
               <p class="mt-1 text-xs text-amber-700" role="alert">
-                The selected Publisher KID is unavailable. Publish will stop until the KID and key
+                The selected Publisher KID is unavailable. Publish will fail until the KID and key
                 are valid or None is selected.
               </p>
             )}
+            {selectedPublisherClearKeyKid !== "" &&
+              selectedPublisherClearKeyAvailable &&
+              !publisherClearKeyRowsValid && (
+                <p class="mt-1 text-xs text-amber-700" role="alert">
+                  Some ClearKey rows are invalid. Publish will fail until every row has a valid KID
+                  and key or is empty.
+                </p>
+              )}
             <p id="publisher-clear-key-help" class="mt-1 text-xs text-slate-500">
               LOCMAF tracks are encrypted with ClearKey (cenc) using the selected KID and its
               content key. The same KID is written to the catalog content protection and the CMAF

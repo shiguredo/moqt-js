@@ -1,8 +1,8 @@
 /**
  * devtools の ClearKey 設定の解析
  *
- * CMSF の ClearKey は catalog で system ID と PSSH を通知するが、content key そのものは
- * catalog に載らない。画面では KID と content key の組を入力し、Shaka Player の
+ * CMSF の ClearKey は catalog で systemID と defaultKID を通知し、pssh と laURL は
+ * 任意である。content key そのものは catalog に載らない。画面では KID と content key の組を入力し、Shaka Player の
  * `drm.clearKeys` と moqt-js の `clearKeys` へ渡す。この module は画面の行入力を
  * その形式へ変換し、形式の誤りを接続の前に見つける。
  * KID と contentProtection の形式は draft-ietf-moq-cmsf-02 §5.2.1 / §5.4 に基づく。
@@ -178,6 +178,23 @@ export function resolvePublisherClearKey(
 /**
  * Publisher の暗号化に選べる ClearKey の KID の候補
  */
+
+/**
+ * 選択中の Publisher KID が ClearKey の残りの行に存在するかを返す
+ *
+ * 行の削除後に選択を解除してよいか判定する。入力途中の KID や不正な KID は選択と
+ * みなさず、正規化した KID が一致する行が残っているときだけ true を返す。
+ */
+export function isPublisherClearKeyKidPresent(
+  selectedKeyId: string,
+  entries: readonly ClearKeyEntry[],
+): boolean {
+  if (selectedKeyId === "") {
+    return true;
+  }
+  return entries.some((entry) => normalizeClearKeyKeyId(entry.kid) === selectedKeyId);
+}
+
 export interface PublisherClearKeyKeyIdOption {
   /** 正規化した KID (小文字 32 桁の 16 進数) */
   readonly keyId: string;

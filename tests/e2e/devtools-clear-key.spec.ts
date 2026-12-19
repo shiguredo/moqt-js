@@ -17,6 +17,7 @@ test("ClearKey 欄は複数の KID を追加・削除でき、Publisher KID の�
   const secondKid = "fedcba98-7654-3210-fedc-ba9876543210";
   const secondKidHex = "fedcba9876543210fedcba9876543210";
   const secondKey = "ffeeddccbbaa99887766554433221100";
+  const editedKid = "00000000-0000-0000-0000-000000000001";
 
   await expect(publisherKid).toHaveValue("");
 
@@ -34,6 +35,16 @@ test("ClearKey 欄は複数の KID を追加・削除でき、Publisher KID の�
   await page.getByTestId("clear-key-key-0").fill(firstKey);
   await expect(page.getByText("The selected Publisher KID is unavailable")).toBeHidden();
 
+  // 選択していない行を削除しても、選択中の KID は維持される。別の行が未完成でも
+  // 選択中の KID 自体は利用可能だが、Publish は全行を検証するため警告を出す
+  await page.getByTestId("clear-key-add").click();
+  await page.getByTestId("clear-key-kid-1").fill(secondKid);
+  await expect(page.getByText("Some ClearKey rows are invalid")).toBeVisible();
+  await page.getByTestId("clear-key-key-1").fill(secondKey);
+  await expect(page.getByText("Some ClearKey rows are invalid")).toBeHidden();
+  await page.getByTestId("clear-key-remove-1").click();
+  await expect(publisherKid).toHaveValue(firstKidHex);
+
   // 2 行目を追加して別の KID を選択できる
   await page.getByTestId("clear-key-add").click();
   await page.getByTestId("clear-key-kid-1").fill(secondKid);
@@ -46,7 +57,14 @@ test("ClearKey 欄は複数の KID を追加・削除でき、Publisher KID の�
   await expect(page.getByTestId("clear-key-kid-1")).toHaveCount(0);
   await expect(publisherKid).toHaveValue("");
 
-  // 残った行を削除すると入力欄が無い状態になる
+  // 選択中の行の KID を編集してから削除しても、残りの行に選択中の KID が無ければ
+  // 選択を解除する
+  await publisherKid.selectOption({ label: firstKid });
+  await expect(publisherKid).toHaveValue(firstKidHex);
+  await page.getByTestId("clear-key-kid-0").fill(editedKid);
+  await expect(publisherKid).toHaveValue(firstKidHex);
+  await expect(page.getByText("The selected Publisher KID is unavailable")).toBeVisible();
   await page.getByTestId("clear-key-remove-0").click();
+  await expect(publisherKid).toHaveValue("");
   await expect(page.getByText("No ClearKey keys.")).toBeVisible();
 });

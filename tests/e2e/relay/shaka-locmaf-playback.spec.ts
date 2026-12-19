@@ -21,12 +21,14 @@ async function assertPublisherCatalogProtected(page: Page, keyId: string): Promi
   assert.ok(catalog !== null, "Publisher の catalog が取得できること");
   const catalogShape = catalog as {
     contentProtections?: {
+      refID?: string;
       defaultKID?: string[];
       scheme?: string;
       drmSystem?: { systemID?: string };
     }[];
     tracks?: { packaging?: string; contentProtectionRefIDs?: string[] }[];
   };
+  assert.equal(catalogShape.contentProtections?.[0]?.refID, "clearkey");
   assert.equal(catalogShape.contentProtections?.[0]?.scheme, "cenc");
   assert.deepEqual(catalogShape.contentProtections?.[0]?.defaultKID, [keyId]);
   assert.equal(

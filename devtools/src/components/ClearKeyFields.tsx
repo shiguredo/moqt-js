@@ -8,12 +8,14 @@ interface ClearKeyFieldsProps {
   /**
    * 行の削除を通知する
    *
-   * 入力途中の編集と削除を区別するために使う。呼び出し側は削除された行の KID が
-   * 選択中の Publisher KID と一致するときだけ選択を解除する。
+   * 入力途中の編集と削除を区別するために使う。呼び出し側は選択中の Publisher KID が
+   * 残りの行に無いときだけ選択を解除する。
    */
   onRemove?: (removed: ClearKeyEntry, remaining: readonly ClearKeyEntry[]) => void;
   /** 説明文の id。入力欄の aria-describedby に付ける */
   describedBy?: string;
+  /** 接続中などで入力を無効にする */
+  disabled?: boolean;
 }
 
 const INPUT_CLASS =
@@ -30,10 +32,16 @@ const BUTTON_CLASS =
  * ClearKey の KID と content key を 1 行ずつ入力する欄
  *
  * moqt-devtools の Connection Settings と Shaka Player の接続フォームで共有する。
- * 複数の KID に対応するため、行の追加と削除ができる。鍵は入力欄にだけ保持し、
+ * 複数の KID に対応するため、行の追加と削除ができる。鍵は画面の状態にだけ保持し、
  * ログやエラーには含めない。
  */
-export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: ClearKeyFieldsProps) {
+export function ClearKeyFields({
+  entries,
+  onChange,
+  onRemove,
+  describedBy,
+  disabled = false,
+}: ClearKeyFieldsProps) {
   const updateEntry = (index: number, field: "kid" | "key", value: string): void => {
     onChange(
       entries.map((entry, currentIndex) =>
@@ -46,7 +54,7 @@ export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: Cle
     <div class="space-y-2" data-testid="clear-keys">
       {entries.map((entry, index) => (
         <div class={ROW_CLASS} key={index}>
-          <label class="block min-w-[min(100%,18rem)] flex-1">
+          <label class="block min-w-[min(100%,21rem)] flex-1">
             <span class="block text-xs text-slate-500 mb-1">KID</span>
             <input
               type="text"
@@ -58,10 +66,11 @@ export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: Cle
               placeholder="01234567-89ab-cdef-0123-456789abcdef"
               autocomplete="off"
               spellcheck={false}
+              disabled={disabled}
               onInput={(event) => updateEntry(index, "kid", event.currentTarget.value)}
             />
           </label>
-          <label class="block min-w-[min(100%,18rem)] flex-1">
+          <label class="block min-w-[min(100%,21rem)] flex-1">
             <span class="block text-xs text-slate-500 mb-1">Key</span>
             <input
               type="text"
@@ -73,6 +82,7 @@ export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: Cle
               placeholder="00112233445566778899aabbccddeeff"
               autocomplete="off"
               spellcheck={false}
+              disabled={disabled}
               onInput={(event) => updateEntry(index, "key", event.currentTarget.value)}
             />
           </label>
@@ -80,6 +90,7 @@ export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: Cle
             type="button"
             data-testid={`clear-key-remove-${index}`}
             aria-label={`Remove ClearKey key ${index + 1}`}
+            disabled={disabled}
             onClick={() => {
               const remaining = entries.filter((_, currentIndex) => currentIndex !== index);
               onChange(remaining);
@@ -95,6 +106,7 @@ export function ClearKeyFields({ entries, onChange, onRemove, describedBy }: Cle
       <button
         type="button"
         data-testid="clear-key-add"
+        disabled={disabled}
         onClick={() => onChange([...entries, EMPTY_CLEAR_KEY_ENTRY])}
         class={BUTTON_CLASS}
       >

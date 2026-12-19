@@ -791,7 +791,8 @@ export function encodePublisherCatalog(catalog: Catalog | CmsfCatalog): Uint8Arr
  * LOCMAF 配信の track 状態を作る
  *
  * 映像 / 音声のどちらも CMAF Header が無ければ null を返す。audioTrackInfo があるのに
- * audioFormat が無いのは配信の組み立てとして不正なので throw する。
+ * audioFormat が無い場合、または ClearKey で暗号化する映像 track に subsample mapper が
+ * 無い場合は配信の組み立てとして不正なので throw する。
  */
 function createLocmafPublishState(
   videoTrackInfo: CmafTrackInfo | null,
