@@ -24,8 +24,7 @@ const CENC_SCHEME_VERSION = 0x0001_0000;
  * CENC 保護設定を実行時に検証する
  *
  * 型では cenc、16 バイトの default_KID、8 または 16 バイトの per-sample IV に限定されるが、
- * JavaScript からは任意の値が来るため境界で確認する。ヘッダー生成と `sinf` 生成の
- * 両方から呼び、直接呼ばれた場合も不正な box を作らない。
+ * JavaScript からは任意の値が来るため、buildCmafHeader の入口で確認する。
  *
  * @throws CmafError 値が CmafProtectionOptions の制約を満たさないとき
  */
@@ -105,7 +104,6 @@ export function buildProtectionSchemeInfoBox(
   originalFormat: string,
   protection: CmafProtectionOptions,
 ): Uint8Array {
-  validateCmafProtection(protection);
   return makeBox(
     "sinf",
     concatBytes([

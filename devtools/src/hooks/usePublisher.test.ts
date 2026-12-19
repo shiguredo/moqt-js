@@ -22,6 +22,7 @@ import {
   buildPublisherTrackDeclarations,
   encodePublisherCatalog,
   isCmsfCatalog,
+  isCurrentLocmafTrackState,
   isLocmafAudioCodec,
   isLocmafVideoCodec,
   LOCMAF_TRACK_TIMESCALE,
@@ -47,6 +48,7 @@ import { AudioPublishCatchUp } from "../../../src/audioPublishCatchUp";
 import { allocateInitialGroupId } from "../../../src/createMediaPublisher";
 import { resolveDeclarationAudioFormat } from "../utils/publishTracks";
 import { createLocmafMediaEncoderState } from "../utils/locmafPublisher";
+import { LocmafEncryptionQueue } from "../utils/locmafEncryptionQueue";
 import { MESSAGES_EVENT_TYPE, EVENT_TRACK_NAME } from "../utils/eventTimeline";
 import type { EncodedChunkData } from "../utils/EncoderWrapper";
 import * as pub from "../signals/publisher";
@@ -55,6 +57,7 @@ import { __resetLogStateForTest, getLogBuffer } from "../signals/debugLog";
 import { createSubscriberInstance, subscriberInstances } from "../signals/subscriber";
 import {
   FakeNamespacePublication,
+  FakePublisher,
   FakeSession,
   createFakeDeferred,
   type FakeCallLog,
@@ -2667,4 +2670,84 @@ test("stopPublishing: REQUEST_OK 待ちの Stop (stop-sending) はセッショ�
   // Stop の後から REQUEST_OK が届いた告知は done() で閉じる
   const publication = new FakeNamespacePublication({ namespace: ["live"], calls });
   await waitForLatePublicationClosed(deferred, publication);
+});
+
+// 暗号化待ちの task を続けてよいかの判定条件を純関数で固定する。停止中・停止後・
+// 失敗後・別 publisher・別 packaging・別 track 状態では送信しない。
+test("isCurrentLocmafTrackState: 現在の配信と track の条件を判定する", async () => {
+  const publisher = new FakePublisher();
+  const closedPublisher = new FakePublisher();
+  await closedPublisher.done();
+  const track = { id: 1 };
+  const base = {
+    currentPublisher: publisher,
+    publisherInstance: publisher,
+    isStopping: false,
+    sendingStopped: false,
+    packaging: "locmaf" as const,
+    currentTrackState: track,
+    trackState: track,
+    failed: false,
+  };
+
+  assert.isTrue(isCurrentLocmafTrackState(base));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, isStopping: true }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, sendingStopped: true }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, packaging: "loc" as const }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, failed: true }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, currentPublisher: null }));
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, currentPublisher: new FakePublisher() }));
+  assert.isFalse(
+    isCurrentLocmafTrackState({
+      ...base,
+      currentPublisher: closedPublisher,
+      publisherInstance: closedPublisher,
+    }),
+  );
+  assert.isFalse(isCurrentLocmafTrackState({ ...base, currentTrackState: { id: 2 } }));
+});
+
+// 暗号化待ちの task が停止開始時に送信もエラー報告もせずに破棄されることを、
+// 現在の配信の判定と queue を組み合わせて確認する。
+test("isCurrentLocmafTrackState: 停止中の暗号化待ちタスクを送信しない", async () => {
+  const publisher = new FakePublisher();
+  const track = { id: 1 };
+  let isStopping = false;
+  const queue = new LocmafEncryptionQueue();
+  const pending = createFakeDeferred<string>();
+  const events: string[] = [];
+  queue.enqueue({
+    isCurrent: () =>
+      isCurrentLocmafTrackState({
+        currentPublisher: publisher,
+        publisherInstance: publisher,
+        isStopping,
+        sendingStopped: false,
+        packaging: "locmaf",
+        currentTrackState: track,
+        trackState: track,
+        failed: false,
+      }),
+    encrypt: () => {
+      events.push("encrypt");
+      return pending.promise;
+    },
+    send: () => {
+      events.push("send");
+    },
+    onError: () => {
+      events.push("error");
+    },
+  });
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  assert.deepEqual(events, ["encrypt"]);
+
+  isStopping = true;
+  pending.resolve("value");
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  assert.deepEqual(events, ["encrypt"]);
 });

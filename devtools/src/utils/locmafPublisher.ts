@@ -116,12 +116,15 @@ export async function encryptLocmafSample(
   data: Uint8Array,
   subsamples?: readonly CencSubsample[],
 ): Promise<EncryptedLocmafSample> {
+  // 空の一覧を full-sample とみなすと mapper の契約と矛盾するため、明示的に拒否する。
+  // full-sample 暗号化は subsamples を省略して表す
+  if (subsamples !== undefined && subsamples.length === 0) {
+    throw new Error("LOCMAF sample encryption requires at least one subsample");
+  }
   const iv = new Uint8Array(ivSize);
   globalThis.crypto.getRandomValues(iv);
   const encrypted = await encryptCencSample(key, data, iv, subsamples);
-  // transformCencSample は空の subsample 一覧を full-sample と同じ扱いをするため、
-  // CENC metadata も full-sample (subsample map なし) に揃える
-  if (subsamples === undefined || subsamples.length === 0) {
+  if (subsamples === undefined) {
     return { data: encrypted, cenc: { iv } };
   }
   return {

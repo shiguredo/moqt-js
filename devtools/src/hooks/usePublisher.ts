@@ -2138,6 +2138,34 @@ export async function startEventPublisherAndAnnounceNamespace(
   return "started";
 }
 
+/**
+ * 暗号化待ちの LOCMAF track を現在の配信として送信・エラー報告してよいか
+ *
+ * Publisher の同一性、state、停止状態、packaging、track 状態、失敗フラグをまとめて
+ * 判定する。hook の閉包内の値は video / audio のラッパーが渡し、この純関数で条件を
+ * テストできるようにする。
+ */
+export function isCurrentLocmafTrackState<T>(state: {
+  readonly currentPublisher: Publisher | null;
+  readonly publisherInstance: Publisher;
+  readonly isStopping: boolean;
+  readonly sendingStopped: boolean;
+  readonly packaging: PublisherPackaging;
+  readonly currentTrackState: T | null;
+  readonly trackState: T;
+  readonly failed: boolean;
+}): boolean {
+  return (
+    state.currentPublisher === state.publisherInstance &&
+    state.publisherInstance.state === "active" &&
+    !state.isStopping &&
+    !state.sendingStopped &&
+    state.packaging === "locmaf" &&
+    state.currentTrackState === state.trackState &&
+    !state.failed
+  );
+}
+
 export function usePublisher() {
   /**
    * 音声設定に従って音声のストリームを用意し、取れた音の形式を返す
@@ -2663,14 +2691,16 @@ export function usePublisher() {
     publisherInstance: Publisher,
     videoState: LocmafPublishTrackState,
   ): boolean {
-    return (
-      pub.publisher.value === publisherInstance &&
-      publisherInstance.state === "active" &&
-      !pub.isStopping.value &&
-      !pub.sendingStopped.value &&
-      publisherPackaging === "locmaf" &&
-      locmafPublishState?.video === videoState
-    );
+    return isCurrentLocmafTrackState({
+      currentPublisher: pub.publisher.value,
+      publisherInstance,
+      isStopping: pub.isStopping.value,
+      sendingStopped: pub.sendingStopped.value,
+      packaging: publisherPackaging,
+      currentTrackState: locmafPublishState?.video ?? null,
+      trackState: videoState,
+      failed: videoState.failed,
+    });
   }
 
   function handleEncodedChunk(chunk: EncodedChunkData, fromInitBuffer = false): void {
@@ -2702,8 +2732,7 @@ export function usePublisher() {
     if (videoState !== null && videoState.encryption !== null) {
       const encryption = videoState.encryption;
       locmafVideoSendQueue.enqueue({
-        isCurrent: () =>
-          isCurrentLocmafVideoState(publisherInstance, videoState) && !videoState.failed,
+        isCurrent: () => isCurrentLocmafVideoState(publisherInstance, videoState),
         encrypt: async () => {
           if (videoState.subsampleMapper === null) {
             throw new Error("LOCMAF ClearKey video encryption requires a subsample mapper");
@@ -3275,14 +3304,16 @@ export function usePublisher() {
     publisherInstance: Publisher,
     audioState: LocmafPublishTrackState,
   ): boolean {
-    return (
-      pub.audioPublisher.value === publisherInstance &&
-      publisherInstance.state === "active" &&
-      !pub.isStopping.value &&
-      !pub.sendingStopped.value &&
-      publisherPackaging === "locmaf" &&
-      locmafPublishState?.audio === audioState
-    );
+    return isCurrentLocmafTrackState({
+      currentPublisher: pub.audioPublisher.value,
+      publisherInstance,
+      isStopping: pub.isStopping.value,
+      sendingStopped: pub.sendingStopped.value,
+      packaging: publisherPackaging,
+      currentTrackState: locmafPublishState?.audio ?? null,
+      trackState: audioState,
+      failed: audioState.failed,
+    });
   }
 
   function handleAudioEncodedChunk(chunk: AudioEncodedChunkData): void {
@@ -3344,8 +3375,7 @@ export function usePublisher() {
     if (audioState !== null && audioState.encryption !== null) {
       const encryption = audioState.encryption;
       locmafAudioSendQueue.enqueue({
-        isCurrent: () =>
-          isCurrentLocmafAudioState(audioPublisherInstance, audioState) && !audioState.failed,
+        isCurrent: () => isCurrentLocmafAudioState(audioPublisherInstance, audioState),
         encrypt: () => encryptLocmafSample(encryption.key, encryption.ivSize, chunk.data),
         send: (encrypted) => {
           sendAudioEncodedChunk({

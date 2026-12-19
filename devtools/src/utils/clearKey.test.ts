@@ -193,6 +193,7 @@ test("listPublisherClearKeyKeyIdOptions: 形式を満たす KID だけを重複�
 test("isPublisherClearKeyKidPresent: 選択中 KID が残りの行に存在するか判定する", () => {
   assert.isTrue(isPublisherClearKeyKidPresent("", []));
   assert.isTrue(isPublisherClearKeyKidPresent(KEY_ID_HEX, [{ kid: KEY_ID_UUID, key: KEY_HEX }]));
+  assert.isTrue(isPublisherClearKeyKidPresent(KEY_ID_UUID, [{ kid: KEY_ID_HEX, key: KEY_HEX }]));
   assert.isTrue(
     isPublisherClearKeyKidPresent(KEY_ID_HEX, [
       { kid: KEY_ID_UUID, key: KEY_HEX },

@@ -39,8 +39,8 @@ test("LocmafEncryptionQueue: 暗号化の完了順に関わらず send を FIFO 
       send: (value) => {
         events.push(`send-${value}`);
       },
-      onError: (error) => {
-        assert.fail(`onError が呼ばれた: ${String(error)}`);
+      onError: () => {
+        events.push("error");
       },
     });
   };
@@ -71,8 +71,8 @@ test("LocmafEncryptionQueue: reset した世代の処理は送信もエラー報
     send: () => {
       events.push("send");
     },
-    onError: (error) => {
-      assert.fail(`onError が呼ばれた: ${String(error)}`);
+    onError: () => {
+      events.push("error");
     },
   });
   await flushMicrotasks();
@@ -88,7 +88,9 @@ test("LocmafEncryptionQueue: reset した世代の処理は送信もエラー報
     send: (value) => {
       events.push(`send-${value}`);
     },
-    onError: () => assert.fail("新しい世代で onError が呼ばれた"),
+    onError: () => {
+      events.push("error");
+    },
   });
   await flushMicrotasks();
   assert.deepEqual(events, ["send-new"]);
@@ -118,7 +120,9 @@ test("LocmafEncryptionQueue: 失敗を onError へ渡し、後続の処理を続
     send: (value) => {
       events.push(`send-${value}`);
     },
-    onError: () => assert.fail("2 件目で onError が呼ばれた"),
+    onError: () => {
+      events.push("error");
+    },
   });
   await flushMicrotasks();
   assert.lengthOf(errors, 1);
@@ -132,10 +136,13 @@ test("LocmafEncryptionQueue: reset 後の古い失敗は onError を呼ばない
   const queue = new LocmafEncryptionQueue();
   const pending = createDeferred<string>();
   let errorReported = false;
+  let sent = false;
   const task: LocmafEncryptionTask<string> = {
     isCurrent: () => true,
     encrypt: () => pending.promise,
-    send: () => assert.fail("古い処理の send が呼ばれた"),
+    send: () => {
+      sent = true;
+    },
     onError: () => {
       errorReported = true;
     },
@@ -146,6 +153,7 @@ test("LocmafEncryptionQueue: reset 後の古い失敗は onError を呼ばない
   pending.reject(new Error("stale failure"));
   await flushMicrotasks();
   assert.isFalse(errorReported);
+  assert.isFalse(sent);
 });
 
 // task.isCurrent が暗号化の前に false なら、encrypt 自体を実行しない。

@@ -176,10 +176,6 @@ export function resolvePublisherClearKey(
 }
 
 /**
- * Publisher の暗号化に選べる ClearKey の KID の候補
- */
-
-/**
  * 選択中の Publisher KID が ClearKey の残りの行に存在するかを返す
  *
  * 行の削除後に選択を解除してよいか判定する。入力途中の KID や不正な KID は選択と
@@ -192,9 +188,14 @@ export function isPublisherClearKeyKidPresent(
   if (selectedKeyId === "") {
     return true;
   }
-  return entries.some((entry) => normalizeClearKeyKeyId(entry.kid) === selectedKeyId);
+  const normalizedSelectedKeyId = normalizeClearKeyKeyId(selectedKeyId);
+  if (normalizedSelectedKeyId === null) {
+    return false;
+  }
+  return entries.some((entry) => normalizeClearKeyKeyId(entry.kid) === normalizedSelectedKeyId);
 }
 
+/** Publisher の暗号化に選べる ClearKey の KID の候補 */
 export interface PublisherClearKeyKeyIdOption {
   /** 正規化した KID (小文字 32 桁の 16 進数) */
   readonly keyId: string;

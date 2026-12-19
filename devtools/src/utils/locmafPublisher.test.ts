@@ -189,16 +189,23 @@ test("encryptLocmafSample: subsample の clear 範囲を残し、subsample map �
   assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
 });
 
-// 空の subsample 一覧は full-sample 暗号化として扱い、counts: [0] の map を付けない。
-test("encryptLocmafSample: 空の subsample 一覧は full-sample として暗号化する", async () => {
+// 空の subsample 一覧は full-sample とみなさず拒否する。full-sample は subsamples を
+// 省略して表す。
+test("encryptLocmafSample: 空の subsample 一覧を拒否する", async () => {
   const keyBytes = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
   const plaintext = Uint8Array.from({ length: 32 }, (_, index) => index);
   const encryptionKey = await importCencEncryptionKey(keyBytes);
-  const decryptionKey = await importCencKey(keyBytes);
-  const encrypted = await encryptLocmafSample(encryptionKey, 16, plaintext, []);
-  assert.isUndefined(encrypted.cenc.subsampleMap);
-  const decrypted = await decryptCencSample(decryptionKey, encrypted.data, encrypted.cenc.iv);
-  assert.deepEqual(Array.from(decrypted), Array.from(plaintext));
+  let caught: unknown;
+  try {
+    await encryptLocmafSample(encryptionKey, 16, plaintext, []);
+  } catch (error) {
+    caught = error;
+  }
+  assert.instanceOf(caught, Error, "空の subsample 一覧で Error になること");
+  assert.equal(
+    (caught as Error).message,
+    "LOCMAF sample encryption requires at least one subsample",
+  );
 });
 
 test("encodeLocmafMediaSample sends audio with zero sample flags", () => {
