@@ -1308,3 +1308,13 @@ test("Av1SubsampleMapper: WebCodecs の AV1 出力を in-band sequence header �
     "sequence header の無い delta frame を単体で解析しないこと",
   );
 });
+
+// 空の sample は映像 sample として不正なので、mapper の契約どおり Error にする。
+test("Av1SubsampleMapper: 空の sample を拒否する", () => {
+  const mapper = new Av1SubsampleMapper();
+  assert.throws(
+    () => mapper.subsamples(new Uint8Array(0)),
+    /sample is empty/,
+    "空の sample を拒否すること",
+  );
+});

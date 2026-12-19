@@ -53,9 +53,10 @@ export interface LocmafSampleInput {
 /**
  * 1 sample の CENC 情報
  *
- * 保護された track の sample を暗号化したときに、その per-sample IV を渡す。
- * full-sample 暗号化では IV だけを指定し、subsample 暗号化では IV と
- * subsampleMap を指定する。subsampleMap が無い場合は full-sample 暗号化になる。
+ * per-sample IV を使う cenc scheme 向けの情報を渡す。full-sample 暗号化では IV だけを
+ * 指定し、subsample 暗号化では IV と subsampleMap を指定する。subsampleMap が無い場合は
+ * full-sample 暗号化になる。cbcs の constant IV や per_sample_IV_size = 0 の subsample map は
+ * この型では表現しない。
  */
 export interface LocmafSampleCencInput {
   /** per-sample IV (8 バイトまたは 16 バイト)。track の tenc の既定値と長さを合わせる */

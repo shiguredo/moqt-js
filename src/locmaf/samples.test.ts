@@ -328,15 +328,6 @@ test("buildLocmafChunkFromSample rejects inconsistent CENC information", () => {
   // tenc の per-sample IV サイズが 8 / 16 / 0 以外
   assert.throws(
     () =>
-      buildLocmafChunkFromSample(
-        { ...sample("key", 0, 33_333), cenc: { iv: new Uint8Array(12) } },
-        state,
-        { trackInfo: protectedVideoTrackInfo(12), defaultDuration: 33_333 },
-      ),
-    /CENC per-sample IV size must be 0, 8, or 16, got 12/,
-  );
-  assert.throws(
-    () =>
       buildLocmafChunkFromSample(sample("key", 0, 33_333), state, {
         trackInfo: protectedVideoTrackInfo(12),
         defaultDuration: 33_333,

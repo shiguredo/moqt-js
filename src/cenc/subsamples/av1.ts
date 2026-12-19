@@ -1909,11 +1909,11 @@ function readFilmGrainParams(
   }
   let numCbPoints = 0;
   let numCrPoints = 0;
-  const hasChromaPoints =
+  const chromaPointsOmitted =
     sequence.monoChrome ||
     chromaScalingFromLuma ||
     (sequence.subsamplingX && sequence.subsamplingY && numYPoints === 0);
-  if (!hasChromaPoints) {
+  if (!chromaPointsOmitted) {
     numCbPoints = reader.readBits(4);
     reader.skipBits(16 * numCbPoints);
     numCrPoints = reader.readBits(4);

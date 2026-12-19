@@ -41,6 +41,7 @@ import {
   createVideoCencSubsampleMapper,
   importCencEncryptionKey,
   type CencSubsampleMapper,
+  type VideoCencSubsampleCodec,
 } from "../../../src/cenc/index.ts";
 import { createDummyVideoStream } from "../webcodecs-devtools/utils/dummyVideo";
 import {
@@ -1019,7 +1020,7 @@ export function resolveAudioPublishable(audioSource: AudioSourceType): boolean {
  * H.264 は CMAF Header の生成が未対応である。そのため devtools の LOCMAF 配信では
  * VP9 / AV1 / H.265 を受理する。
  */
-export function isLocmafVideoCodec(codec: CodecType): codec is "vp9" | "av1" | "h265" {
+export function isLocmafVideoCodec(codec: CodecType): codec is VideoCencSubsampleCodec {
   return codec === "vp9" || codec === "av1" || codec === "h265";
 }
 

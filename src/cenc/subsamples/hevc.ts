@@ -363,45 +363,6 @@ class EbspBitReader {
     }
   }
 
-  /**
-   * more_rbsp_data() (ITU-T H.265 §7.4.2.1)
-   *
-   * 現在位置より後に rbsp_trailing_bits() 以外のデータが残っているかを返す。
-   * rbsp_trailing_bits() は 1 の stop bit と、バイト境界までの 0 の列なので、
-   * 残りのビット列がその形だけなら false になる。
-   */
-  hasMoreRbspData(): boolean {
-    const remainingBits: number[] = [];
-    for (let bit = this.bitsRemaining - 1; bit >= 0; bit--) {
-      remainingBits.push((this.currentByte >> bit) & 0x01);
-    }
-    let zeroCount = this.zeroCount;
-    for (let offset = this.rawOffset; offset < this.data.length; offset++) {
-      const byte = this.data[offset] ?? 0;
-      if (zeroCount >= 2 && byte === 0x03) {
-        zeroCount = 0;
-        continue;
-      }
-      zeroCount = byte === 0 ? zeroCount + 1 : 0;
-      for (let bit = 7; bit >= 0; bit--) {
-        remainingBits.push((byte >> bit) & 0x01);
-      }
-    }
-    const firstBit = remainingBits[0];
-    if (firstBit === undefined) {
-      return false;
-    }
-    if (firstBit !== 1) {
-      return true;
-    }
-    for (let index = 1; index < remainingBits.length; index++) {
-      if (remainingBits[index] !== 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   /** 次の RBSP バイトを読む。emulation_prevention_three_byte は読み飛ばす */
   private loadNextByte(): void {
     while (this.rawOffset < this.data.length) {
@@ -931,12 +892,8 @@ function parseShortTermRefPicSet(
  * ため、フラグを検出した時点で Error にする。
  */
 function skipSpsExtension(reader: EbspBitReader): void {
-  // ITU-T H.265 (09/2023) §7.3.2.2.1: sps_extension_present_flag は
-  // more_rbsp_data() が真のときだけ存在する。VUI の直後が trailing bits だけの
-  // 正当な SPS では、このフラグを読んではならない。
-  if (!reader.hasMoreRbspData()) {
-    return;
-  }
+  // ITU-T H.265 (09/2023) §7.3.2.2.1: sps_extension_present_flag は VUI の後ろに
+  // 無条件で存在する。more_rbsp_data() で省略されることはない
   const extensionPresentFlag = reader.readBit() === 1;
   if (!extensionPresentFlag) {
     return;

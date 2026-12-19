@@ -235,7 +235,7 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
   - sample ごとの presentation time、duration、key/delta、CENC の per-sample IV と subsample map の抽出
   - per-sample IV を使う保護された track では sample に CENC 情報 (per-sample IV、subsample 暗号化では subsample map) を必須にし、LOCMAF の chunk に載せる
   - LOCMAF Publisher は sample の subsample map を VP9 の uncompressed header / AV1 の OBU / H.265 の NAL と slice header の解析から生成する。解析できない入力は、不正な CENC metadata を作らずエラーにする
-  - subsample map の protected 長は 16 バイトの倍数へ揃える (ISO/IEC 23001-7:2023 §9.5.1 の SHOULD、FFmpeg の CENC 復号との互換性)
+  - subsample map の protected 長を 16 バイトの倍数へ揃える。AV1 は AV1 ISOBMFF Binding の要求、VP9 と H.265 は ISO/IEC 23001-7:2023 §9.5.1 の SHOULD に合わせる (FFmpeg の CENC 復号との互換性)
 - 再生
   - 高レベル `createMediaSubscriber` と moqt-devtools の Subscriber が CMSF の `locmaf` track を購読し、音声と映像を WebCodecs で再生する
   - LOCMAF の共通メディア時刻を、音声と映像で共有するオフセットにより壁時計へ写して A/V 同期する

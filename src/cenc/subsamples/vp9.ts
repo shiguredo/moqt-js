@@ -22,7 +22,7 @@
  *   バイトから superframe を判定する方法。
  * - 同 §9.2.3 (exit_bool): 単一 frame の最終バイトが superframe marker に
  *   ならないよう padding を入れる適合要件。§B.4 の NOTE にも同じ要件がある。
- * - ISO/IEC 23001-7:2023 9.5.1 (Subsample encryption definition): SENC map は
+ * - ISO/IEC 23001-7:2023 9.5.1 (Definition): SENC map は
  *   clear と protected の組で sample 全体を覆う。BytesOfProtectedData を 16 バイトの
  *   倍数にすることを SHOULD とする。
  *

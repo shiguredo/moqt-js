@@ -209,13 +209,10 @@ function buildHvcC(arrays: readonly HvcCNalUnitArrayInput[], lengthSizeMinusOne 
 
 /** SPS の合成オプション */
 interface SpsRbspOptions {
-  /**
-   * SPS extension の指定
-   *
-   * "omitted" は sps_extension_present_flag 自体を省略し、VUI の直後を
-   * rbsp_trailing_bits にする (ITU-T H.265 §7.3.2.2.1 の more_rbsp_data() 経路)。
-   */
-  readonly extension?: "none" | "omitted" | "scc";
+  /** sps_max_sub_layers_minus1 (既定は 0) */
+  readonly maxSubLayersMinus1?: number;
+  /** 未対応 extension の拒否を確認するための指定 */
+  readonly extension?: "none" | "scc";
 }
 
 /** PPS の合成オプション */
@@ -347,9 +344,9 @@ function writeVuiParameters(writer: BitWriter): void {
  */
 function buildSpsRbsp(options: SpsRbspOptions = {}): Uint8Array {
   const writer = new BitWriter();
-  // sps_video_parameter_set_id = 0、sps_max_sub_layers_minus1 = 0
+  // sps_video_parameter_set_id = 0、sps_max_sub_layers_minus1
   writer.writeBits(0, 4);
-  writer.writeBits(0, 3);
+  writer.writeBits(options.maxSubLayersMinus1 ?? 0, 3);
   // sps_temporal_id_nesting_flag = 1
   writer.writeBit(1);
   writeProfileTierLevel(writer);
@@ -416,7 +413,7 @@ function buildSpsRbsp(options: SpsRbspOptions = {}): Uint8Array {
     writer.writeBit(0);
     writer.writeBit(1);
     writer.writeBits(0, 4);
-  } else if (extension === "none") {
+  } else {
     // sps_extension_present_flag = 0
     writer.writeBit(0);
   }
@@ -533,6 +530,10 @@ function buildPpsRbsp(options: PpsRbspOptions = {}): Uint8Array {
 interface VpsRbspOptions {
   /** vps_max_layers_minus1 (既定は 0) */
   readonly maxLayersMinus1?: number;
+  /** vps_max_sub_layers_minus1 (既定は 0) */
+  readonly maxSubLayersMinus1?: number;
+  /** vps_reserved_0xffff_16bits (既定は 0xffff) */
+  readonly reserved?: number;
 }
 
 /**
@@ -550,11 +551,11 @@ function buildVpsRbsp(options: VpsRbspOptions = {}): Uint8Array {
   writer.writeBit(1);
   writer.writeBit(1);
   writer.writeBits(options.maxLayersMinus1 ?? 0, 6);
-  // vps_max_sub_layers_minus1 = 0、vps_temporal_id_nesting_flag = 1、
-  // vps_reserved_0xffff_16bits = 0xffff
-  writer.writeBits(0, 3);
+  // vps_max_sub_layers_minus1、vps_temporal_id_nesting_flag、
+  // vps_reserved_0xffff_16bits
+  writer.writeBits(options.maxSubLayersMinus1 ?? 0, 3);
   writer.writeBit(1);
-  writer.writeBits(0xffff, 16);
+  writer.writeBits(options.reserved ?? 0xffff, 16);
   writeProfileTierLevel(writer);
   // vps_sub_layer_ordering_info_present_flag = 1 と sub-layer ordering の値
   writer.writeBit(1);
@@ -576,6 +577,7 @@ function buildVpsRbsp(options: VpsRbspOptions = {}): Uint8Array {
  */
 function buildParameterSets(
   options: {
+    readonly vpsRbsp?: Uint8Array;
     readonly spsRbsp?: Uint8Array;
     readonly ppsRbsp?: Uint8Array;
     readonly lengthSizeMinusOne?: number;
@@ -586,7 +588,7 @@ function buildParameterSets(
   readonly ppsNal: Uint8Array;
   readonly hvcC: Uint8Array;
 } {
-  const vpsNal = buildNalUnit(32, buildVpsRbsp());
+  const vpsNal = buildNalUnit(32, options.vpsRbsp ?? buildVpsRbsp());
   const spsNal = buildNalUnit(33, options.spsRbsp ?? buildSpsRbsp());
   const ppsNal = buildNalUnit(34, options.ppsRbsp ?? buildPpsRbsp());
   const hvcC = buildHvcC(
@@ -829,20 +831,6 @@ test("hvcC の lengthSizeMinusOne に従って NAL unit の長さフィールド
     },
   ]);
   assertCoversSample(subsamples, sample);
-});
-
-// ITU-T H.265 §7.3.2.2.1: sps_extension_present_flag は more_rbsp_data() が真のときだけ
-// 現れる。VUI の直後が rbsp_trailing_bits だけの SPS では、このフラグを読まずに解析を
-// 完了しなければならない。
-test("SPS の sps_extension_present_flag が省略された hvcC を解析する", () => {
-  const { hvcC } = buildParameterSets({
-    spsRbsp: buildSpsRbsp({ extension: "omitted" }),
-  });
-  const mapper = new HevcSubsampleMapper({ description: hvcC });
-  const sliceHeader = buildIdrSliceHeaderRbsp();
-  const sliceData = buildSliceData(16);
-  const sample = buildSample([buildNalUnit(19, concatBytes([sliceHeader, sliceData]))], 4);
-  assertCoversSample(mapper.subsamples(sample), sample);
 });
 
 test("P slice の RPS・参照リスト変更・重み付き予測・entry point を含む slice header の長さを求める", () => {
@@ -1194,6 +1182,35 @@ test("hvcC の不正・未対応形式を拒否する", () => {
         ]),
       }),
     /vps_max_layers_minus1 1 is not supported/,
+  );
+});
+
+// VPS / SPS の sub-layer 数と予約ビットは、slice header を解析する前に検証する。
+test("VPS / SPS の sub-layer 数と予約ビットが不正な hvcC を拒否する", () => {
+  assert.throws(
+    () =>
+      new HevcSubsampleMapper({
+        description: buildParameterSets({ vpsRbsp: buildVpsRbsp({ reserved: 0x1234 }) }).hvcC,
+      }),
+    /vps_reserved_0xffff_16bits must be 0xffff, got 0x1234/,
+  );
+  assert.throws(
+    () =>
+      new HevcSubsampleMapper({
+        description: buildParameterSets({
+          vpsRbsp: buildVpsRbsp({ maxSubLayersMinus1: 7 }),
+        }).hvcC,
+      }),
+    /vps_max_sub_layers_minus1 7 is outside the supported range 0\.\.6/,
+  );
+  assert.throws(
+    () =>
+      new HevcSubsampleMapper({
+        description: buildParameterSets({
+          spsRbsp: buildSpsRbsp({ maxSubLayersMinus1: 7 }),
+        }).hvcC,
+      }),
+    /sps_max_sub_layers_minus1 7 is outside the supported range 0\.\.6/,
   );
 });
 

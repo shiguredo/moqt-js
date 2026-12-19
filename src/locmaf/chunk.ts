@@ -129,8 +129,10 @@ function coveredSampleFlags(chunk: LocmafChunk): number | undefined {
  *
  * draft-einarsson-moq-locmaf-02 §15.8: saiz の aux_size は
  * perSampleIvSize + 2 + 6 × subsample 数で 255 以下でなければならない。
- * 同 draft §18: 各 sub-sample の clear + protected の合計は sample size と一致しなければ
- * ならず、BytesOfClearData は 16 bit、BytesOfProtectedData は 32 bit に収まる必要がある。
+ * 同 draft §18: subsample count が 0 でない sample では、各 sub-sample の
+ * clear + protected の合計が sample size と一致しなければならない。BytesOfClearData は
+ * 16 bit、BytesOfProtectedData は 32 bit に収まる必要がある。0/0 の sub-sample は
+ * ISO/IEC 23001-7:2023 §9.5.1 により許可されない。
  */
 function validateSubsampleMap(
   map: LocmafSubsampleMap,
