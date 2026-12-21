@@ -51,8 +51,13 @@ async function readDebugLogProblems(page: Page): Promise<string[]> {
     };
     return debugLog
       .getLogBuffer()
-      .filter((entry) => entry.level === "error" || entry.level === "warn")
-      .slice(-20)
+      .filter(
+        (entry) =>
+          entry.level === "error" ||
+          entry.level === "warn" ||
+          entry.message.includes("locmaf video"),
+      )
+      .slice(-120)
       .map((entry) => {
         let data = "";
         try {

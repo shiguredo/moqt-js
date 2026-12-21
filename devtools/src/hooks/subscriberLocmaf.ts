@@ -28,6 +28,7 @@ import {
 import { audioDecodeInputOf } from "../../../src/mediaSubscriber/locAudioObject";
 import type { ReceivedVideoObject } from "../../../src/mediaSubscriber/videoInitialFill";
 import { priorObjectIdGapOf, type VideoDecodeOrder } from "../../../src/videoDecodeOrder";
+import { addLog } from "../signals/debugLog";
 import type { SubscriberInstance } from "../signals/subscriber";
 import type { DecoderWrapper } from "../utils/DecoderWrapper";
 import type { PlayoutTimingStats } from "../utils/playoutTimingStats";
@@ -160,6 +161,11 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
   }
   // 古い Group と復号済みの位置以前の Object は、LOCMAF の参照状態を進める前に捨てる
   if (decodeOrder.isStale({ groupId: obj.groupId, objectId: obj.objectId })) {
+    addLog("debug", `[${instance.id}] locmaf video stale`, {
+      groupId: obj.groupId.toString(),
+      objectId: obj.objectId.toString(),
+      payloadLength: obj.payload.byteLength,
+    });
     instance.staleFramesDropped.value += 1;
     recordDiscarded();
     return;
@@ -171,12 +177,29 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
   } catch (error) {
     if (error instanceof LocmafMissingReferenceError) {
       // Group の途中から購読した場合の先着 delta は、次の full header まで待つ
+      addLog("debug", `[${instance.id}] locmaf video missing reference`, {
+        groupId: obj.groupId.toString(),
+        objectId: obj.objectId.toString(),
+        payloadLength: obj.payload.byteLength,
+      });
       instance.missingReferenceFramesDropped.value += 1;
       recordDiscarded();
       return;
     }
+    addLog("error", `[${instance.id}] locmaf video receive failed`, {
+      groupId: obj.groupId.toString(),
+      objectId: obj.objectId.toString(),
+      payloadLength: obj.payload.byteLength,
+      message: error instanceof Error ? error.message : String(error),
+    });
     throw error;
   }
+  addLog("debug", `[${instance.id}] locmaf video object`, {
+    groupId: obj.groupId.toString(),
+    objectId: obj.objectId.toString(),
+    payloadLength: obj.payload.byteLength,
+    frameCount: frames.length,
+  });
 
   const priorObjectIdGap = priorObjectIdGapOf(obj.properties);
   if (frames.length === 0) {
