@@ -987,6 +987,9 @@ export function buildVideoDecoderConfig(
   }
   const decoderConfig: VideoDecoderConfig = {
     codec: videoTrack.codec,
+    // WebCodecs に低遅延復号を指示する。Chrome はフレームの再順序に使う待ちを
+    // 小さくし、最初のフレームをより早く出力する。
+    optimizeForLatency: true,
     // width / height は Catalog の任意フィールドのため、値がある場合だけ載せる
     // (exactOptionalPropertyTypes では optional な codedWidth / codedHeight に
     //  undefined を代入できない)
@@ -1532,6 +1535,9 @@ export function useSubscriber(
   // Track ごとに 1 つ持つ
   const videoCatchUpGateRef = useRef(new CatchUpGate());
   const audioCatchUpGateRef = useRef(new CatchUpGate());
+  // SUBSCRIBE の NEW_GROUP_REQUEST で新しい Group を要求した購読かどうか。
+  // true の間は、要求前の cache をデコーダーへ渡さずに捨てる。
+  const skipVideoCacheDecodeRef = useRef(false);
   // 映像 Object を復号してよいかを Group の順序と欠落から決める (handleObject が使う)。
   // decoder を構成するたびに初期化し、キーフレームから始める
   const videoDecodeOrderRef = useRef(new VideoDecodeOrder());
@@ -1818,6 +1824,10 @@ export function useSubscriber(
   ): VideoInitialFill | null {
     resetInitialVideoFill();
     resetVideoGroupGate();
+    // SUBSCRIBE に NEW_GROUP_REQUEST を載せたときは、その Group の先頭がキーフレームに
+    // なるため、要求前に relay の cache へあった Object を復号する必要がない。
+    // 表示しない cache を復号するとデコーダーに残り、ライブの復号を遅らせる。
+    skipVideoCacheDecodeRef.current = newGroupRequestEnabled;
     // draft-ietf-moq-msf-02 §4.1.1: Object ごとに Subgroup が異なる配送でだけ同一 Group を
     // 並べ直す。仕様の節番号と要件は将来の版で変わり得る。
     const objectMapping = resolveLocStreamMapping(track) === "object";
@@ -1868,11 +1878,10 @@ export function useSubscriber(
 
   function queueReleasedVideoObjects(objects: ReceivedVideoObject[]): void {
     const orderer = videoObjectOrdererRef.current;
-    if (orderer === null) {
-      queueVideoForDecode(objects);
-    } else {
+    let ready: ReceivedVideoObject[] = objects;
+    if (orderer !== null) {
       const receivedNowMs = nowMs();
-      const ready: ReceivedVideoObject[] = [];
+      ready = [];
       for (const received of objects) {
         const { object } = received;
         const metadata = {
@@ -1889,8 +1898,25 @@ export function useSubscriber(
           ready.push(...result.ready);
         }
       }
-      queueVideoForDecode(ready);
     }
+    // 新しい Group を要求済みなら、要求前の cache はデコーダーへ渡さない。
+    // 境界の判定は表示側の admitPresentFrame でも行うため、ここでは追いつきの状態を
+    // 変えない isBeforeBoundary を使う。Group 配送と Object 配送の両方に適用する。
+    if (skipVideoCacheDecodeRef.current) {
+      const gate = videoCatchUpGateRef.current;
+      const instance = sub.getSubscriber(subscriberId);
+      const decodable: ReceivedVideoObject[] = [];
+      for (const received of ready) {
+        const { object } = received;
+        if (gate.isBeforeBoundary({ group: object.groupId, object: object.objectId })) {
+          if (instance !== undefined) instance.catchUpFramesSkipped.value += 1;
+          continue;
+        }
+        decodable.push(received);
+      }
+      ready = decodable;
+    }
+    queueVideoForDecode(ready);
     scheduleVideoOrdering();
   }
 
@@ -4278,7 +4304,13 @@ export function useSubscriber(
           rendezvousTimeout: BigInt(settings.catalogSubscriptionTimeout.value),
           // §3.4 / §3.5: 現行 Group の先頭から購読時点までを fill し、その次からライブで受ける。
           // §9.19.5 / §9.19.7: 即時に取得できる範囲を求め、ライブより低い優先度を指定する。
-          ...(newGroupRequestEnabled ? { newGroupRequest: 0n } : VIDEO_INITIAL_FILL_OPTIONS),
+          // §3.5.1: 新しい Group を要求するときは、Location Filter を Next Group にして
+          // 現在の Group の cache を購読しない。フィルタなし (全 Object) にすると、
+          // 再要求までの間に現行 Group の先頭から届き、表示しないフレームを復号器へ
+          // 詰め込んでしまう。
+          ...(newGroupRequestEnabled
+            ? { newGroupRequest: 0n, filter: { startGroup: 0n } }
+            : VIDEO_INITIAL_FILL_OPTIONS),
         },
       );
 

@@ -228,6 +228,8 @@ test("buildVideoDecoderConfig: Catalog の codec と解像度を VideoDecoderCon
   assert.equal(config.codec, "vp8");
   assert.equal(config.codedWidth, 640);
   assert.equal(config.codedHeight, 480);
+  // Chrome の参照フレーム待ちを小さくし、復号の出力を早める
+  assert.isTrue(config.optimizeForLatency);
   // vp8 は WebCodecs の description を持たない
   assert.equal(config.description, undefined);
 });
