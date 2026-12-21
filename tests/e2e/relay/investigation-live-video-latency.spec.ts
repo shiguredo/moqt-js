@@ -4,17 +4,18 @@ import { DEVTOOLS_URL } from "../urls";
 import { RELAY_TEST_TIMEOUT_MS, requireRelayUri, setMoqtUri } from "./support";
 
 /**
- * 実機 publisher へ実リレー経由で購読するための、確認用テスト
+ * 実機 publisher へ実リレー経由で購読するための、遅延計測用テスト
  *
  * moqt-js の通常のテスト用 publisher ではなく、外部で動いている実機 publisher の
  * namespace へ接続する。テスト API から受信、復号、描画、表示遅延、
  * GOP・NEW_GROUP_REQUEST の状態を読む。
  *
  * 実機 publisher と共有の実リレーに依存し、遅延の絶対値も環境で変わるため、通常の
- * relay CI では実行しない。`LIVE_CHECK=1` と `LIVE_CHECK_NAMESPACE` を指定したときだけ
- * 動かす。例:
+ * relay CI では実行しない。テスト名の先頭を `調査:` にしてあり、relay project の
+ * 通常実行では `--grep-invert='調査:'` で除外される。ローカルで動かすときは
+ * `MOQT_INVESTIGATION=1` を指定する。例:
  *
- * `LIVE_CHECK=1 LIVE_CHECK_NAMESPACE=... vp exec playwright test --project=relay tests/e2e/relay/live-check.spec.ts`
+ * `MOQT_INVESTIGATION=1 vp exec playwright test --project=relay tests/e2e/relay/investigation-live-video-latency.spec.ts`
  */
 
 interface Snapshot {
@@ -122,21 +123,22 @@ async function snapshot(page: Page): Promise<Snapshot> {
   });
 }
 
-test("実機 publisher を購読して映像と遅延を観測する", async ({ page }) => {
-  // 実機 publisher の namespace と実行可否は環境ごとに違うため、明示したときだけ動かす。
-  const namespace = process.env.LIVE_CHECK_NAMESPACE ?? "";
-  test.skip(
-    process.env.LIVE_CHECK !== "1" || namespace.length === 0,
-    "LIVE_CHECK=1 と LIVE_CHECK_NAMESPACE を設定したときだけ実機 publisher の確認を実行する",
-  );
+test("調査: 実機 publisher を購読して映像と遅延を観測する", async ({ page }) => {
+  // 遅延の絶対値を測る計測用のテストであり、通常の relay CI の合否には使わない
+  test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+  const namespace = process.env.MOQT_INVESTIGATION_LIVE_NAMESPACE ?? "live-moq";
   // 1 分未満の計測では周期や stall の傾向を判断できない。既定は 90 秒連続で測る。
-  const measureMs = Number(process.env.LIVE_CHECK_MEASURE_MS ?? "90000");
+  const measureMs = Number(process.env.MOQT_INVESTIGATION_LIVE_MEASURE_MS ?? "90000");
   if (!Number.isFinite(measureMs) || measureMs < 60_000) {
-    throw new Error("LIVE_CHECK_MEASURE_MS must be a finite number of at least 60000 ms");
+    throw new Error(
+      "MOQT_INVESTIGATION_LIVE_MEASURE_MS must be a finite number of at least 60000 ms",
+    );
   }
-  const reportPath = process.env.LIVE_CHECK_REPORT_PATH ?? "/tmp/live-check-playwright-report.json";
+  const reportPath =
+    process.env.MOQT_INVESTIGATION_LIVE_REPORT_PATH ?? "/tmp/live-check-playwright-report.json";
   const screenshotPath =
-    process.env.LIVE_CHECK_SCREENSHOT_PATH ?? "/tmp/live-check-playwright-subscriber.png";
+    process.env.MOQT_INVESTIGATION_LIVE_SCREENSHOT_PATH ??
+    "/tmp/live-check-playwright-subscriber.png";
   test.setTimeout(Math.max(RELAY_TEST_TIMEOUT_MS, measureMs + 90_000));
   const moqtUri = requireRelayUri();
   if (moqtUri === null) return;
@@ -153,8 +155,10 @@ test("実機 publisher を購読して映像と遅延を観測する", async ({ 
     mode: "subscriber",
     namespace,
   });
-  // 遅延の切り分け用: `LIVE_CHECK_TEST_QUERY='useDedicatedWorker=0'` のように追加できる
-  for (const [key, value] of new URLSearchParams(process.env.LIVE_CHECK_TEST_QUERY ?? "")) {
+  // 遅延の切り分け用: `MOQT_INVESTIGATION_LIVE_TEST_QUERY='useDedicatedWorker=0'` のように追加できる
+  for (const [key, value] of new URLSearchParams(
+    process.env.MOQT_INVESTIGATION_LIVE_TEST_QUERY ?? "",
+  )) {
     params.set(key, value);
   }
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
