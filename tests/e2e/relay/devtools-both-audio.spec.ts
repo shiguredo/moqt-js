@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
@@ -1111,6 +1111,17 @@ test("長時間の配信で、送信の遅れと受信の遅れが悪化しな�
   // 残す。失敗したときに、遅かったのか止まったのか、どちらの層かがログだけで分かる
   const delayStallReport = summarizeDelayStall(delayStallSamples);
   console.log(delayStallReport.lines.join("\n"));
+  // relay project は trace を無効にしているため、testInfo.attach の本文は失敗時の
+  // artifact に残らない。testInfo.outputDir へ書き出し、workflow が失敗時に
+  // アップロードする test-results/ に含める。
+  mkdirSync(testInfo.outputDir, { recursive: true });
+  const seriesPath = join(testInfo.outputDir, "av-delay-series.txt");
+  const samplesPath = join(testInfo.outputDir, "av-delay-stall-samples.jsonl");
+  writeFileSync(seriesPath, `${series.join("\n")}\n`);
+  writeFileSync(
+    samplesPath,
+    `${delayStallSamples.map((sample) => JSON.stringify(sample)).join("\n")}\n`,
+  );
   await testInfo.attach("av-delay-stall-samples.jsonl", {
     body: delayStallSamples.map((sample) => JSON.stringify(sample)).join("\n"),
     contentType: "application/x-ndjson",
@@ -1171,7 +1182,10 @@ test("長時間の配信で、送信の遅れと受信の遅れが悪化しな�
   // 受信の遅れが育っていない (手元の実測は 2157 ms だった)
   expect(
     worstReceiveDelayMs,
-    `受信の遅れが大きい (最大 ${worstReceiveDelayMs.toFixed(0)} ms)`,
+    `受信の遅れが大きい (最大 ${worstReceiveDelayMs.toFixed(0)} ms、` +
+      `送信の遅れの最大 ${worstSendLagMs.toFixed(0)} ms、` +
+      `メインスレッドの停止 ${mainThreadStallMs.toFixed(0)} ms、` +
+      `環境の乱れ=${disturbed ? "あり" : "なし"}。時系列=${seriesPath})`,
   ).toBeLessThan(1_000);
   // 劣化操作 (時間圧縮と補間) が小さいこと。実測 (2026-10-14、60 秒) は、不感帯 20 ms で
   // 圧縮 796〜818 ms (60 秒の 1.4%。修正前は 2727 ms)、不感帯 10 ms で 1691〜1911 ms である。
