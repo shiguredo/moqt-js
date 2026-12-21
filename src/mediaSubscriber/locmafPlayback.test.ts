@@ -27,8 +27,10 @@ import {
   encodeFullObject,
   encodeObject,
   type CmafTrackInfo,
+  type LocmafSampleInput,
 } from "../locmaf";
 import { MSF_VERSION } from "../msf";
+import { encodeProperties, MOQTPropertyId } from "../properties";
 import type { LocmafFrame } from "./locmafFrames";
 import {
   LocmafTrackPlayback,
@@ -178,6 +180,113 @@ function makeAv1Objects(trackInfo: CmafTrackInfo): { first: Uint8Array; second: 
     first: encodeObject(firstEncoded.object),
     second: encodeObject(secondEncoded.object),
   };
+}
+
+/**
+ * 保護された VP9 のサンプルに付ける subsample map を作る
+ *
+ * clear の内訳を variant で変える。前の Object の参照状態のまま次の delta を適用すると、
+ * clear と protected の合計がサンプル長と一致しなくなる。
+ */
+function makeProtectedSubsampleMap(
+  sampleLength: number,
+  variant: number,
+): { counts: number[]; bytesOfClearData: number[]; bytesOfProtectedData: number[] } {
+  const clear = variant === 0 ? [16, 16] : variant === 1 ? [16, 17] : [16, 31];
+  const first = clear[0] ?? 16;
+  const second = clear[1] ?? 16;
+  return {
+    counts: [2],
+    bytesOfClearData: [first, second],
+    bytesOfProtectedData: [sampleLength - first - second, 0],
+  };
+}
+
+/**
+ * 保護された VP9 の LOCMAF 映像 Object を 3 つ作る
+ *
+ * 1 つ目は keyframe の full header、2 つ目と 3 つ目は delta である。3 つ目は 2 つ目を
+ * 基準にした差分なので、2 つ目を飛ばして 3 つ目を適用すると参照状態がずれる。
+ */
+function makeProtectedVp9Objects(trackInfo: CmafTrackInfo): {
+  first: Uint8Array;
+  second: Uint8Array;
+  third: Uint8Array;
+} {
+  const timing = createLocmafSampleTimingState();
+  const makeSample = (
+    length: number,
+    type: "key" | "delta",
+    timestamp: number,
+    variant: number,
+  ): LocmafSampleInput => ({
+    data: new Uint8Array(length).fill(0xab),
+    type,
+    timestamp,
+    duration: VIDEO_SAMPLE_DURATION,
+    cenc: {
+      iv: new Uint8Array(8).fill(variant + 1),
+      subsampleMap: makeProtectedSubsampleMap(length, variant),
+    },
+  });
+  const firstChunk = buildLocmafChunkFromSample(makeSample(100, "key", 0, 0), timing, {
+    trackInfo,
+    defaultDuration: VIDEO_SAMPLE_DURATION,
+  });
+  const firstEncoded = encodeFullObject(firstChunk.chunk, new GroupState(), trackInfo);
+  const secondChunk = buildLocmafChunkFromSample(
+    makeSample(120, "delta", VIDEO_SAMPLE_DURATION, 1),
+    firstChunk.nextState,
+    { trackInfo, defaultDuration: VIDEO_SAMPLE_DURATION },
+  );
+  const secondEncoded = encodeDeltaObject(secondChunk.chunk, firstEncoded.nextState, trackInfo);
+  const thirdChunk = buildLocmafChunkFromSample(
+    makeSample(140, "delta", VIDEO_SAMPLE_DURATION * 2, 2),
+    secondChunk.nextState,
+    { trackInfo, defaultDuration: VIDEO_SAMPLE_DURATION },
+  );
+  const thirdEncoded = encodeDeltaObject(thirdChunk.chunk, secondEncoded.nextState, trackInfo);
+  return {
+    first: encodeObject(firstEncoded.object),
+    second: encodeObject(secondEncoded.object),
+    third: encodeObject(thirdEncoded.object),
+  };
+}
+
+/**
+ * 保護された VP9 の LOCMAF 再生アダプターを作る
+ */
+async function makeProtectedVp9Playback(): Promise<{
+  adapter: LocmafTrackPlayback;
+  trackInfo: CmafTrackInfo;
+}> {
+  const header = buildCmafHeader({
+    trackId: 1,
+    timescale: VIDEO_TIMESCALE,
+    track: { kind: "video", codec: "vp09.00.10.08", width: 640, height: 360 },
+    protection: {
+      scheme: "cenc",
+      defaultKID: hexToBytes(KEY_ID_HEX),
+      defaultPerSampleIvSize: 8,
+    },
+  });
+  const playbackHeader = parseCmafPlaybackHeader(header.bytes);
+  const track = makeVideoTrack({
+    codec: "vp09.00.10.08",
+    width: 640,
+    height: 360,
+    contentProtectionRefIDs: ["1"],
+  });
+  const catalog: CmsfCatalog = {
+    version: MSF_VERSION,
+    tracks: [track],
+    initDataList: [{ id: "init-video", type: "inline", data: encodeInlineInitData(header.bytes) }],
+    contentProtections: [makeClearKeyProtection()],
+  };
+  const adapter = await LocmafTrackPlayback.create(catalog, track, {
+    clearKeys: { [KEY_ID_UUID]: KEY_HEX },
+  });
+  return { adapter, trackInfo: playbackHeader.trackInfo };
 }
 
 /**
@@ -394,6 +503,62 @@ test("LocmafTrackPlayback.receiveObject: 参照のない Group の delta Object 
 
   // 解析に失敗した Group の状態は破棄され、次の full header から再開できる。
   const frames = adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+  assert.lengthOf(frames, 1);
+  assert.isTrue(firstFrame(frames).isKeyFrame);
+});
+
+test("LocmafTrackPlayback.receiveObject: Group 内で Object が欠けた delta を拒否し、full header で復帰する", async () => {
+  const { adapter, trackInfo } = await makeProtectedVp9Playback();
+  const payloads = makeProtectedVp9Objects(trackInfo);
+
+  // Object 0 (full header) は受信できた
+  const firstFrames = adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+  assert.lengthOf(firstFrames, 1);
+
+  // Object 1 が届かず、Object 1 を基準にした delta の Object 2 が届いた。
+  // そのまま適用すると参照状態がずれるため、missing reference として拒否する
+  let thrown: unknown;
+  try {
+    adapter.receiveObject(makeObject(1n, 2n, payloads.third));
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, LocmafMissingReferenceError);
+
+  // 欠落を検出した Group の参照状態は破棄済みなので、遅れて届いた Object 1 も適用しない
+  let delayed: unknown;
+  try {
+    adapter.receiveObject(makeObject(1n, 1n, payloads.second));
+  } catch (error) {
+    delayed = error;
+  }
+  assert.instanceOf(delayed, LocmafMissingReferenceError);
+
+  // 次の Group の full header から復帰できる
+  const recovered = adapter.receiveObject(makeObject(2n, 0n, payloads.first));
+  assert.lengthOf(recovered, 1);
+  assert.isTrue(firstFrame(recovered).isKeyFrame);
+});
+
+test("LocmafTrackPlayback.receiveObject: Prior Object ID Gap が示す欠けは連続として delta を適用する", async () => {
+  const { adapter, trackInfo } = await makeProtectedVp9Playback();
+  const payloads = makeProtectedVp9Objects(trackInfo);
+  adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+
+  // Object 1 と 2 は存在しない。Object 3 は Object 0 の次に存在する delta である
+  const properties = encodeProperties([{ id: MOQTPropertyId.PRIOR_OBJECT_ID_GAP, value: 2n }]);
+  const frames = adapter.receiveObject(makeObject(1n, 3n, payloads.second, properties));
+  assert.lengthOf(frames, 1);
+  assert.isFalse(firstFrame(frames).isKeyFrame);
+});
+
+test("LocmafTrackPlayback.receiveObject: 欠落後の full header は参照状態を確立し直す", async () => {
+  const { adapter, trackInfo } = await makeProtectedVp9Playback();
+  const payloads = makeProtectedVp9Objects(trackInfo);
+  adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+
+  // Object 1 を飛ばして、同じ Group の Object 2 として full header が届いた場合
+  const frames = adapter.receiveObject(makeObject(1n, 2n, payloads.first));
   assert.lengthOf(frames, 1);
   assert.isTrue(firstFrame(frames).isKeyFrame);
 });
