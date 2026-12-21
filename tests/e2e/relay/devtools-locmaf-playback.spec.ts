@@ -1,5 +1,5 @@
 /// <reference types="node" />
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import type { MoqtDevToolsApi } from "../../../devtools/src/testApi";
 import { DEVTOOLS_URL } from "../urls";
@@ -12,6 +12,59 @@ import { createTestNamespace, requireRelayUri, setMoqtUri, RELAY_TEST_TIMEOUT_MS
 // 実リレーを経由した暗号化と復号の往復として確認する。
 test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] } });
 
+/**
+ * ページの console error と捕捉されなかった例外を集める
+ *
+ * 失敗時に、復号エラーがどの経路で起きたかをテストの出力から追えるようにする。
+ */
+function collectPageErrors(page: Page): string[] {
+  const errors: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text()}`);
+  });
+  page.on("pageerror", (error) => {
+    errors.push(`pageerror: ${error.message}`);
+  });
+  return errors;
+}
+
+/**
+ * ページのデバッグログから error / warn を読む
+ *
+ * ページが読み込んだ debugLog モジュールの実体を import して読む。HMR で読み直された
+ * 場合は最後に読み込まれたものを使う (devtools-debug-panel.spec.ts と同じ作法)。
+ */
+async function readDebugLogProblems(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const findResource = (pattern: RegExp): string => {
+      const names = performance.getEntriesByType("resource").map((entry) => entry.name);
+      return names.reverse().find((name) => pattern.test(name)) ?? "";
+    };
+    const moduleUrl = findResource(/\/src\/signals\/debugLog\.ts/);
+    if (moduleUrl === "") return [];
+    const debugLog = (await import(moduleUrl)) as {
+      getLogBuffer: () => readonly {
+        level: string;
+        message: string;
+        data?: unknown;
+      }[];
+    };
+    return debugLog
+      .getLogBuffer()
+      .filter((entry) => entry.level === "error" || entry.level === "warn")
+      .slice(-20)
+      .map((entry) => {
+        let data = "";
+        try {
+          data = entry.data === undefined ? "" : ` ${JSON.stringify(entry.data)}`;
+        } catch {
+          data = " [data を JSON にできない]";
+        }
+        return `${entry.level}: ${entry.message}${data}`;
+      });
+  });
+}
+
 test("devtools Subscriber は LOCMAF の VP9 映像と Opus 音声を購読して再生する", async ({
   page,
 }) => {
@@ -19,6 +72,7 @@ test("devtools Subscriber は LOCMAF の VP9 映像と Opus 音声を購読し�
 
   const relayUri = requireRelayUri();
   if (relayUri === null) return;
+  const pageErrors = collectPageErrors(page);
 
   const namespace = formatTrackNamespace(createTestNamespace());
   const params = new URLSearchParams({
@@ -65,13 +119,25 @@ test("devtools Subscriber は LOCMAF の VP9 映像と Opus 音声を購読し�
     return {
       decodeErrors: subscriber.decodeErrors,
       framesDecoded: subscriber.framesDecoded,
+      keyFramesDecoded: subscriber.keyFramesDecoded,
+      chunksCreated: subscriber.chunksCreated,
+      chunksDecoded: subscriber.chunksDecoded,
+      staleFramesDropped: subscriber.staleFramesDropped,
+      missingReferenceFramesDropped: subscriber.missingReferenceFramesDropped,
       audioChunksDecoded: subscriber.audio.chunksDecoded,
+      decoderState: subscriber.decoderState,
+      decoderConfigured: subscriber.decoderConfigured,
       catalog: JSON.stringify(subscriber.catalog),
       subscriberId: subscriber.id,
     };
   });
 
-  expect(stats.decodeErrors).toBe(0);
+  const debugLogProblems = stats.decodeErrors === 0 ? [] : await readDebugLogProblems(page);
+  expect(
+    stats.decodeErrors,
+    `decodeErrors が 0 でない (stats=${JSON.stringify({ ...stats, catalog: undefined })}, ` +
+      `console=${JSON.stringify(pageErrors)}, debugLog=${JSON.stringify(debugLogProblems)})`,
+  ).toBe(0);
   expect(stats.framesDecoded).toBeGreaterThan(10);
   expect(stats.audioChunksDecoded).toBeGreaterThan(0);
   // 購読した catalog が CMSF の locmaf track を含むことを確かめる
@@ -121,6 +187,7 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
 
   const relayUri = requireRelayUri();
   if (relayUri === null) return;
+  const pageErrors = collectPageErrors(page);
 
   const namespace = formatTrackNamespace(createTestNamespace());
   const params = new URLSearchParams({
@@ -173,13 +240,25 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
     return {
       decodeErrors: subscriber.decodeErrors,
       framesDecoded: subscriber.framesDecoded,
+      keyFramesDecoded: subscriber.keyFramesDecoded,
+      chunksCreated: subscriber.chunksCreated,
+      chunksDecoded: subscriber.chunksDecoded,
+      staleFramesDropped: subscriber.staleFramesDropped,
+      missingReferenceFramesDropped: subscriber.missingReferenceFramesDropped,
       audioChunksDecoded: subscriber.audio.chunksDecoded,
+      decoderState: subscriber.decoderState,
+      decoderConfigured: subscriber.decoderConfigured,
       catalog: JSON.stringify(subscriber.catalog),
       subscriberId: subscriber.id,
     };
   });
 
-  expect(stats.decodeErrors).toBe(0);
+  const debugLogProblems = stats.decodeErrors === 0 ? [] : await readDebugLogProblems(page);
+  expect(
+    stats.decodeErrors,
+    `decodeErrors が 0 でない (stats=${JSON.stringify({ ...stats, catalog: undefined })}, ` +
+      `console=${JSON.stringify(pageErrors)}, debugLog=${JSON.stringify(debugLogProblems)})`,
+  ).toBe(0);
   expect(stats.framesDecoded).toBeGreaterThan(10);
   expect(stats.audioChunksDecoded).toBeGreaterThan(0);
   // 購読した catalog の contentProtection が、Publisher で選んだ KID と cenc を指すことを
