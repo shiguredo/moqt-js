@@ -1905,6 +1905,12 @@ export function useSubscriber(
     isCurrentAttempt: () => boolean,
   ): void {
     if (fill === null || videoInitialFillRef.current !== fill) return;
+    addLog("debug", `[${subscriberId}] initial video fill start`, {
+      boundary:
+        boundary === null
+          ? null
+          : { group: boundary.group.toString(), object: boundary.object.toString() },
+    });
     queueReleasedVideoObjects(fill.start(boundary));
     if (fill.pending) {
       videoInitialFillTimerRef.current = setTimeout(() => {

@@ -52,7 +52,11 @@ async function readDebugLogProblems(page: Page): Promise<string[]> {
     };
     const buffer = debugLog.getLogBuffer();
     const problems = buffer.filter((entry) => entry.level === "error" || entry.level === "warn");
-    const trace = buffer.filter((entry) => entry.message.includes("locmaf video"));
+    const trace = buffer.filter(
+      (entry) =>
+        entry.message.includes("locmaf video") ||
+        entry.message.includes("initial video fill start"),
+    );
     // 失敗した Object の前後と、Group の先頭から受信が始まるところを両方残す。
     // error / warn は位置に関係なく全部残す (原因のエラーが trace の途中にあっても落とさない)
     const selected = [...problems, ...trace.slice(0, 120), ...trace.slice(-80)].sort(

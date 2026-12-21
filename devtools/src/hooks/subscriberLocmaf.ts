@@ -165,6 +165,8 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
       groupId: obj.groupId.toString(),
       objectId: obj.objectId.toString(),
       payloadLength: obj.payload.byteLength,
+      fillDelivered: obj.fillDelivered,
+      subgroupId: obj.subgroupId?.toString() ?? null,
     });
     instance.staleFramesDropped.value += 1;
     recordDiscarded();
@@ -181,6 +183,8 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
         groupId: obj.groupId.toString(),
         objectId: obj.objectId.toString(),
         payloadLength: obj.payload.byteLength,
+        fillDelivered: obj.fillDelivered,
+        subgroupId: obj.subgroupId?.toString() ?? null,
       });
       instance.missingReferenceFramesDropped.value += 1;
       recordDiscarded();
@@ -190,6 +194,8 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
       groupId: obj.groupId.toString(),
       objectId: obj.objectId.toString(),
       payloadLength: obj.payload.byteLength,
+      fillDelivered: obj.fillDelivered,
+      subgroupId: obj.subgroupId?.toString() ?? null,
       message: error instanceof Error ? error.message : String(error),
     });
     throw error;
@@ -198,6 +204,8 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
     groupId: obj.groupId.toString(),
     objectId: obj.objectId.toString(),
     payloadLength: obj.payload.byteLength,
+    fillDelivered: obj.fillDelivered,
+    subgroupId: obj.subgroupId?.toString() ?? null,
     frameCount: frames.length,
   });
 
