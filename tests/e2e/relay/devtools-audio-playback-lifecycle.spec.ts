@@ -1,7 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import { DEVTOOLS_URL } from "../urls";
-import { RELAY_TEST_TIMEOUT_MS, createTestNamespace, requireRelayUri } from "./support";
+import {
+  expectPublisherObjectsStarted,
+  RELAY_TEST_TIMEOUT_MS,
+  createTestNamespace,
+  requireRelayUri,
+} from "./support";
 
 // 音声の再生の開始を page.evaluate の中で連続して押すため、ユーザー操作を待たずに
 // AudioContext を再開できるようにする (実ブラウザのフラグであり、mock ではない)
@@ -48,6 +53,7 @@ interface DevtoolsSubscriberStats {
 /** devtools の publisher の統計 (必要な部分) */
 interface DevtoolsPublisherStats {
   status: string;
+  statusMessage: string;
   audio: {
     objectsSent: number;
     chunksEncoded: number;
@@ -126,18 +132,18 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
 
   await page.getByTestId("publisher-publish-button").click();
-  await expect
-    .poll(
-      async () => {
-        const stats = await readPublisher(page);
-        return stats.audio.objectsSent;
-      },
-      {
-        message: "配信側が音声の Object を送り始めるのを待つ",
-        timeout: SUBSCRIBE_TIMEOUT_MS,
-      },
-    )
-    .toBeGreaterThan(0);
+  await expectPublisherObjectsStarted(
+    async () => {
+      const stats = await readPublisher(page);
+      return {
+        status: stats.status,
+        statusMessage: stats.statusMessage,
+        objectsSent: stats.audio.objectsSent,
+      };
+    },
+    "配信側が音声の Object を送り始めるのを待つ",
+    SUBSCRIBE_TIMEOUT_MS,
+  );
 
   await page.getByTestId("subscriber-subscribe-button").click();
 }

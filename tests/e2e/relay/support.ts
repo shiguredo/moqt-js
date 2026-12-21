@@ -59,6 +59,54 @@ export function requireRelayUri(): string | null {
 }
 
 /**
+ * 配信側が Object を送り始めるまで待つ
+ *
+ * 待ちの途中で publisher の状態が `error` になった場合は、タイムアウトを待たずに
+ * その時点の status と statusMessage を失敗メッセージへ出す。接続の失敗、PUBLISH の
+ * 拒否、配信が遅いだけの状態を切り分けられるようにするためである。
+ *
+ * @param read - 現在の publisher の状態と送信済み Object 数を返す関数
+ * @param message - タイムアウト時のメッセージ
+ * @param timeoutMs - 待つ上限 (ミリ秒)
+ */
+export async function expectPublisherObjectsStarted(
+  read: () => Promise<{
+    readonly status: string;
+    readonly statusMessage: string;
+    readonly objectsSent: number;
+  }>,
+  message: string,
+  timeoutMs: number,
+): Promise<void> {
+  const observed: { status: string; statusMessage: string; objectsSent: number }[] = [];
+  try {
+    await expect
+      .poll(
+        async () => {
+          const stats = await read();
+          observed.push(stats);
+          if (stats.status === "error") {
+            throw new Error(
+              `配信を開始できない: status=${stats.status}, statusMessage=${stats.statusMessage}`,
+            );
+          }
+          return stats.objectsSent;
+        },
+        { message, timeout: timeoutMs },
+      )
+      .toBeGreaterThan(0);
+  } catch (error) {
+    const last = observed.at(-1);
+    if (last === undefined) throw error;
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)} ` +
+        `(status=${last.status}, statusMessage=${last.statusMessage}, objectsSent=${last.objectsSent})`,
+      { cause: error },
+    );
+  }
+}
+
+/**
  * `TEST_MOQT_URIS` を MOQT URI の配列にする
  *
  * 区切りはカンマを正とする。GitHub Actions の secret はカンマ区切りで設定する。

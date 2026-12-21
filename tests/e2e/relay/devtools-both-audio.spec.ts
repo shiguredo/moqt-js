@@ -15,7 +15,12 @@ import {
   judgeLiveAudio,
   type LiveAudioSample,
 } from "../../../devtools/src/utils/liveAudio";
-import { RELAY_TEST_TIMEOUT_MS, createTestNamespace, requireRelayUri } from "./support";
+import {
+  expectPublisherObjectsStarted,
+  RELAY_TEST_TIMEOUT_MS,
+  createTestNamespace,
+  requireRelayUri,
+} from "./support";
 import { DEVTOOLS_URL } from "../urls";
 
 // moqt-devtools の publisher と subscriber を実リレーへつなぎ、配信した音声が購読側で
@@ -172,6 +177,7 @@ const TONE_CREST_TOLERANCE_DB = 2;
 /** devtools の publisher の統計 (必要な部分) */
 interface DevtoolsPublisherStats {
   status: string;
+  statusMessage: string;
   objectsSent: number;
   framesEncoded: number;
   warnings: readonly unknown[];
@@ -204,6 +210,17 @@ interface DevtoolsPublisherStats {
  * devtools が公開している型をそのまま使う (ページからは同じ形が返る)。
  */
 type DevtoolsSubscriberStats = SubscriberStats;
+
+/** 音声の再生で鳴らさなかった 1 件の記録 */
+type RecentAudioMiss = DevtoolsSubscriberStats["audio"]["playoutTiming"]["recentMisses"][number];
+
+/** 負荷中の受信遅れと欠落の観測 1 点 */
+interface LoadObservation {
+  readonly atMs: number;
+  readonly receiveDelayMs: number | null;
+  readonly maxReceiveDelayMs: number | null;
+  readonly recentMisses: readonly RecentAudioMiss[];
+}
 
 /** 統計を読む */
 async function readPublisher(page: Page): Promise<DevtoolsPublisherStats> {
@@ -467,18 +484,11 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
 
   await page.getByTestId("publisher-publish-button").click();
-  await expect
-    .poll(
-      async () => {
-        const stats = await readPublisher(page);
-        return stats.objectsSent;
-      },
-      {
-        message: "配信側が Object を送り始めるのを待つ",
-        timeout: 30_000,
-      },
-    )
-    .toBeGreaterThan(0);
+  await expectPublisherObjectsStarted(
+    async () => readPublisher(page),
+    "配信側が Object を送り始めるのを待つ",
+    30_000,
+  );
 
   await page.getByTestId("subscriber-subscribe-button").click();
   await ensureAudioPlaybackEnabled(page);
@@ -1279,6 +1289,63 @@ async function applyMainThreadLoad(page: Page, loadMs: number): Promise<void> {
   );
 }
 
+/** 直近の欠落イベントを 1 行にする */
+function formatRecentMisses(misses: readonly RecentAudioMiss[]): string {
+  if (misses.length === 0) return "-";
+  return misses
+    .slice(-10)
+    .map(
+      (miss) =>
+        `${miss.reason}:${miss.durationMs.toFixed(0)}ms@${miss.wallClockMs}` +
+        `(slack=${miss.slackMs === null ? "-" : miss.slackMs.toFixed(0)})`,
+    )
+    .join(", ");
+}
+
+/** 観測した recentMisses を重複なく集める */
+function collectRecentMisses(observations: readonly LoadObservation[]): RecentAudioMiss[] {
+  const unique = new Map<string, RecentAudioMiss>();
+  for (const observation of observations) {
+    for (const miss of observation.recentMisses) {
+      const key = `${miss.wallClockMs}:${miss.reason}:${miss.durationMs}:${miss.slackMs ?? "null"}`;
+      unique.set(key, miss);
+    }
+  }
+  return [...unique.values()].sort((a, b) => a.wallClockMs - b.wallClockMs);
+}
+
+/**
+ * メインスレッド負荷の間、受信の遅れと直近の欠落を採る
+ *
+ * 負荷そのものが購読側の到着を遅らせたのか、実装が音を落としたのかを後から
+ * 突き合わせられるようにする。ページの状態を読むだけで、再生経路には触らない。
+ */
+async function applyMainThreadLoadWithObservation(
+  page: Page,
+  loadMs: number,
+): Promise<LoadObservation[]> {
+  const observations: LoadObservation[] = [];
+  const endMs = Date.now() + loadMs + 2_000;
+  const sampler = (async () => {
+    while (Date.now() < endMs) {
+      const stats = await readSubscriber(page);
+      observations.push({
+        atMs: Date.now(),
+        receiveDelayMs: stats.audio.receiveDelayMs,
+        maxReceiveDelayMs: stats.audio.maxReceiveDelayMs,
+        recentMisses: stats.audio.playoutTiming.recentMisses,
+      });
+      await page.waitForTimeout(250);
+    }
+  })();
+  try {
+    await applyMainThreadLoad(page, loadMs);
+  } finally {
+    await sampler;
+  }
+  return observations;
+}
+
 test("負荷で配信側の棄却が起きても、音声が壊れない (境目のフェード)", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
   const moqtUri = requireRelayUri();
@@ -1295,24 +1362,47 @@ test("負荷で配信側の棄却が起きても、音声が壊れない (境目
   // (実測では 18.5 秒で 218 フレーム = 1744 ms を捨てた)。捨てる境目は 1 フレーム先読みして
   // 2 ms でフェードする (src/audioSpliceFade.ts)。ここでは棄却が起きたうえで音声が
   // 壊れないこと (鳴っている・警告が無い) を確かめる
-  await applyMainThreadLoad(page, LOAD_MS);
+  const loadObservations: LoadObservation[] = [];
+  loadObservations.push(...(await applyMainThreadLoadWithObservation(page, LOAD_MS)));
   await page.waitForTimeout(2_000);
 
   let publisher = await readPublisher(page);
   if (publisher.audio.catchUp.droppedMs === 0) {
     // runner が速いと前提 (棄却) が作れないことがある。負荷を 2 倍にして 1 回だけ
     // やり直し、それでも起きなければ前提を作れないテストとして skip する
-    await applyMainThreadLoad(page, LOAD_MS * 2);
+    loadObservations.push(...(await applyMainThreadLoadWithObservation(page, LOAD_MS * 2)));
     await page.waitForTimeout(2_000);
     publisher = await readPublisher(page);
   }
   const subscriber = await readSubscriber(page);
+  const recentMisses = collectRecentMisses(loadObservations);
+  const backlogMisses = recentMisses.filter((miss) => miss.reason === "backlog");
+  const highDelaySamples = loadObservations.filter(
+    (observation) => (observation.receiveDelayMs ?? 0) >= 200,
+  );
+  const maxObservedReceiveDelayMs = Math.max(
+    0,
+    ...loadObservations.map((observation) => observation.receiveDelayMs ?? 0),
+  );
+  const maxObservedMaxReceiveDelayMs = Math.max(
+    0,
+    ...loadObservations.map((observation) => observation.maxReceiveDelayMs ?? 0),
+  );
+  const formatRange = (values: readonly number[]): string =>
+    values.length === 0 ? "-" : `${values[0]}..${values[values.length - 1]}`;
+  const loadObservationSummary =
+    `負荷中の maxReceiveDelayMs(サンプル)=${maxObservedReceiveDelayMs.toFixed(0)}, ` +
+    `maxReceiveDelayMs(累積最大)=${maxObservedMaxReceiveDelayMs.toFixed(0)}, ` +
+    `backlogMisses=${backlogMisses.length} (${formatRange(backlogMisses.map((miss) => miss.wallClockMs))}), ` +
+    `高遅延サンプル=${highDelaySamples.length} (${formatRange(highDelaySamples.map((sample) => sample.atMs))})`;
   console.log(
     `負荷の後の配信側: droppedMs=${publisher.audio.catchUp.droppedMs}, ` +
       `catchUpStarts=${publisher.audio.catchUp.catchUpStarts}, ` +
       `maxSendLagMs=${publisher.audio.catchUp.maxSendLagMs}`,
   );
   console.log(`負荷の後の購読側: ${summarizeSubscriber(subscriber)}`);
+  console.log(loadObservationSummary);
+  console.log(`負荷中の recentMisses: ${formatRecentMisses(recentMisses)}`);
 
   if (publisher.audio.catchUp.droppedMs === 0) {
     test.skip(true, "この runner では負荷で棄却が起きない (前提を作れない)");
@@ -1333,11 +1423,12 @@ test("負荷で配信側の棄却が起きても、音声が壊れない (境目
   ).toBeLessThan(TONE_CREST_TOLERANCE_DB + 3);
   expect(
     subscriber.audio.playoutTiming.missedFrames,
-    `鳴らなかった音が多い (${summarizeSubscriber(subscriber)})`,
+    `鳴らなかった音が多い (${summarizeSubscriber(subscriber)} / ${loadObservationSummary} / ` +
+      `recentMisses=${formatRecentMisses(recentMisses)})`,
   ).toBeLessThanOrEqual(5);
   expect(
     subscriber.audio.playoutCatchUp.skippedMs,
-    `飛んだ音が多すぎる (${summarizeSubscriber(subscriber)})`,
+    `飛んだ音が多すぎる (${summarizeSubscriber(subscriber)} / ${loadObservationSummary})`,
   ).toBeLessThan(2_000);
   // ここは人為的な負荷で棄却を起こすテストであり、負荷そのものが前提の警告
   // (追いつきの継続など) を出し得る。音声が壊れていないことを見るため、警告の
