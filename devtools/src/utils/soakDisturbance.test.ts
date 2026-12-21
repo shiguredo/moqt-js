@@ -47,9 +47,10 @@ test("配信側の送信の遅れが大きい回は送信側の乱れとし、�
 });
 
 test("音声と別の Track の映像の到着も跳ねた回は経路の乱れと判定する", () => {
-  // 2026-12-21 の失敗 run の実測 (音声の受信の遅れ 1271 ms、映像の到着 447 ms) に近い値
+  // 2026-12-21 の失敗 run の実測 (音声の受信の遅れ 1271 ms、映像の到着 447 ms、
+  // 送信の遅れ 72 ms、メインスレッドの停止 21 ms) と同じ値
   const result = classifySoakDisturbance(
-    observation({ videoArrivalP95MaxMs: SOAK_VIDEO_ARRIVAL_MS }),
+    observation({ videoArrivalP95MaxMs: 447, worstSendLagMs: 72, mainThreadStallMs: 21 }),
   );
   assert.isTrue(result.pathDisturbed);
   assert.isTrue(result.disturbed);
