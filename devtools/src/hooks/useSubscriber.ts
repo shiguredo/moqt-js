@@ -46,6 +46,7 @@ import {
   type TracksSubscription,
   type TracksSubscriptionCallbacks,
   type SubscribeCallbacks,
+  type SubscribeOptions,
   type SubgroupStreamEnd,
   type ClearKeyMap,
   type MediaSubscriberCatalog,
@@ -1155,6 +1156,55 @@ export function buildVideoChunkPlan(
 }
 
 /**
+ * 初回の映像 SUBSCRIBE に載せるフィルタと NEW_GROUP_REQUEST を解決する
+ *
+ * 新しい Group を要求するときは、Location Filter を Next Group にして現在の Group の
+ * cache を購読しない。フィルタなし (全 Object) にすると、要求までの間に現行 Group の
+ * 先頭から届き、表示しないフレームを復号器へ詰め込んでしまう。
+ * それ以外の購読では、従来の初回 fill の設定を使う。
+ *
+ * @param newGroupRequestEnabled - NEW_GROUP_REQUEST を SUBSCRIBE に載せるか
+ */
+export function resolveInitialVideoSubscribeOptions(
+  newGroupRequestEnabled: boolean,
+): Pick<SubscribeOptions, "newGroupRequest" | "filter" | "fill"> {
+  if (newGroupRequestEnabled) {
+    // draft-ietf-moq-transport-23 §3.3.1 / §9.19.9:
+    // startGroup=0 の相対指定は LARGEST_OBJECT の次の Group の先頭から開始する
+    return { newGroupRequest: 0n, filter: { startGroup: 0n } };
+  }
+  return VIDEO_INITIAL_FILL_OPTIONS;
+}
+
+/**
+ * 新しい Group を要求した購読で、境界以前の映像 Object を復号対象から外す
+ *
+ * 境界が未確定の間は cache かどうかを判定できないため、復号対象に残す。ここで捨てると、
+ * SUBSCRIBE_OK より先に届いた新しい Group のキーフレームを失い、次のキーフレームまで
+ * 復号できなくなる。境界の判定は表示側の admitPresentFrame でも行う。
+ *
+ * @param objects - 復号へ渡す候補の映像 Object
+ * @param gate - 映像トラックの追いつき境界
+ * @returns 復号へ渡す Object と、cache として捨てた件数
+ */
+export function filterVideoObjectsBeforeCatchUpBoundary(
+  objects: readonly ReceivedVideoObject[],
+  gate: CatchUpGate,
+): { decodable: ReceivedVideoObject[]; skipped: number } {
+  const decodable: ReceivedVideoObject[] = [];
+  let skipped = 0;
+  for (const received of objects) {
+    const { object } = received;
+    if (gate.isBeforeBoundary({ group: object.groupId, object: object.objectId })) {
+      skipped += 1;
+      continue;
+    }
+    decodable.push(received);
+  }
+  return { decodable, skipped };
+}
+
+/**
  * 復号前の遅延の段が保持する音声 Object
  *
  * 到着時刻は受信の遅れ (`audio.receiveDelayMs`) と入力の遅れを、復号時ではなく到着時点の
@@ -1903,18 +1953,12 @@ export function useSubscriber(
     // 境界の判定は表示側の admitPresentFrame でも行うため、ここでは追いつきの状態を
     // 変えない isBeforeBoundary を使う。Group 配送と Object 配送の両方に適用する。
     if (skipVideoCacheDecodeRef.current) {
-      const gate = videoCatchUpGateRef.current;
-      const instance = sub.getSubscriber(subscriberId);
-      const decodable: ReceivedVideoObject[] = [];
-      for (const received of ready) {
-        const { object } = received;
-        if (gate.isBeforeBoundary({ group: object.groupId, object: object.objectId })) {
-          if (instance !== undefined) instance.catchUpFramesSkipped.value += 1;
-          continue;
-        }
-        decodable.push(received);
+      const filtered = filterVideoObjectsBeforeCatchUpBoundary(ready, videoCatchUpGateRef.current);
+      if (filtered.skipped > 0) {
+        const instance = sub.getSubscriber(subscriberId);
+        if (instance !== undefined) instance.catchUpFramesSkipped.value += filtered.skipped;
       }
-      ready = decodable;
+      ready = filtered.decodable;
     }
     queueVideoForDecode(ready);
     scheduleVideoOrdering();
@@ -4304,13 +4348,9 @@ export function useSubscriber(
           rendezvousTimeout: BigInt(settings.catalogSubscriptionTimeout.value),
           // §3.4 / §3.5: 現行 Group の先頭から購読時点までを fill し、その次からライブで受ける。
           // §9.19.5 / §9.19.7: 即時に取得できる範囲を求め、ライブより低い優先度を指定する。
-          // §3.5.1: 新しい Group を要求するときは、Location Filter を Next Group にして
-          // 現在の Group の cache を購読しない。フィルタなし (全 Object) にすると、
-          // 再要求までの間に現行 Group の先頭から届き、表示しないフレームを復号器へ
-          // 詰め込んでしまう。
-          ...(newGroupRequestEnabled
-            ? { newGroupRequest: 0n, filter: { startGroup: 0n } }
-            : VIDEO_INITIAL_FILL_OPTIONS),
+          // NEW_GROUP_REQUEST を使うときの Location Filter は
+          // resolveInitialVideoSubscribeOptions が組み立てる。
+          ...resolveInitialVideoSubscribeOptions(newGroupRequestEnabled),
         },
       );
 

@@ -43,15 +43,27 @@ test("CatchUpGate: 境界より前の位置は再生しない", () => {
 
 test("CatchUpGate: isBeforeBoundary は追いつきの状態を変えずに cache かどうかを返す", () => {
   const gate = new CatchUpGate();
-  // 境界が未確定の間は、cache かどうかを確定できないため再生しない
+  // 境界が未確定の間は、cache かどうかを判定できないため cache としては扱わない
   gate.waitForBoundary();
-  assert.isTrue(gate.isBeforeBoundary({ group: 1n, object: 0n }));
+  assert.isFalse(
+    gate.isBeforeBoundary({ group: 1n, object: 0n }),
+    "境界が未確定なのに cache と判定した",
+  );
   assert.isFalse(gate.catchUpCompleted);
+
+  // 境界が無い場合も cache は無い
+  gate.reset();
+  assert.isFalse(
+    gate.isBeforeBoundary({ group: 1n, object: 0n }),
+    "境界が無いのに cache と判定した",
+  );
 
   gate.setBoundary({ group: 5n, object: 3n });
   assert.isTrue(gate.isBeforeBoundary({ group: 5n, object: 3n }));
   assert.isTrue(gate.isBeforeBoundary({ group: 4n, object: 99n }));
   assert.isFalse(gate.isBeforeBoundary({ group: 6n, object: 0n }));
+  // 位置が分からない Object は cache と判定しない
+  assert.isFalse(gate.isBeforeBoundary(null));
   assert.isFalse(gate.catchUpCompleted);
 
   // 状態を変えていないため、evaluate で境界を越えたことを一度だけ通知できる
