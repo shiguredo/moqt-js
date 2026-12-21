@@ -4,11 +4,17 @@ import { DEVTOOLS_URL } from "../urls";
 import { RELAY_TEST_TIMEOUT_MS, requireRelayUri, setMoqtUri } from "./support";
 
 /**
- * 実機 publisher へ実リレー経由で購読するための、ローカル確認用テスト
+ * 実機 publisher へ実リレー経由で購読するための、確認用テスト
  *
  * moqt-js の通常のテスト用 publisher ではなく、外部で動いている実機 publisher の
- * namespace `live-moq` へ接続する。テスト API から受信、復号、描画、
- * 表示遅延、GOP・NEW_GROUP_REQUEST の状態を読む。
+ * namespace へ接続する。テスト API から受信、復号、描画、表示遅延、
+ * GOP・NEW_GROUP_REQUEST の状態を読む。
+ *
+ * 実機 publisher と共有の実リレーに依存し、遅延の絶対値も環境で変わるため、通常の
+ * relay CI では実行しない。`LIVE_CHECK=1` と `LIVE_CHECK_NAMESPACE` を指定したときだけ
+ * 動かす。例:
+ *
+ * `LIVE_CHECK=1 LIVE_CHECK_NAMESPACE=... vp exec playwright test --project=relay tests/e2e/relay/live-check.spec.ts`
  */
 
 interface Snapshot {
@@ -117,15 +123,20 @@ async function snapshot(page: Page): Promise<Snapshot> {
 }
 
 test("実機 publisher を購読して映像と遅延を観測する", async ({ page }) => {
+  // 実機 publisher の namespace と実行可否は環境ごとに違うため、明示したときだけ動かす。
+  const namespace = process.env.LIVE_CHECK_NAMESPACE ?? "";
+  test.skip(
+    process.env.LIVE_CHECK !== "1" || namespace.length === 0,
+    "LIVE_CHECK=1 と LIVE_CHECK_NAMESPACE を設定したときだけ実機 publisher の確認を実行する",
+  );
   // 1 分未満の計測では周期や stall の傾向を判断できない。既定は 90 秒連続で測る。
   const measureMs = Number(process.env.LIVE_CHECK_MEASURE_MS ?? "90000");
   if (!Number.isFinite(measureMs) || measureMs < 60_000) {
     throw new Error("LIVE_CHECK_MEASURE_MS must be a finite number of at least 60000 ms");
   }
-  const namespace = process.env.LIVE_CHECK_NAMESPACE ?? "live-moq";
-  const reportPath = process.env.LIVE_CHECK_REPORT_PATH ?? "/tmp/live-moq-playwright-report.json";
+  const reportPath = process.env.LIVE_CHECK_REPORT_PATH ?? "/tmp/live-check-playwright-report.json";
   const screenshotPath =
-    process.env.LIVE_CHECK_SCREENSHOT_PATH ?? "/tmp/live-moq-playwright-subscriber.png";
+    process.env.LIVE_CHECK_SCREENSHOT_PATH ?? "/tmp/live-check-playwright-subscriber.png";
   test.setTimeout(Math.max(RELAY_TEST_TIMEOUT_MS, measureMs + 90_000));
   const moqtUri = requireRelayUri();
   if (moqtUri === null) return;

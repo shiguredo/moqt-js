@@ -27,6 +27,7 @@ import {
   buildVideoChunkPlan,
   buildVideoDecoderConfig,
   buildVideoDecoderConfigForTrack,
+  filterVideoObjectsBeforeCatchUpBoundary,
   decodeSubscriberCatalogPayload,
   resolveStartClearKeys,
   resolveSubscriberClearKeys,
@@ -40,6 +41,7 @@ import {
   resetSubscriberStats,
   resolveAudioTrack,
   resolveCatalogMediaTracks,
+  resolveInitialVideoSubscribeOptions,
   resolveEventTimelineTrack,
   shouldSendSubscribeTracks,
   createTracksSubscriptionCallbacks,
@@ -57,7 +59,10 @@ import {
   subscribedStatusMessage,
 } from "./useSubscriber";
 import { AudioDecoderWrapper } from "../../../src/codec/AudioDecoder";
-import type { ReceivedVideoObject } from "../../../src/mediaSubscriber/videoInitialFill";
+import {
+  VIDEO_INITIAL_FILL_OPTIONS,
+  type ReceivedVideoObject,
+} from "../../../src/mediaSubscriber/videoInitialFill";
 import { SubscriberPreDecodeDelay } from "./subscriberPreDecodeDelay";
 import { buildObjectSendPlan } from "./usePublisher";
 import { EMPTY_PLAYOUT_TIMING, PlayoutTimingStats } from "../utils/playoutTimingStats";
@@ -312,6 +317,21 @@ function makeVideoObject(objectId: bigint, properties?: Uint8Array): MoqtObject 
     status: 0,
     payload: new Uint8Array([0x01]),
     ...(properties === undefined ? {} : { properties }),
+  };
+}
+
+/**
+ * 検証用の受信映像 Object を作る
+ */
+function makeReceivedVideoObject(groupId: bigint, objectId: bigint): ReceivedVideoObject {
+  return {
+    object: {
+      groupId,
+      objectId,
+      status: 0,
+      payload: new Uint8Array([0x01]),
+    },
+    receivedAtMs: 0,
   };
 }
 
@@ -957,6 +977,43 @@ test("buildVideoDecoderConfigForTrack: LOCMAF は CMAF Header の設定、LOC �
     buildVideoDecoderConfigForTrack(msf.track, msf.catalog, null),
     buildVideoDecoderConfig(msf.track, msf.catalog),
   );
+});
+
+test("resolveInitialVideoSubscribeOptions: NEW_GROUP_REQUEST 時は次の Group から購読する", () => {
+  // 現在の Group の cache を購読しないため、相対指定の startGroup=0 (次の Group) を使う
+  assert.deepEqual(resolveInitialVideoSubscribeOptions(true), {
+    newGroupRequest: 0n,
+    filter: { startGroup: 0n },
+  });
+  // NEW_GROUP_REQUEST を使わない購読は、従来の初回 fill の設定のままにする
+  assert.deepEqual(resolveInitialVideoSubscribeOptions(false), VIDEO_INITIAL_FILL_OPTIONS);
+});
+
+test("filterVideoObjectsBeforeCatchUpBoundary: 境界が未確定なら cache として捨てない", () => {
+  const gate = new CatchUpGate();
+  gate.waitForBoundary();
+  const objects = [makeReceivedVideoObject(1n, 0n), makeReceivedVideoObject(2n, 0n)];
+
+  // SUBSCRIBE_OK より先に届いた Object を捨てると、新しい Group のキーフレームを失う
+  const result = filterVideoObjectsBeforeCatchUpBoundary(objects, gate);
+  assert.deepEqual(result.decodable, objects);
+  assert.equal(result.skipped, 0);
+});
+
+test("filterVideoObjectsBeforeCatchUpBoundary: 確定した境界以前だけを cache として捨てる", () => {
+  const gate = new CatchUpGate();
+  gate.setBoundary({ group: 5n, object: 3n });
+  const cacheSameGroup = makeReceivedVideoObject(5n, 3n);
+  const cachePreviousGroup = makeReceivedVideoObject(4n, 99n);
+  const liveSameGroup = makeReceivedVideoObject(5n, 4n);
+  const liveNextGroup = makeReceivedVideoObject(6n, 0n);
+
+  const result = filterVideoObjectsBeforeCatchUpBoundary(
+    [cacheSameGroup, cachePreviousGroup, liveSameGroup, liveNextGroup],
+    gate,
+  );
+  assert.deepEqual(result.decodable, [liveSameGroup, liveNextGroup]);
+  assert.equal(result.skipped, 2);
 });
 
 test("resolveCatalogMediaTracks: CMSF catalog の locmaf track も映像と音声として取り出す", () => {

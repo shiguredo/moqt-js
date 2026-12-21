@@ -116,15 +116,19 @@ export class CatchUpGate {
   }
 
   /**
-   * 位置が境界以前 (cache から届いた分) かどうかを、追いつきの状態を変えずに判定する
+   * 位置が確定済みの境界以前 (cache から届いた分) かどうかを、追いつきの状態を変えずに判定する
    *
    * 新しい Group を SUBSCRIBE で要求したとき、その Group は先頭がキーフレームになる。
    * 要求前に存在した Group の cache を復号すると、表示しないフレームのためにデコーダーが
    * 埋まり、ライブの復号が遅れる。この判定を使って、その cache を復号せずに捨てる。
+   *
+   * 境界が未確定 (SUBSCRIBE_OK 待ち) の間と、位置が分からない Object は cache かどうかを
+   * 判定できないため false を返す。ここで true を返すと、応答より先に届いた新しい Group の
+   * キーフレームを復号前に捨て、次のキーフレームまで復号できなくなる。
    */
   isBeforeBoundary(position: Location | null): boolean {
-    if (this.boundary === null) return false;
-    if (this.boundary === undefined || position === null) return true;
+    if (this.boundary === null || this.boundary === undefined) return false;
+    if (position === null) return false;
     return compareLocations(position, this.boundary) <= 0;
   }
 
