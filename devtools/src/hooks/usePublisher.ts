@@ -2631,27 +2631,6 @@ export function usePublisher() {
         );
         videoState.encoder = locmafPlan.nextState;
         plan = locmafPlan.plan;
-        // LOCMAF の映像 Object と復号側の受信順を突き合わせるための診断ログ
-        addLog("debug", "[publisher] locmaf video object", {
-          groupId: plan.groupId.toString(),
-          objectId: plan.objectId.toString(),
-          isKeyFrame: plan.isKeyFrame,
-          sampleSize: chunk.data.length,
-          timestamp: chunk.timestamp,
-          duration: chunk.duration,
-          ...(cenc === undefined
-            ? {}
-            : {
-                iv: Array.from(cenc.iv),
-                ...(cenc.subsampleMap === undefined
-                  ? {}
-                  : {
-                      subsampleCounts: [...cenc.subsampleMap.counts],
-                      bytesOfClearData: [...cenc.subsampleMap.bytesOfClearData],
-                      bytesOfProtectedData: [...cenc.subsampleMap.bytesOfProtectedData],
-                    }),
-              }),
-        });
       } catch (error) {
         videoState.failed = true;
         reportLocmafSampleError("video", error);

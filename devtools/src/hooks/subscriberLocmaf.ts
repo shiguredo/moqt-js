@@ -161,13 +161,6 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
   }
   // 古い Group と復号済みの位置以前の Object は、LOCMAF の参照状態を進める前に捨てる
   if (decodeOrder.isStale({ groupId: obj.groupId, objectId: obj.objectId })) {
-    addLog("debug", `[${instance.id}] locmaf video stale`, {
-      groupId: obj.groupId.toString(),
-      objectId: obj.objectId.toString(),
-      payloadLength: obj.payload.byteLength,
-      fillDelivered: obj.fillDelivered,
-      subgroupId: obj.subgroupId?.toString() ?? null,
-    });
     instance.staleFramesDropped.value += 1;
     recordDiscarded();
     return;
@@ -179,13 +172,6 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
   } catch (error) {
     if (error instanceof LocmafMissingReferenceError) {
       // Group の途中から購読した場合の先着 delta は、次の full header まで待つ
-      addLog("debug", `[${instance.id}] locmaf video missing reference`, {
-        groupId: obj.groupId.toString(),
-        objectId: obj.objectId.toString(),
-        payloadLength: obj.payload.byteLength,
-        fillDelivered: obj.fillDelivered,
-        subgroupId: obj.subgroupId?.toString() ?? null,
-      });
       instance.missingReferenceFramesDropped.value += 1;
       recordDiscarded();
       return;
@@ -200,14 +186,6 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
     });
     throw error;
   }
-  addLog("debug", `[${instance.id}] locmaf video object`, {
-    groupId: obj.groupId.toString(),
-    objectId: obj.objectId.toString(),
-    payloadLength: obj.payload.byteLength,
-    fillDelivered: obj.fillDelivered,
-    subgroupId: obj.subgroupId?.toString() ?? null,
-    frameCount: frames.length,
-  });
 
   const priorObjectIdGap = priorObjectIdGapOf(obj.properties);
   if (frames.length === 0) {
