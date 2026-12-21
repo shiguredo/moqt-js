@@ -1,7 +1,7 @@
 # LOCMAF の再生で欠落した Object の delta を適用してしまう
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: feature/fix-devtools-locmaf-clearkey-flake
 - Polished: {YYYY-MM-DD}
 
@@ -35,4 +35,8 @@ LOCMAF の再生で Group 内の Object が 1 つでも欠けると、次の del
 
 ## 解決方法
 
-{未着手}
+- `src/mediaSubscriber/locmafPlayback.ts` の `LocmafTrackPlayback` に Group ごとの最後の Object ID を保持する `lastObjectIds` を追加した。delta header の Object ID が直前の Object と `Prior Object ID Gap` から連続しない場合は、Group の参照状態を破棄して `LocmafMissingReferenceError` を投げる。
+- full header と rawBoxes は参照状態を確立し直すものとして適用する。sample を持たない Object も位置の連続性に反映する。解析エラー、欠落、上限による追い出しで Group の状態を破棄する経路では、最後の Object ID も破棄する。
+- `src/mediaSubscriber/locmafPlayback.test.ts` に、保護された VP9 の LOCMAF Object で欠落後の delta を拒否して次の full header で復帰するテスト、`Prior Object ID Gap` が示す欠けを連続として delta を適用するテスト、欠落後の full header が参照状態を確立し直すテストを追加した。
+- `devtools/src/hooks/subscriberLocmaf.test.ts` に、`decodeLocmafVideoObject` が欠落した delta を missing reference として扱い、`decodeErrors` を増やさずに次の full header で復帰するテストを追加した。
+- 検証: 全単体テスト 6350 件と `vp check` が成功した。e2e-test の `devtools-locmaf-playback.spec.ts` の ClearKey テストが複数回の実行で成功し、PR の CI もすべて成功した。欠落から復帰する 12.3 秒の attempt も成功した。
