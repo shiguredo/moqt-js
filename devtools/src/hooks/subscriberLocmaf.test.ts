@@ -626,6 +626,57 @@ test("decodeLocmafVideoObject: 参照のない先着 delta は静かに捨て、
   });
 });
 
+test("decodeLocmafVideoObject: 同じ Group で Object が欠けた delta は missing reference として捨て、次の full header で復帰する", async () => {
+  const { catalog, video } = makeLocmafMediaFixtures("opus");
+  const playback = await createLocmafPlayback(catalog, video.track, {});
+  const decoded: ObservedVideoChunk[] = [];
+  const decoder = new DecoderWrapper(false, {
+    output: () => {},
+    error: () => {},
+  });
+  const instance = createSubscriberInstance("locmaf-video-gap");
+
+  await withVideoDecoder(createObservedVideoDecoder(decoded, []), async () => {
+    await withEncodedVideoChunk(createObservedEncodedVideoChunk(), async () => {
+      await decoder.configure(buildLocmafVideoDecoderConfig(playback, video.track));
+      const options = {
+        instance,
+        playback,
+        decoder,
+        decodeOrder: new VideoDecodeOrder(),
+        timeline: new LocmafWallClockMapper(),
+        playout: null,
+        playoutTiming: new PlayoutTimingStats(),
+        preDecodeKeyFrame: false,
+        timelineTimestamp: null,
+        isCurrent: () => true,
+      };
+
+      // Object 0 (full header) を受信した後、Object 1 を飛ばして delta の Object 2 が届いた。
+      // 参照状態がずれるため、復号も decodeErrors の加算もせず missing reference として捨てる
+      await decodeLocmafVideoObject({
+        ...options,
+        received: { object: makeObject(1n, 0n, video.firstPayload), receivedAtMs: 100 },
+      });
+      await decodeLocmafVideoObject({
+        ...options,
+        received: { object: makeObject(1n, 2n, video.secondPayload), receivedAtMs: 100 },
+      });
+      assert.lengthOf(decoded, 1);
+      assert.equal(instance.decodeErrors.value, 0);
+      assert.equal(instance.missingReferenceFramesDropped.value, 1);
+
+      // 次の Group の full header から復号を再開する
+      await decodeLocmafVideoObject({
+        ...options,
+        received: { object: makeObject(2n, 0n, video.firstPayload), receivedAtMs: 100 },
+      });
+      assert.lengthOf(decoded, 2);
+      assert.equal(instance.decodeErrors.value, 0);
+    });
+  });
+});
+
 test("LOCMAF の保護された映像と音声は ClearKey で復号し、鍵が足りなければ鍵の値を含まずに失敗する", async () => {
   const fixtures = await makeLocmafProtectedMediaFixtures();
   const entered = resolveSubscriberClearKeys([

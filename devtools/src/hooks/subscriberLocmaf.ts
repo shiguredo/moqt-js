@@ -28,6 +28,7 @@ import {
 import { audioDecodeInputOf } from "../../../src/mediaSubscriber/locAudioObject";
 import type { ReceivedVideoObject } from "../../../src/mediaSubscriber/videoInitialFill";
 import { priorObjectIdGapOf, type VideoDecodeOrder } from "../../../src/videoDecodeOrder";
+import { addLog } from "../signals/debugLog";
 import type { SubscriberInstance } from "../signals/subscriber";
 import type { DecoderWrapper } from "../utils/DecoderWrapper";
 import type { PlayoutTimingStats } from "../utils/playoutTimingStats";
@@ -175,6 +176,14 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
       recordDiscarded();
       return;
     }
+    addLog("error", `[${instance.id}] locmaf video receive failed`, {
+      groupId: obj.groupId.toString(),
+      objectId: obj.objectId.toString(),
+      payloadLength: obj.payload.byteLength,
+      fillDelivered: obj.fillDelivered,
+      subgroupId: obj.subgroupId?.toString() ?? null,
+      message: error instanceof Error ? error.message : String(error),
+    });
     throw error;
   }
 

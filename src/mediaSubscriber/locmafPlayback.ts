@@ -36,8 +36,15 @@ import {
   type CmsfContentProtection,
 } from "../cmsf";
 import type { MoqtObject } from "../dataStream";
-import { LocmafTrackReceiver, type CmafTrackInfo, type LocmafReceiveResult } from "../locmaf";
+import {
+  LocmafMissingReferenceError,
+  LocmafTrackReceiver,
+  type CmafTrackInfo,
+  type LocmafReceiveResult,
+} from "../locmaf";
+import { parseLocmafObject } from "../locmaf/object";
 import { ObjectStatus } from "../message";
+import { priorObjectIdGapOf } from "../videoDecodeOrder";
 import { extractLocmafFrames, type LocmafFrame } from "./locmafFrames";
 
 /**
@@ -242,6 +249,14 @@ export class LocmafTrackPlayback {
   private readonly trackName: string;
   private readonly cryptoKey: CryptoKey | null;
   private readonly receivers = new Map<bigint, LocmafTrackReceiver>();
+  /**
+   * Group ごとの、最後に receiveObject へ渡した Object の位置
+   *
+   * delta header は直前の Object の参照状態から差分を適用する。Group 内で Object が
+   * 欠けたまま次へ進むと、参照状態が実際のストリームとずれて後続の解析が失敗する。
+   * 位置の連続性を検査するために保持する。
+   */
+  private readonly lastObjectIds = new Map<bigint, bigint>();
   private readonly framesByObject = new WeakMap<MoqtObject, readonly LocmafFrame[]>();
 
   /**
@@ -327,8 +342,10 @@ export class LocmafTrackPlayback {
    *
    * 参照状態のない Group で delta header を受けた場合は
    * LocmafMissingReferenceError を throw し、Group の状態を破棄する。呼び出し側は
-   * 次の full header または rawBoxes まで待てばよい。その他の解析失敗も Group の状態を
-   * 破棄して throw する。
+   * 次の full header または rawBoxes まで待てばよい。Group 内で直前の Object から
+   * Object ID が連続しない delta header も同じく LocmafMissingReferenceError を throw し、
+   * 参照状態を破棄する (Prior Object ID Gap が示す非存在の範囲は連続として扱う)。
+   * その他の解析失敗も Group の状態を破棄して throw する。
    *
    * @param object - 順序の確定した LOCMAF Object
    * @returns sample 情報。sample を持たない場合は空配列
@@ -342,6 +359,27 @@ export class LocmafTrackPlayback {
 
     let frames: readonly LocmafFrame[] = [];
     if (object.status === ObjectStatus.NORMAL && object.payload.byteLength > 0) {
+      const previousObjectId = this.lastObjectIds.get(object.groupId);
+      if (previousObjectId !== undefined && this.receivers.has(object.groupId)) {
+        if (object.objectId <= previousObjectId) {
+          // 重複または遅着した Object は参照状態を進めない。キャッシュ済みなら
+          // 先頭で返しているため、ここへ来るのは別の Object である。
+          return [];
+        }
+        if (!this.isReferenceEstablishingObject(object.payload)) {
+          const expectedObjectId = previousObjectId + 1n + priorObjectIdGapOf(object.properties);
+          if (object.objectId > expectedObjectId) {
+            // 間の Object が届いていないため、この delta は適用しない。Group の
+            // 参照状態を捨てて、次の full header または rawBoxes まで待つ。
+            this.receivers.delete(object.groupId);
+            this.lastObjectIds.delete(object.groupId);
+            throw new LocmafMissingReferenceError(
+              `LOCMAF delta object ${object.objectId} in group ${object.groupId} is not continuous with object ${previousObjectId}`,
+            );
+          }
+        }
+      }
+      this.lastObjectIds.set(object.groupId, object.objectId);
       const receiver = this.receiverFor(object.groupId);
       let received: LocmafReceiveResult;
       try {
@@ -350,14 +388,34 @@ export class LocmafTrackPlayback {
         // spec は失敗した Object の後で状態を破棄し、次の full header / rawBoxes まで
         // delta を受け入れないことを求める。Group の状態を消して次に備える。
         this.receivers.delete(object.groupId);
+        this.lastObjectIds.delete(object.groupId);
         throw error;
       }
       if (received.chunk !== null) {
         frames = extractLocmafFrames(received.chunk, this.trackInfo);
       }
+    } else if (this.receivers.has(object.groupId)) {
+      // sample を持たない Object も位置の連続性には影響する。参照状態は変えない
+      this.lastObjectIds.set(object.groupId, object.objectId);
     }
     this.framesByObject.set(object, frames);
     return frames;
+  }
+
+  /**
+   * Object が Group の参照状態を確立し直すものかを返す
+   *
+   * full header と rawBoxes は直前の Object の状態に依存せず、Group の参照状態を
+   * 置き換える。delta header だけが直前の Object からの連続性を必要とする。
+   * 解析できない Object は receiver にエラーを出させるため true を返す。
+   */
+  private isReferenceEstablishingObject(payload: Uint8Array): boolean {
+    try {
+      const object = parseLocmafObject(payload);
+      return object.kind === "rawBoxes" || object.header.kind === "full";
+    } catch {
+      return true;
+    }
   }
 
   /**
@@ -419,6 +477,7 @@ export class LocmafTrackPlayback {
       const oldest = this.receivers.keys().next();
       if (!oldest.done) {
         this.receivers.delete(oldest.value);
+        this.lastObjectIds.delete(oldest.value);
       }
     }
     return receiver;
