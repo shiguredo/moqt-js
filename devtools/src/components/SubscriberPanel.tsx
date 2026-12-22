@@ -480,18 +480,7 @@ export function SubscriberPanel({
 
         {/* 受信した音声のレベルメーターと波形。音声トラックを購読していない間も描き、
             値を「-」にする (購読の開始でメーターが現れると下の項目の位置が動く) */}
-        <AudioMeter
-          peakDbfsLeft={instance.audioPeakDbfsLeft}
-          peakDbfsRight={instance.audioPeakDbfsRight}
-          rmsDbfsLeft={instance.audioRmsDbfsLeft}
-          rmsDbfsRight={instance.audioRmsDbfsRight}
-          level={instance.audioLastLevel}
-          waveformLeft={instance.audioWaveformLeft}
-          waveformRight={instance.audioWaveformRight}
-          active={instance.audioSubscriber.value !== null}
-          levelActive={instance.audioSubscriber.value !== null}
-          testIdPrefix="audio"
-        />
+        <SubscriberAudioMeter instance={instance} />
 
         {/* Video。Audio と同じ枠で囲み、映像からは読み取れない値 (表示 fps、受信から
             表示までと復号の遅延、捨てたフレーム数) をヘッダーに出す */}
@@ -534,15 +523,43 @@ export function SubscriberPanel({
         {/* Statistics。既定で閉じ、「Statistics」を押すと開く。Audio / Video /
             Messages (event timeline) の種類ごとに分ける (audio → video の順) */}
         <StatsCollapse testId="subscriber-statistics">
-          <SubscriberStats statsSignal={statsSignal} />
+          <SubscriberStatistics statsSignal={statsSignal} />
         </StatsCollapse>
       </div>
     </div>
   );
 }
 
+export function SubscriberAudioMeter({
+  instance,
+  embedded = false,
+}: {
+  instance: sub.SubscriberInstance;
+  embedded?: boolean;
+}) {
+  return (
+    <AudioMeter
+      embedded={embedded}
+      peakDbfsLeft={instance.audioPeakDbfsLeft}
+      peakDbfsRight={instance.audioPeakDbfsRight}
+      rmsDbfsLeft={instance.audioRmsDbfsLeft}
+      rmsDbfsRight={instance.audioRmsDbfsRight}
+      level={instance.audioLastLevel}
+      waveformLeft={instance.audioWaveformLeft}
+      waveformRight={instance.audioWaveformRight}
+      active={instance.audioSubscriber.value !== null}
+      levelActive={instance.audioSubscriber.value !== null}
+      testIdPrefix="audio"
+    />
+  );
+}
+
 /** 統計。1 秒ごとにまとめて読み直したスナップショットを描く */
-function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<SubscriberStats | null> }) {
+export function SubscriberStatistics({
+  statsSignal,
+}: {
+  statsSignal: ReadonlySignal<SubscriberStats | null>;
+}) {
   const stats = statsSignal.value;
   if (stats === null) {
     return null;
@@ -1644,12 +1661,14 @@ function SubscriberStats({ statsSignal }: { statsSignal: ReadonlySignal<Subscrib
  * 統計 (表示 fps、TIMESTAMP から表示までと復号の遅延、キーフレーム数、捨てたフレーム数) は
  * 1 秒ごとにまとめて読み直し、このコンポーネントだけを描き直す
  */
-function SubscriberVideoCard({
+export function SubscriberVideoCard({
+  embedded = false,
   subscriberId,
   statsSignal,
   subscriberActive,
   children,
 }: {
+  embedded?: boolean;
   subscriberId: string;
   statsSignal: ReadonlySignal<SubscriberStats | null>;
   subscriberActive: boolean;
@@ -1668,6 +1687,7 @@ function SubscriberVideoCard({
     stats.playoutTiming.displayQueueDrops;
   return (
     <VideoCard
+      embedded={embedded}
       testIdPrefix="subscriber-video"
       lightboxKey={`subscriber-video-${subscriberId}`}
       fps={subscriberActive ? stats.playoutTiming.displayFps : null}

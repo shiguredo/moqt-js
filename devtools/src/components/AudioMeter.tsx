@@ -60,6 +60,8 @@ export function drawAudioWaveform(
 }
 
 interface AudioMeterProps {
+  /** 名前空間を含む見出しが別にある場合、外枠と重複するタイトルを省く */
+  embedded?: boolean;
   // 描く値。受信側は復号した音、送信側は取っている音 (peak / RMS / 波形) と送った
   // LOC Audio Level。signal のまま受け、値が変わったときにメーターだけを描き直す
   // (パネル全体を描き直さない)
@@ -163,6 +165,7 @@ export function AudioMeter({
   active,
   levelActive,
   testIdPrefix,
+  embedded = false,
 }: AudioMeterProps) {
   const leftCanvasRef = useRef<HTMLCanvasElement>(null);
   const rightCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -194,10 +197,10 @@ export function AudioMeter({
   return (
     <div
       data-testid={`${testIdPrefix}-meter`}
-      class="bg-slate-50 border border-slate-200 rounded-lg p-2 mb-4"
+      class={embedded ? "p-3" : "bg-slate-50 border border-slate-200 rounded-lg p-2 mb-4"}
     >
       <div class="flex items-center justify-between gap-2 mb-1">
-        <h3 class={METER_TITLE_CLASS}>Audio</h3>
+        {!embedded && <h3 class={METER_TITLE_CLASS}>Audio</h3>}
         <span class="flex items-center gap-1 text-[10px] leading-none text-slate-500">
           <span>voice</span>
           <span

@@ -44,6 +44,8 @@ export interface VideoLatencyField {
 }
 
 interface VideoCardProps {
+  /** 名前空間を含む見出しが別にある場合、外枠と重複するタイトルを省く */
+  embedded?: boolean;
   /** data-testid の接頭辞 (受信側は "subscriber-video"、送信側は "publisher-video") */
   testIdPrefix: string;
   /**
@@ -116,6 +118,7 @@ function lightboxWidthFor(card: HTMLElement): number {
  * - 全画面: ブラウザの Fullscreen API で全画面にする。Esc はブラウザが扱う
  */
 export function VideoCard({
+  embedded = false,
   testIdPrefix,
   lightboxKey,
   fps,
@@ -219,7 +222,9 @@ export function VideoCard({
     ? "flex flex-col overflow-hidden bg-slate-50 p-2"
     : isLightbox
       ? "fixed left-1/2 top-1/2 z-[61] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-slate-200 bg-slate-50 p-2 shadow-2xl"
-      : "bg-slate-50 border border-slate-200 rounded-lg p-2 mb-4";
+      : embedded
+        ? "p-3"
+        : "bg-slate-50 border border-slate-200 rounded-lg p-2 mb-4";
   const videoContainerClass = isFullscreen
     ? "relative min-h-0 flex-1 bg-slate-900 rounded-lg overflow-hidden"
     : "relative bg-slate-900 rounded-lg overflow-hidden aspect-video";
@@ -235,8 +240,14 @@ export function VideoCard({
         />
       )}
       <div ref={cardRef} style={cardStyle} data-testid={`${testIdPrefix}-card`} class={cardClass}>
-        <div class={METER_HEADER_CLASS}>
-          <h3 class={METER_TITLE_CLASS}>Video</h3>
+        <div
+          class={
+            embedded
+              ? "flex flex-wrap items-baseline justify-between gap-y-1 mb-1.5"
+              : METER_HEADER_CLASS
+          }
+        >
+          {!embedded && <h3 class={METER_TITLE_CLASS}>Video</h3>}
           <span class={METER_FIELD_CLASS}>
             <span class={METER_LABEL_CLASS}>fps</span>
             <span

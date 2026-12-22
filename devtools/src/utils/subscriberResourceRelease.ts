@@ -8,7 +8,7 @@
  * no-op のため、両経路からの二重発火でも実害は無い。
  *
  * 解除の順序 (停止経路と同じ):
- * 映像 decoder → 音声 decoder → `onDecodersClosed` → catalog 購読 → 音声トラックの購読 →
+ * 映像 decoder → 音声 decoder → `onDecodersClosed` → catalog 購読 → 共有時の映像購読 → 音声トラックの購読 →
  * event timeline トラックの購読 → SUBSCRIBE_TRACKS の購読 → 確立した PUBLISH 購読 → session。
  *
  * - decoder を閉じるのは「停止した decoder の最終フレームが残る」表示不整合を避けるため。
@@ -28,6 +28,23 @@ export interface SubscriberResourceReleaseHooks {
   onDecodersClosed?: () => void;
 }
 
+/** Custom では他の種類を再生したまま、失敗した種類の復号器だけを解放する。 */
+export function releaseSubscriberDecoder(
+  instance: SubscriberInstance,
+  kind: "video" | "audio",
+): void {
+  const decoder = kind === "video" ? instance.decoder : instance.audioDecoder;
+  const current = decoder.value;
+  decoder.value = null;
+  if (kind === "video") instance.decoderConfigured.value = false;
+  else instance.audioDecoderConfigured.value = false;
+  try {
+    current?.close();
+  } catch {
+    // 既にクローズ済みなら無視
+  }
+}
+
 /**
  * `SubscriberInstance` が保持する外部リソースを解除する
  *
@@ -42,27 +59,8 @@ export function releaseSubscriberResources(
   instance: SubscriberInstance,
   hooks: SubscriberResourceReleaseHooks = {},
 ): void {
-  const decoderInstance = instance.decoder.value;
-  instance.decoder.value = null;
-  if (decoderInstance) {
-    try {
-      decoderInstance.close();
-    } catch {
-      // 既にクローズ済みなら無視
-    }
-  }
-
-  // 音声デコーダも同じく停止する。復号途中の AudioData は decoder 側が捨てる
-  const audioDecoderInstance = instance.audioDecoder.value;
-  instance.audioDecoder.value = null;
-  instance.audioDecoderConfigured.value = false;
-  if (audioDecoderInstance) {
-    try {
-      audioDecoderInstance.close();
-    } catch {
-      // 既にクローズ済みなら無視
-    }
-  }
+  releaseSubscriberDecoder(instance, "video");
+  releaseSubscriberDecoder(instance, "audio");
 
   hooks.onDecodersClosed?.();
 
@@ -75,6 +73,13 @@ export function releaseSubscriberResources(
     void catalogSubscriberInstance.unsubscribe().catch(() => {
       // 送信失敗時は握り潰す (session.close と同形)
     });
+  }
+
+  // 通常は Stop または session.close() で解除する映像も、共有時は自分で解除する。
+  if (instance.sharedSession) {
+    const videoSubscriber = instance.subscriber.value;
+    instance.subscriber.value = null;
+    void videoSubscriber?.unsubscribe().catch(() => {});
   }
 
   // 音声トラックの購読も catalog 購読と同じ順序で解除する
@@ -128,7 +133,8 @@ export function releaseSubscriberResources(
   // 再入時に sessionInstance が null になっているよう close() より先に立てる。
   const sessionInstance = instance.session.value;
   instance.session.value = null;
-  if (sessionInstance) {
+  // Custom では他の Namespace の購読や配信も同じ接続を使い続ける。
+  if (sessionInstance && !instance.sharedSession) {
     sessionInstance.close().catch(() => {
       // 既にクローズされている場合は無視
     });

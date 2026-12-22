@@ -31,6 +31,8 @@ export const catalogPublisher = signal<Publisher | null>(null);
  */
 export type PublisherCatalog = Catalog | CmsfCatalog;
 export const catalog = signal<PublisherCatalog | null>(null);
+// Custom では同じ接続で複数の namespace へ配信できる。各 Catalog の内容を配信先と対で保持する。
+export const customCatalogs = signal<{ namespace: string[]; catalog: PublisherCatalog }[]>([]);
 /**
  * 接続に使った Track Namespace のフィールド列
  *
@@ -168,11 +170,10 @@ export const audioPublisher = signal<Publisher | null>(null);
 /**
  * 配信しているか (トラックの PUBLISH が確立しているか)
  *
- * 映像トラックの PUBLISH があれば配信している。映像の入力が None のときは音声トラックだけを
- * 配信するため、音声トラックの PUBLISH があるときも配信しているとみなす
+ * Custom ではメディアを選択せず event timeline だけを配信することもできる。
  */
 export const isPublishing = computed(
-  () => publisher.value !== null || audioPublisher.value !== null,
+  () => publisher.value !== null || audioPublisher.value !== null || eventPublisher.value !== null,
 );
 export const audioEncoder = signal<AudioEncoderWrapper | null>(null);
 export const audioStream = signal<MediaStream | null>(null);

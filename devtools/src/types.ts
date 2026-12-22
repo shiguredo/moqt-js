@@ -1,8 +1,8 @@
 export type CodecType = "vp8" | "vp9" | "av1" | "h264" | "h265";
 
 // URL クエリ `mode` で選ぶ表示モード。"both" は Publisher と Subscriber の両方、
-// "publisher" / "subscriber" は片方だけを表示する
-export type DevtoolsMode = "both" | "publisher" | "subscriber";
+// "publisher" / "subscriber" は片方だけ、"custom" は 1 接続で選んだトラックを表示する
+export type DevtoolsMode = "both" | "publisher" | "subscriber" | "custom";
 
 // 映像の入力元。"none" は映像を送らず音声だけを配信する、"dummy" は Canvas で描いた映像、
 // "camera" は選んだカメラ。画面の表示名は Dummy (Canvas) / Camera (gUM)。URL の値は dummy のまま

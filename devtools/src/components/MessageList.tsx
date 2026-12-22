@@ -51,7 +51,7 @@ export function MessageList({ entries, testId }: MessageListProps) {
  *
  * index 参照が壁時計でない entry (Media PTS や Location) は時刻を決められないため「-」
  */
-function formatMessageTime(wallClockMs: number | undefined): string {
+export function formatMessageTime(wallClockMs: number | undefined): string {
   if (wallClockMs === undefined) {
     return "-";
   }

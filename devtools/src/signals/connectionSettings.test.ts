@@ -22,6 +22,7 @@ import {
   CATALOG_SUBSCRIPTION_TIMEOUTS,
   clearImportedC4mToken,
   clearKeyEntries,
+  customTracks,
   codec,
   discardImportedC4mToken,
   enabledServerUrlCandidateUrls,
@@ -789,6 +790,55 @@ test("initFromUrl / buildQueryString: mode を URL で往復できる", () => {
   assert.equal(new URLSearchParams(buildQueryString()).get("mode"), "subscriber");
 
   mode.value = "both";
+});
+
+test("Custom に切り替えると、配信しない指定は Source ではなくチェックで決まる", () => {
+  const original = { audio: audioSource.value, video: videoSource.value, mode: mode.value };
+  const tracks = customTracks.value;
+  try {
+    // Audio と Video をチェックし直したとき、候補に無い None が残って開始不能にならない。
+    initFromUrl("mode=custom&audioSource=none&videoSource=none");
+    assert.equal(audioSource.value, "dummy");
+    assert.equal(videoSource.value, "dummy");
+    assert.isFalse(customTracks.value.audio.publish);
+    assert.isFalse(customTracks.value.video.publish);
+    // デバイスを指定した場合はその設定を保持する。
+    initFromUrl("mode=custom&audioSource=microphone&videoSource=camera");
+    assert.equal(audioSource.value, "microphone");
+    assert.equal(videoSource.value, "camera");
+  } finally {
+    audioSource.value = original.audio;
+    videoSource.value = original.video;
+    mode.value = original.mode;
+    customTracks.value = tracks;
+  }
+});
+
+test("Custom の共有 URL は配信先と複数の購読先を種類ごとに復元し、他のモードには渡さない", () => {
+  try {
+    initFromUrl(
+      "mode=custom&publishVideo=alice&subscribeVideo=alice&subscribeVideo=bob&subscribeEvents=",
+    );
+    assert.equal(mode.value, "custom");
+    const query = buildQueryString();
+    assert.isFalse(new URLSearchParams(query).has("namespace"));
+    assert.isFalse(new URLSearchParams(buildQueryStringForMode("both")).has("publishVideo"));
+    initFromUrl("mode=custom");
+    assert.isFalse(customTracks.value.video.publish);
+    initFromUrl(query);
+    assert.deepEqual(customTracks.value.video, {
+      publish: true,
+      publishNamespace: "alice",
+      subscribe: true,
+      subscribeNamespaces: ["alice", "bob"],
+    });
+    assert.isFalse(customTracks.value.audio.subscribe);
+    assert.isTrue(customTracks.value.events.subscribe);
+    assert.deepEqual(customTracks.value.events.subscribeNamespaces, []);
+  } finally {
+    initFromUrl("mode=custom");
+    mode.value = "both";
+  }
 });
 
 // 許可リストに無い mode は無視し、両方を表示する both のままにする

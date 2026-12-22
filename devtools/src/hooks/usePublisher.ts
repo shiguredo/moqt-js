@@ -85,10 +85,7 @@ import {
   buildMicrophoneConstraints,
   resolveCapturedAudioFormat,
 } from "../utils/microphone";
-import {
-  CATALOG_REPUBLISH_MAX_INTERVAL_MS,
-  catalogRepublishIntervalMs,
-} from "../../../src/catalogRepublish.ts";
+import { catalogRepublishIntervalMs } from "../../../src/catalogRepublish.ts";
 import { shouldSendAudioAsDatagram } from "../utils/audioDelivery";
 import {
   createLocmafMediaEncoderState,
@@ -115,6 +112,7 @@ import {
 } from "../utils/publishTracks";
 import { browserIsChromium, resolvePanelHttpVersion } from "../utils/httpVersion";
 import { publishAuthorizationTokenOptions } from "../utils/trackAuthorization";
+import type { CustomTrackGroup } from "../utils/customTracks";
 import * as settings from "../signals/connectionSettings";
 import * as pub from "../signals/publisher";
 import * as sub from "../signals/subscriber";
@@ -257,6 +255,8 @@ function markVideoPublisherEstablished(publisherInstance: Publisher): void {
 
 /** 配信するトラックの Catalog を組み立てるための入力 */
 export interface PublisherCatalogOptions {
+  /** Custom では event timeline の有無を明示する。省略時はメディアに必ず併載する。 */
+  events?: boolean;
   /** 映像トラックを配信するときの設定。省略時 (映像の入力が None) は映像トラックを載せない */
   video?: PublisherVideoCatalogOptions;
   /** 音声トラックを配信するときの設定。省略時は音声トラックを載せない */
@@ -366,14 +366,14 @@ export function buildPublisherCatalogOptions(
  * (CAT) のときだけ載せる (catalogAuthInfoForSetupToken)。
  *
  * @param audioFormat - 実際に取れた音の形式。音声を配信しないときは null
+ * @param group - Custom の場合にこの namespace で配信するトラックの選択
  */
 export function buildPublisherCatalogOptionsFromSettings(
   audioFormat: AudioFormat | null,
+  group?: CustomTrackGroup,
 ): PublisherCatalogOptions {
-  const videoSourceValue = settings.videoSource.value;
-  // 解像度は設定の "WIDTHxHEIGHT" から数値にする
-  const { width, height } = parseResolution(settings.resolution.value);
-  return buildPublisherCatalogOptions({
+  const videoSourceValue = group?.video === false ? "none" : settings.videoSource.value;
+  const options = buildPublisherCatalogOptions({
     // 映像は映像の入力が None でないときだけトラックを載せる
     video:
       videoSourceValue === "none"
@@ -381,14 +381,13 @@ export function buildPublisherCatalogOptionsFromSettings(
         : {
             trackName: settings.videoTrackName.value,
             codec: settings.codec.value,
-            width,
-            height,
+            ...parseResolution(settings.resolution.value),
             framerate: settings.framerate.value,
             bitrate: settings.bitrate.value,
           },
     // 音声は配信できるときだけトラックを載せる (形式は実際に取れた音の値)
     audio:
-      audioFormat === null
+      audioFormat === null || group?.audio === false
         ? null
         : {
             trackName: settings.audioTrackName.value,
@@ -403,8 +402,11 @@ export function buildPublisherCatalogOptionsFromSettings(
     renderGroup: settings.renderGroup.value,
     // CAT で接続した配信の track は、視聴側にも同じ方式のトークンの提示を求める
     authInfo: catalogAuthInfoForSetupToken(settings.buildAuthorizationToken()) ?? null,
-    packaging: settings.packaging.value,
+    // event timeline だけなら CMAF Header は不要なので MSF のまま送る。
+    packaging: group && !group.audio && !group.video ? "loc" : settings.packaging.value,
   });
+  if (group) options.events = group.events;
+  return options;
 }
 
 /**
@@ -427,7 +429,7 @@ export interface PublisherTrackDeclarations {
   audio: PublisherTrack | null;
   /** 映像トラックの宣言。映像を配信しないときは null */
   video: PublisherTrack | null;
-  /** event timeline トラックの宣言。audio / video 以外のデータを流す例として常に載せる */
+  /** event timeline の宣言。Preset は常に、Custom は選択時だけ Catalog に載せる。 */
   event: CatalogTrack;
 }
 
@@ -467,7 +469,7 @@ export interface PublisherTrackDeclarations {
  * `buildPublisherLocmafCatalog` が作る。
  *
  * 検証は行わない。トラック名が空でなく互いに異なること (§5.2.3) と、メディアトラックが
- * 1 つも無い catalog を作らないことは `buildPublisherCatalog` が受け持つ。Tracks カードは
+ * 1 つも無い通常の catalog を作らないことは `buildPublisherCatalog` が受け持つ。Tracks カードは
  * 名前が不正な間も警告と並べて宣言を出し続けるため、ここで throw してはならない。
  *
  * ブラウザ API に依存しないため、送信する Catalog の内容はここで検証できる。
@@ -557,7 +559,9 @@ export function buildPublisherTrackDeclarations(
     role: "eventtimeline",
     eventType: MESSAGES_EVENT_TYPE,
     mimeType: "application/json",
-    depends,
+    // draft-ietf-moq-msf-02 §5.2.15 / §8.3: 別の namespace のトラックは参照しない。
+    // Custom の Events 単独配信には参照先がない。今後の draft で依存条件は変わり得る。
+    ...(options.events === true && depends.length === 0 ? {} : { depends }),
     ...authInfoFields,
   };
   return { audio, video, event };
@@ -581,13 +585,13 @@ function buildPublisherCatalogTracks(options: PublisherCatalogOptions): {
 
   const declarations = buildPublisherTrackDeclarations(options);
 
-  // メディアトラック (映像 / 音声) が 1 つも無いときは catalog を作らない。event timeline の
-  // 宣言は常に組み立てるが、単独では購読できる対象が無い
-  if (declarations.audio === null && declarations.video === null) {
+  // 通常はメディアが必須。Custom で明示的に選択したときだけ Events 単独を認める。
+  if (declarations.audio === null && declarations.video === null && options.events !== true) {
     throw new Error("no track to publish: both video and audio are absent");
   }
 
-  const tracks = [declarations.audio, declarations.video, declarations.event].filter(
+  const event = options.events === false ? null : declarations.event;
+  const tracks = [declarations.audio, declarations.video, event].filter(
     (track): track is PublisherTrack => track !== null,
   );
 
@@ -857,7 +861,6 @@ function createLocmafPublishState(
 interface PublisherCatalogForPublishing {
   catalog: Catalog | CmsfCatalog;
   payload: Uint8Array;
-  packaging: PublisherPackaging;
   locmafState: LocmafPublishState | null;
 }
 
@@ -893,7 +896,7 @@ function createLocmafVideoSubsampleMapper(
  * 設定から配信開始時に送る catalog と payload を用意する
  *
  * LOC では MSF catalog を作り、LOCMAF では CMSF catalog と CMAF Header の track 情報を
- * 返す。どちらの分岐も配信開始の手順 (startPublishing) から 1 回だけ呼ぶ。
+ * 返す。配信開始の手順から、namespace ごとに 1 回だけ呼ぶ。
  */
 function preparePublisherCatalogForPublishing(
   options: PublisherCatalogOptions,
@@ -914,7 +917,6 @@ function preparePublisherCatalogForPublishing(
     return {
       catalog: locmaf.catalog,
       payload: locmaf.bytes,
-      packaging: "locmaf",
       locmafState: createLocmafPublishState(
         locmaf.videoTrackInfo,
         locmaf.audioTrackInfo,
@@ -930,7 +932,6 @@ function preparePublisherCatalogForPublishing(
   return {
     catalog,
     payload: encodeCatalog(catalog),
-    packaging: "loc",
     locmafState: null,
   };
 }
@@ -973,8 +974,7 @@ async function resolvePublisherLocmafEncryption(
  * 配信する映像トラックと音声トラック、event timeline トラックの Catalog を組み立てる
  *
  * draft-ietf-moq-msf-02 §5.1 の full catalog を生成する。映像トラックと音声トラックは
- * どちらか一方だけでもよい (catalog は映像トラックを必須としない)。どちらも無い catalog は
- * 購読できる対象が無いため作らずに throw する。
+ * どちらか一方だけでもよい。どちらも無い catalog は Custom の Events 単独の場合だけ作る。
  *
  * トラックは音声 → 映像 → event timeline の順に積む。画面 (Tracks カード) が音声と
  * 映像をこの順に並べるため、catalog をそのまま表示する Catalog パネルと並びを揃える。
@@ -1069,8 +1069,7 @@ export function assertLocmafCodecSupport(
  * 止まることになる。広告しないトラックの名前は catalog に出ないため検証しない
  * (画面の Tracks カードの警告と同じ判定を使う。utils/publishTracks.ts)。
  *
- * event timeline トラックは配信の有無にかかわらず常に広告する。メディアの
- * トラック名との衝突 (同名) もここで拒否する。
+ * event timeline トラックも同じ namespace に配信する場合は名前の衝突を拒否する。
  *
  * LOCMAF は CMAF Header を track ごとに作るため、対応する codec も接続の前に検証する。
  * 対応外の codec で接続してしまうと、relay に publish を作った後に catalog の構築で
@@ -1084,6 +1083,7 @@ function assertPublisherTrackSetup(
   audioSource: AudioSourceType,
   audioTrackName: string,
   audioCodec: AudioCodecType,
+  events: boolean,
 ): void {
   const advertisedTrackNames: string[] = [];
   if (resolveVideoAdvertisement(videoSource).advertised) {
@@ -1092,9 +1092,66 @@ function assertPublisherTrackSetup(
   if (resolveAudioAdvertisement(audioSource, isAudioFrameSourceAvailable()).advertised) {
     advertisedTrackNames.push(audioTrackName);
   }
-  advertisedTrackNames.push(EVENT_TRACK_NAME);
+  if (events) advertisedTrackNames.push(EVENT_TRACK_NAME);
   assertTrackNames(advertisedTrackNames);
   assertLocmafCodecSupport(packaging, videoSource, videoCodec, audioSource, audioCodec);
+}
+
+/**
+ * 同じ種類のトラックは 1 つの namespace にだけ配信する。入力の取得と PUBLISH の両方に
+ * この選択を使い、検証する名前と codec は namespace ごとに絞る。
+ */
+export function resolvePublisherTrackPlan(groups: readonly CustomTrackGroup[]): {
+  videoGroup: CustomTrackGroup | undefined;
+  audioGroup: CustomTrackGroup | undefined;
+  eventGroup: CustomTrackGroup | undefined;
+  videoSource: VideoSourceType;
+  audioSource: AudioSourceType;
+  resolution: ReturnType<typeof parseResolution> | null;
+  packaging: PublisherPackaging;
+} {
+  const videoGroup = groups.find((group) => group.video);
+  const audioGroup = groups.find((group) => group.audio);
+  const eventGroup = groups.find((group) => group.events);
+  const packaging = videoGroup || audioGroup ? settings.packaging.value : "loc";
+  const videoSource = videoGroup ? settings.videoSource.value : "none";
+  const audioSource = audioGroup ? settings.audioSource.value : "none";
+  if (videoGroup && videoSource === "none")
+    throw new Error("Select a video source to publish video");
+  if (audioGroup && audioSource === "none")
+    throw new Error("Select an audio source to publish audio");
+  for (const group of groups) {
+    assertPublisherTrackSetup(
+      packaging,
+      group.video ? videoSource : "none",
+      settings.videoTrackName.value,
+      settings.codec.value,
+      group.audio ? audioSource : "none",
+      settings.audioTrackName.value,
+      settings.audioCodec.value,
+      group.events,
+    );
+  }
+  return {
+    videoGroup,
+    audioGroup,
+    eventGroup,
+    videoSource,
+    audioSource,
+    resolution: videoGroup ? parseResolution(settings.resolution.value) : null,
+    packaging,
+  };
+}
+
+/** Preset は必ずメディアを 1 つ以上選び、同じ配信先へ Events を添える。 */
+function presetPublisherGroup(namespace: string[] | undefined): CustomTrackGroup {
+  if (namespace === undefined) throw new Error("Session namespace is not available");
+  const video = settings.videoSource.value !== "none";
+  const audio = settings.audioSource.value !== "none";
+  if (!video && !audio) {
+    throw new Error("nothing to publish: both video source and audio source are none");
+  }
+  return { namespace, video, audio, events: true };
 }
 
 /**
@@ -1522,6 +1579,7 @@ async function prepareVideoForPublishing(
   width: number,
   height: number,
   framerate: number,
+  signal?: AbortSignal,
 ): Promise<VideoInput> {
   let actualWidth: number;
   let actualHeight: number;
@@ -1539,6 +1597,11 @@ async function prepareVideoForPublishing(
       framerate,
       cameraDeviceId,
     );
+    // 許可ダイアログを待つ間に、次の接続へ移っていることがある。
+    if (signal?.aborted) {
+      videoStreamResult.cleanup();
+      signal.throwIfAborted();
+    }
     pub.mediaStream.value = videoStreamResult.stream;
     pub.videoStreamCleanup.value = videoStreamResult.cleanup;
     actualWidth = videoStreamResult.width;
@@ -1552,6 +1615,9 @@ async function prepareVideoForPublishing(
   return { track, width: actualWidth, height: actualHeight };
 }
 
+// 描画し直した後のハンドラーからも待機中のデバイス取得を無効にする。
+let previewController: AbortController | null = null;
+
 /** 映像のストリーム (Preview や配信で取ったもの) を解放する */
 function releaseVideoStream(): void {
   if (pub.videoStreamCleanup.value) {
@@ -1561,47 +1627,40 @@ function releaseVideoStream(): void {
   pub.mediaStream.value = null;
 }
 
-// catalog の送り直し (draft-ietf-moq-msf-02 Section 5)
-//
-// catalog は relay の cache から落ちる前に新しい Group で送り直す (src/catalogRepublish.ts)。
-// publisher はページに 1 つであるため、タイマーと間隔はモジュールで 1 つだけ持つ。
-// 配信の停止と後始末で止める
-let catalogRepublishTimer: ReturnType<typeof setTimeout> | undefined;
-let catalogRepublishInterval = CATALOG_REPUBLISH_MAX_INTERVAL_MS;
+// 再送間隔は最後に送った時刻から数える。ある namespace の再送要求で別の namespace の
+// 予約を延期し続けないよう、タイマーも Catalog ごとに持つ。
+const catalogRepublishTimers = new Map<Publisher, ReturnType<typeof setTimeout>>();
 
 /** 予約している catalog の送り直しを取り消す */
 function cancelCatalogRepublish(): void {
-  if (catalogRepublishTimer !== undefined) {
-    clearTimeout(catalogRepublishTimer);
-    catalogRepublishTimer = undefined;
-  }
+  for (const timer of catalogRepublishTimers.values()) clearTimeout(timer);
+  catalogRepublishTimers.clear();
 }
 
-/**
- * catalog の送り直しを予約し直す
- *
- * catalog を送るたびに呼び、最後に送った時刻から間隔を数える。前の予約は取り消す
- */
-function scheduleCatalogRepublish(send: () => Promise<void>): void {
-  cancelCatalogRepublish();
-  catalogRepublishTimer = setTimeout(() => {
-    catalogRepublishTimer = undefined;
-    send().catch((error: unknown) => {
-      addLog("warn", `[publisher] failed to republish ${CATALOG_TRACK_NAME}`, {
+// Custom の Session は購読側と共有する。配信だけが失敗した場合と、開始待ち中に
+// 切断して PUBLISH_OK が遅れて届いた場合は、Session ではなく個々の PUBLISH を閉じる。
+function registerCustomPublisher(publisher: Publisher, signal?: AbortSignal): void {
+  if (!signal) return;
+  const done = (): void => {
+    if (publisher.state !== "active") return;
+    void publisher.done().catch((error: unknown) => {
+      addLog("warn", "[publisher] failed to finish publishing", {
         message: error instanceof Error ? error.message : String(error),
       });
     });
-  }, catalogRepublishInterval);
+  };
+  if (signal.aborted) {
+    done();
+    signal.throwIfAborted();
+  }
+  signal.addEventListener("abort", done, { once: true });
 }
 
-/**
- * 配信の開始時に catalog の送り直しを始める
- *
- * 間隔は catalog の MAX_CACHE_DURATION から決める (src/catalogRepublish.ts)
- */
-function startCatalogRepublish(maxCacheDurationMs: number, send: () => Promise<void>): void {
-  catalogRepublishInterval = catalogRepublishIntervalMs(maxCacheDurationMs);
-  scheduleCatalogRepublish(send);
+// 再描画の後にも、開始した usePublisher が所有する encoder と送信キューを片付ける。
+let disposeCustomPublisher: (() => void) | null = null;
+
+function cleanupCustomPublisher(): void {
+  disposeCustomPublisher?.();
 }
 
 /**
@@ -2004,10 +2063,8 @@ export class PublisherNamespaceAnnouncement {
 }
 
 /**
- * ページに 1 つだけ持つ namespace の告知
- *
- * publisher はページに 1 つであるため、告知もモジュールで 1 つだけ持つ。配信の開始と
- * 停止、後始末のすべての経路から同じ実体を触る。
+ * Preset は 1 つの告知を開始、停止、後始末で共有する。Custom の告知は namespace ごとに
+ * 作り、同じ AbortSignal で後始末する。
  */
 const publisherNamespaceAnnouncement = new PublisherNamespaceAnnouncement();
 
@@ -2050,6 +2107,7 @@ async function startEventPublisher(
   session: Session,
   namespaceArray: readonly string[],
   maxCacheDuration: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   // 配信だけを止めた後に開始処理が続いた場合も、event timeline を購読しない
   if (pub.sendingStopped.value) {
@@ -2060,7 +2118,12 @@ async function startEventPublisher(
     EVENT_TRACK_NAME,
     {
       error: (error) => {
+        if (signal?.aborted) return;
         console.error("Event timeline publisher error:", error);
+        if (signal) {
+          pub.pubStatus.value = "error";
+          pub.pubStatusMessage.value = `Events publish error: ${error.message}`;
+        }
         addLog("error", "[publisher] event timeline publish error", {
           message: error.message,
         });
@@ -2072,6 +2135,7 @@ async function startEventPublisher(
       ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
     },
   );
+  registerCustomPublisher(eventPublisherInstance, signal);
   pub.eventPublisher.value = eventPublisherInstance;
 }
 
@@ -2177,6 +2241,7 @@ export function usePublisher() {
   async function startAudioStream(
     source: AudioSourceType,
     requested: AudioFormat,
+    signal?: AbortSignal,
   ): Promise<AudioFormat | null> {
     stopAudioStream();
     if (source === "dummy") {
@@ -2189,6 +2254,7 @@ export function usePublisher() {
         }
       };
       await startPublisherAudioMeter(generator.stream, requested);
+      signal?.throwIfAborted();
       // ダミー音声は要求した形式で作るため、取れた形式は要求した値そのものになる
       pub.audioFormat.value = requested;
       return requested;
@@ -2210,6 +2276,10 @@ export function usePublisher() {
           track.stop();
         }
       };
+      if (signal?.aborted) {
+        cleanup();
+        signal.throwIfAborted();
+      }
       const [track] = stream.getAudioTracks();
       if (track === undefined) {
         cleanup();
@@ -2218,6 +2288,7 @@ export function usePublisher() {
       pub.audioStream.value = stream;
       pub.audioStreamCleanup.value = cleanup;
       await startPublisherAudioMeter(stream, requested);
+      signal?.throwIfAborted();
       // マイクはサンプルレートとチャンネル数をデバイスが決めるため、実際に取れた値を持つ。
       // 取れない項目 (Safari は channelCount 制約を実装しておらず、getSettings も返さない) は
       // 要求値のままにする。実際に流れる形式は取り出し経路が決めるため、
@@ -2248,6 +2319,7 @@ export function usePublisher() {
     codec: AudioCodecType,
     bitrate: number,
     requested: AudioFormat,
+    signal?: AbortSignal,
   ): Promise<AudioFormat | null> {
     if (!resolveAudioPublishable(source)) {
       // 音声を送らない設定 (source が "none") は意図した設定のためログに出さない。
@@ -2265,8 +2337,9 @@ export function usePublisher() {
     }
     let format: AudioFormat | null;
     try {
-      format = await startAudioStream(source, requested);
+      format = await startAudioStream(source, requested, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       addLog("warn", "[publisher] failed to capture audio, publishing without audio", {
         source,
         message: error instanceof Error ? error.message : String(error),
@@ -2274,6 +2347,7 @@ export function usePublisher() {
       stopAudioStream();
       return null;
     }
+    signal?.throwIfAborted();
     if (format === null) {
       return null;
     }
@@ -2293,6 +2367,7 @@ export function usePublisher() {
     try {
       frameSource = await createAudioFrameSource(audioTrack, format);
     } catch (error) {
+      signal?.throwIfAborted();
       addLog("warn", "[publisher] failed to capture audio frames, publishing without audio", {
         source,
         message: error instanceof Error ? error.message : String(error),
@@ -2300,7 +2375,7 @@ export function usePublisher() {
       stopAudioStream();
       return null;
     }
-    if (pub.isStopping.value) {
+    if (pub.isStopping.value || signal?.aborted) {
       // 取り出し経路を用意している間に配信の停止が始まった。ここで持ち続けると、
       // 後始末を過ぎた AudioContext が残る
       frameSource.close();
@@ -2324,6 +2399,7 @@ export function usePublisher() {
     // 判定規則は src/codec/configSupport.ts を正本とする
     const config = getAudioEncoderConfig(codec, bitrate, captured.sampleRate, captured.channels);
     const probe = await probeAudioEncoderConfig(config);
+    signal?.throwIfAborted();
     if (!probe.supported) {
       stopAudioStream();
       const reason = probe.reason === undefined ? "" : `: ${probe.reason}`;
@@ -2358,18 +2434,23 @@ export function usePublisher() {
    * 配信を始める前に、メーターでマイクが音を拾っているかを確かめられるようにする。
    * 取れないとき (許可されないなど) は警告のログを残し、映像の Preview は続ける
    */
-  async function startPreviewAudio(): Promise<void> {
+  async function startPreviewAudio(signal: AbortSignal): Promise<void> {
     const source = settings.audioSource.value;
     if (!resolveAudioPublishable(source)) {
       stopAudioStream();
       return;
     }
     try {
-      await startAudioStream(source, {
-        sampleRate: settings.audioSampleRate.value,
-        channels: settings.audioChannels.value,
-      });
+      await startAudioStream(
+        source,
+        {
+          sampleRate: settings.audioSampleRate.value,
+          channels: settings.audioChannels.value,
+        },
+        signal,
+      );
     } catch (error) {
+      if (signal.aborted) return;
       addLog("warn", "[publisher] failed to capture audio for preview", {
         source,
         message: error instanceof Error ? error.message : String(error),
@@ -2398,31 +2479,44 @@ export function usePublisher() {
     pub.audioStream.value = null;
   }
 
-  const startPreview = async (): Promise<void> => {
+  const startPreview = async (
+    selection?: Pick<CustomTrackGroup, "audio" | "video">,
+  ): Promise<void> => {
+    if (previewController) stopPreview();
+    previewController = new AbortController();
+    const { signal } = previewController;
     try {
-      const { width, height } = parseResolution(settings.resolution.value);
-      const framerate = settings.framerate.value;
-      const source = settings.videoSource.value;
+      const source = selection?.video === false ? "none" : settings.videoSource.value;
       pub.pubStatus.value = "disconnected";
 
       if (source === "none") {
         // 映像を送らないときは映像のストリームを取らず、音声だけを確かめる
+        releaseVideoStream();
         pub.pubStatusMessage.value = "Preview: no video";
       } else {
+        const { width, height } = parseResolution(settings.resolution.value);
+        const framerate = settings.framerate.value;
         const deviceId = source === "camera" ? settings.selectedCameraDeviceId.value : undefined;
         const sourceLabel = source === "dummy" ? "Dummy (Canvas)" : "Camera";
         pub.pubStatusMessage.value = `Preview: ${sourceLabel} ${width}x${height} @ ${framerate}fps`;
 
         const videoStreamResult = await getVideoStream(source, width, height, framerate, deviceId);
+        if (signal.aborted) {
+          videoStreamResult.cleanup();
+          return;
+        }
         pub.mediaStream.value = videoStreamResult.stream;
         pub.videoStreamCleanup.value = videoStreamResult.cleanup;
       }
 
       // 音声も Preview から取る (メーターで音を確かめられる)
-      await startPreviewAudio();
+      if (selection?.audio === false) stopAudioStream();
+      else await startPreviewAudio(signal);
 
-      pub.isPreviewActive.value = true;
+      if (!signal.aborted) pub.isPreviewActive.value = true;
     } catch (error) {
+      if (signal.aborted) return;
+      stopPreview();
       console.error("Preview error:", error);
       pub.pubStatus.value = "error";
       pub.pubStatusMessage.value = `Preview failed: ${(error as Error).message}`;
@@ -2430,6 +2524,8 @@ export function usePublisher() {
   };
 
   const stopPreview = (): void => {
+    previewController?.abort();
+    previewController = null;
     releaseVideoStream();
     pub.isPreviewActive.value = false;
     pub.pubStatus.value = "disconnected";
@@ -2840,6 +2936,7 @@ export function usePublisher() {
       useWorker: boolean;
       hevcFormat?: "annexb" | "hevc";
     },
+    signal?: AbortSignal,
   ): Promise<void> {
     // Publisher を作成する
     const publisherInstance = await session.publish(
@@ -2847,6 +2944,7 @@ export function usePublisher() {
       options.trackName,
       {
         error: (error) => {
+          if (signal?.aborted) return;
           console.error("Publisher error:", error);
           pub.pubStatus.value = "error";
           pub.pubStatusMessage.value = `Publish error: ${error.message}`;
@@ -2854,11 +2952,13 @@ export function usePublisher() {
         // draft-ietf-moq-transport-23 §3.1.1 / §9.19.18:
         // 購読の paused 状態 (PAUSED パラメータ) の変化を追跡する。
         onPausedChange: (paused) => {
+          if (signal?.aborted) return;
           pub.paused.value = paused;
         },
         // draft-ietf-moq-transport-23 Section 9.19.19:
         // 新しい Group の要求を受けたら、次に符号化するフレームをキーフレームにする
         onNewGroupRequest: (newGroupRequest) => {
+          if (signal?.aborted) return;
           pub.newGroupRequestsReceived.value++;
           pub.newGroupRequested.value = true;
           addLog("info", "[publisher] NEW_GROUP_REQUEST received", {
@@ -2875,11 +2975,11 @@ export function usePublisher() {
         ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
       },
     );
+    registerCustomPublisher(publisherInstance, signal);
     markVideoPublisherEstablished(publisherInstance);
 
-    // 配信ステータスのメッセージは、メディアトラックが揃った後に startPublishing が
-    // 確立した全トラックを並べて設定する
-    pub.pubStatus.value = "connected";
+    // 他のトラックが先に通知した配信エラーは消さない。
+    if (!signal || pub.pubStatus.value !== "error") pub.pubStatus.value = "connected";
 
     // Encoder 設定を作成し、対応状況を確認する
     const encoderConfig = getEncoderConfig(
@@ -2892,6 +2992,7 @@ export function usePublisher() {
     );
 
     const support = await VideoEncoder.isConfigSupported(encoderConfig);
+    signal?.throwIfAborted();
     if (!support.supported) {
       throw new Error(`Codec not supported: ${encoderConfig.codec}`);
     }
@@ -2899,9 +3000,11 @@ export function usePublisher() {
     // EncoderWrapper を作成する
     const encoderInstance = new EncoderWrapper(options.useWorker, {
       output: (chunk) => {
+        if (signal?.aborted) return;
         handleEncodedChunk(chunk);
       },
       error: (error) => {
+        if (signal?.aborted) return;
         // hvcC を待つ start の途中なら、その失敗として start に運ぶ。
         failLocmafHevcInit(error);
         console.error("Encoder error:", error);
@@ -2918,6 +3021,7 @@ export function usePublisher() {
 
     // Encoder を設定する
     await encoderInstance.configure(encoderConfig);
+    signal?.throwIfAborted();
     pub.encoderState.value = encoderInstance.state;
 
     // configure 後の Encoder 状態を検証する
@@ -2954,12 +3058,14 @@ export function usePublisher() {
       // 配信を始めている途中を終え、paused 状態の行に音声トラックの値を出す
       audioOnly: boolean;
     },
+    signal?: AbortSignal,
   ): Promise<void> {
     const audioPublisherInstance = await session.publish(
       namespaceArray,
       options.trackName,
       {
         error: (error) => {
+          if (signal?.aborted) return;
           console.error("Audio publisher error:", error);
           pub.pubStatus.value = "error";
           pub.pubStatusMessage.value = `Audio publish error: ${error.message}`;
@@ -2969,6 +3075,7 @@ export function usePublisher() {
         // Catalog の送り直しと同じく、購読が paused でなくなった時点で
         // 保持している Audio Config を次の Object に載せ直す
         onPausedChange: (paused) => {
+          if (signal?.aborted) return;
           if (options.audioOnly) {
             pub.paused.value = paused;
           }
@@ -2983,6 +3090,7 @@ export function usePublisher() {
         ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
       },
     );
+    registerCustomPublisher(audioPublisherInstance, signal);
     pub.audioPublisher.value = audioPublisherInstance;
     if (options.audioOnly) {
       pub.paused.value = audioPublisherInstance.paused;
@@ -2991,9 +3099,11 @@ export function usePublisher() {
 
     const audioEncoderInstance = new AudioEncoderWrapper(options.useWorker, {
       output: (chunk) => {
+        if (signal?.aborted) return;
         handleAudioEncodedChunk(chunk);
       },
       error: (error) => {
+        if (signal?.aborted) return;
         console.error("Audio encoder error:", error);
         pub.audioEncodeErrors.value++;
         pub.pubStatus.value = "error";
@@ -3007,6 +3117,7 @@ export function usePublisher() {
       options.sampleRate,
       options.channels,
     );
+    signal?.throwIfAborted();
 
     // 前の配信のサンプルの記録を持ち越さない
     pub.audioLevelTimeline.value = new AudioLevelTimeline();
@@ -3405,52 +3516,107 @@ export function usePublisher() {
     });
   }
 
-  // Catalog を新しい Group で送り直す
-  //
-  // 購読が paused でなくなったとき、新しい Group の要求を受けたとき、catalog が relay の
-  // cache から落ちる前 (scheduleCatalogRepublish の予約) に呼ぶ。
-  // 同じ Location を 2 度送ると購読側で重複として扱われるため、送り直しは Group を
-  // 進めて行う (draft-ietf-moq-msf-02 §6.1)。Object ID は Group の先頭 Object の
-  // ため 0 にする (§6.2)。Catalog Publisher が active でなければ何もしない
-  // (送り直しの予約もしない)。
-  const sendCatalogUpdate = async (): Promise<void> => {
-    // 配信だけを止めた後は、購読者の PAUSED 変化 (unpaused 復帰) で送り直しを再開しない
-    if (pub.sendingStopped.value) {
-      return;
+  /**
+   * 1 つの namespace の Catalog を PUBLISH し、メディアの形式が決まった後で送る関数を返す。
+   * 宛先、再送する内容、Group ID はすべてこの PUBLISH の中で閉じる。
+   */
+  async function openCatalogPublication(
+    session: Session,
+    namespace: string[],
+    maxCacheDuration: number,
+    signal?: AbortSignal,
+  ): Promise<(prepared: PublisherCatalogForPublishing) => Promise<void>> {
+    let currentCatalog: pub.PublisherCatalog | null = null;
+    let groupId = 0;
+    let pending = false;
+    const interval = catalogRepublishIntervalMs(maxCacheDuration);
+    const name = formatFullTrackName(namespace, CATALOG_TRACK_NAME);
+
+    // 同じ REQUEST_UPDATE に PAUSED の解除と NEW_GROUP_REQUEST があっても、
+    // フルカタログを 2 回送らない。停止中の要求には解除時の再送で応じる。
+    function requestCatalogUpdate(): void {
+      if (!currentCatalog || publisher.paused || pending) return;
+      pending = true;
+      queueMicrotask(() => {
+        pending = false;
+        if (!publisher.paused) resend();
+      });
     }
-    const catalogPublisherInstance = pub.catalogPublisher.value;
-    const currentCatalog = pub.catalog.value;
-    if (
-      !catalogPublisherInstance ||
-      catalogPublisherInstance.state !== "active" ||
-      currentCatalog === null
-    ) {
-      return;
-    }
-    const groupId = pub.catalogGroup.value + 1;
-    pub.catalogGroup.value = groupId;
-    noteGroupId(groupId);
-    // 次の送り直しを、この送信から数えて予約し直す
-    scheduleCatalogRepublish(sendCatalogUpdate);
-    await catalogPublisherInstance.sendObject({
-      groupId,
-      objectId: 0,
-      payload: encodePublisherCatalog(currentCatalog),
-      // 送信の直後に Subgroup を閉じる理由は sendCatalogObject (ライブラリ側) と同じ
-      endOfSubgroup: true,
-    });
-    addLog(
-      "info",
-      `[publisher] [SEND] OBJECT (${formatFullTrackName(
-        pub.pubConnectedNamespace.value ?? settings.namespaceArray.value,
-        CATALOG_TRACK_NAME,
-      )}, updated)`,
+
+    const publisher = await session.publish(
+      namespace,
+      CATALOG_TRACK_NAME,
       {
-        source: "publish",
-        catalogGroup: groupId,
+        error: (error) => {
+          if (signal?.aborted) return;
+          console.error("Catalog publisher error:", error);
+          if (signal) {
+            pub.pubStatus.value = "error";
+            pub.pubStatusMessage.value = `Catalog publish error: ${error.message}`;
+          }
+        },
+        // draft-ietf-moq-transport-23 §3.1.1 / §9.19.18: paused 中の送信は見送られる。
+        // 後から視聴を始めた相手にもトラック構成を知らせるため解除時に送り直す。
+        onPausedChange: (paused) => {
+          if (!paused) requestCatalogUpdate();
+        },
+        onNewGroupRequest: requestCatalogUpdate,
+      },
+      {
+        dynamicGroups: true,
+        maxCacheDuration: BigInt(maxCacheDuration),
+        // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
+        ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
       },
     );
-  };
+    registerCustomPublisher(publisher, signal);
+    if (!signal) pub.catalogPublisher.value = publisher;
+
+    // draft-ietf-moq-msf-02 §5: relay の cache から落ちる前に再送する。停止でタイマーと
+    // 登録を同時に消すため、停止の直前に予約した microtask も再送を再開しない。
+    function schedule(): void {
+      clearTimeout(catalogRepublishTimers.get(publisher));
+      catalogRepublishTimers.set(publisher, setTimeout(resend, interval));
+    }
+
+    function resend(): void {
+      if (!currentCatalog || publisher.state !== "active" || !catalogRepublishTimers.has(publisher))
+        return;
+      // 同じ Location の再送は重複扱いになるため Group を進めて先頭に載せる
+      // (draft-ietf-moq-msf-02 §6.1 / §6.2)。
+      groupId++;
+      if (!signal) pub.catalogGroup.value = groupId;
+      noteGroupId(groupId);
+      schedule();
+      void publisher
+        .sendObject({
+          groupId,
+          objectId: 0,
+          payload: encodePublisherCatalog(currentCatalog),
+          endOfSubgroup: true,
+        })
+        .catch((error: unknown) => {
+          addLog("warn", "[publisher] failed to resend catalog", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
+      addLog("info", `[publisher] [SEND] OBJECT (${name}, updated)`, {
+        source: "publish",
+        catalogGroup: groupId,
+      });
+    }
+
+    return ({ catalog, payload }) => {
+      currentCatalog = catalog;
+      groupId = pub.catalogGroup.value;
+      if (signal) pub.customCatalogs.value = [...pub.customCatalogs.value, { namespace, catalog }];
+      else pub.catalog.value = catalog;
+      schedule();
+      addLog("info", `[publisher] [SEND] OBJECT (${name})`, { source: "publish", catalog });
+      // 送信の直後に Subgroup を閉じる理由は sendCatalogObject (ライブラリ側) と同じ。
+      return publisher.sendObject({ groupId, objectId: 0, payload, endOfSubgroup: true });
+    };
+  }
 
   /**
    * event timeline にメッセージを 1 件送る
@@ -3614,19 +3780,22 @@ export function usePublisher() {
    * 届くまで processFrames が出力を保持する。返した videoInput は、後段で映像トラックを
    * 二重に用意しないために使う。
    */
-  async function startLocmafHevcVideoForPublishing(options: {
-    session: Session;
-    namespaceArray: string[];
-    videoSource: VideoSourceType;
-    trackName: string;
-    codec: CodecType;
-    width: number;
-    height: number;
-    framerate: number;
-    bitrate: number;
-    maxCacheDuration: number;
-    useWorker: boolean;
-  }): Promise<{ videoInput: VideoInput; videoInit: PublisherLocmafVideoInit }> {
+  async function startLocmafHevcVideoForPublishing(
+    options: {
+      session: Session;
+      namespaceArray: string[];
+      videoSource: VideoSourceType;
+      trackName: string;
+      codec: CodecType;
+      width: number;
+      height: number;
+      framerate: number;
+      bitrate: number;
+      maxCacheDuration: number;
+      useWorker: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ videoInput: VideoInput; videoInit: PublisherLocmafVideoInit }> {
     if (options.videoSource === "none") {
       throw new Error("LOCMAF H.265 requires a video source");
     }
@@ -3635,16 +3804,25 @@ export function usePublisher() {
       options.width,
       options.height,
       options.framerate,
+      signal,
     );
-    await startVideoPublishing(options.session, options.namespaceArray, videoInput, {
-      trackName: options.trackName,
-      codec: options.codec,
-      framerate: options.framerate,
-      bitrate: options.bitrate,
-      maxCacheDuration: options.maxCacheDuration,
-      useWorker: options.useWorker,
-      hevcFormat: "hevc",
-    });
+    signal?.throwIfAborted();
+    await startVideoPublishing(
+      options.session,
+      options.namespaceArray,
+      videoInput,
+      {
+        trackName: options.trackName,
+        codec: options.codec,
+        framerate: options.framerate,
+        bitrate: options.bitrate,
+        maxCacheDuration: options.maxCacheDuration,
+        useWorker: options.useWorker,
+        hevcFormat: "hevc",
+      },
+      signal,
+    );
+    signal?.throwIfAborted();
     const hevcInit = beginLocmafHevcInit();
     // startVideoPublishing は映像 publisher の確立で isStarting を下ろす。
     // hvcC と catalog を待つ間は開始中に戻す
@@ -3666,15 +3844,8 @@ export function usePublisher() {
     };
   }
 
-  /**
-   * catalog の送信完了を待ち、保持した H.265 の映像 chunk を送る
-   *
-   * H.265 の最初のキーフレームは catalog を送る前に符号化済みだが、media Object は
-   * catalog の送信が完了してから送る。catalog が届く前に最初の映像 Object を送らない
-   * ため、ここで送信完了を待つ。
-   */
-  async function flushLocmafHevcAfterCatalog(catalogSendPromise: Promise<void>): Promise<void> {
-    await catalogSendPromise;
+  /** catalog の送信を待つ間に失敗していなければ、保持した H.265 の映像 chunk を送る。 */
+  function flushLocmafHevcAfterCatalog(): void {
     const pendingInit = locmafHevcInit;
     if (pendingInit !== null && pendingInit.error !== null) {
       throw pendingInit.error;
@@ -3682,7 +3853,231 @@ export function usePublisher() {
     flushLocmafHevcInit();
   }
 
-  const startPublishing = async (): Promise<void> => {
+  interface CustomPublishing {
+    session: Session;
+    groups: readonly CustomTrackGroup[];
+    signal: AbortSignal;
+  }
+
+  /**
+   * 共有 Session の所有者は Custom パネル。配信側の後始末は接続と購読には触れない。
+   * 独立した中断信号にして、配信だけが失敗した場合にも進行中の処理を打ち切る。
+   */
+  const startCustomPublishing = async (
+    session: Session,
+    groups: readonly CustomTrackGroup[],
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (
+      signal.aborted ||
+      groups.length === 0 ||
+      pub.hasActivePublisher.value ||
+      pub.isPublishing.value ||
+      pub.isStopping.value
+    )
+      return;
+    const controller = new AbortController();
+    disposeCustomPublisher = () => {
+      disposeCustomPublisher = null;
+      signal.removeEventListener("abort", cleanupCustomPublisher);
+      stopSendingPaths();
+      controller.abort();
+      pub.pubSession.value = null;
+      pub.customCatalogs.value = [];
+      clearPublisherSignals();
+      if (pub.pubStatus.value !== "error") {
+        pub.pubStatus.value = "disconnected";
+        pub.pubStatusMessage.value = "Ready to publish";
+      }
+    };
+    signal.addEventListener("abort", cleanupCustomPublisher, { once: true });
+    pub.pubSession.value = session;
+    await startPublishingTracks({ session, groups, signal: controller.signal });
+  };
+
+  const startPublishing = (): Promise<void> => startPublishingTracks();
+
+  interface PreparedTracks {
+    session: Session;
+    plan: ReturnType<typeof resolvePublisherTrackPlan>;
+    groups: readonly CustomTrackGroup[];
+    publications: {
+      group: CustomTrackGroup;
+      send: Awaited<ReturnType<typeof openCatalogPublication>>;
+    }[];
+    audioFormat: AudioFormat | null;
+    locmafEncryption: Awaited<ReturnType<typeof resolvePublisherLocmafEncryption>>;
+  }
+
+  /** メディアの送信開始前に配信先を確定し、各 Catalog の PUBLISH と音声入力を用意する。 */
+  async function prepareTracksForPublishing(custom?: CustomPublishing): Promise<PreparedTracks> {
+    const signal = custom?.signal;
+    pub.pubStatus.value = "disconnected";
+    pub.pubStatusMessage.value = custom ? "Starting publishers..." : "Connecting...";
+    if (!custom) settings.settingsDisabled.value = true;
+
+    // SETUP 済みなら接続先を選び直さず、そのときに確定した namespace を使う。
+    const connectSettings =
+      !custom && pub.pubSession.value === null ? resolvePublisherConnectSettings() : null;
+    const groups = custom?.groups ?? [
+      presetPublisherGroup(pub.pubConnectedNamespace.value ?? connectSettings?.namespaceArray),
+    ];
+    const plan = resolvePublisherTrackPlan(groups);
+    pub.keyframeInterval.value = settings.keyframeInterval.value;
+
+    // ClearKey で LOCMAF を暗号化する設定を接続の前に解決する。鍵の import もここで
+    // 済ませ、失敗した場合は relay へ接続しない
+    const locmafEncryption = await resolvePublisherLocmafEncryption(
+      plan.packaging,
+      settings.publisherClearKeyKid.value,
+      settings.clearKeyEntries.value,
+    );
+    signal?.throwIfAborted();
+
+    const session =
+      custom?.session ??
+      pub.pubSession.value ??
+      (connectSettings === null ? null : await connectPublisherSession(connectSettings));
+    if (session === null) throw new Error("Publisher session is not available");
+
+    pub.pubStatus.value = "connected";
+    pub.pubStatusMessage.value = "Connected, publishing catalog...";
+
+    const publications = [];
+    for (const group of groups) {
+      const send = await openCatalogPublication(
+        session,
+        group.namespace,
+        settings.maxCacheDuration.value,
+        signal,
+      );
+      signal?.throwIfAborted();
+      publications.push({ group, send });
+    }
+
+    // 音声を配信するかどうかを決め、配信するなら取れた音の形式を得る
+    // (prepareAudioForPublishing)。Catalog と AudioEncoder にはこの形式を使う
+    const audioFormat = await prepareAudioForPublishing(
+      plan.audioSource,
+      settings.audioCodec.value,
+      settings.audioBitrate.value,
+      { sampleRate: settings.audioSampleRate.value, channels: settings.audioChannels.value },
+      signal,
+    );
+    signal?.throwIfAborted();
+    if (custom && plan.audioGroup && audioFormat === null) {
+      throw new Error(`Selected audio source (${plan.audioSource}) is not available`);
+    }
+    // 映像を送らず音声も用意できなければ、配信するトラックが無い。catalog を送る前にやめる
+    // (トラックの無い catalog を広告しない)
+    if (!custom && plan.videoSource === "none" && audioFormat === null) {
+      throw new Error(
+        `nothing to publish: video source is none and audio (${plan.audioSource}) is not available`,
+      );
+    }
+    return { plan, session, groups, publications, audioFormat, locmafEncryption };
+  }
+
+  /** 同じ接続の購読より前に、選んだ namespace に 1 つずつ Catalog を送る。 */
+  async function sendInitialCatalogs(
+    { plan, audioFormat, publications, locmafEncryption }: PreparedTracks,
+    locmafVideoInit?: PublisherLocmafVideoInit,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    // 映像 / 音声 / Catalog / event timeline の開始 Group ID をここでまとめて払い出す
+    // (draft-ietf-moq-msf-02 §6.1。理由は applyPublishStartGroupIds を参照)
+    applyPublishStartGroupIds();
+    publisherPackaging = plan.packaging;
+    for (const { group, send } of publications) {
+      const prepared = preparePublisherCatalogForPublishing(
+        buildPublisherCatalogOptionsFromSettings(audioFormat, signal ? group : undefined),
+        settings.framerate.value,
+        settings.audioCodec.value,
+        audioFormat,
+        group.video ? locmafVideoInit : undefined,
+        locmafEncryption.protection,
+        locmafEncryption.encryptionKey,
+      );
+      // 各種類は最大 1 つの namespace に属する。異なる Catalog の CMAF Header から
+      // 得た状態も、それぞれ対応する encoder の出力に使う。
+      const state = prepared.locmafState;
+      if (state) {
+        locmafPublishState = {
+          video: state.video ?? locmafPublishState?.video ?? null,
+          audio: state.audio ?? locmafPublishState?.audio ?? null,
+        };
+      }
+      const sent = send(prepared);
+      if (signal || locmafVideoInit) {
+        // Custom は同じ接続の購読開始、H.265 は最初のキーフレーム送信より前に完了を待つ。
+        await sent;
+        signal?.throwIfAborted();
+      } else {
+        // 通常の Preset は送信を待たずに入力を用意し、失敗時は定期再送で再試行する。
+        void sent.catch((error: unknown) => {
+          addLog("warn", "[publisher] failed to send catalog", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    }
+
+    if (locmafVideoInit) {
+      flushLocmafHevcAfterCatalog();
+    }
+  }
+
+  /**
+   * 最終段の event timeline の PUBLISH を終えてから namespace を告知し REQUEST_OK を待つ。
+   * 告知の対象は Catalog / 映像 / 音声の PUBLISH をすべて終えた後の namespace であり、
+   * 順序は高レベル API と同じ (draft-ietf-moq-transport-23 §7.7 / §4.1)。
+   */
+  async function finishTrackSetup(
+    { session, groups, plan: { eventGroup } }: PreparedTracks,
+    signal?: AbortSignal,
+  ): Promise<"stopped" | "started"> {
+    const onError = (error: Error): void => {
+      if (signal?.aborted) return;
+      if (signal) {
+        pub.pubStatus.value = "error";
+        pub.pubStatusMessage.value = `Namespace announcement error: ${error.message}`;
+      }
+      addLog("error", "[publisher] [PUBLISH_NAMESPACE] error", { message: error.message });
+    };
+    if (!signal) {
+      if (!eventGroup) throw new Error("Session namespace is not available");
+      return startEventPublisherAndAnnounceNamespace(
+        session,
+        eventGroup.namespace,
+        settings.maxCacheDuration.value,
+        { announceNamespace: pub.announceNamespace.value, onError },
+      );
+    }
+    // Preset の付随トラックと異なり、明示的に選択した Events の失敗は開始失敗になる。
+    if (eventGroup) {
+      await startEventPublisher(
+        session,
+        eventGroup.namespace,
+        settings.maxCacheDuration.value,
+        signal,
+      );
+      signal.throwIfAborted();
+    }
+    for (const { namespace } of groups) {
+      const announcement = new PublisherNamespaceAnnouncement();
+      signal.addEventListener("abort", () => announcement.dispose(), { once: true });
+      await announcement.start({
+        session,
+        namespace,
+        enabled: pub.announceNamespace.value,
+        onError,
+      });
+      signal.throwIfAborted();
+    }
+    return "started";
+  }
+
+  async function startPublishingTracks(custom?: CustomPublishing): Promise<void> {
     if (
       pub.isSettingUp.value ||
       pub.isStarting.value ||
@@ -3690,6 +4085,11 @@ export function usePublisher() {
       pub.isStopping.value
     )
       return;
+    // 取得済みの Preview は引き継ぐが、遅れて到着するストリームには差し替えさせない。
+    if (previewController && !pub.isPreviewActive.value) stopPreview();
+    previewController?.abort();
+    previewController = null;
+    const signal = custom?.signal;
     // 配信を始めている途中として扱う (pub.isStarting)。connect を待つ間に Subscriber を
     // 止めても、接続設定の入力を有効に戻さない
     pub.isStarting.value = true;
@@ -3699,273 +4099,101 @@ export function usePublisher() {
     loggedLocmafAudioSubgroup = false;
     resetLocmafPublishState();
     try {
-      pub.pubStatus.value = "disconnected";
-      pub.pubStatusMessage.value = "Connecting...";
-      settings.settingsDisabled.value = true;
-
-      // SETUP 済みなら接続先を選び直さず、そのときに確定した namespace を使う。
-      const connectSettings =
-        pub.pubSession.value === null ? resolvePublisherConnectSettings() : null;
-      const namespaceArray = pub.pubConnectedNamespace.value ?? connectSettings?.namespaceArray;
-      if (namespaceArray === undefined) throw new Error("Session namespace is not available");
-      const videoTrackNameValue = settings.videoTrackName.value;
-      const codecValue = settings.codec.value;
-      const packagingValue = settings.packaging.value;
-      const videoSourceValue = settings.videoSource.value;
-      const { width, height } = parseResolution(settings.resolution.value);
-      const framerateValue = settings.framerate.value;
-      const bitrateValue = settings.bitrate.value;
-      const maxCacheDurationValue = settings.maxCacheDuration.value;
-      const audioTrackNameValue = settings.audioTrackName.value;
-      const audioSourceValue = settings.audioSource.value;
-      const audioCodecValue = settings.audioCodec.value;
-      const audioBitrateValue = settings.audioBitrate.value;
-      const audioSampleRateValue = settings.audioSampleRate.value;
-      const audioChannelsValue = settings.audioChannels.value;
-      pub.keyframeInterval.value = settings.keyframeInterval.value;
-
-      // 映像も音声も送らない設定では、配信するトラックが無いため接続しない
-      if (videoSourceValue === "none" && audioSourceValue === "none") {
-        throw new Error("nothing to publish: both video source and audio source are none");
-      }
-
-      // 配信する予定のトラック名と、LOCMAF の codec 対応を接続の前に検証する
-      assertPublisherTrackSetup(
-        packagingValue,
-        videoSourceValue,
-        videoTrackNameValue,
-        codecValue,
-        audioSourceValue,
-        audioTrackNameValue,
-        audioCodecValue,
-      );
-
-      // ClearKey で LOCMAF を暗号化する設定を接続の前に解決する。鍵の import もここで
-      // 済ませ、失敗した場合は relay へ接続しない
-      const locmafEncryption = await resolvePublisherLocmafEncryption(
-        packagingValue,
-        settings.publisherClearKeyKid.value,
-        settings.clearKeyEntries.value,
-      );
-
-      const session =
-        pub.pubSession.value ??
-        (connectSettings === null ? null : await connectPublisherSession(connectSettings));
-      if (session === null) throw new Error("Publisher session is not available");
-
-      pub.pubStatus.value = "connected";
-      pub.pubStatusMessage.value = "Connected, publishing catalog...";
-
-      // 同じ REQUEST_UPDATE に PAUSED の解除と NEW_GROUP_REQUEST があっても、
-      // フルカタログを 2 回送らない。停止中の要求には解除時の再送で応じる。
-      let catalogUpdatePending = false;
-      const requestCatalogUpdate = (): void => {
-        const publisher = pub.catalogPublisher.value;
-        if (!publisher || publisher.paused || catalogUpdatePending) return;
-        catalogUpdatePending = true;
-        queueMicrotask(() => {
-          catalogUpdatePending = false;
-          if (pub.catalogPublisher.value !== publisher || publisher.paused) return;
-          void sendCatalogUpdate().catch((error: unknown) => {
-            addLog("warn", "[publisher] failed to resend catalog", {
-              message: error instanceof Error ? error.message : String(error),
-            });
-          });
-        });
+      const prepared = await prepareTracksForPublishing(custom);
+      signal?.throwIfAborted();
+      const { plan, session, audioFormat } = prepared;
+      const { videoGroup, audioGroup, resolution, videoSource } = plan;
+      const videoOptions = {
+        trackName: settings.videoTrackName.value,
+        codec: settings.codec.value,
+        framerate: settings.framerate.value,
+        bitrate: settings.bitrate.value,
+        maxCacheDuration: settings.maxCacheDuration.value,
+        useWorker: settings.useDedicatedWorker.value,
       };
-
-      // Catalog を publish
-      const catalogPublisherInstance = await session.publish(
-        namespaceArray,
-        CATALOG_TRACK_NAME,
-        {
-          error: (error) => {
-            console.error("Catalog publisher error:", error);
-          },
-          // 購読者が付いて Catalog の購読が paused でなくなったら送り直す。
-          //
-          // draft-ietf-moq-transport-23 §3.1.1 / §9.19.18: publisher は購読が paused の間
-          // Object を送らない。relay は購読者が居ない間 PAUSED=1 を伝えるため、配信開始時に
-          // 送った Catalog は送信が見送られるか、購読者へ届く前に捨てられる。後から視聴を
-          // 始めた相手にもトラック構成を知らせるため、paused でなくなった時点で新しい Group
-          // として送り直す
-          onPausedChange: (paused) => {
-            if (!paused) {
-              requestCatalogUpdate();
-            }
-          },
-          onNewGroupRequest: requestCatalogUpdate,
-        },
-        {
-          // 購読が paused にならないまま再購読され、cache にも無い場合に備える。
-          dynamicGroups: true,
-          maxCacheDuration: BigInt(maxCacheDurationValue),
-          // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
-          ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
-        },
-      );
-      pub.catalogPublisher.value = catalogPublisherInstance;
-
-      // 音声を配信するかどうかを決め、配信するなら取れた音の形式を得る
-      // (prepareAudioForPublishing)。Catalog と AudioEncoder にはこの形式を使う
-      const audioFormat = await prepareAudioForPublishing(
-        audioSourceValue,
-        audioCodecValue,
-        audioBitrateValue,
-        { sampleRate: audioSampleRateValue, channels: audioChannelsValue },
-      );
-      const audioPublishable = audioFormat !== null;
-      // 映像を送らず音声も用意できなければ、配信するトラックが無い。catalog を送る前にやめる
-      // (トラックの無い catalog を広告しない)
-      if (videoSourceValue === "none" && !audioPublishable) {
-        throw new Error(
-          `nothing to publish: video source is none and audio (${audioSourceValue}) is not available`,
-        );
-      }
-
       // LOCMAF H.265 は parameter set と hvcC が最初のキーフレームの description に
       // しか現れない。catalog と CMAF Header を送る前に hvcC を得るため、映像の入力と
       // encoder を先に用意し、最初のキーフレームが届くまで出力を保持する。
-      const needsLocmafHevcInit =
-        packagingValue === "locmaf" && codecValue === "h265" && videoSourceValue !== "none";
       let videoInput: VideoInput | null = null;
-      let deferredHevcVideoStarted = false;
-      let publishCountersReset = false;
       let locmafVideoInit: PublisherLocmafVideoInit | undefined;
-      if (needsLocmafHevcInit) {
+      if (
+        plan.packaging === "locmaf" &&
+        videoOptions.codec === "h265" &&
+        videoGroup &&
+        resolution
+      ) {
         pub.pubStatusMessage.value = "Connected, preparing encoder...";
         resetPublishSessionCounters();
-        publishCountersReset = true;
-        const hevcStart = await startLocmafHevcVideoForPublishing({
-          session,
-          namespaceArray,
-          videoSource: videoSourceValue,
-          trackName: videoTrackNameValue,
-          codec: codecValue,
-          width,
-          height,
-          framerate: framerateValue,
-          bitrate: bitrateValue,
-          maxCacheDuration: maxCacheDurationValue,
-          useWorker: settings.useDedicatedWorker.value,
-        });
+        const hevcStart = await startLocmafHevcVideoForPublishing(
+          {
+            session,
+            namespaceArray: videoGroup.namespace,
+            videoSource,
+            ...videoOptions,
+            ...resolution,
+          },
+          signal,
+        );
+        signal?.throwIfAborted();
         videoInput = hevcStart.videoInput;
         locmafVideoInit = hevcStart.videoInit;
-        deferredHevcVideoStarted = true;
       }
-
-      // Catalog を作成して送信
-      const catalogOptions = buildPublisherCatalogOptionsFromSettings(audioFormat);
-      const preparedCatalog = preparePublisherCatalogForPublishing(
-        catalogOptions,
-        framerateValue,
-        audioCodecValue,
-        audioFormat,
-        locmafVideoInit,
-        locmafEncryption.protection,
-        locmafEncryption.encryptionKey,
-      );
-      const createdCatalog = preparedCatalog.catalog;
-      const catalogPayload = preparedCatalog.payload;
-      publisherPackaging = preparedCatalog.packaging;
-      locmafPublishState = preparedCatalog.locmafState;
-      // 映像 / 音声 / Catalog / event timeline の開始 Group ID をここでまとめて払い出す
-      // (draft-ietf-moq-msf-02 §6.1。理由は applyPublishStartGroupIds を参照)
-      applyPublishStartGroupIds();
-      // 購読が paused でなくなった時点で送り直すため、送信前に保持値を確定させる
-      pub.catalog.value = createdCatalog;
-      // Catalog の送信完了は待たず、stopPublishing の done() で待ち合わせる
-      // 送信の直後に Subgroup を閉じる理由は sendCatalogObject (ライブラリ側) と同じ
-      const catalogSendPromise = catalogPublisherInstance.sendObject({
-        groupId: pub.catalogGroup.value,
-        objectId: 0,
-        payload: catalogPayload,
-        endOfSubgroup: true,
-      });
-      // catalog が relay の cache から落ちる前に送り直す (draft-ietf-moq-msf-02 Section 5)
-      startCatalogRepublish(maxCacheDurationValue, sendCatalogUpdate);
-      addLog(
-        "info",
-        `[publisher] [SEND] OBJECT (${formatFullTrackName(namespaceArray, CATALOG_TRACK_NAME)})`,
-        {
-          source: "publish",
-          catalog: createdCatalog,
-        },
-      );
-
-      if (needsLocmafHevcInit) {
-        await flushLocmafHevcAfterCatalog(catalogSendPromise);
-      }
+      await sendInitialCatalogs(prepared, locmafVideoInit, signal);
+      signal?.throwIfAborted();
 
       pub.pubStatusMessage.value = "Connected, preparing encoder...";
 
       // 映像のストリームを用意する。映像の入力が None なら作らず、Preview の映像も手放す
       // (配信しない映像を映し続けない)
-      if (!deferredHevcVideoStarted) {
-        if (videoSourceValue === "none") {
+      if (!locmafVideoInit) {
+        if (videoSource === "none" || !resolution) {
           releaseVideoStream();
         } else {
           videoInput = await prepareVideoForPublishing(
-            videoSourceValue,
-            width,
-            height,
-            framerateValue,
+            videoSource,
+            resolution.width,
+            resolution.height,
+            videoOptions.framerate,
+            signal,
           );
+          signal?.throwIfAborted();
         }
       }
-      const audioFrameSource = takeAudioFrameSourceForPublishing(audioPublishable);
+      const audioFrameSource = takeAudioFrameSourceForPublishing(audioFormat !== null);
       // Preview で取った映像と音声は配信に引き継いだ
       pub.isPreviewActive.value = false;
 
-      const useWorker = settings.useDedicatedWorker.value;
-      if (videoInput !== null && !deferredHevcVideoStarted) {
-        await startVideoPublishing(session, namespaceArray, videoInput, {
-          trackName: videoTrackNameValue,
-          codec: codecValue,
-          framerate: framerateValue,
-          bitrate: bitrateValue,
-          maxCacheDuration: maxCacheDurationValue,
-          useWorker,
-        });
+      if (videoGroup && videoInput !== null && !locmafVideoInit) {
+        await startVideoPublishing(session, videoGroup.namespace, videoInput, videoOptions, signal);
+        signal?.throwIfAborted();
       }
 
       // 音声トラックを配信する
-      if (audioFrameSource && audioFormat !== null) {
-        await startAudioPublishing(session, namespaceArray, audioFrameSource, {
-          trackName: audioTrackNameValue,
-          useWorker,
-          codec: audioCodecValue,
-          bitrate: audioBitrateValue,
-          sampleRate: audioFormat.sampleRate,
-          channels: audioFormat.channels,
-          maxCacheDuration: maxCacheDurationValue,
-          // 映像を送らないときは、音声トラックが配信の確立と paused 状態を表す
-          audioOnly: videoInput === null,
-        });
+      if (audioGroup && audioFrameSource && audioFormat !== null) {
+        await startAudioPublishing(
+          session,
+          audioGroup.namespace,
+          audioFrameSource,
+          {
+            trackName: settings.audioTrackName.value,
+            useWorker: settings.useDedicatedWorker.value,
+            codec: settings.audioCodec.value,
+            bitrate: settings.audioBitrate.value,
+            sampleRate: audioFormat.sampleRate,
+            channels: audioFormat.channels,
+            maxCacheDuration: settings.maxCacheDuration.value,
+            // 映像を送らないときは、音声トラックが配信の確立と paused 状態を表す
+            audioOnly: videoInput === null,
+          },
+          signal,
+        );
+        signal?.throwIfAborted();
       }
 
-      // 配信の最終段: event timeline の PUBLISH (最後の PUBLISH) を終えてから
-      // namespace を告知し、REQUEST_OK を待つ。告知の対象は catalog / 映像 / 音声の
-      // PUBLISH をすべて終えた後の namespace であり、順序は高レベル API と同じ
-      // (draft-ietf-moq-transport-23 §7.7 / §4.1)。無効なときと namespace が空のときは
-      // 送らない
-      const completion = await startEventPublisherAndAnnounceNamespace(
-        session,
-        namespaceArray,
-        maxCacheDurationValue,
-        {
-          announceNamespace: pub.announceNamespace.value,
-          onError: (error) => {
-            addLog("error", "[publisher] [PUBLISH_NAMESPACE] error", {
-              message: error.message,
-            });
-          },
-        },
-      );
+      const completion = await finishTrackSetup(prepared, signal);
+      signal?.throwIfAborted();
       if (completion === "stopped") {
-        // 停止が告知の REQUEST_OK の待ち (または最終段) を打ち切った。セッションを閉じるか
-        // 送信だけを止めるかは止め方で決まり、stopPublishing が後始末する。ここで
-        // cleanupPublisher() を呼ぶと、stop-sending を選んでいてもセッションを閉じてしまう
+        // 停止が告知待ちを打ち切った。セッションを閉じるかは stopPublishing が決める。
         pub.isStarting.value = false;
         return;
       }
@@ -3975,14 +4203,14 @@ export function usePublisher() {
         resetVideoPublishState();
       }
       // 配信ステータスは接続の段階を示す (トラックの一覧は Catalog パネルが出す)
-      pub.pubStatusMessage.value = "Publishing";
+      if (pub.pubStatus.value !== "error") pub.pubStatusMessage.value = "Publishing";
 
-      if (!publishCountersReset) {
+      if (!locmafVideoInit) {
         resetPublishSessionCounters();
       }
 
       // フレームを読み出してエンコードする
-      if (videoInput !== null && !deferredHevcVideoStarted) {
+      if (videoInput !== null && !locmafVideoInit) {
         void processFrames();
       }
       if (audioFrameSource) {
@@ -3992,19 +4220,24 @@ export function usePublisher() {
       // 開始完了として下ろす
       pub.isStarting.value = false;
     } catch (error) {
+      if (signal?.aborted) return;
       // 停止が起点の打ち切りは startEventPublisherAndAnnounceNamespace が "stopped" として
       // 吸収済みであり、ここへは届かない。ここへ来る打ち切りは開始の失敗・セッション終了が
       // 起点であるため、開始側でセッションと送信経路を後始末する
       reportStartFailure(error);
+      if (custom) {
+        cleanupCustomPublisher();
+        return;
+      }
       // 接続設定の入力を有効に戻すかは cleanupPublisher が Subscriber の有無を見て決める。
       // 購読中や確立を待っている Subscriber が居れば、入力は無効のまま残す
       cleanupPublisher();
     }
-  };
+  }
 
   const stopPublishing = async (): Promise<void> => {
     // 二重実行防止
-    if (pub.isStopping.value) {
+    if (disposeCustomPublisher || pub.isStopping.value) {
       return;
     }
     pub.isStopping.value = true;
@@ -4206,6 +4439,16 @@ export function usePublisher() {
       });
     }
 
+    clearPublisherSignals();
+    // 接続設定を使っている Subscriber (購読の確立を待っているものを含む) が居なければ、
+    // 接続設定の入力を有効に戻す
+    if (!sub.hasActiveSubscriber.value) {
+      settings.settingsDisabled.value = false;
+    }
+  };
+
+  function clearPublisherSignals(): void {
+    pub.isPreviewActive.value = false;
     pub.publisher.value = null;
     pub.audioPublisher.value = null;
     pub.eventPublisher.value = null;
@@ -4219,13 +4462,7 @@ export function usePublisher() {
     // 配信を始めている途中だった場合も、後始末で終わる
     pub.isStarting.value = false;
     pub.isSettingUp.value = false;
-
-    // 接続設定を使っている Subscriber (購読の確立を待っているものを含む) が居なければ、
-    // 接続設定の入力を有効に戻す
-    if (!sub.hasActiveSubscriber.value) {
-      settings.settingsDisabled.value = false;
-    }
-  };
+  }
 
   return {
     startPreview,
@@ -4233,6 +4470,8 @@ export function usePublisher() {
     togglePreview,
     setupPublisher,
     startPublishing,
+    startCustomPublishing,
+    cleanupCustomPublisher,
     stopPublishing,
     sendEventMessage,
   };

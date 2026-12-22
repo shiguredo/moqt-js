@@ -16,6 +16,8 @@ import type { ComponentChildren } from "preact";
 import type { CandidateSelection } from "../utils/candidateSelection";
 
 interface CandidatePickerProps {
+  /** セッションの見出しと同じ行に収める場合は外枠を省く */
+  readonly inline?: boolean;
   /** 現在の選択 (自動 / 固定) */
   readonly selection: CandidateSelection;
   /** 最後に接続に使った MOQT URI。未接続では null */
@@ -36,6 +38,7 @@ interface CandidatePickerProps {
 }
 
 export function CandidatePicker({
+  inline = false,
   selection,
   selectedServerUrl,
   enabledCandidates,
@@ -135,11 +138,13 @@ export function CandidatePicker({
 
   // パネルの項目行と同じ高さの細いカードにする。チップをパネル内に浮かせると下の
   // カードに重なって見えるため、幅いっぱいの行として描く
-  const cardClass = "flex h-11 w-full items-center gap-2 rounded-lg border px-4 text-sm";
+  const cardClass = inline
+    ? "flex w-full items-center gap-1 text-sm rounded"
+    : "flex h-11 w-full items-center gap-2 rounded-lg border px-4 text-sm";
   /** 選択を変えられないときの行 (プール不使用 / 候補 0 件 / 1 件) */
   const renderStaticCard = (value: string, valueTitle: string) => (
     <div
-      class={`${cardClass} border-slate-200 bg-slate-50 text-slate-600`}
+      class={`${cardClass} ${inline ? "text-slate-500" : "border-slate-200 bg-slate-50 text-slate-600"}`}
       data-testid={`${testId}-card`}
     >
       <span class="shrink-0">Candidate:</span>

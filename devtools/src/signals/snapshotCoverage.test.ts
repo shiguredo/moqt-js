@@ -100,6 +100,7 @@ function findStaleExclusions(
 // 接続設定の signal の対応。値の signal は出さず、設定の有無だけを出す
 const CONNECTION_SETTINGS_COVERAGE: CoverageExpectation = {
   mapped: {
+    customTracks: "namespace",
     selectedCameraDeviceId: "cameraDeviceId",
     framerate: "framerateFps",
     bitrate: "bitrateBps",
@@ -161,6 +162,7 @@ const CONNECTION_SETTINGS_COVERAGE: CoverageExpectation = {
 // Publisher の signal の対応
 const PUBLISHER_COVERAGE: CoverageExpectation = {
   mapped: {
+    customCatalogs: "catalog",
     pubStatus: "status",
     pubStatusMessage: "statusMessage",
     pubSelectedServerUrl: "serverUrl",

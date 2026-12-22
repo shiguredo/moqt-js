@@ -27,6 +27,7 @@ import {
   audioTimestampClock,
   bytesSent,
   catalog,
+  customCatalogs,
   chunksEncoded,
   encodeErrors,
   encoderState,
@@ -215,7 +216,7 @@ export interface PublisherStats {
   warnings: readonly PreconditionWarning[];
   /** 制御ストリームとデータストリームの統計。未接続のときは null */
   sessionStatistics: SessionStatistics | null;
-  /** 送信している Catalog (bigint は文字列)。まだ送っていないときは null */
+  /** 送信中の Catalog。Custom では名前空間と Catalog の組の一覧。送信前は null */
   catalog: JsonValue | null;
 }
 
@@ -524,7 +525,7 @@ export function buildPublisherStats(): PublisherStats {
     // 前提から外れた状態 (signals/preconditionWatch.ts が 1 秒ごとに更新する)
     warnings: preconditionWarnings.value,
     sessionStatistics: session === null ? null : session.getStatistics(),
-    catalog: catalog.value === null ? null : toJsonValue(catalog.value),
+    catalog: toJsonValue(customCatalogs.value.length > 0 ? customCatalogs.value : catalog.value),
   };
 }
 

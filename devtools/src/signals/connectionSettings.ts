@@ -27,6 +27,7 @@ import {
   removeC4mParameter,
 } from "../utils/c4m";
 import { isResolution } from "../utils/codec";
+import { appendCustomTracks, emptyCustomTracks, parseCustomTracks } from "../utils/customTracks";
 import { KEYFRAME_INTERVAL_OPTIONS } from "../utils/keyframeInterval";
 import { parseMsfFragmentFromInput } from "../utils/msfFragment";
 import { EMPTY_CLEAR_KEY_ENTRY, type ClearKeyEntry } from "../utils/clearKey";
@@ -184,6 +185,8 @@ export const uriFragmentVaries = computed(
  */
 const INITIAL_NAMESPACE = `moqt-devtools-${randomNamespaceSuffix()}`;
 export const namespace = signal(INITIAL_NAMESPACE);
+/** Custom では共通の名前空間ではなく、種類と方向ごとに入力する。 */
+export const customTracks = signal(emptyCustomTracks());
 /**
  * msf fragment が指定する Track Namespace のフィールド列
  *
@@ -1128,6 +1131,17 @@ export function buildConnectOptions(authorizationToken: AuthorizationToken | und
   return connectOptions;
 }
 
+/** Custom には共通の名前空間がない。選んだ方向ごとに名前空間を共有する。 */
+function appendModeSettings(params: URLSearchParams, targetMode: DevtoolsMode): void {
+  if (targetMode !== "both") params.set("mode", targetMode);
+  if (targetMode === "custom") {
+    appendCustomTracks(params, customTracks.value);
+  } else {
+    // 空 (0 フィールド) も指定として残す。省くと共有先でランダムな初期値に変わる。
+    params.set("namespace", namespace.value);
+  }
+}
+
 /**
  * 現在の設定をクエリパラメータとして組み立てる
  *
@@ -1149,19 +1163,10 @@ function buildQueryParams(targetMode: DevtoolsMode): URLSearchParams {
     params.set(URL_CANDIDATES_QUERY_KEY, urlCandidatesParam);
   }
 
-  // both は既定のモードのため載せない。Copy URL で publisher / subscriber の mode を保ち、
-  // 副題のリンクでは今の設定のまま対象のモードへ差し替える
-  if (targetMode !== "both") {
-    params.set("mode", targetMode);
-  }
-
+  appendModeSettings(params, targetMode);
   if (fragment.value) {
     params.set("fragment", fragment.value);
   }
-  // namespace は空 (0 フィールド) も値として書き出す。初期値がページごとのランダム値で、
-  // 空にした状態は §2.4.1 が許す 0 フィールドの指定であるため、省くと共有 URL を開いた
-  // 相手が別の namespace へ繋ぐことになる
-  params.set("namespace", namespace.value);
   // 映像と音声のトラック名は別のキーにする
   if (videoTrackName.value) {
     params.set("videoTrackName", videoTrackName.value);
@@ -1377,7 +1382,7 @@ export const AUDIO_SAMPLE_RATES = [8000, 16000, 24000, 48000];
 export const AUDIO_CHANNELS = [1, 2];
 
 /** 表示モードの選択肢。ヘッダーの副題に並べる順もこの順にする。DevtoolsMode に値を足すときはここにも足す */
-export const MODES: readonly DevtoolsMode[] = ["both", "publisher", "subscriber"];
+export const MODES: readonly DevtoolsMode[] = ["both", "publisher", "subscriber", "custom"];
 
 /** Catalog Timeout の選択肢 (ミリ秒) */
 export const CATALOG_SUBSCRIPTION_TIMEOUTS = [3000, 5000, 10000, 30000, 60000, 120000, 300000];
@@ -1799,6 +1804,16 @@ function applyServerUrlCandidatesFromUrl(params: URLSearchParams): boolean | nul
   return params.get("url") === null ? null : false;
 }
 
+/** Audio と Video の設定を読み込んだ後で、Custom 専用の選択を適用する。 */
+function initCustomTracksFromUrl(params: URLSearchParams): void {
+  if (params.get("mode") !== "custom") return;
+  customTracks.value = parseCustomTracks(params);
+  // Custom の配信の有無はチェックで決まる。別のモードで指定した None は
+  // Source の候補に無いので、配信に切り替えたときの入力を既定の Dummy に戻す。
+  if (audioSource.value === "none") audioSource.value = "dummy";
+  if (videoSource.value === "none") videoSource.value = "dummy";
+}
+
 /**
  * URL のクエリパラメータから設定を初期化する
  *
@@ -1930,6 +1945,7 @@ export function initFromUrl(search: string): void {
   }
 
   initAudioSettingsFromUrl(params);
+  initCustomTracksFromUrl(params);
 
   const maxCacheDurationParam = params.get("maxCacheDuration");
   if (maxCacheDurationParam) {
