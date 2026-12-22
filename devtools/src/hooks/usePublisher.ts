@@ -6,6 +6,7 @@ import {
   LOCMAF,
   MSF_VERSION,
   CATALOG_TRACK_NAME,
+  RequestError,
   catalogAuthInfoForSetupToken,
   createCatalog,
   encodeCatalog,
@@ -21,6 +22,8 @@ import {
   type EventTimelineEntry,
   type InitDataEntry,
   type NamespacePublication,
+  type PublishCallbacks,
+  type PublishOptions,
   type Publisher,
   type Session,
 } from "moqt-js";
@@ -222,6 +225,9 @@ interface LocmafHevcInitState {
  * 画面の更新には 0.5 秒ごとで足りる
  */
 const PUBLISH_TIMING_UPDATE_INTERVAL_MS = 500;
+
+// 配信の可否を最終的に決めるのは PUBLISH の応答なので、事前照会は長く待たない。
+const PUBLISHER_CHECK_TIMEOUT_MS = 1000;
 
 /**
  * 配信を始めるときに、映像の配信の状態を作り直す (前の配信の対応や記録を持ち越さない)
@@ -2099,6 +2105,84 @@ async function withdrawPublisherNamespaceAnnouncement(): Promise<void> {
 }
 
 /**
+ * draft-ietf-moq-transport-23 §7.3 は複数の Publisher を許すが、Custom では別々に
+ * 作った Catalog やメッセージを同じトラックに混ぜない。自分の PUBLISH を始める前に
+ * §9.12 の TRACK_STATUS で、既に取得できるトラックがないかを確認する。
+ */
+async function checkForExistingPublishers(
+  session: Session,
+  groups: readonly CustomTrackGroup[],
+  signal: AbortSignal,
+): Promise<void> {
+  async function check(namespace: string[], name: string): Promise<void> {
+    try {
+      await session.trackStatus(namespace, name, {
+        includeProperties: false,
+        ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
+      });
+    } catch {
+      // 未配信、照会権限なし、未対応などを競合とみなさず、PUBLISH の結果に従う。
+      return;
+    }
+    throw new Error(
+      `${formatFullTrackName(namespace, name)} is already available from another publisher. Stop that publisher or choose a different namespace.`,
+    );
+  }
+
+  const checks: Promise<void>[] = [];
+  for (const { namespace, access, audio, video, events } of groups) {
+    const names: string[] = [CATALOG_TRACK_NAME];
+    if (audio) names.push(settings.audioTrackName.value);
+    if (video) names.push(settings.videoTrackName.value);
+    if (events) names.push(EVENT_TRACK_NAME);
+    for (const name of names) {
+      if (access && !catAllowsTrack(access.claim, "TrackStatus", namespace, name)) continue;
+      checks.push(check(namespace, name));
+    }
+  }
+  if (checks.length === 0) return;
+
+  // 照会に応答しない相手でも配信を開始できるよう、全照会で待ち時間を共有する。
+  // 期限や中断の後に届いた応答では、開始済みの配信や次の接続の表示を変更しない。
+  const deadline = Promise.withResolvers<undefined>();
+  const stopWaiting = () => deadline.resolve(undefined);
+  const timer = setTimeout(stopWaiting, PUBLISHER_CHECK_TIMEOUT_MS);
+  signal.addEventListener("abort", stopWaiting);
+  try {
+    await Promise.race([Promise.all(checks), deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stopWaiting);
+  }
+}
+
+/** 照会できない場合や同時に開始した場合は、実際に拒否されたトラックと理由を表示する。 */
+async function publishTrack(
+  session: Session,
+  namespace: string[],
+  name: string,
+  callbacks: PublishCallbacks,
+  options: PublishOptions,
+): Promise<Publisher> {
+  try {
+    return await session.publish(namespace, name, callbacks, {
+      ...options,
+      ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
+    });
+  } catch (error) {
+    if (!(error instanceof RequestError) || error.retryInterval === undefined) throw error;
+    // 競合専用のコードはない。理由を推測せず、制御文字を除いて相手の診断を示す。
+    const reason = error.message.replaceAll(/[\p{Cc}\p{Bidi_Control}]/gu, " ").trim();
+    throw new Error(
+      `PUBLISH rejected for ${formatFullTrackName(namespace, name)}: ${reason || `code ${error.code}`}`,
+      {
+        cause: error,
+      },
+    );
+  }
+}
+
+/**
  * event timeline トラックを PUBLISH する
  *
  * event timeline の失敗でメディアの配信を壊さないよう、呼び出し側は失敗を警告に留める。
@@ -2113,7 +2197,8 @@ async function startEventPublisher(
   if (pub.sendingStopped.value) {
     return;
   }
-  const eventPublisherInstance = await session.publish(
+  const eventPublisherInstance = await publishTrack(
+    session,
     [...namespaceArray],
     EVENT_TRACK_NAME,
     {
@@ -2129,11 +2214,7 @@ async function startEventPublisher(
         });
       },
     },
-    {
-      maxCacheDuration: BigInt(maxCacheDuration),
-      // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
-      ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
-    },
+    { maxCacheDuration: BigInt(maxCacheDuration) },
   );
   registerCustomPublisher(eventPublisherInstance, signal);
   pub.eventPublisher.value = eventPublisherInstance;
@@ -2939,7 +3020,8 @@ export function usePublisher() {
     signal?: AbortSignal,
   ): Promise<void> {
     // Publisher を作成する
-    const publisherInstance = await session.publish(
+    const publisherInstance = await publishTrack(
+      session,
       namespaceArray,
       options.trackName,
       {
@@ -2971,8 +3053,6 @@ export function usePublisher() {
         // draft-ietf-moq-transport-23 Section 10.6: DYNAMIC_GROUPS=1 を広告し、後から視聴を
         // 始めた購読者が NEW_GROUP_REQUEST で新しい Group を要求できるようにする
         dynamicGroups: true,
-        // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
-        ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
       },
     );
     registerCustomPublisher(publisherInstance, signal);
@@ -3060,7 +3140,8 @@ export function usePublisher() {
     },
     signal?: AbortSignal,
   ): Promise<void> {
-    const audioPublisherInstance = await session.publish(
+    const audioPublisherInstance = await publishTrack(
+      session,
       namespaceArray,
       options.trackName,
       {
@@ -3084,11 +3165,7 @@ export function usePublisher() {
           }
         },
       },
-      {
-        maxCacheDuration: BigInt(options.maxCacheDuration),
-        // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
-        ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
-      },
+      { maxCacheDuration: BigInt(options.maxCacheDuration) },
     );
     registerCustomPublisher(audioPublisherInstance, signal);
     pub.audioPublisher.value = audioPublisherInstance;
@@ -3543,7 +3620,8 @@ export function usePublisher() {
       });
     }
 
-    const publisher = await session.publish(
+    const publisher = await publishTrack(
+      session,
       namespace,
       CATALOG_TRACK_NAME,
       {
@@ -3565,8 +3643,6 @@ export function usePublisher() {
       {
         dynamicGroups: true,
         maxCacheDuration: BigInt(maxCacheDuration),
-        // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH にも MUST 付与する
-        ...publishAuthorizationTokenOptions(session.setupAuthorizationToken),
       },
     );
     registerCustomPublisher(publisher, signal);
@@ -3689,7 +3765,11 @@ export function usePublisher() {
     if (error instanceof PublisherNamespaceAnnouncementCancelledError) {
       return;
     }
-    console.error("Connection error:", error);
+    // 相手から受け取った拒否理由は、制御文字の除去前の cause をログに出さない。
+    console.error(
+      "Connection error:",
+      error instanceof Error && error.cause instanceof RequestError ? error.message : error,
+    );
     pub.pubStatus.value = "error";
     pub.pubStatusMessage.value = `Failed: ${(error as Error).message}`;
   };
@@ -3940,6 +4020,11 @@ export function usePublisher() {
       (connectSettings === null ? null : await connectPublisherSession(connectSettings));
     if (session === null) throw new Error("Publisher session is not available");
 
+    if (custom) {
+      pub.pubStatusMessage.value = "Checking for existing publishers...";
+      await checkForExistingPublishers(session, groups, custom.signal);
+      custom.signal.throwIfAborted();
+    }
     pub.pubStatus.value = "connected";
     pub.pubStatusMessage.value = "Connected, publishing catalog...";
 

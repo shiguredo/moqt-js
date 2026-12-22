@@ -396,6 +396,12 @@ function SessionHeader({ controls }: { controls: SessionControls }) {
   const { phase, tracksDisabled } = controls;
   const ready = phase === "Ready";
   const starting = phase === "Starting" || phase === "Running";
+  // 配信に失敗しても同じ接続の購読は続く。要求の片方だけの失敗を正常な実行中と区別する。
+  const hasErrors =
+    phase === "Running" &&
+    (pub.pubStatus.value === "error" ||
+      controls.receivers.some(({ instance }) => instance.status.value === "error"));
+  const connected = phase === "Connected" || phase === "Running";
   const buttonClass =
     "h-10 px-3 rounded-lg font-medium disabled:opacity-50 disabled:cursor-not-allowed";
   return (
@@ -409,9 +415,9 @@ function SessionHeader({ controls }: { controls: SessionControls }) {
         class="flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[13px] text-slate-600"
       >
         <span
-          class={`size-1.5 rounded-full ${ready ? "bg-slate-400" : phase === "Running" || phase === "Connected" ? "bg-green-600" : "bg-amber-500"}`}
+          class={`size-1.5 rounded-full ${ready ? "bg-slate-400" : hasErrors ? "bg-rose-600" : connected ? "bg-green-600" : "bg-amber-500"}`}
         />
-        {phase}
+        {hasErrors ? "Connected with errors" : phase}
       </span>
       <div class="min-w-40 flex-1 border-l border-slate-200 pl-4">
         <CandidatePicker
