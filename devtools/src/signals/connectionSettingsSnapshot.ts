@@ -8,6 +8,7 @@ import type {
   VideoSourceType,
 } from "../types";
 import { maskC4mValue } from "../utils/c4m";
+import { selectedCustomNamespaces } from "../utils/customTracks";
 import type { AuthorizationTokenAliasTypeUi } from "./connectionSettings";
 import * as settings from "./connectionSettings";
 
@@ -30,7 +31,8 @@ export interface ConnectionSettingsSnapshot {
   fragment: string;
   /** 表示モード。既定は both */
   mode: DevtoolsMode;
-  namespace: string;
+  /** Custom は共通の名前空間を使わず、配信先と購読先を種類ごとに出す。 */
+  namespace: string | ReturnType<typeof selectedCustomNamespaces>;
   /** 映像トラック名。catalog の映像トラックの名前になる */
   videoTrackName: string;
   /** 音声トラック名。catalog の音声トラックの名前になる (既定は audio) */
@@ -106,7 +108,13 @@ export function buildConnectionSettingsSnapshot(): ConnectionSettingsSnapshot {
     url: maskC4mValue(settings.url.value),
     fragment: maskC4mValue(settings.uriFragmentDisplayValue.value),
     mode: settings.mode.value,
-    namespace: settings.namespace.value,
+    namespace:
+      settings.mode.value === "custom"
+        ? selectedCustomNamespaces(
+            settings.customTrackSelection.value.tracks,
+            settings.customTrackSelection.value.fixedNamespace,
+          )
+        : settings.namespace.value,
     videoTrackName: settings.videoTrackName.value,
     audioTrackName: settings.audioTrackName.value,
     eventTimelineCompression: settings.eventTimelineCompression.value,

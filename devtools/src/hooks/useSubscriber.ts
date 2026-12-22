@@ -126,7 +126,10 @@ import { AudioReceiveOrderTracker } from "../utils/audioReceiveOrder.ts";
 // 共有実装を使う (購読の作法を 2 か所へ置かない)
 import { subscribeTrack } from "../../../src/mediaSubscriber/trackSubscriptions.ts";
 // 後始末の順序は停止経路と削除経路で 1 か所に置く
-import { releaseSubscriberResources } from "../utils/subscriberResourceRelease";
+import {
+  releaseSubscriberDecoder,
+  releaseSubscriberResources,
+} from "../utils/subscriberResourceRelease";
 import * as settings from "../signals/connectionSettings";
 import * as sub from "../signals/subscriber";
 import * as pub from "../signals/publisher";
@@ -157,6 +160,13 @@ import {
   isLocmafTrack,
 } from "./subscriberLocmaf";
 import { parseClearKeyEntries, type ClearKeyEntry } from "../utils/clearKey";
+import {
+  catAllowsTrack,
+  type CustomTrackGroup,
+  type TrackKind,
+  TRACK_KINDS,
+  TRACK_LABELS,
+} from "../utils/customTracks";
 
 // 通常は cache からの FETCH か配信の一時停止解除で届く。どちらも届かないときだけ、
 // 既定の取得期限 (5 秒) 内に新しい Group が届く余裕を残して 1 回要求する。
@@ -187,12 +197,21 @@ export async function requestMissingCatalog(
 }
 
 /** 最初のカタログの取得期限は、再送を要求しても延ばさない。 */
-async function waitForCatalog(
+export async function waitForCatalog(
   catalog: Promise<MediaSubscriberCatalog>,
   timeoutMs: number,
+  signal: AbortSignal,
 ): Promise<MediaSubscriberCatalog> {
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   const timeout = new Promise<never>((_, reject) => {
+    // 共有セッションでは購読を解除しても接続が閉じない。応答が無くても待機を終える。
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort);
     timeoutId = setTimeout(() => {
       reject(new Error(`catalog subscription did not complete within ${timeoutMs}ms`));
     }, timeoutMs);
@@ -201,6 +220,7 @@ async function waitForCatalog(
     return await Promise.race([catalog, timeout]);
   } finally {
     clearTimeout(timeoutId);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -225,6 +245,17 @@ export function resolveAudioTrack(
 export type CatalogMediaTracks =
   | { video: MediaSubscriberTrack; audio: MediaSubscriberTrack | undefined }
   | { video: undefined; audio: MediaSubscriberTrack };
+
+/** Custom の Namespace ごとの購読に、親が所有する接続と購読対象をまとめて渡す。 */
+interface CustomSubscription {
+  session: Session;
+  group: CustomTrackGroup;
+}
+
+// 映像と音声のどちらも無い場合、Events の購読が必ず 1 つある。
+type SelectedTracks =
+  | { media: CatalogMediaTracks; events: MediaSubscriberTrack | undefined }
+  | { media: null; events: MediaSubscriberTrack };
 
 /**
  * Catalog から購読する映像トラックと音声トラックを取り出す
@@ -259,6 +290,76 @@ export function resolveEventTimelineTrack(
   catalog: MediaSubscriberCatalog,
 ): MediaSubscriberTrack | undefined {
   return catalog.tracks.find((track) => track.packaging === "eventtimeline");
+}
+
+/**
+ * 1 つの Namespace の Catalog から、Custom で選択された種類だけを取り出す。
+ * 一部の種類しか広告されていない場合は、それらの購読を妨げず欠けた種類を表示する。
+ * Events 単独なら映像・音声の decoder と再生の時間軸を作らない。
+ */
+export function resolveCustomSubscriberTracks(
+  catalog: MediaSubscriberCatalog,
+  group: CustomTrackGroup,
+): SelectedTracks & { missing: string[] } {
+  // CAT は種類でなく実名を指定する。先頭が対象外でも後続の候補を捨てない。
+  const { access, namespace } = group;
+  const claim = access?.claim;
+  const allowed = (kind: "audio" | "video" | "events", track: MediaSubscriberTrack) => {
+    if (!access) return true;
+    // 既定名のときは Catalog が示す種類を使う。別名を選んだときはその名前に限定する。
+    if (kind !== "events" && access[kind] !== kind && access[kind] !== track.name) return false;
+    return catAllowsTrack(access.claim, "Subscribe", namespace, track.name);
+  };
+  const audio = group.audio
+    ? getAudioTracks<MediaSubscriberTrack>(catalog).find((track) => allowed("audio", track))
+    : undefined;
+  const video = group.video
+    ? getVideoTracks<MediaSubscriberTrack>(catalog).find((track) => allowed("video", track))
+    : undefined;
+  const events = group.events
+    ? catalog.tracks.find(
+        (track) => track.packaging === "eventtimeline" && allowed("events", track),
+      )
+    : undefined;
+  const selected = { audio, video, events };
+  const missing = TRACK_KINDS.filter((kind) => group[kind] && !selected[kind]).map(
+    (kind) => TRACK_LABELS[kind],
+  );
+  if (video !== undefined) {
+    return { media: { video, audio }, events, missing };
+  }
+  if (audio !== undefined) {
+    return { media: { video, audio }, events, missing };
+  }
+  if (events !== undefined) return { media: null, events, missing };
+  const reason = claim
+    ? "No selected tracks allowed by CAT in catalog"
+    : "No selected tracks in catalog";
+  throw new Error(`${reason}: ${missing.join(", ")}`);
+}
+
+/** プリセットと Custom で、Catalog を受け取った後の購読対象を決める。 */
+function selectSubscriptionTracks(
+  instance: sub.SubscriberInstance,
+  catalog: MediaSubscriberCatalog,
+  group: CustomTrackGroup | undefined,
+): SelectedTracks & { subscribedTracks: SubscribedTrackEntry[] } {
+  if (group) {
+    const selected = resolveCustomSubscriberTracks(catalog, group);
+    if (selected.missing.length > 0) {
+      instance.customTrackErrors.set(
+        "catalog",
+        `${group.access ? "Missing from catalog or excluded by CAT" : "Missing from catalog"}: ${selected.missing.join(", ")}`,
+      );
+    }
+    return { ...selected, subscribedTracks: [] };
+  }
+  const tracks = resolveCatalogMediaTracks(catalog);
+  return {
+    media: tracks,
+    events: resolveEventTimelineTrack(instance.catalog.value ?? catalog),
+    subscribedTracks: subscribedTrackNamesForTracksSubscription(tracks, catalog),
+  };
 }
 
 /** Catalog Object の payload を解釈した結果 */
@@ -338,7 +439,10 @@ export function resolveStartClearKeys(instance: sub.SubscriberInstance): ClearKe
  * これを条件にすると送信されない。停止中の送信だけを避ける。
  */
 export function shouldSendSubscribeTracks(instance: sub.SubscriberInstance): boolean {
-  return instance.subscribeTracksEnabled.value && !instance.isStopping.value;
+  // Custom で未選択の種類を PUBLISH 経由で受理しない。
+  return (
+    !instance.sharedSession && instance.subscribeTracksEnabled.value && !instance.isStopping.value
+  );
 }
 
 const playbackHandoffs = new WeakMap<
@@ -794,6 +898,9 @@ export function formatTrackEndText(
  */
 export function subscribedStatusMessage(instance: sub.SubscriberInstance): string {
   const text = formatTrackEndText(instance.audioTrackEnd.value, instance.videoTrackEnd.value);
+  if (instance.customTrackErrors.size > 0) {
+    return [...instance.customTrackErrors.values(), text].filter(Boolean).join("; ");
+  }
   return text === "" ? "Subscribed" : text;
 }
 
@@ -822,8 +929,36 @@ function hasTrackEndError(instance: sub.SubscriberInstance): boolean {
  * トラックがあれば status も error のままにする (購読の確立とトラックの終了は前後し得る)。
  */
 export function applySubscribedStatus(instance: sub.SubscriberInstance): void {
-  instance.status.value = hasTrackEndError(instance) ? "error" : "connected";
+  instance.status.value =
+    hasTrackEndError(instance) || instance.customTrackErrors.size > 0 ? "error" : "connected";
   instance.statusMessage.value = subscribedStatusMessage(instance);
+}
+
+/** 各種類の失敗を 1 件ずつ残し、後から確立した購読が表示を上書きしないようにする。 */
+export function reportCustomTrackError(
+  instance: sub.SubscriberInstance,
+  kind: TrackKind,
+  message: string,
+): void {
+  if (!instance.sharedSession || !canApplyStatusUpdate(instance)) return;
+  instance.customTrackErrors.set(kind, `${TRACK_LABELS[kind]}: ${message}`);
+  applySubscribedStatus(instance);
+}
+
+/** 共有する Catalog と他のトラックを残して、復号や購読を開始できなかった種類だけを終了する。 */
+export function failCustomMediaTrack(
+  instance: sub.SubscriberInstance,
+  kind: "audio" | "video",
+  error: unknown,
+): void {
+  if (!instance.sharedSession || !canApplyStatusUpdate(instance)) return;
+  const track = kind === "video" ? instance.subscriber : instance.audioSubscriber;
+  const current = track.value;
+  track.value = null;
+  releaseSubscriberDecoder(instance, kind);
+  if (kind === "video") instance.decoderState.value = "closed";
+  void current?.unsubscribe().catch(() => {});
+  reportCustomTrackError(instance, kind, error instanceof Error ? error.message : String(error));
 }
 
 /**
@@ -1398,6 +1533,7 @@ export function resetSubscriberState(
   instance.isSettingUp.value = false;
   instance.isSetupOnly.value = false;
   instance.connectedNamespace.value = null;
+  instance.customTrackErrors.clear();
   instance.catalogSubscriber.value = null;
   instance.catalog.value = null;
   instance.decoder.value = null;
@@ -1449,7 +1585,7 @@ export function resetSubscriberState(
   // 汚さないよう、世代の同一性は各ハンドラ側でも確認する
   chains.audio.current = Promise.resolve();
 
-  if (!sub.hasActiveSubscriber.value && !pub.hasActivePublisher.value) {
+  if (!instance.sharedSession && !sub.hasActiveSubscriber.value && !pub.hasActivePublisher.value) {
     settings.settingsDisabled.value = false;
   }
 }
@@ -1555,6 +1691,10 @@ export function useSubscriber(
   subscriberId: string,
   canvasRef: RefObject<HTMLCanvasElement | null>,
 ) {
+  // 親が Map から削除した後にアンマウントされても、接続設定の管理者を判別する。
+  const sharedSessionRef = useRef(
+    sub.subscriberInstances.peek().get(subscriberId)?.sharedSession ?? false,
+  );
   // ライブオブジェクトの順次処理用 Promise チェーン (レンダリング間で安定参照)
   const chainRef = useRef<Promise<void>>(Promise.resolve());
   const videoDecodeQueueRef = useRef(new SubscriberVideoDecodeQueue(chainRef));
@@ -2435,7 +2575,7 @@ export function useSubscriber(
     let eventObjectChain: Promise<void> = Promise.resolve();
     // 購読の作法 (トークンの解決、RENDEZVOUS_TIMEOUT の組み立て) は音声と映像と同じ
     // ライブラリの共有実装に任せる。メディアでない track でも同じ作法で受ける
-    const eventSubscriberInstance = await subscribeTrack(
+    const subscription = subscribeTrack(
       session,
       namespaceArray,
       eventTrack.name,
@@ -2448,10 +2588,10 @@ export function useSubscriber(
           eventObjectChain = eventObjectChain
             .then(async () => {
               if (signal.aborted) return;
-              const entries = await decodeMessageEventTimeline(
-                eventSubscriberInstance.trackProperties,
-                obj,
-              );
+              // SUBSCRIBE_OK の直後の Object は、購読の await が戻る前にも届く。
+              const subscriber = await subscription;
+              if (signal.aborted) return;
+              const entries = await decodeMessageEventTimeline(subscriber.trackProperties, obj);
               // 展開を待っている間に停止した購読の結果も、表示へ反映しない
               if (signal.aborted) return;
               instance.eventMessages.value = selectRecentMessageEventEntries(entries);
@@ -2464,15 +2604,22 @@ export function useSubscriber(
             });
         },
         end: (publishDone) => {
+          if (signal.aborted) return;
           logPublishDoneEnd(subscriberId, "event timeline stream ended", publishDone);
+          const end = resolveTrackEndState(publishDone);
+          if (end.isError) reportCustomTrackError(instance, "events", formatTrackEndReason(end));
         },
         error: (error) => {
+          if (signal.aborted) return;
           addLog("error", `[${subscriberId}] event timeline subscribe error`, {
             message: error instanceof Error ? error.message : String(error),
           });
+          reportCustomTrackError(instance, "events", error.message);
         },
       },
       {
+        // 認可情報の解決中に停止していたら、共有 Session へ遅れて SUBSCRIBE を出さない。
+        assertNotDisposed: () => signal.throwIfAborted(),
         authInfo: eventTrack.authInfo,
         setupAuthorizationToken: session.setupAuthorizationToken,
         // draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT):
@@ -2482,6 +2629,7 @@ export function useSubscriber(
       },
     );
 
+    const eventSubscriberInstance = await subscription;
     if (
       checkAborted(signal, () => {
         void eventSubscriberInstance.unsubscribe().catch(() => {});
@@ -2490,36 +2638,6 @@ export function useSubscriber(
       return;
     }
     instance.eventSubscriber.value = eventSubscriberInstance;
-  }
-
-  /**
-   * Catalog に event timeline トラックがあれば購読を始める
-   *
-   * 購読の確立は待たない (映像 / 音声の購読を遅らせない)。失敗してもメディアの視聴は
-   * 妨げないため、警告ログだけを残す。Catalog は instance が保持しているもの
-   * (受信のたびに置き換わる) を読む
-   */
-  function startEventSubscriptionIfAdvertised(
-    session: Session,
-    namespaceArray: string[],
-    instance: sub.SubscriberInstance,
-    signal: AbortSignal,
-  ): void {
-    const catalog = instance.catalog.value;
-    if (catalog === null) {
-      return;
-    }
-    const eventTrack = resolveEventTimelineTrack(catalog);
-    if (eventTrack === undefined) {
-      return;
-    }
-    void startEventSubscription(session, namespaceArray, eventTrack, instance, signal).catch(
-      (error: unknown) => {
-        addLog("warn", `[${subscriberId}] failed to start event timeline subscription`, {
-          message: error instanceof Error ? error.message : String(error),
-        });
-      },
-    );
   }
 
   /**
@@ -2950,13 +3068,19 @@ export function useSubscriber(
           );
         },
         error: (error) => {
+          if (signal.aborted) return;
           addLog("error", `[${subscriberId}] audio subscribe error`, {
             message: error instanceof Error ? error.message : String(error),
           });
-          trackCallbacks?.error(error);
+          if (instance.sharedSession) {
+            reportCustomTrackError(instance, "audio", error.message);
+          } else {
+            trackCallbacks?.error(error);
+          }
         },
       },
       {
+        assertNotDisposed: () => signal.throwIfAborted(),
         authInfo: audioTrack.authInfo,
         setupAuthorizationToken: session.setupAuthorizationToken,
         // draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT):
@@ -3609,6 +3733,7 @@ export function useSubscriber(
     const instance = sub.getSubscriber(subscriberId);
     if (
       !instance ||
+      instance.sharedSession ||
       instance.session.value !== null ||
       instance.isSettingUp.value ||
       instance.isStarting.value ||
@@ -3678,6 +3803,10 @@ export function useSubscriber(
         return;
       }
       // 予算切れなどで復旧できない場合は受信のたびに復号器を作り直さない。
+      if (instance.sharedSession) {
+        stopCustomVideo(instance, error);
+        return;
+      }
       instance.status.value = "error";
       instance.statusMessage.value = `Failed: decoder restart failed: ${error.message}`;
       teardownSubscriber();
@@ -3730,6 +3859,8 @@ export function useSubscriber(
     const { instance, signal, decoder, track, catalog, clearKeys, trackCallbacks } = options;
     const reportLocmafFailure = (error: unknown): void => {
       if (!ownsVideoDecoder(instance, signal, decoder)) return;
+      // Custom は購読開始側で映像だけを片付け、音声があれば引き続き開始する。
+      if (instance.sharedSession) throw error;
       decoder.close();
       instance.decoderState.value = decoder.state;
       trackCallbacks.error(error instanceof Error ? error : new Error(String(error)));
@@ -3834,21 +3965,25 @@ export function useSubscriber(
     appendVideoPreDecode(videoDecodeQueueRef.current.finishConfiguration());
   }
 
-  const startSubscribing = async (): Promise<void> => {
+  /** 接続を用意する前に、同じパネルで開始が重ならないよう購読の世代を確定する。 */
+  function prepareSubscription(custom: CustomSubscription | undefined) {
     const instance = sub.getSubscriber(subscriberId);
     if (
       !instance ||
+      instance.sharedSession !== (custom !== undefined) ||
       instance.isSettingUp.value ||
       instance.isStarting.value ||
       instance.isStopping.value ||
       sub.hasEstablishedSubscription(instance)
     )
-      return;
+      return null;
 
     // 接続設定の ClearKey の入力形式は接続の前に確かめる。誤りは画面のエラーとして示し、
     // 接続や既存のセッションへは触らない。鍵の値はエラーメッセージに含めない
-    const clearKeys = resolveStartClearKeys(instance);
-    if (clearKeys === null) return;
+    // Events だけの購読は暗号化されたメディアの再生を行わない。
+    const eventsOnly = custom !== undefined && !custom.group.audio && !custom.group.video;
+    const clearKeys = eventsOnly ? {} : resolveStartClearKeys(instance);
+    if (clearKeys === null) return null;
 
     // SETUP 済みの接続では controller も引き継ぐ。作り直すと、その接続の close / error
     // 通知が古い試行として無視されるためである。未接続の場合だけ新しい試行を作る。
@@ -3864,7 +3999,7 @@ export function useSubscriber(
       abortControllerRef.current = new AbortController();
     }
     const controller = abortControllerRef.current;
-    if (controller === null) return;
+    if (controller === null) return null;
     const signal = controller.signal;
     // この回の購読が今の購読か。この回が登録するコールバックは、今の購読の間だけ
     // 表示を変えて後始末する (停止した購読のコールバックが次の購読を止めないようにする)
@@ -3887,16 +4022,43 @@ export function useSubscriber(
     // 前の購読の追いつきの状態を持ち越さない (境界は各 Track の SUBSCRIBE_OK で設定する)
     resetCatchUpGates();
     // 現在の設定で復号前の段を作る。前の購読の段とタイマーはここで破棄する
-    initializePreDecodeDelay();
+    if (!eventsOnly) initializePreDecodeDelay();
+    return { instance, signal, isCurrentAttempt, clearKeys, trackCallbacks };
+  }
+
+  function stopCustomVideo(instance: sub.SubscriberInstance, error: unknown): void {
+    stopPlayoutTiming();
+    resetInitialVideoFill();
+    resetVideoGroupGate();
+    videoDecodeQueueRef.current.reset();
+    preDecodeDelayRef.current?.clearVideo();
+    mediaPlayoutRef.current?.clearVideoQueue();
+    videoLocmafPlaybackRef.current = null;
+    failCustomMediaTrack(instance, "video", error);
+  }
+
+  const startSubscription = async (custom?: CustomSubscription): Promise<void> => {
+    const prepared = prepareSubscription(custom);
+    if (!prepared) return;
+    const { instance, signal, isCurrentAttempt, clearKeys, trackCallbacks } = prepared;
 
     try {
       instance.status.value = "disconnected";
-      instance.statusMessage.value = "Connecting...";
-      settings.settingsDisabled.value = true;
-
-      const connected = await connectSubscriberSession(instance, signal, isCurrentAttempt);
-      if (connected === null || signal.aborted) return;
-      const { session, namespaceArray } = connected;
+      let session: Session;
+      let namespaceArray: string[];
+      if (custom) {
+        // Custom の全配信・購読で親の接続を借りる。個別の設定で SETUP し直さない。
+        session = custom.session;
+        namespaceArray = custom.group.namespace;
+        instance.session.value = session;
+        instance.connectedNamespace.value = namespaceArray;
+      } else {
+        instance.statusMessage.value = "Connecting...";
+        settings.settingsDisabled.value = true;
+        const connected = await connectSubscriberSession(instance, signal, isCurrentAttempt);
+        if (connected === null || signal.aborted) return;
+        ({ session, namespaceArray } = connected);
+      }
 
       // status は subscribe 完了時にのみ "connected" へ遷移する。
       // Catalog 購読中 (最大 5 秒) の途中で "connected" にしないこと。
@@ -3905,7 +4067,7 @@ export function useSubscriber(
       // Catalog を購読して、購読する映像トラックと音声トラックを取り出す。
       // SUBSCRIBE_TRACKS の一致判定に使う「開始時に SUBSCRIBE する Track Name」も
       // ここで確定する (catalog が解決しなければ購読の開始自体が失敗する)
-      let catalogState: { tracks: CatalogMediaTracks; subscribedTracks: SubscribedTrackEntry[] };
+      let catalogState: ReturnType<typeof selectSubscriptionTracks>;
 
       try {
         // draft-ietf-moq-transport-23 に準拠した Catalog 購読:
@@ -4013,6 +4175,11 @@ export function useSubscriber(
               }, CATALOG_RECOVERY_DELAY_MS);
             }
 
+            // SUBSCRIBE の許可だけなら、上記の再要求と live で Catalog を待つ。
+            const claim = custom?.group.access?.claim;
+            if (claim && !catAllowsTrack(claim, "Fetch", namespaceArray, CATALOG_TRACK_NAME))
+              return;
+
             // 過去の Catalog を FETCH で取得する。要求範囲は SUBSCRIBE_OK の
             // LARGEST_OBJECT が示す Group の先頭 Object から Largest Object まで
             // とする (catalogFetchFilter を参照)。SUBSCRIBE_OK 受信後に FETCH を
@@ -4112,20 +4279,18 @@ export function useSubscriber(
           receivedCatalog = await waitForCatalog(
             catalogPromise,
             settings.catalogSubscriptionTimeout.value,
+            signal,
           );
         } finally {
           // 取得の成否にかかわらず、後から新しい Group の要求を送らない。
           clearTimeout(recoveryTimer);
         }
 
-        const tracks = resolveCatalogMediaTracks(receivedCatalog);
-        catalogState = {
-          tracks,
-          subscribedTracks: subscribedTrackNamesForTracksSubscription(tracks, receivedCatalog),
-        };
+        if (signal.aborted) return;
+        catalogState = selectSubscriptionTracks(instance, receivedCatalog, custom?.group);
         addLog("info", `[${subscriberId}] using codec from catalog`, {
-          video: tracks.video?.codec ?? null,
-          audio: tracks.audio?.codec ?? null,
+          video: catalogState.media?.video?.codec ?? null,
+          audio: catalogState.media?.audio?.codec ?? null,
         });
       } catch (error) {
         // 元のエラーを cause に保持し、スタックトレースを失わないようにする
@@ -4134,9 +4299,7 @@ export function useSubscriber(
         });
       }
 
-      // Catalog 取得経路は finally で clearTimeout 済みのため追加 cleanup は不要。
-      // .then 内側で catalogSubscriber の遅延代入レースは解消済み。
-      if (checkAborted(signal, () => {})) return;
+      const { media: tracks, events: eventTrack, subscribedTracks } = catalogState;
 
       // SUBSCRIBE_TRACKS を送る。catalog から購読するトラックが確定した後、
       // 各 SUBSCRIBE を始める前に送るため、PUBLISH の一致判定に使う
@@ -4150,281 +4313,321 @@ export function useSubscriber(
         instance,
         signal,
         namespaceArray,
-        catalogState.subscribedTracks,
+        subscribedTracks,
         playoutTimingRef.current,
       );
 
-      // event timeline トラックがあれば購読する。映像 / 音声の購読を待たせないよう、
-      // 確立は待たずに進める (startEventSubscriptionIfAdvertised)
-      startEventSubscriptionIfAdvertised(session, namespaceArray, instance, signal);
+      // Events だけを購読する場合は、その確立を待ってから Status を更新する。
+      if (tracks === null) {
+        await startEventSubscription(session, namespaceArray, eventTrack, instance, signal);
+        if (signal.aborted) return;
+        instance.isStarting.value = false;
+        applySubscribedStatus(instance);
+        return;
+      }
+      // 映像 / 音声がある場合はそちらの購読を待たせない。
+      if (eventTrack) {
+        void startEventSubscription(session, namespaceArray, eventTrack, instance, signal).catch(
+          (error: unknown) => {
+            if (signal.aborted) return;
+            const message = error instanceof Error ? error.message : String(error);
+            addLog("warn", `[${subscriberId}] failed to start event timeline subscription`, {
+              message,
+            });
+            reportCustomTrackError(instance, "events", message);
+          },
+        );
+      }
 
       const catalogValue = instance.catalog.value;
       if (!catalogValue) {
         throw new Error("catalog is not available after subscribing to catalog");
       }
 
-      // 映像トラックの無い catalog では、映像の decoder と購読を作らず音声だけを購読する
-      if (catalogState.tracks.video === undefined) {
-        await subscribeAudioOnly(
-          session,
-          namespaceArray,
-          catalogState.tracks.audio,
-          catalogValue,
-          clearKeys,
+      const subscribeVideo = async (videoTrackFromCatalog: MediaSubscriberTrack): Promise<void> => {
+        instance.statusMessage.value = "Preparing decoder...";
+
+        const useWorker = settings.useDedicatedWorker.value;
+        const decoderInstance = createVideoDecoder(instance, signal, useWorker);
+        // decoder は構成が終わる前でも instance に載せる。configure() の await 中に
+        // パネルが削除されると removeSubscriber が instance.decoder を見るが、未代入だと
+        // 何も破棄せず、teardownSubscriber も Map から消えた instance では早期 return する
+        // ため中断もされない。configure が解決すると Worker と VideoDecoder が残る。
+        // 先に載せておけば closeSubscriberResources が instance.decoder 経由で破棄できる。
+        // 構成前の受信は handleObject が decoderConfigured で止め、decode() も configured が
+        // false の間 early return するため、復号の挙動は変わらない
+        instance.decoder.value = decoderInstance;
+
+        const configured = await configureVideoDecoderForTrack({
           instance,
           signal,
+          decoder: decoderInstance,
+          track: videoTrackFromCatalog,
+          catalog: catalogValue,
+          clearKeys,
           trackCallbacks,
+        });
+        if (!configured) return;
+
+        const newGroupRequestEnabled = instance.newGroupRequestEnabled.value;
+
+        markVideoSubscribing(instance);
+        // 購読する音声と映像のトラックから targetLatency を解決して時間軸へ渡す
+        if (!(await startPlayoutTiming(tracks, signal))) return;
+        const videoInitialFill = prepareInitialVideoFill(
+          videoTrackFromCatalog,
+          newGroupRequestEnabled,
         );
-        return;
-      }
-      const videoTrackFromCatalog = catalogState.tracks.video;
 
-      instance.statusMessage.value = "Preparing decoder...";
-
-      const useWorker = settings.useDedicatedWorker.value;
-      const decoderInstance = createVideoDecoder(instance, signal, useWorker);
-      // decoder は構成が終わる前でも instance に載せる。configure() の await 中に
-      // パネルが削除されると removeSubscriber が instance.decoder を見るが、未代入だと
-      // 何も破棄せず、teardownSubscriber も Map から消えた instance では早期 return する
-      // ため中断もされない。configure が解決すると Worker と VideoDecoder が残る。
-      // 先に載せておけば closeSubscriberResources が instance.decoder 経由で破棄できる。
-      // 構成前の受信は handleObject が decoderConfigured で止め、decode() も configured が
-      // false の間 early return するため、復号の挙動は変わらない
-      instance.decoder.value = decoderInstance;
-
-      const configured = await configureVideoDecoderForTrack({
-        instance,
-        signal,
-        decoder: decoderInstance,
-        track: videoTrackFromCatalog,
-        catalog: catalogValue,
-        clearKeys,
-        trackCallbacks,
-      });
-      if (!configured) return;
-
-      const newGroupRequestEnabled = instance.newGroupRequestEnabled.value;
-
-      markVideoSubscribing(instance);
-      // 購読する音声と映像のトラックから targetLatency を解決して時間軸へ渡す
-      if (!(await startPlayoutTiming(catalogState.tracks, signal))) return;
-      const videoInitialFill = prepareInitialVideoFill(
-        videoTrackFromCatalog,
-        newGroupRequestEnabled,
-      );
-
-      // 購読の作法 (トークンの解決、RENDEZVOUS_TIMEOUT と NEW_GROUP_REQUEST の組み立て) を
-      // ライブラリの共有実装に任せる。トークンは authInfo を持つ track には MUST 付与であり
-      // (draft-ietf-moq-msf-02 §11.5.3)、authInfo があるのに解決できるトークンが無い場合は、
-      // 共有実装が SUBSCRIBE の発行前に失敗させる (以前はトークン無しで SUBSCRIBE を出し、
-      // relay の REQUEST_ERROR 待ちになっていた)
-      // draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT):
-      // Catalog が広告する映像トラックは Catalog の到着直後にはまだ publish
-      // されていないことがある。relay に購読を保持させる
-      // NEW_GROUP_REQUEST: 0 = グループ情報なし、新規開始を要求
-      // draft-ietf-moq-transport-23 §9.19.19: SUBSCRIBE では MAY (foreknowledge 不要、
-      // サポート外なら publisher が無視する) ため、DYNAMIC_GROUPS 確認は不要。
-      // REQUEST_UPDATE 経路の requestNewGroup では DYNAMIC_GROUPS=1 を確認する。
-      // 映像の Object を既存の映像パイプラインへ流す。SUBSCRIBE_TRACKS の PUBLISH から
-      // 確立した購読も、catalog 経由の SUBSCRIBE が終了した後に publisher が再開したら
-      // ここへ流して表示を戻す (instance.publishedVideoHandler)。
-      const enqueueVideoObject = (obj: MoqtObject, receivedAtMs?: number): void => {
-        if (signal.aborted || !isCurrentAttempt()) return;
-        const recordedAtMs = performance.now();
-        // 受け取った時刻で到着を記録し、時刻を Object と一緒に保留へ渡す
-        const received: ReceivedVideoObject = {
-          object: obj,
-          receivedAtMs: receivedAtMs ?? recordedAtMs,
-        };
-        // TIMESTAMP の種類は Track の TIMESCALE でも変わるため、Track Properties も渡す
-        // (SUBSCRIBE_OK の到着前に届いた Object では Object の Properties だけで判定する)
-        recordVideoReceived(
-          playoutTimingRef.current,
-          received,
-          performance.timeOrigin,
-          instance.subscriber.value?.trackProperties,
-          recordedAtMs,
-        );
-        // fill の終端には subgroupEnd が来ないため、ライブの Group 保留に登録しない。
-        if (obj.fillDelivered) {
-          if (videoInitialFillRef.current === videoInitialFill && videoInitialFill !== null) {
-            enqueueVideoObjects([received]);
+        // 購読の作法 (トークンの解決、RENDEZVOUS_TIMEOUT と NEW_GROUP_REQUEST の組み立て) を
+        // ライブラリの共有実装に任せる。トークンは authInfo を持つ track には MUST 付与であり
+        // (draft-ietf-moq-msf-02 §11.5.3)、authInfo があるのに解決できるトークンが無い場合は、
+        // 共有実装が SUBSCRIBE の発行前に失敗させる (以前はトークン無しで SUBSCRIBE を出し、
+        // relay の REQUEST_ERROR 待ちになっていた)
+        // draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT):
+        // Catalog が広告する映像トラックは Catalog の到着直後にはまだ publish
+        // されていないことがある。relay に購読を保持させる
+        // NEW_GROUP_REQUEST: 0 = グループ情報なし、新規開始を要求
+        // draft-ietf-moq-transport-23 §9.19.19: SUBSCRIBE では MAY (foreknowledge 不要、
+        // サポート外なら publisher が無視する) ため、DYNAMIC_GROUPS 確認は不要。
+        // REQUEST_UPDATE 経路の requestNewGroup では DYNAMIC_GROUPS=1 を確認する。
+        // 映像の Object を既存の映像パイプラインへ流す。SUBSCRIBE_TRACKS の PUBLISH から
+        // 確立した購読も、catalog 経由の SUBSCRIBE が終了した後に publisher が再開したら
+        // ここへ流して表示を戻す (instance.publishedVideoHandler)。
+        const enqueueVideoObject = (obj: MoqtObject, receivedAtMs?: number): void => {
+          if (signal.aborted || !isCurrentAttempt()) return;
+          const recordedAtMs = performance.now();
+          // 受け取った時刻で到着を記録し、時刻を Object と一緒に保留へ渡す
+          const received: ReceivedVideoObject = {
+            object: obj,
+            receivedAtMs: receivedAtMs ?? recordedAtMs,
+          };
+          // TIMESTAMP の種類は Track の TIMESCALE でも変わるため、Track Properties も渡す
+          // (SUBSCRIBE_OK の到着前に届いた Object では Object の Properties だけで判定する)
+          recordVideoReceived(
+            playoutTimingRef.current,
+            received,
+            performance.timeOrigin,
+            instance.subscriber.value?.trackProperties,
+            recordedAtMs,
+          );
+          // fill の終端には subgroupEnd が来ないため、ライブの Group 保留に登録しない。
+          if (obj.fillDelivered) {
+            if (videoInitialFillRef.current === videoInitialFill && videoInitialFill !== null) {
+              enqueueVideoObjects([received]);
+            }
+            return;
           }
-          return;
-        }
-        if (videoObjectOrdererRef.current !== null) {
-          // Object 単位のライブは同一 Group の待ちだけを使い、別 Group の FIN は待たない。
-          enqueueVideoObjects([received]);
-          return;
-        }
-        // Group の保留期限は従来どおりこの経路に入った時点から測る。再配信候補として
-        // 待っていた時間は到着の統計には含めるが、保留期限からは差し引かない。
-        enqueueVideoObjects(
-          videoGroupGateRef.current.push(received, obj.groupId, obj.subgroupId, recordedAtMs),
-        );
-      };
+          if (videoObjectOrdererRef.current !== null) {
+            // Object 単位のライブは同一 Group の待ちだけを使い、別 Group の FIN は待たない。
+            enqueueVideoObjects([received]);
+            return;
+          }
+          // Group の保留期限は従来どおりこの経路に入った時点から測る。再配信候補として
+          // 待っていた時間は到着の統計には含めるが、保留期限からは差し引かない。
+          enqueueVideoObjects(
+            videoGroupGateRef.current.push(received, obj.groupId, obj.subgroupId, recordedAtMs),
+          );
+        };
 
-      // Subgroup の stream の終わりで、保留していた次の Group の Object を渡す
-      const handleVideoSubgroupEnd = (end: SubgroupStreamEnd): void => {
-        if (signal.aborted || !isCurrentAttempt()) return;
-        // stream の終わり方を記録する。RESET_STREAM は relay が Group の途中で配信を
-        // やめたことを示すため、ログにも残す (ログの時刻で relay のログと突き合わせる)
-        playoutTimingRef.current.recordSubgroupEnd(
-          end.groupId,
-          end.subgroupId,
-          end.reason,
-          end.errorCode ?? null,
-          performance.now(),
+        // Subgroup の stream の終わりで、保留していた次の Group の Object を渡す
+        const handleVideoSubgroupEnd = (end: SubgroupStreamEnd): void => {
+          if (signal.aborted || !isCurrentAttempt()) return;
+          // stream の終わり方を記録する。RESET_STREAM は relay が Group の途中で配信を
+          // やめたことを示すため、ログにも残す (ログの時刻で relay のログと突き合わせる)
+          playoutTimingRef.current.recordSubgroupEnd(
+            end.groupId,
+            end.subgroupId,
+            end.reason,
+            end.errorCode ?? null,
+            performance.now(),
+          );
+          if (end.reason === "reset") {
+            addLog("warn", `[${subscriberId}] subgroup stream reset`, {
+              groupId: end.groupId.toString(),
+              subgroupId: end.subgroupId?.toString() ?? null,
+              errorCode: formatStreamResetCode(end.errorCode ?? null),
+            });
+          }
+          if (videoObjectOrdererRef.current !== null) return;
+          enqueueVideoObjects(
+            videoGroupGateRef.current.endSubgroup(end.groupId, end.subgroupId, performance.now()),
+          );
+        };
+
+        const subscriberInstance = await subscribeTrack(
+          session,
+          namespaceArray,
+          videoTrackFromCatalog.name,
+          {
+            object: (object) => {
+              if (ownsVideoDecoder(instance, signal, decoderInstance)) enqueueVideoObject(object);
+            },
+            fillEnd: () => {
+              if (
+                signal.aborted ||
+                !isCurrentAttempt() ||
+                videoInitialFill === null ||
+                videoInitialFillRef.current !== videoInitialFill
+              )
+                return;
+              queueReleasedVideoObjects(videoInitialFill.finish());
+              updateInitialVideoFill();
+            },
+            fillError: (error) => {
+              if (
+                signal.aborted ||
+                !isCurrentAttempt() ||
+                videoInitialFill === null ||
+                videoInitialFillRef.current !== videoInitialFill
+              )
+                return;
+              addLog("warn", `[${subscriberId}] initial video fill failed`, {
+                error: error.message,
+              });
+              videoInitialFill.abandon();
+              updateInitialVideoFill();
+            },
+            subgroupEnd: (end) => {
+              if (ownsVideoDecoder(instance, signal, decoderInstance)) handleVideoSubgroupEnd(end);
+            },
+            end: (publishDone) => {
+              // 再配信が採用された後では、元の SUBSCRIBE の終端で新しい購読を終了にしない。
+              if (!ownsVideoDecoder(instance, signal, decoderInstance)) {
+                logPublishDoneEnd(instance.id, "video stream ended", publishDone);
+                return;
+              }
+              if (isCurrentAttempt() && videoInitialFillRef.current === videoInitialFill) {
+                resetInitialVideoFill();
+                resetVideoGroupGate();
+              }
+              // PUBLISH_DONE はトラック単位の購読の終了であり、後始末はしない (handleTrackEnd を参照)
+              handleTrackEnd(
+                instance,
+                "video",
+                publishDone,
+                { video: videoCatchUpGateRef.current, audio: audioCatchUpGateRef.current },
+                isCurrentAttempt,
+              );
+            },
+            error: (error) => {
+              if (!ownsVideoDecoder(instance, signal, decoderInstance)) return;
+              console.error(`[${subscriberId}] Subscriber error:`, error);
+              if (custom) {
+                reportCustomTrackError(instance, "video", error.message);
+                return;
+              }
+              trackCallbacks.error(error);
+            },
+          },
+          {
+            assertNotDisposed: () => signal.throwIfAborted(),
+            authInfo: videoTrackFromCatalog.authInfo,
+            setupAuthorizationToken: session.setupAuthorizationToken,
+            rendezvousTimeout: BigInt(settings.catalogSubscriptionTimeout.value),
+            // §3.4 / §3.5: 現行 Group の先頭から購読時点までを fill し、その次からライブで受ける。
+            // §9.19.5 / §9.19.7: 即時に取得できる範囲を求め、ライブより低い優先度を指定する。
+            // NEW_GROUP_REQUEST を使うときの Location Filter は
+            // resolveInitialVideoSubscribeOptions が組み立てる。
+            ...resolveInitialVideoSubscribeOptions(newGroupRequestEnabled),
+          },
         );
-        if (end.reason === "reset") {
-          addLog("warn", `[${subscriberId}] subgroup stream reset`, {
-            groupId: end.groupId.toString(),
-            subgroupId: end.subgroupId?.toString() ?? null,
-            errorCode: formatStreamResetCode(end.errorCode ?? null),
+
+        // subscribe await 中に中断された場合、ローカル subscriberInstance は instance に未代入のため
+        // 中断元から見えない。fire-and-forget で unsubscribe する。
+        // unsubscribe は state === "closed" でも例外を投げず early return する。
+        if (
+          checkAborted(signal, () => {
+            void subscriberInstance.unsubscribe().catch(() => {});
+          })
+        ) {
+          return;
+        }
+
+        const largestLocation = subscriberInstance.largestLocation;
+
+        instance.subscriber.value = subscriberInstance;
+        instance.isStarting.value = false;
+        // SUBSCRIBE_OK の Track Properties に DYNAMIC_GROUPS=1 が含まれているかを
+        // 1 回だけ確定させる。trackProperties は signal ではないため computed では
+        // 追跡できず、ここで書き込んで UI ボタンの disable と連動させる。
+        instance.dynamicGroupsSupported.value = supportsDynamicGroups(
+          subscriberInstance.trackProperties,
+        );
+        // 映像トラックの購読が確立した (音声はこの後で購読する)
+        applySubscribedStatus(instance);
+        instance.largestLocation.value = largestLocation ?? null;
+        // SUBSCRIBE_OK の LARGEST_OBJECT を、relay の cache から追いつく途中かどうかの境界に
+        // する。この位置以前のフレームは復号しても描かない (src/catchUpGate.ts)
+        videoCatchUpGateRef.current.setBoundary(largestLocation ?? null);
+        if (largestLocation === undefined || largestLocation === null) {
+          playoutTimingRef.current.recordVideoCaughtUp(nowMs());
+        } else {
+          addLog("info", `[${subscriberId}] video catch up boundary set`, {
+            groupId: largestLocation.group.toString(),
+            objectId: largestLocation.object.toString(),
           });
         }
-        if (videoObjectOrdererRef.current !== null) return;
-        enqueueVideoObjects(
-          videoGroupGateRef.current.endSubgroup(end.groupId, end.subgroupId, performance.now()),
+        refreshCatchUpPending(instance);
+        startInitialVideoFill(videoInitialFill, largestLocation, isCurrentAttempt);
+        attachPublishedVideoHandlers(
+          instance,
+          enqueueVideoObject,
+          () => {
+            // 再配信の最初の Object が同期的に届くため、待ちを有効にしてから構成を始める。
+            void resumePublishedVideo(
+              instance,
+              signal,
+              useWorker,
+              videoTrackFromCatalog,
+              catalogValue,
+            );
+          },
+          handleVideoSubgroupEnd,
         );
       };
 
-      const subscriberInstance = await subscribeTrack(
-        session,
-        namespaceArray,
-        videoTrackFromCatalog.name,
-        {
-          object: (object) => {
-            if (ownsVideoDecoder(instance, signal, decoderInstance)) enqueueVideoObject(object);
-          },
-          fillEnd: () => {
-            if (
-              signal.aborted ||
-              !isCurrentAttempt() ||
-              videoInitialFill === null ||
-              videoInitialFillRef.current !== videoInitialFill
-            )
-              return;
-            queueReleasedVideoObjects(videoInitialFill.finish());
-            updateInitialVideoFill();
-          },
-          fillError: (error) => {
-            if (
-              signal.aborted ||
-              !isCurrentAttempt() ||
-              videoInitialFill === null ||
-              videoInitialFillRef.current !== videoInitialFill
-            )
-              return;
-            addLog("warn", `[${subscriberId}] initial video fill failed`, { error: error.message });
-            videoInitialFill.abandon();
-            updateInitialVideoFill();
-          },
-          subgroupEnd: (end) => {
-            if (ownsVideoDecoder(instance, signal, decoderInstance)) handleVideoSubgroupEnd(end);
-          },
-          end: (publishDone) => {
-            // 再配信が採用された後では、元の SUBSCRIBE の終端で新しい購読を終了にしない。
-            if (!ownsVideoDecoder(instance, signal, decoderInstance)) {
-              logPublishDoneEnd(instance.id, "video stream ended", publishDone);
-              return;
-            }
-            if (isCurrentAttempt() && videoInitialFillRef.current === videoInitialFill) {
-              resetInitialVideoFill();
-              resetVideoGroupGate();
-            }
-            // PUBLISH_DONE はトラック単位の購読の終了であり、後始末はしない (handleTrackEnd を参照)
-            handleTrackEnd(
-              instance,
-              "video",
-              publishDone,
-              { video: videoCatchUpGateRef.current, audio: audioCatchUpGateRef.current },
-              isCurrentAttempt,
-            );
-          },
-          error: (error) => {
-            if (!ownsVideoDecoder(instance, signal, decoderInstance)) return;
-            console.error(`[${subscriberId}] Subscriber error:`, error);
-            trackCallbacks.error(error);
-          },
-        },
-        {
-          authInfo: videoTrackFromCatalog.authInfo,
-          setupAuthorizationToken: session.setupAuthorizationToken,
-          rendezvousTimeout: BigInt(settings.catalogSubscriptionTimeout.value),
-          // §3.4 / §3.5: 現行 Group の先頭から購読時点までを fill し、その次からライブで受ける。
-          // §9.19.5 / §9.19.7: 即時に取得できる範囲を求め、ライブより低い優先度を指定する。
-          // NEW_GROUP_REQUEST を使うときの Location Filter は
-          // resolveInitialVideoSubscribeOptions が組み立てる。
-          ...resolveInitialVideoSubscribeOptions(newGroupRequestEnabled),
-        },
-      );
-
-      // subscribe await 中に中断された場合、ローカル subscriberInstance は instance に未代入のため
-      // 中断元から見えない。fire-and-forget で unsubscribe する。
-      // unsubscribe は state === "closed" でも例外を投げず early return する。
-      if (
-        checkAborted(signal, () => {
-          void subscriberInstance.unsubscribe().catch(() => {});
-        })
-      ) {
-        return;
+      if (tracks.video) {
+        try {
+          await subscribeVideo(tracks.video);
+        } catch (error) {
+          if (!custom) throw error;
+          if (signal.aborted) return;
+          stopCustomVideo(instance, error);
+          instance.isStarting.value = false;
+        }
+        if (signal.aborted) return;
       }
-
-      const largestLocation = subscriberInstance.largestLocation;
-
-      instance.subscriber.value = subscriberInstance;
-      instance.isStarting.value = false;
-      // SUBSCRIBE_OK の Track Properties に DYNAMIC_GROUPS=1 が含まれているかを
-      // 1 回だけ確定させる。trackProperties は signal ではないため computed では
-      // 追跡できず、ここで書き込んで UI ボタンの disable と連動させる。
-      instance.dynamicGroupsSupported.value = supportsDynamicGroups(
-        subscriberInstance.trackProperties,
-      );
-      // 映像トラックの購読が確立した (音声はこの後で購読する)
-      applySubscribedStatus(instance);
-      instance.largestLocation.value = largestLocation ?? null;
-      // SUBSCRIBE_OK の LARGEST_OBJECT を、relay の cache から追いつく途中かどうかの境界に
-      // する。この位置以前のフレームは復号しても描かない (src/catchUpGate.ts)
-      videoCatchUpGateRef.current.setBoundary(largestLocation ?? null);
-      if (largestLocation === undefined || largestLocation === null) {
-        playoutTimingRef.current.recordVideoCaughtUp(nowMs());
-      } else {
-        addLog("info", `[${subscriberId}] video catch up boundary set`, {
-          groupId: largestLocation.group.toString(),
-          objectId: largestLocation.object.toString(),
-        });
-      }
-      refreshCatchUpPending(instance);
-      startInitialVideoFill(videoInitialFill, largestLocation, isCurrentAttempt);
-      attachPublishedVideoHandlers(
-        instance,
-        enqueueVideoObject,
-        () => {
-          // 再配信の最初の Object が同期的に届くため、待ちを有効にしてから構成を始める。
-          void resumePublishedVideo(
-            instance,
-            signal,
-            useWorker,
-            videoTrackFromCatalog,
-            catalogValue,
-          );
-        },
-        handleVideoSubgroupEnd,
-      );
 
       // 音声トラックを購読する
       //
       // catalog に音声トラックが無い publisher (映像だけを広告する実装) では
       // 音声の購読を開始せず、警告を出して映像だけを継続する。音声側の準備に
       // 失敗した場合も映像の視聴は妨げない (相互運用の実測では映像だけでも意味がある)
-      const audioTrackFromCatalog = catalogState.tracks.audio;
+      const audioTrackFromCatalog = tracks.audio;
       if (audioTrackFromCatalog === undefined) {
-        addLog("warn", `[${subscriberId}] no audio track in catalog, continuing with video only`);
+        if (!custom || custom.group.audio) {
+          addLog("warn", `[${subscriberId}] no audio track in catalog, continuing with video only`);
+        }
         return;
       }
 
       try {
+        // 映像が元から無い場合だけでなく、Custom で映像の準備や SUBSCRIBE が
+        // 失敗した場合も、音声だけの時間軸を作って購読を続ける。
+        if (!instance.subscriber.value) {
+          await subscribeAudioOnly(
+            session,
+            namespaceArray,
+            audioTrackFromCatalog,
+            catalogValue,
+            clearKeys,
+            instance,
+            signal,
+            trackCallbacks,
+          );
+          return;
+        }
         instance.statusMessage.value = "Preparing audio decoder...";
         await startAudioSubscription(
           session,
@@ -4445,9 +4648,17 @@ export function useSubscriber(
         // 中断時は teardownSubscriber が status / statusMessage を確定済み。
         // 映像経路と同じく上書きしない
         if (signal.aborted) return;
-        addLog("error", `[${subscriberId}] failed to start audio subscription`, {
-          message: error instanceof Error ? error.message : String(error),
-        });
+        const message = error instanceof Error ? error.message : String(error);
+        addLog("error", `[${subscriberId}] failed to start audio subscription`, { message });
+        // Custom では選択した各種類の失敗を表示し、映像の購読は維持する。
+        if (custom) {
+          stopAudioPlayoutTiming();
+          failCustomMediaTrack(instance, "audio", error);
+          instance.isStarting.value = false;
+          return;
+        }
+        // プリセットの音声単独の購読は、これまでどおり失敗時に接続ごと片付ける。
+        if (!instance.subscriber.value) throw error;
         // 中間メッセージを残さず、購読が確立した表示に戻す
         applySubscribedStatus(instance);
         // LOCMAF の音声は鍵の不足などで再生できない背景を画面からも分かるようにする。
@@ -4557,7 +4768,11 @@ export function useSubscriber(
     if (!instance) {
       // SETUP だけを済ませたパネルも削除できる。削除経路がセッションを閉じた後に
       // 接続設定を使うパネルが残っていなければ、入力を編集可能へ戻す。
-      if (!sub.hasActiveSubscriber.value && !pub.hasActivePublisher.value) {
+      if (
+        !sharedSessionRef.current &&
+        !sub.hasActiveSubscriber.value &&
+        !pub.hasActivePublisher.value
+      ) {
         settings.settingsDisabled.value = false;
       }
       return;
@@ -4629,19 +4844,15 @@ export function useSubscriber(
     };
   }, []);
 
-  /**
-   * 受信した音声を再生するかどうかを切り替える (UI から呼ぶ)
-   *
-   * 音声の再生のライフサイクルは初回の呼び出しで作る (描画の間に ref を触らないため)
-   */
-  const toggleAudioPlayback = (): Promise<void> =>
-    getAudioPlaybackController().toggleAudioPlayback();
-
   return {
     setupSubscriber,
-    startSubscribing,
+    startSubscribing: () => startSubscription(),
+    startCustomSubscribing: (session: Session, group: CustomTrackGroup) =>
+      startSubscription({ session, group }),
+    cleanupCustomSubscriber: teardownSubscriber,
     stopSubscribing,
     requestNewGroup,
-    toggleAudioPlayback,
+    // 音声再生の制御は UI で初めて切り替えたときに作る。描画中には ref を触らない。
+    toggleAudioPlayback: () => getAudioPlaybackController().toggleAudioPlayback(),
   };
 }

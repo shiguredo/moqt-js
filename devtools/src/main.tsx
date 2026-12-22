@@ -33,9 +33,11 @@ async function start(): Promise<void> {
   // 開け閉めや購読の有無に依らず動かし、「Copy for LLM」にも同じ値を出す
   startPreconditionWatch();
 
-  // 初期化: Publisher 以外のモードでは最初の Subscriber を作成する。
-  // publisher モードは Publisher だけのページのため、Subscriber を 1 つも作らない
-  if (mode.value !== "publisher" && sub.subscriberIds.value.length === 0) {
+  // Custom は開始時に購読先の名前空間ごとに作る。パネル用の購読は作らない。
+  if (
+    (mode.value === "both" || mode.value === "subscriber") &&
+    sub.subscriberIds.value.length === 0
+  ) {
     sub.addSubscriber();
   }
 

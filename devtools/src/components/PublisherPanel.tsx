@@ -302,18 +302,7 @@ export function PublisherPanel() {
 
         {/* 取っている音と送っている音のレベルメーターと波形。音声を取っていない間も描き、
             値を「-」にする (Preview の開始で現れると下の項目の位置が動く) */}
-        <AudioMeter
-          peakDbfsLeft={pub.audioMeterPeakDbfsLeft}
-          peakDbfsRight={pub.audioMeterPeakDbfsRight}
-          rmsDbfsLeft={pub.audioMeterRmsDbfsLeft}
-          rmsDbfsRight={pub.audioMeterRmsDbfsRight}
-          level={pub.audioMeterLevel}
-          waveformLeft={pub.audioMeterWaveformLeft}
-          waveformRight={pub.audioMeterWaveformRight}
-          active={pub.audioStream.value !== null}
-          levelActive={pub.audioPublisher.value !== null}
-          testIdPrefix="publisher-audio"
-        />
+        <PublisherAudioMeter />
 
         {/* Video。Audio と同じ枠で囲み、映像からは読み取れない値 (符号化 fps、符号化と
             送信の遅延、キーフレーム生成数、捨てたフレーム数) をヘッダーに出す */}
@@ -353,15 +342,37 @@ export function PublisherPanel() {
         {/* Statistics。既定で閉じ、「Statistics」を押すと開く。Audio / Video /
             Messages (event timeline) の種類ごとに分ける (audio → video の順) */}
         <StatsCollapse testId="publisher-statistics">
-          <PublisherStats statsSignal={statsSignal} />
+          <PublisherStatistics statsSignal={statsSignal} />
         </StatsCollapse>
       </div>
     </div>
   );
 }
 
+export function PublisherAudioMeter({ embedded = false }: { embedded?: boolean }) {
+  return (
+    <AudioMeter
+      embedded={embedded}
+      peakDbfsLeft={pub.audioMeterPeakDbfsLeft}
+      peakDbfsRight={pub.audioMeterPeakDbfsRight}
+      rmsDbfsLeft={pub.audioMeterRmsDbfsLeft}
+      rmsDbfsRight={pub.audioMeterRmsDbfsRight}
+      level={pub.audioMeterLevel}
+      waveformLeft={pub.audioMeterWaveformLeft}
+      waveformRight={pub.audioMeterWaveformRight}
+      active={pub.audioStream.value !== null}
+      levelActive={pub.audioPublisher.value !== null}
+      testIdPrefix="publisher-audio"
+    />
+  );
+}
+
 /** 統計。1 秒ごとにまとめて読み直したスナップショットを描く */
-function PublisherStats({ statsSignal }: { statsSignal: ReadonlySignal<PublisherStats> }) {
+export function PublisherStatistics({
+  statsSignal,
+}: {
+  statsSignal: ReadonlySignal<PublisherStats>;
+}) {
   const stats = statsSignal.value;
   return (
     <>
@@ -667,16 +678,19 @@ function PublisherStats({ statsSignal }: { statsSignal: ReadonlySignal<Publisher
  * 統計 (符号化 fps、符号化と送信の遅延、キーフレーム生成数、捨てたフレーム数) は
  * 1 秒ごとにまとめて読み直し、このコンポーネントだけを描き直す
  */
-function PublisherVideoCard({
+export function PublisherVideoCard({
+  embedded = false,
   statsSignal,
   children,
 }: {
+  embedded?: boolean;
   statsSignal: ReadonlySignal<PublisherStats>;
   children: ComponentChildren;
 }) {
   const stats = statsSignal.value;
   return (
     <VideoCard
+      embedded={embedded}
       testIdPrefix="publisher-video"
       lightboxKey="publisher-video"
       fps={pub.publisher.value === null ? null : stats.publishTiming.encodedFps}

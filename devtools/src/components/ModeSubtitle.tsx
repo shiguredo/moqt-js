@@ -7,6 +7,7 @@ const MODE_LABELS: Record<DevtoolsMode, string> = {
   both: "Publisher & Subscriber",
   publisher: "Publisher",
   subscriber: "Subscriber",
+  custom: "Custom",
 };
 
 /**

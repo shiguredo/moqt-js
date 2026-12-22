@@ -18,7 +18,13 @@ import { ClearKeyFields } from "./ClearKeyFields";
  * 仕様の根拠は draft-ietf-moq-cmsf-02 §5.2 / §5.3 / §5.4 と
  * draft-einarsson-moq-locmaf-02 §13 であり、改訂で変わる可能性がある。
  */
-export function ClearKeySettings() {
+export function ClearKeySettings({
+  publisherMode,
+  subscriberMode,
+}: {
+  publisherMode: boolean;
+  subscriberMode: boolean;
+}) {
   // Publisher の暗号化に選べる KID は、入力中の ClearKey の行のうち形式を満たすものだけに
   // する。選択中の KID が一時的に候補から消えても選択は解除しない。入力途中に無言で
   // 暗号化が解除されないよう、無効な状態のまま Publish を押した場合は接続前に失敗させる
@@ -26,8 +32,6 @@ export function ClearKeySettings() {
     settings.clearKeyEntries.value,
   );
   const selectedPublisherClearKeyKid = settings.publisherClearKeyKid.value;
-  const subscriberMode = settings.mode.value !== "publisher";
-  const publisherMode = settings.mode.value !== "subscriber";
   const publisherClearKeyVisible = publisherMode && settings.packaging.value === "locmaf";
   const selectedPublisherClearKeyAvailable = publisherClearKeyOptions.some(
     (option) => option.keyId === selectedPublisherClearKeyKid,

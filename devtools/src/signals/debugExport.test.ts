@@ -7,6 +7,7 @@ import {
 import * as settings from "./connectionSettings";
 import { __resetLogStateForTest, addLog, clearLog } from "./debugLog";
 import * as pub from "./publisher";
+import { emptyCustomTracks } from "../utils/customTracks";
 import { PublishTimingStats } from "../utils/publishTimingStats";
 import { addSubscriber, removeSubscriber, subscriberInstances } from "./subscriber";
 
@@ -64,6 +65,39 @@ test("buildAllExportText: 配信を始めたら Publisher の節を出す", () =
     resetPublisherState();
     markUsed();
     assert.include(buildAllExportText(), "=== Publisher Statistics ===", label);
+  }
+});
+
+test("Custom では選択した名前空間と各配信の Catalog をコピーし、チェックを外した入力は含めない", () => {
+  const mode = settings.mode.value;
+  const previousTracks = settings.customTracks.value;
+  const previousCatalogs = pub.customCatalogs.value;
+  try {
+    const tracks = emptyCustomTracks();
+    tracks.audio.publishNamespace = "unchecked";
+    tracks.video.publish = true;
+    tracks.video.publishNamespace = "alice";
+    tracks.video.subscribe = true;
+    tracks.video.subscribeNamespaces = ["alice", "bob"];
+    tracks.events.publish = true;
+    tracks.events.publishNamespace = "messages";
+    settings.mode.value = "custom";
+    settings.customTracks.value = tracks;
+    // 送信済みの Catalog はプリセット用の単一の catalog には入らない。
+    pub.customCatalogs.value = [
+      { namespace: ["alice"], catalog: { version: "draft-02", tracks: [] } },
+      { namespace: ["messages"], catalog: { version: "draft-02", tracks: [] } },
+    ];
+    const text = buildAllExportText();
+    assert.include(text, "publishVideo: alice");
+    assert.include(text, 'subscribeVideo: ["alice","bob"]');
+    assert.notInclude(text, "unchecked");
+    assert.include(text, '"namespace":["alice"]');
+    assert.include(text, '"namespace":["messages"]');
+  } finally {
+    settings.mode.value = mode;
+    settings.customTracks.value = previousTracks;
+    pub.customCatalogs.value = previousCatalogs;
   }
 });
 

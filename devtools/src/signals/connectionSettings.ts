@@ -2,6 +2,7 @@ import { computed, signal } from "@preact/signals";
 import {
   type AuthorizationToken,
   AuthorizationTokenAliasType,
+  C4M,
   type CertificateHash,
   validateTrackNamespaceForSend,
 } from "moqt-js";
@@ -24,9 +25,17 @@ import {
   decodeC4mBase64,
   decodeC4mTokenInfo,
   extractC4mBase64,
+  extractCatParameter,
   removeC4mParameter,
 } from "../utils/c4m";
 import { isResolution } from "../utils/codec";
+import {
+  appendCustomTracks,
+  emptyCustomTracks,
+  parseCustomTracks,
+  resolveCustomTracks,
+} from "../utils/customTracks";
+import { pubCandidateSelection } from "./publisher";
 import { KEYFRAME_INTERVAL_OPTIONS } from "../utils/keyframeInterval";
 import { parseMsfFragmentFromInput } from "../utils/msfFragment";
 import { EMPTY_CLEAR_KEY_ENTRY, type ClearKeyEntry } from "../utils/clearKey";
@@ -184,6 +193,8 @@ export const uriFragmentVaries = computed(
  */
 const INITIAL_NAMESPACE = `moqt-devtools-${randomNamespaceSuffix()}`;
 export const namespace = signal(INITIAL_NAMESPACE);
+/** Custom では共通の名前空間ではなく、種類と方向ごとに入力する。 */
+export const customTracks = signal(emptyCustomTracks());
 /**
  * msf fragment が指定する Track Namespace のフィールド列
  *
@@ -944,6 +955,60 @@ export function resolveConnectAuthorizationToken(
   return buildAuthorizationToken();
 }
 
+/** 接続時と同じく候補の CAT を優先する。読めない CAT は許可のないクレームとして扱う。 */
+export function customTargetFor(connectUrl: string) {
+  const parsed = parseMsfFragmentFromInput(connectUrl);
+  const fixedNamespace = parsed
+    ? formatTrackNamespace(parsed.trackNamespace)
+    : namespaceLocked.value
+      ? namespace.value
+      : null;
+  const cat = extractCatParameter(connectUrl) ?? (authorizationTokenBase64.value || undefined);
+  if (cat === undefined) return { fixedNamespace, claim: undefined };
+  const info =
+    cat === authorizationTokenBase64.value ? c4mTokenInfo.value : decodeC4mTokenInfo(cat);
+  return { fixedNamespace, claim: info?.moqtClaim ?? C4M.createMoqtClaim() };
+}
+
+/** Setup から切断までは、自動選択でも実際に接続した候補の制限を使う。 */
+export const activeCustomTarget = signal<ReturnType<typeof customTargetFor> | null>(null);
+
+// 選択欄を描画するたびにランダムな候補を引かない。候補によって CAT が異なる場合は
+// Setup で実際の接続先が確定するまで、許可が分からないトラックを選ばせない。
+const customTarget = computed(() => {
+  if (activeCustomTarget.value) return activeCustomTarget.value;
+  if (!serverUrlPoolEnabled.value) return customTargetFor(buildConnectUrl());
+  const urls = enabledServerUrlCandidateUrls.value;
+  const selection = pubCandidateSelection.value;
+  if (selection.mode === "fixed" && urls.length > 1) return customTargetFor(selection.url);
+  if (enabledCandidateFragmentSummary.value.kind === "mixed") {
+    if (
+      authorizationTokenBase64.value ||
+      urls.some((candidate) => extractCatParameter(candidate) !== undefined)
+    )
+      return null;
+    return { fixedNamespace: null, claim: undefined };
+  }
+  return customTargetFor(urls[0] ?? buildConnectUrl());
+});
+
+/** 編集用の設定とは分けて、画面、コピー、プレビュー、開始で同じ選択を使う。 */
+export const customTrackSelection = computed(() => {
+  const target = customTarget.value;
+  const fixedNamespace = target?.fixedNamespace ?? null;
+  const claim = target?.claim;
+  const access = claim
+    ? { claim, audio: audioTrackName.value, video: videoTrackName.value }
+    : undefined;
+  const pending = target === null;
+  return {
+    fixedNamespace,
+    pending,
+    access,
+    ...resolveCustomTracks(customTracks.value, fixedNamespace, access, pending),
+  };
+});
+
 /**
  * 候補プールの現在の内容を OPFS に保存する
  *
@@ -1066,8 +1131,11 @@ export function applyRelayUriInput(input: string): void {
   if (applyC4mFromUrl(input)) {
     c4mFromRelayUri.value = true;
   } else if (c4mFromRelayUri.value) {
-    // c4m を送らないため、CAT を表す Token Type も既定 (0 = out-of-band) へ戻す
-    clearImportedC4mToken();
+    // 直前の取り込みだけを解除する。入力途中の不正な cat まで URL から消してしまうと、
+    // CAT なしの制限のない接続として扱われてしまう。
+    authorizationTokenBase64.value = "";
+    authorizationTokenType.value = "0";
+    c4mFromRelayUri.value = false;
   }
   refreshMsfFragmentSettings();
 }
@@ -1095,7 +1163,8 @@ function splitRelayUriParams(urlParam: string | null, fragmentParam: string | nu
   if (fragmentParam) {
     // クエリの fragment は MOQT URI の fragment より優先する (共有リンクの値)
     fragment.value = fragmentParam;
-    fragmentFromRelayUri.value = false;
+    // Copy URL では MOQT URI から写した同じ値も入る。別途指定された値だけを残す。
+    fragmentFromRelayUri.value = fragmentParam === fragmentValue;
   }
 }
 
@@ -1128,6 +1197,29 @@ export function buildConnectOptions(authorizationToken: AuthorizationToken | und
   return connectOptions;
 }
 
+/** Custom には共通の名前空間がない。選んだ方向ごとに名前空間を共有する。 */
+function appendModeSettings(params: URLSearchParams, targetMode: DevtoolsMode): void {
+  if (targetMode !== "both") params.set("mode", targetMode);
+  if (targetMode === "custom") {
+    const { tracks, fixedNamespace } = customTrackSelection.value;
+    appendCustomTracks(params, tracks, fixedNamespace);
+  } else {
+    // 空 (0 フィールド) も指定として残す。省くと共有先でランダムな初期値に変わる。
+    params.set("namespace", namespace.value);
+  }
+  if (fragment.value) {
+    params.set("fragment", fragment.value);
+  }
+  // CAT の入力途中でどちらの方向にも使えない名前は共有しない。
+  const allowed = targetMode === "custom" ? customTrackSelection.value.allowed : undefined;
+  if (videoTrackName.value && (!allowed || allowed.video.publish || allowed.video.subscribe)) {
+    params.set("videoTrackName", videoTrackName.value);
+  }
+  if (audioTrackName.value && (!allowed || allowed.audio.publish || allowed.audio.subscribe)) {
+    params.set("audioTrackName", audioTrackName.value);
+  }
+}
+
 /**
  * 現在の設定をクエリパラメータとして組み立てる
  *
@@ -1149,26 +1241,7 @@ function buildQueryParams(targetMode: DevtoolsMode): URLSearchParams {
     params.set(URL_CANDIDATES_QUERY_KEY, urlCandidatesParam);
   }
 
-  // both は既定のモードのため載せない。Copy URL で publisher / subscriber の mode を保ち、
-  // 副題のリンクでは今の設定のまま対象のモードへ差し替える
-  if (targetMode !== "both") {
-    params.set("mode", targetMode);
-  }
-
-  if (fragment.value) {
-    params.set("fragment", fragment.value);
-  }
-  // namespace は空 (0 フィールド) も値として書き出す。初期値がページごとのランダム値で、
-  // 空にした状態は §2.4.1 が許す 0 フィールドの指定であるため、省くと共有 URL を開いた
-  // 相手が別の namespace へ繋ぐことになる
-  params.set("namespace", namespace.value);
-  // 映像と音声のトラック名は別のキーにする
-  if (videoTrackName.value) {
-    params.set("videoTrackName", videoTrackName.value);
-  }
-  if (audioTrackName.value) {
-    params.set("audioTrackName", audioTrackName.value);
-  }
+  appendModeSettings(params, targetMode);
   // GZIP が既定のため、無圧縮を選んだときだけ共有 URL に載せる
   if (!eventTimelineCompression.value) {
     params.set("eventTimelineCompression", "0");
@@ -1377,7 +1450,7 @@ export const AUDIO_SAMPLE_RATES = [8000, 16000, 24000, 48000];
 export const AUDIO_CHANNELS = [1, 2];
 
 /** 表示モードの選択肢。ヘッダーの副題に並べる順もこの順にする。DevtoolsMode に値を足すときはここにも足す */
-export const MODES: readonly DevtoolsMode[] = ["both", "publisher", "subscriber"];
+export const MODES: readonly DevtoolsMode[] = ["both", "publisher", "subscriber", "custom"];
 
 /** Catalog Timeout の選択肢 (ミリ秒) */
 export const CATALOG_SUBSCRIPTION_TIMEOUTS = [3000, 5000, 10000, 30000, 60000, 120000, 300000];
@@ -1799,6 +1872,16 @@ function applyServerUrlCandidatesFromUrl(params: URLSearchParams): boolean | nul
   return params.get("url") === null ? null : false;
 }
 
+/** Audio と Video の設定を読み込んだ後で、Custom 専用の選択を適用する。 */
+function initCustomTracksFromUrl(params: URLSearchParams): void {
+  if (params.get("mode") !== "custom") return;
+  customTracks.value = parseCustomTracks(params);
+  // Custom の配信の有無はチェックで決まる。別のモードで指定した None は
+  // Source の候補に無いので、配信に切り替えたときの入力を既定の Dummy に戻す。
+  if (audioSource.value === "none") audioSource.value = "dummy";
+  if (videoSource.value === "none") videoSource.value = "dummy";
+}
+
 /**
  * URL のクエリパラメータから設定を初期化する
  *
@@ -1851,15 +1934,6 @@ export function initFromUrl(search: string): void {
   // 見るかは refreshMsfFragmentSettings が buildConnectUrl と同じ規則で決める
   refreshMsfFragmentSettings();
 
-  const videoTrackNameParam = params.get("videoTrackName");
-  if (videoTrackNameParam) {
-    videoTrackName.value = videoTrackNameParam;
-  }
-
-  const audioTrackNameParam = params.get("audioTrackName");
-  if (audioTrackNameParam) {
-    audioTrackName.value = audioTrackNameParam;
-  }
   const eventTimelineCompressionParam = params.get("eventTimelineCompression");
   if (eventTimelineCompressionParam === "0" || eventTimelineCompressionParam === "1") {
     eventTimelineCompression.value = eventTimelineCompressionParam === "1";
@@ -1930,6 +2004,7 @@ export function initFromUrl(search: string): void {
   }
 
   initAudioSettingsFromUrl(params);
+  initCustomTracksFromUrl(params);
 
   const maxCacheDurationParam = params.get("maxCacheDuration");
   if (maxCacheDurationParam) {
@@ -1972,6 +2047,15 @@ export function initFromUrl(search: string): void {
 
   applyPlayAudioFromUrl(params);
 
+  initTokenAndTrackNamesFromUrl(params, urlParam, fragmentParam);
+}
+
+/** 共有 URL の認可設定を取り込み、モードごとの規則でトラック名を復元する。 */
+function initTokenAndTrackNamesFromUrl(
+  params: URLSearchParams,
+  urlParam: string | null,
+  fragmentParam: string | null,
+): void {
   const authAliasTypeParam = params.get("authorizationTokenAliasType");
   if (authAliasTypeParam === "useValue" || authAliasTypeParam === "register") {
     authorizationTokenAliasType.value = authAliasTypeParam;
@@ -2006,5 +2090,22 @@ export function initFromUrl(search: string): void {
   }
   if (fragmentParam) {
     applyC4mFromUrl(fragmentParam);
+  }
+  // 共有 URL を開いた後も欄の CAT を削除したら取り込みを解除する。
+  if (urlParam || fragmentParam) {
+    c4mFromRelayUri.value =
+      authorizationTokenBase64.value !== "" &&
+      extractC4mBase64(url.value) === authorizationTokenBase64.value;
+  }
+
+  // プリセットでは CAT が固定する既定名が優先される。Custom は同じ CAT が他の名前も
+  // 許可するため、共有した名前を復元し、選択できる方向を customTrackSelection で絞る。
+  const audioTrackNameParam = params.get("audioTrackName");
+  if (audioTrackNameParam && (mode.value === "custom" || !audioTrackNameLocked.value)) {
+    audioTrackName.value = audioTrackNameParam;
+  }
+  const videoTrackNameParam = params.get("videoTrackName");
+  if (videoTrackNameParam && (mode.value === "custom" || !videoTrackNameLocked.value)) {
+    videoTrackName.value = videoTrackNameParam;
   }
 }

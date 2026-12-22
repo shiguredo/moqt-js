@@ -13,6 +13,7 @@ import type {
   MediaSubscriberCatalog,
 } from "moqt-js";
 import type { PanelHttpVersion } from "../utils/httpVersion";
+import type { TrackKind } from "../utils/customTracks";
 import type { StatusType, TrackEndState } from "../types";
 import type { DecoderWrapper } from "../utils/DecoderWrapper";
 import type { AudioDecoderWrapper } from "../../../src/codec/AudioDecoder.ts";
@@ -116,6 +117,10 @@ export interface PublishedSubscription {
 export interface SubscriberInstance {
   // props として親から渡される識別子。再描画駆動には使わないため signal 不要。
   id: string;
+  // Custom は接続と接続設定を親が管理し、各 Namespace は自身の購読だけを解除する。
+  readonly sharedSession: boolean;
+  // 別の種類の購読が後から確立しても、選択した種類の失敗を Status に残す。
+  readonly customTrackErrors: Map<TrackKind | "catalog", string>;
   session: Signal<Session | null>;
   // SETUP 時に確定した namespace。購読を後から始めても接続先を選び直さない。
   connectedNamespace: Signal<string[] | null>;
@@ -352,9 +357,14 @@ export interface SubscriberInstance {
 /**
  * 新しい Subscriber インスタンスを作成する
  */
-export function createSubscriberInstance(id: string): SubscriberInstance {
+export function createSubscriberInstance(
+  id: string,
+  options: { sharedSession?: boolean } = {},
+): SubscriberInstance {
   return {
     id,
+    sharedSession: options.sharedSession ?? false,
+    customTrackErrors: new Map(),
     session: signal<Session | null>(null),
     connectedNamespace: signal<string[] | null>(null),
     subscriber: signal<Subscriber | null>(null),
@@ -501,12 +511,15 @@ function defaultSubscriberIdGenerator(): string {
  * WebTransport セッションと VideoDecoder がリークするのを防ぐため、
  * `generateUniqueSubscriberId` で既存 ID との衝突を回避する。
  */
-export function addSubscriber(): string {
+export function addSubscriber(options: { sharedSession?: boolean } = {}): string {
   const existingIds = new Set(subscriberInstances.value.keys());
   const id = generateUniqueSubscriberId(existingIds, defaultSubscriberIdGenerator);
-  const instance = createSubscriberInstance(id);
+  const instance = createSubscriberInstance(id, options);
   // 共有リンクで開いた page では、URL の購読ごとの選択を Subscriber が作られる順に使う
-  instance.candidateSelection.value = takeInitialSubscriberCandidateSelection();
+  // Custom は接続先を親が選ぶため、ここでは個別の候補を消費しない。
+  if (!instance.sharedSession) {
+    instance.candidateSelection.value = takeInitialSubscriberCandidateSelection();
+  }
   const newMap = new Map(subscriberInstances.value);
   newMap.set(id, instance);
   subscriberInstances.value = newMap;
@@ -592,10 +605,15 @@ export const subscriberIds = computed(() => {
  * 購読が確立しているか
  *
  * 映像トラックの購読があれば確立している。映像トラックの無い catalog では音声トラック
- * だけを購読するため、音声トラックの購読があるときも確立しているとみなす
+ * だけを購読するため、音声トラックの購読があるときも確立しているとみなす。
+ * Custom では event timeline だけを購読することもある。
  */
 export function hasEstablishedSubscription(instance: SubscriberInstance): boolean {
-  return instance.subscriber.value !== null || instance.audioSubscriber.value !== null;
+  return (
+    instance.subscriber.value !== null ||
+    instance.audioSubscriber.value !== null ||
+    (instance.sharedSession && instance.eventSubscriber.value !== null)
+  );
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { signal } from "@preact/signals";
-import { useId } from "preact/hooks";
+import { useId, useState } from "preact/hooks";
 import { isAudioFrameSourceAvailable } from "moqt-js";
 import * as settings from "../signals/connectionSettings";
 import * as pub from "../signals/publisher";
@@ -702,7 +702,14 @@ function ShakaPlayerPresetHelp() {
 }
 
 /** 役割のまとまりの中の 1 節。背景と余白で隣の節と分ける */
-function SettingsCard({ children }: { children: ComponentChildren }) {
+function SettingsCard({
+  children,
+  visible = true,
+}: {
+  children: ComponentChildren;
+  visible?: boolean;
+}) {
+  if (!visible) return null;
   return <div class="rounded-lg bg-white px-4 py-4">{children}</div>;
 }
 
@@ -736,67 +743,28 @@ function copyableMoqtUri(): string {
   return settings.url.value;
 }
 
-export function ConnectionSettings() {
-  // 設定の欄の開け閉め (見出しの行と、閉じている間の要約の行で切り替える)
+function SettingsChevron({ open }: { open: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      class={`w-4 h-4 text-slate-400 transition-transform ${open ? "rotate-90" : ""}`}
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+    >
+      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+    </svg>
+  );
+}
+
+/** プリセットでは接続と配信の設定をまとめて開閉し、閉じたら要約を表示する。 */
+function ConnectionSettingsHeader({ contentId }: { contentId: string }) {
   const open = isConnectionSettingsOpen.value;
-  const contentId = useId();
-  // 表示モード。隠す設定の節と要約の項目をこれで決める
-  const currentMode = settings.mode.value;
-  const summaryItems = buildConnectionSummary(currentMode);
+  const summaryItems = buildConnectionSummary(settings.mode.value);
   const summaryText = summaryItems.map((item) => `${item.label}: ${item.value}`).join(" | ");
-  // 映像の入力がカメラのときだけ、カメラデバイスの選択を操作できる
-  const cameraSelected = settings.videoSource.value === "camera";
-  // 音声の入力がマイクのときだけ、デバイスの選択と音声処理を操作できる
-  const microphoneSelected = settings.audioSource.value === "microphone";
-  // Tracks カードに出す、catalog に載せる予定。配信を始めるまで確定しない要素
-  // (カメラとマイクの許可、AudioEncoder の対応) は含めない
-  const videoAdvertisement = resolveVideoAdvertisement(settings.videoSource.value);
-  const audioAdvertisement = resolveAudioAdvertisement(
-    settings.audioSource.value,
-    isAudioFrameSourceAvailable(),
-  );
-  const videoAdvertisementText = formatTrackAdvertisement(videoAdvertisement);
-  const audioAdvertisementText = formatTrackAdvertisement(audioAdvertisement);
-  // Tracks カードに出す catalog の宣言。下の Audio / Video / Catalog カードの設定から、
-  // 配信で送る catalog と同じ関数 (buildPublisherTrackDeclarations) で組み立てる。
-  // 音声の形式だけは、実際に取れた値が分かっていればそちらを使う
-  // (utils/publishTracks.ts の resolveDeclarationAudioFormat)
-  const declaredAudioFormat = audioAdvertisement.advertised
-    ? resolveDeclarationAudioFormat(pub.audioFormat.value, {
-        sampleRate: settings.audioSampleRate.value,
-        channels: settings.audioChannels.value,
-      })
-    : null;
-  const trackDeclarations = buildPublisherTrackDeclarations(
-    buildPublisherCatalogOptionsFromSettings(declaredAudioFormat),
-  );
-  // 広告するトラックの名前だけを検証する。配信しないトラックの名前は catalog に出ないため、
-  // 空でも同名でも配信の内容は変わらない (配信前の検証と同じ規則。utils/publishTracks.ts)
-  const trackNameProblem = resolveTrackNameProblem([
-    ...(audioAdvertisement.advertised ? [settings.audioTrackName.value] : []),
-    ...(videoAdvertisement.advertised ? [settings.videoTrackName.value] : []),
-  ]);
-  // 登録済みの候補の件数。MOQT URI 欄の隣のボタンから管理モーダルを開く
-  const candidateCount = settings.serverUrlCandidates.value.length;
-  // 候補プールを接続に使っているか。使っていないときは欄の値が接続先になる
-  const poolEnabled = settings.serverUrlPoolEnabled.value;
-  const moqtUriReadOnly = poolEnabled || settings.settingsDisabled.value;
-  const copyMoqtUri = copyableMoqtUri();
-  const namespaceReadOnly = settings.namespaceLocked.value || settings.settingsDisabled.value;
 
   return (
-    <div class="bg-white rounded-xl shadow-sm p-5 mb-6">
-      {showServerUrlCandidates.value && (
-        <ServerUrlCandidatesModal
-          onClose={() => {
-            showServerUrlCandidates.value = false;
-          }}
-        />
-      )}
-      <MoqtHelpModal />
-      <LocHelpModal />
-      <MsfHelpModal />
-      <C4mHelpModal />
+    <>
       <h2
         class={`text-lg font-semibold text-slate-700 flex items-center gap-2 ${open ? "mb-4" : ""}`}
       >
@@ -810,21 +778,7 @@ export function ConnectionSettings() {
           title={open ? "Hide connection settings" : "Show connection settings"}
           class="flex-1 min-w-0 flex items-center gap-2 text-left hover:text-slate-900"
         >
-          {/* 開け閉めの印。開いている間は下を向く */}
-          <svg
-            aria-hidden="true"
-            class={`w-4 h-4 text-slate-400 transition-transform ${open ? "rotate-90" : ""}`}
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M9 5l7 7-7 7"
-            />
-          </svg>
+          <SettingsChevron open={open} />
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -841,66 +795,8 @@ export function ConnectionSettings() {
           </svg>
           Connection Settings
         </button>
-        <div class="flex items-center gap-2">
-          <button
-            onClick={() => (showMoqtHelp.value = true)}
-            class="px-2 py-0.5 text-xs font-medium bg-green-100 text-green-700 rounded-full hover:bg-green-200 transition-colors flex items-center gap-1"
-          >
-            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            MOQT
-          </button>
-          <button
-            onClick={() => (showLocHelp.value = true)}
-            class="px-2 py-0.5 text-xs font-medium bg-blue-100 text-blue-700 rounded-full hover:bg-blue-200 transition-colors flex items-center gap-1"
-          >
-            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            LOC
-          </button>
-          <button
-            onClick={() => (showMsfHelp.value = true)}
-            class="px-2 py-0.5 text-xs font-medium bg-purple-100 text-purple-700 rounded-full hover:bg-purple-200 transition-colors flex items-center gap-1"
-          >
-            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            MSF
-          </button>
-          <button
-            onClick={() => (showC4mHelp.value = true)}
-            class="px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-700 rounded-full hover:bg-amber-200 transition-colors flex items-center gap-1"
-          >
-            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            C4M
-          </button>
-        </div>
+        <ConnectionHelpButtons />
       </h2>
-      {/* 閉じている間は、接続先と配信の設定の要約を 1 行で出す。押すと開く */}
       {!open && (
         <button
           type="button"
@@ -920,77 +816,204 @@ export function ConnectionSettings() {
           ))}
         </button>
       )}
-      {/* 設定の節。閉じている間は隠す (入力は signal に結び付いているため、値は変わらない) */}
+    </>
+  );
+}
+
+function ConnectionHelpButtons() {
+  return (
+    <div class="flex items-center gap-2">
+      <button
+        onClick={() => (showMoqtHelp.value = true)}
+        class="px-2 py-0.5 text-xs font-medium bg-green-100 text-green-700 rounded-full hover:bg-green-200 transition-colors flex items-center gap-1"
+      >
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+          />
+        </svg>
+        MOQT
+      </button>
+      <button
+        onClick={() => (showLocHelp.value = true)}
+        class="px-2 py-0.5 text-xs font-medium bg-blue-100 text-blue-700 rounded-full hover:bg-blue-200 transition-colors flex items-center gap-1"
+      >
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+          />
+        </svg>
+        LOC
+      </button>
+      <button
+        onClick={() => (showMsfHelp.value = true)}
+        class="px-2 py-0.5 text-xs font-medium bg-purple-100 text-purple-700 rounded-full hover:bg-purple-200 transition-colors flex items-center gap-1"
+      >
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+          />
+        </svg>
+        MSF
+      </button>
+      <button
+        onClick={() => (showC4mHelp.value = true)}
+        class="px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-700 rounded-full hover:bg-amber-200 transition-colors flex items-center gap-1"
+      >
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+          />
+        </svg>
+        C4M
+      </button>
+    </div>
+  );
+}
+
+/** 候補の選択、入力時の fragment の取り込み、コピー時の接続先の解決は全モード共通。 */
+function MoqtUriField({ compact = false }: { compact?: boolean }) {
+  const candidateCount = settings.serverUrlCandidates.value.length;
+  const poolEnabled = settings.serverUrlPoolEnabled.value;
+  const moqtUriReadOnly = poolEnabled || settings.settingsDisabled.value;
+  const copyMoqtUri = copyableMoqtUri();
+  return (
+    <div class={compact ? "min-w-0 flex-1 sm:flex sm:items-center sm:gap-6" : "lg:col-span-3"}>
+      <label
+        for="url"
+        class={
+          compact
+            ? "block shrink-0 font-semibold text-slate-700 mb-1 sm:mb-0"
+            : "block text-sm font-medium text-slate-600 mb-1"
+        }
+      >
+        MOQT URI
+        {/* 候補プールを接続に使っている間は、欄の値は接続に使われない。行の高さが
+            変わらないよう、注記は欄の下ではなく見出しに短く添える */}
+        {poolEnabled && (
+          <span
+            class="ml-1 text-xs font-normal text-slate-400"
+            title="The connection target is chosen from the MOQT URI candidates"
+            data-testid="moqt-uri-pool-note"
+          >
+            (from the candidates)
+          </span>
+        )}
+      </label>
+      {/* MOQT URI 欄。候補プールを使っていないときは、入力した URI が接続先になる
+          (1 回だけ使う経路を最短にするため、登録は要らない)。プールを使っている
+          ときは接続のたびに候補から選ぶため、欄は読み取り専用にする */}
+      <div class={compact ? "flex min-w-0 flex-1 flex-wrap gap-2 sm:min-h-10" : "flex gap-2"}>
+        <input
+          type="text"
+          id="url"
+          data-testid="moqt-uri"
+          autocomplete="off"
+          spellcheck={false}
+          value={settings.moqtUriDisplayValue.value}
+          readOnly={moqtUriReadOnly}
+          onInput={(e) => {
+            // MOQT URI の fragment を URI Fragment 欄へ映し、c4m の取り込みと
+            // msf fragment の namespace の固定もここで行う
+            settings.applyRelayUriInput(e.currentTarget.value);
+          }}
+          placeholder={
+            poolEnabled ? "No MOQT URI candidate registered" : "moqt://relay.example.com/"
+          }
+          title={
+            poolEnabled
+              ? "The connection target is chosen from the MOQT URI candidates"
+              : "Paste a MOQT URI to use it as the connection target"
+          }
+          class={`${compact ? "basis-full sm:basis-0 sm:grow" : "flex-1"} min-w-0 px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors text-sm read-only:bg-slate-100 read-only:text-slate-500`}
+        />
+        <CopyButton value={copyMoqtUri} testId="copy-moqt-uri" label="MOQT URI" />
+        {/* 候補の管理を開くボタン。複数の relay を使い分けるときだけ候補に登録する
+            (1 回だけの接続は欄への入力で足りる) */}
+        <button
+          type="button"
+          data-testid="moqt-uri-candidates-open"
+          onClick={() => {
+            showServerUrlCandidates.value = true;
+          }}
+          disabled={settings.settingsDisabled.value}
+          aria-haspopup="dialog"
+          title="Manage the MOQT URI candidates"
+          class={`shrink-0 whitespace-nowrap px-3 py-2 text-sm border rounded-lg transition-colors disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed ${
+            poolEnabled
+              ? "border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100"
+              : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          Candidates
+          {candidateCount > 0 && (
+            <span class="ml-1 text-xs text-slate-500">({candidateCount})</span>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ConnectionSettings() {
+  // Custom は接続先を常に表示し、詳細の開閉をプリセットの保存値から独立させる。
+  const custom = settings.mode.value === "custom";
+  const [moreSettingsOpen, setMoreSettingsOpen] = useState(false);
+  const open = custom ? moreSettingsOpen : isConnectionSettingsOpen.value;
+  const contentId = useId();
+  const namespaceReadOnly = settings.namespaceLocked.value || settings.settingsDisabled.value;
+
+  return (
+    <div class={`bg-white rounded-xl shadow-sm ${custom ? "px-5 py-4 mb-4.5" : "p-5 mb-6"}`}>
+      {showServerUrlCandidates.value && (
+        <ServerUrlCandidatesModal
+          onClose={() => {
+            showServerUrlCandidates.value = false;
+          }}
+        />
+      )}
+      <MoqtHelpModal />
+      <LocHelpModal />
+      <MsfHelpModal />
+      <C4mHelpModal />
+      {custom ? (
+        <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:gap-5">
+          <MoqtUriField compact />
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={contentId}
+            onClick={() => setMoreSettingsOpen(!open)}
+            data-testid="connection-settings-toggle"
+            class="flex items-center gap-2 text-sm text-slate-600 hover:text-slate-900 lg:border-l lg:border-slate-200 lg:pl-4"
+          >
+            <SettingsChevron open={open} />
+            More settings
+          </button>
+        </div>
+      ) : (
+        <ConnectionSettingsHeader contentId={contentId} />
+      )}
       <div id={contentId} hidden={!open} data-testid="connection-settings-content">
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
-          {/* MOQT URI は接続先そのもので、長い URL を貼り付ける欄のため広く取る */}
-          <div class="lg:col-span-3">
-            <label for="url" class="block text-sm font-medium text-slate-600 mb-1">
-              MOQT URI
-              {/* 候補プールを接続に使っている間は、欄の値は接続に使われない。行の高さが
-                  変わらないよう、注記は欄の下ではなく見出しに短く添える */}
-              {poolEnabled && (
-                <span
-                  class="ml-1 text-xs font-normal text-slate-400"
-                  title="The connection target is chosen from the MOQT URI candidates"
-                  data-testid="moqt-uri-pool-note"
-                >
-                  (from the candidates)
-                </span>
-              )}
-            </label>
-            {/* MOQT URI 欄。候補プールを使っていないときは、入力した URI が接続先になる
-                (1 回だけ使う経路を最短にするため、登録は要らない)。プールを使っている
-                ときは接続のたびに候補から選ぶため、欄は読み取り専用にする */}
-            <div class="flex gap-2">
-              <input
-                type="text"
-                id="url"
-                data-testid="moqt-uri"
-                autocomplete="off"
-                spellcheck={false}
-                value={settings.moqtUriDisplayValue.value}
-                readOnly={moqtUriReadOnly}
-                onInput={(e) => {
-                  // MOQT URI の fragment を URI Fragment 欄へ映し、c4m の取り込みと
-                  // msf fragment の namespace の固定もここで行う
-                  settings.applyRelayUriInput(e.currentTarget.value);
-                }}
-                placeholder={
-                  poolEnabled ? "No MOQT URI candidate registered" : "moqt://relay.example.com/"
-                }
-                title={
-                  poolEnabled
-                    ? "The connection target is chosen from the MOQT URI candidates"
-                    : "Paste a MOQT URI to use it as the connection target"
-                }
-                class="min-w-0 flex-1 px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors text-sm read-only:bg-slate-100 read-only:text-slate-500"
-              />
-              <CopyButton value={copyMoqtUri} testId="copy-moqt-uri" label="MOQT URI" />
-              {/* 候補の管理を開くボタン。複数の relay を使い分けるときだけ候補に登録する
-                  (1 回だけの接続は欄への入力で足りる) */}
-              <button
-                type="button"
-                data-testid="moqt-uri-candidates-open"
-                onClick={() => {
-                  showServerUrlCandidates.value = true;
-                }}
-                disabled={settings.settingsDisabled.value}
-                aria-haspopup="dialog"
-                title="Manage the MOQT URI candidates"
-                class={`shrink-0 whitespace-nowrap px-3 py-2 text-sm border rounded-lg transition-colors disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed ${
-                  poolEnabled
-                    ? "border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100"
-                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                Candidates
-                {candidateCount > 0 && (
-                  <span class="ml-1 text-xs text-slate-500">({candidateCount})</span>
-                )}
-              </button>
-            </div>
+        {custom && (
+          <div class="my-4">
+            <ConnectionHelpButtons />
           </div>
+        )}
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
+          {!custom && <MoqtUriField />}
           <div class="lg:col-span-2">
             <label for="certificateHash" class="block text-sm font-medium text-slate-600 mb-1">
               Certificate Hash (Base64)
@@ -1007,45 +1030,45 @@ export function ConnectionSettings() {
               class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed text-sm"
             />
           </div>
-        </div>
-        {/* Track Namespace は接続先の特定に使うため、URI Fragment より左に置く */}
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 mt-4">
-          <div class="lg:col-span-2">
-            <label for="namespace" class="block text-sm font-medium text-slate-600 mb-1">
-              Track Namespace
-              <span class="text-xs text-slate-400 ml-1">
-                {settings.namespaceLocked.value
-                  ? "(fixed by the msf fragment)"
-                  : "(fields joined by -)"}
-              </span>
-            </label>
-            {/* msf fragment が namespace を指定している間は編集できない (認可された
-                namespace から外れないようにする) */}
-            <div class="flex gap-2">
-              <input
-                type="text"
-                id="namespace"
-                data-testid="namespace"
-                placeholder="e.g. moqt-devtools-a1B2c3D4e5F6g7H8"
-                value={settings.namespace.value}
-                onInput={(e) => (settings.namespace.value = e.currentTarget.value)}
-                readOnly={namespaceReadOnly}
-                class="min-w-0 flex-1 px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors read-only:bg-slate-100 read-only:text-slate-500"
-              />
-              <CopyButton
-                value={settings.namespace.value}
-                testId="copy-namespace"
-                label="Track Namespace"
-              />
+          {/* Custom は Track Selection で種類と方向ごとに指定するため、共通欄は置かない。 */}
+          {!custom && (
+            <div class="lg:col-span-2">
+              <label for="namespace" class="block text-sm font-medium text-slate-600 mb-1">
+                Track Namespace
+                <span class="text-xs text-slate-400 ml-1">
+                  {settings.namespaceLocked.value
+                    ? "(fixed by the msf fragment)"
+                    : "(fields joined by -)"}
+                </span>
+              </label>
+              {/* msf fragment が namespace を指定している間は編集できない (認可された
+                  namespace から外れないようにする) */}
+              <div class="flex gap-2">
+                <input
+                  type="text"
+                  id="namespace"
+                  data-testid="namespace"
+                  placeholder="e.g. moqt-devtools-a1B2c3D4e5F6g7H8"
+                  value={settings.namespace.value}
+                  onInput={(e) => (settings.namespace.value = e.currentTarget.value)}
+                  readOnly={namespaceReadOnly}
+                  class="min-w-0 flex-1 px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors read-only:bg-slate-100 read-only:text-slate-500"
+                />
+                <CopyButton
+                  value={settings.namespace.value}
+                  testId="copy-namespace"
+                  label="Track Namespace"
+                />
+              </div>
+              {/* 接続に使えない値は、理由 (読めない位置と文字、予約 namespace、フィールド数) を
+                  そのまま出す。配信 / 購読の開始は requireConnectNamespace が同じ理由で拒否する */}
+              {settings.namespaceProblem.value !== null && (
+                <p class="mt-1 text-xs text-red-600" data-testid="namespace-warning">
+                  {settings.namespaceProblem.value}
+                </p>
+              )}
             </div>
-            {/* 接続に使えない値は、理由 (読めない位置と文字、予約 namespace、フィールド数) を
-                そのまま出す。配信 / 購読の開始は requireConnectNamespace が同じ理由で拒否する */}
-            {settings.namespaceProblem.value !== null && (
-              <p class="mt-1 text-xs text-red-600" data-testid="namespace-warning">
-                {settings.namespaceProblem.value}
-              </p>
-            )}
-          </div>
+          )}
           <div class="lg:col-span-3">
             <label for="fragment" class="block text-sm font-medium text-slate-600 mb-1">
               URI Fragment
@@ -1221,21 +1244,154 @@ export function ConnectionSettings() {
             Video and audio, for both the encoder and the decoder
           </p>
         </div>
+        {!custom && <TrackOptions />}
+      </div>
+    </div>
+  );
+}
 
-        {/* Publisher。subscriber モードでは配信しないので出さない */}
-        {currentMode !== "subscriber" && (
+/** 共通の名前空間に配信するプリセット向けに、広告予定と catalog の宣言を組み立てる。 */
+function buildTrackPreview() {
+  // 配信開始まで確定しないカメラとマイクの許可や AudioEncoder の対応は含めない。
+  const videoAdvertisement = resolveVideoAdvertisement(settings.videoSource.value);
+  const audioAdvertisement = resolveAudioAdvertisement(
+    settings.audioSource.value,
+    isAudioFrameSourceAvailable(),
+  );
+  // 配信で送る catalog と同じ関数で組み立てる。音声の形式は実測値があれば優先する。
+  const declaredAudioFormat = audioAdvertisement.advertised
+    ? resolveDeclarationAudioFormat(pub.audioFormat.value, {
+        sampleRate: settings.audioSampleRate.value,
+        channels: settings.audioChannels.value,
+      })
+    : null;
+  const trackDeclarations = buildPublisherTrackDeclarations(
+    buildPublisherCatalogOptionsFromSettings(declaredAudioFormat),
+  );
+  // 配信しないトラックの名前は catalog に出ないため、広告する名前だけを検証する。
+  const trackNameProblem = resolveTrackNameProblem([
+    ...(audioAdvertisement.advertised ? [settings.audioTrackName.value] : []),
+    ...(videoAdvertisement.advertised ? [settings.videoTrackName.value] : []),
+  ]);
+  return {
+    videoAdvertisementText: formatTrackAdvertisement(videoAdvertisement),
+    audioAdvertisementText: formatTrackAdvertisement(audioAdvertisement),
+    trackDeclarations,
+    trackNameProblem,
+  };
+}
+
+/** プリセットでは役割に応じて全種類、Custom では選択した種類の設定だけを表示する。 */
+function visibleTracks(direction: "publish" | "subscribe") {
+  const mode = settings.mode.value;
+  const enabled = direction === "publish" ? mode !== "subscriber" : mode !== "publisher";
+  const tracks = mode === "custom" ? settings.customTrackSelection.value.tracks : null;
+  const audio = tracks ? tracks.audio[direction] : enabled;
+  const video = tracks ? tracks.video[direction] : enabled;
+  const events = tracks ? tracks.events[direction] : enabled;
+  return { audio, video, events, media: audio || video, any: audio || video || events };
+}
+
+/** CAT の制限でチェックできない場合も、既定名以外を入力して再判定できるようにする。 */
+function TrackNameInput({
+  kind,
+  customDisabled,
+}: {
+  kind: "audio" | "video";
+  customDisabled?: boolean;
+}) {
+  const audio = kind === "audio";
+  const name = audio ? settings.audioTrackName : settings.videoTrackName;
+  const selection = customDisabled === undefined ? undefined : settings.customTrackSelection.value;
+  const choices = selection?.names?.[kind];
+  const locked = selection
+    ? choices?.length === 1 && choices[0] === name.value
+    : audio
+      ? settings.audioTrackNameLocked.value
+      : settings.videoTrackNameLocked.value;
+  const invalid =
+    selection && !selection.allowed[kind].publish && !selection.allowed[kind].subscribe;
+  const id = `${kind}TrackName`;
+  const disabled = customDisabled ?? settings.settingsDisabled.value;
+  const inputClass = `w-full px-3 py-2 mb-3 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed ${locked ? "bg-slate-100 text-slate-500" : "bg-white"}`;
+  return (
+    <>
+      <label for={id} class="block text-xs text-slate-500 mb-1">
+        {selection && (audio ? "Audio " : "Video ")}Track Name
+        {locked && <span class="text-slate-400 ml-1">(fixed by c4m)</span>}
+        {invalid && <span class="text-amber-700 ml-1">(not allowed by CAT)</span>}
+      </label>
+      {choices && !locked ? (
+        <select
+          id={id}
+          data-testid={`${kind}-track-name`}
+          class={inputClass}
+          disabled={disabled || choices.length === 0}
+          value={choices.includes(name.value) ? name.value : ""}
+          onChange={(e) => (name.value = e.currentTarget.value)}
+        >
+          <option value="" disabled>
+            {choices.length > 0 ? "Select a track name" : "None"}
+          </option>
+          {choices.map((choice) => (
+            <option key={choice} value={choice}>
+              {choice}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          id={id}
+          data-testid={`${kind}-track-name`}
+          class={inputClass}
+          disabled={disabled}
+          type="text"
+          value={name.value}
+          onInput={(e) => (name.value = e.currentTarget.value)}
+          readOnly={locked}
+          aria-invalid={invalid}
+        />
+      )}
+    </>
+  );
+}
+
+/** プリセットでは接続設定、Custom では Session の下に置くトラックの設定。 */
+export function TrackOptions({ tracksDisabled = false }: { tracksDisabled?: boolean }) {
+  const custom = settings.mode.value === "custom";
+  const restricted = custom && settings.customTrackSelection.value.names !== undefined;
+  const publish = visibleTracks("publish");
+  const subscribe = visibleTracks("subscribe");
+  const cameraSelected = settings.videoSource.value === "camera";
+  const microphoneSelected = settings.audioSource.value === "microphone";
+  // Custom では名前空間ごとに catalog が異なる。共通の宣言や広告予定は表示しない。
+  const preview = publish.any && !custom ? buildTrackPreview() : null;
+
+  if (restricted || publish.any || subscribe.any) {
+    return (
+      <>
+        {restricted && (
+          <div class="grid gap-x-4 sm:grid-cols-2">
+            {(["audio", "video"] as const).map((kind) => (
+              <div key={kind}>
+                <TrackNameInput kind={kind} customDisabled={tracksDisabled} />
+              </div>
+            ))}
+          </div>
+        )}
+        {publish.any && (
           <RoleSettings title="Publisher" tone="publisher">
             <div class="space-y-4">
               <SettingsCard>
                 <SettingsSubsection title="Tracks">
-                  <ShakaPlayerPresetSelect />
+                  {!custom && <ShakaPlayerPresetSelect />}
                 </SettingsSubsection>
-                <ShakaPlayerPresetHelp />
+                {!custom && <ShakaPlayerPresetHelp />}
                 {/* Publisher がメディアトラックを送るときの Object packaging
                     (draft-ietf-moq-msf-02 §5.2.4)。LOCMAF は
                     draft-einarsson-moq-locmaf-02 §5 が CMSF catalog 向けに追加した値。
                     音声と映像の両方に効く設定なので、Tracks カードの先頭に置く */}
-                <div class="mb-4 max-w-sm">
+                <div class="mb-4 max-w-sm" hidden={!publish.media}>
                   <label for="packaging" class="block text-xs text-slate-500 mb-1">
                     Packaging
                   </label>
@@ -1273,38 +1429,24 @@ export function ConnectionSettings() {
                     ため、選択欄の下に行で出す (components/TrackDeclaration.tsx) */}
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
                   {/* 音声トラック。画面の並びは Audio → Video で揃える */}
-                  <div class="rounded border border-slate-200 px-3 py-3">
+                  <div class="rounded border border-slate-200 px-3 py-3" hidden={!publish.audio}>
                     <h5 class="text-xs font-semibold text-slate-600 mb-2">Audio</h5>
-                    <div class="flex gap-2 text-xs mb-1">
-                      <span class="w-32 shrink-0 text-slate-500">Advertised</span>
-                      <span class="font-medium text-slate-700" data-testid="audio-track-advertised">
-                        {audioAdvertisementText}
-                      </span>
-                    </div>
+                    {preview && (
+                      <div class="flex gap-2 text-xs mb-1">
+                        <span class="w-32 shrink-0 text-slate-500">Advertised</span>
+                        <span
+                          class="font-medium text-slate-700"
+                          data-testid="audio-track-advertised"
+                        >
+                          {preview.audioAdvertisementText}
+                        </span>
+                      </div>
+                    )}
                     <div class="flex gap-2 text-xs mb-3">
                       <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">audio</span>
                     </div>
-                    <label for="audioTrackName" class="block text-xs text-slate-500 mb-1">
-                      Track Name
-                      {settings.audioTrackNameLocked.value && (
-                        <span class="text-slate-400 ml-1">(fixed by c4m)</span>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      id="audioTrackName"
-                      data-testid="audio-track-name"
-                      value={settings.audioTrackName.value}
-                      onInput={(e) => (settings.audioTrackName.value = e.currentTarget.value)}
-                      readOnly={settings.audioTrackNameLocked.value}
-                      disabled={settings.settingsDisabled.value}
-                      class={`w-full px-3 py-2 mb-3 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed ${
-                        settings.audioTrackNameLocked.value
-                          ? "bg-slate-100 text-slate-500"
-                          : "bg-white"
-                      }`}
-                    />
+                    {!restricted && <TrackNameInput kind="audio" />}
                     <label for="audioCodec" class="block text-xs text-slate-500 mb-1">
                       Codec
                     </label>
@@ -1337,45 +1479,33 @@ export function ConnectionSettings() {
                     </select>
                     {/* 下の Audio カードの Bitrate / Sample Rate / Channels から決まる
                         catalog の値。設定を変えるとここが追随する */}
-                    <TrackDeclaration
-                      track={trackDeclarations.audio}
-                      controlKeys={MEDIA_TRACK_CONTROL_KEYS}
-                      testIdPrefix="audio-track"
-                    />
+                    {preview && (
+                      <TrackDeclaration
+                        track={preview.trackDeclarations.audio}
+                        controlKeys={MEDIA_TRACK_CONTROL_KEYS}
+                        testIdPrefix="audio-track"
+                      />
+                    )}
                   </div>
                   {/* 映像トラック */}
-                  <div class="rounded border border-slate-200 px-3 py-3">
+                  <div class="rounded border border-slate-200 px-3 py-3" hidden={!publish.video}>
                     <h5 class="text-xs font-semibold text-slate-600 mb-2">Video</h5>
-                    <div class="flex gap-2 text-xs mb-1">
-                      <span class="w-32 shrink-0 text-slate-500">Advertised</span>
-                      <span class="font-medium text-slate-700" data-testid="video-track-advertised">
-                        {videoAdvertisementText}
-                      </span>
-                    </div>
+                    {preview && (
+                      <div class="flex gap-2 text-xs mb-1">
+                        <span class="w-32 shrink-0 text-slate-500">Advertised</span>
+                        <span
+                          class="font-medium text-slate-700"
+                          data-testid="video-track-advertised"
+                        >
+                          {preview.videoAdvertisementText}
+                        </span>
+                      </div>
+                    )}
                     <div class="flex gap-2 text-xs mb-3">
                       <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">video</span>
                     </div>
-                    <label for="videoTrackName" class="block text-xs text-slate-500 mb-1">
-                      Track Name
-                      {settings.videoTrackNameLocked.value && (
-                        <span class="text-slate-400 ml-1">(fixed by c4m)</span>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      id="videoTrackName"
-                      data-testid="video-track-name"
-                      value={settings.videoTrackName.value}
-                      onInput={(e) => (settings.videoTrackName.value = e.currentTarget.value)}
-                      readOnly={settings.videoTrackNameLocked.value}
-                      disabled={settings.settingsDisabled.value}
-                      class={`w-full px-3 py-2 mb-3 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed ${
-                        settings.videoTrackNameLocked.value
-                          ? "bg-slate-100 text-slate-500"
-                          : "bg-white"
-                      }`}
-                    />
+                    {!restricted && <TrackNameInput kind="video" />}
                     <label for="videoCodec" class="block text-xs text-slate-500 mb-1">
                       Codec
                     </label>
@@ -1395,22 +1525,31 @@ export function ConnectionSettings() {
                     </select>
                     {/* 下の Video カードの Resolution / Frame Rate / Bitrate から決まる
                         catalog の値。設定を変えるとここが追随する */}
-                    <TrackDeclaration
-                      track={trackDeclarations.video}
-                      controlKeys={MEDIA_TRACK_CONTROL_KEYS}
-                      testIdPrefix="video-track"
-                    />
+                    {preview && (
+                      <TrackDeclaration
+                        track={preview.trackDeclarations.video}
+                        controlKeys={MEDIA_TRACK_CONTROL_KEYS}
+                        testIdPrefix="video-track"
+                      />
+                    )}
                   </div>
                   {/* event timeline トラック。audio / video 以外のデータを流す例で、
                       トラック名と eventType は devtools の取り決めで固定 */}
-                  <div class="rounded border border-slate-200 px-3 py-3">
-                    <h5 class="text-xs font-semibold text-slate-600 mb-2">Event</h5>
-                    <div class="flex gap-2 text-xs mb-1">
-                      <span class="w-32 shrink-0 text-slate-500">Advertised</span>
-                      <span class="font-medium text-slate-700" data-testid="event-track-advertised">
-                        Yes
-                      </span>
-                    </div>
+                  <div class="rounded border border-slate-200 px-3 py-3" hidden={!publish.events}>
+                    <h5 class="text-xs font-semibold text-slate-600 mb-2">
+                      {custom ? "Events" : "Event"}
+                    </h5>
+                    {preview && (
+                      <div class="flex gap-2 text-xs mb-1">
+                        <span class="w-32 shrink-0 text-slate-500">Advertised</span>
+                        <span
+                          class="font-medium text-slate-700"
+                          data-testid="event-track-advertised"
+                        >
+                          Yes
+                        </span>
+                      </div>
+                    )}
                     <div class="flex gap-2 text-xs mb-3">
                       <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">eventtimeline</span>
@@ -1431,13 +1570,15 @@ export function ConnectionSettings() {
                       readOnly
                       class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-slate-100 text-slate-500"
                     />
-                    {/* 常に広告するトラック。depends は上の audio / video のトラック名で、
+                    {/* プリセットでは常に広告する。depends は上の audio / video のトラック名で、
                         映像や音声を広告しないときはその名前が消える */}
-                    <TrackDeclaration
-                      track={trackDeclarations.event}
-                      controlKeys={EVENT_TRACK_CONTROL_KEYS}
-                      testIdPrefix="event-track"
-                    />
+                    {preview && (
+                      <TrackDeclaration
+                        track={preview.trackDeclarations.event}
+                        controlKeys={EVENT_TRACK_CONTROL_KEYS}
+                        testIdPrefix="event-track"
+                      />
+                    )}
                     {/* 圧縮を外した場合は MSF_COMPRESSION を付けず、無圧縮の JSON を送る */}
                     <label
                       class="mt-3 flex items-center gap-2 cursor-pointer"
@@ -1459,13 +1600,13 @@ export function ConnectionSettings() {
                 </div>
                 {/* 空名と同名は MSF §5.2.3 に反し、配信の開始時に拒否される。
                     入力の途中で出さず、問題がある間だけ出す */}
-                {trackNameProblem !== null && (
+                {preview && preview.trackNameProblem !== null && (
                   <p class="mt-3 text-xs text-red-600" data-testid="tracks-name-warning">
-                    {TRACK_NAME_PROBLEM_LABELS[trackNameProblem]}
+                    {TRACK_NAME_PROBLEM_LABELS[preview.trackNameProblem]}
                   </p>
                 )}
               </SettingsCard>
-              <SettingsCard>
+              <SettingsCard visible={publish.audio}>
                 <SettingsSubsection title="Audio" />
                 <div class="grid grid-cols-2 md:grid-cols-5 gap-4">
                   <div>
@@ -1488,8 +1629,9 @@ export function ConnectionSettings() {
                       disabled={settings.settingsDisabled.value}
                       class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
                     >
+                      {/* Custom では Track Selection で配信の有無を決める。 */}
                       {settings.AUDIO_SOURCES.map((value) => (
-                        <option key={value} value={value}>
+                        <option key={value} value={value} disabled={custom && value === "none"}>
                           {AUDIO_SOURCE_LABELS[value]}
                         </option>
                       ))}
@@ -1636,7 +1778,7 @@ export function ConnectionSettings() {
                   ))}
                 </div>
               </SettingsCard>
-              <SettingsCard>
+              <SettingsCard visible={publish.video}>
                 <SettingsSubsection title="Video" />
                 <div class="grid grid-cols-2 md:grid-cols-5 gap-4">
                   <div>
@@ -1660,7 +1802,7 @@ export function ConnectionSettings() {
                       class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
                     >
                       {settings.VIDEO_SOURCES.map((value) => (
-                        <option key={value} value={value}>
+                        <option key={value} value={value} disabled={custom && value === "none"}>
                           {VIDEO_SOURCE_LABELS[value]}
                         </option>
                       ))}
@@ -1784,7 +1926,7 @@ export function ConnectionSettings() {
               </SettingsCard>
               {/* 音声と映像の両方の track に同じ値を載せる catalog の宣言。トラックごとの
                   設定ではないため、Video / Audio カードとは分ける */}
-              <SettingsCard>
+              <SettingsCard visible={publish.media}>
                 <SettingsSubsection title="Catalog" />
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {/* draft-ietf-moq-msf-02 §5.2.9 (targetLatency) / §5.2.12 (renderGroup):
@@ -1881,8 +2023,7 @@ export function ConnectionSettings() {
           </RoleSettings>
         )}
 
-        {/* Subscriber。publisher モードでは購読しないので出さない */}
-        {currentMode !== "publisher" && (
+        {subscribe.any && (
           <RoleSettings title="Subscriber" tone="subscriber">
             <div class="space-y-4">
               <SettingsCard>
@@ -1913,7 +2054,7 @@ export function ConnectionSettings() {
                   </div>
                 </div>
               </SettingsCard>
-              <SettingsCard>
+              <SettingsCard visible={subscribe.audio}>
                 <SettingsSubsection title="Audio" />
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                   {/* 再生先。購読中でも切り替えられるように、接続中でも操作できる */}
@@ -1951,34 +2092,36 @@ export function ConnectionSettings() {
                   </div>
                 </div>
               </SettingsCard>
-              <SettingsCard>
-                <SettingsSubsection title="Video" />
+              <SettingsCard visible={subscribe.media}>
+                <SettingsSubsection title={custom ? "Playback" : "Video"} />
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                   {/* 映像の表示時刻。音声の再生先とは別の節にする */}
-                  <div class="flex flex-col lg:col-span-2">
-                    <span class="block text-xs text-slate-500 mb-2">Jitter Buffer</span>
-                    <label
-                      for="jitterBufferEnabled"
-                      class="flex items-center gap-2 min-h-9 cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        id="jitterBufferEnabled"
-                        data-testid="settings-jitter-buffer"
-                        checked={settings.jitterBufferEnabled.value}
-                        onChange={(e) =>
-                          (settings.jitterBufferEnabled.value = e.currentTarget.checked)
-                        }
-                        disabled={settings.settingsDisabled.value}
-                        class="rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
-                      />
-                      <span class="text-sm text-slate-600">Play video at LOC TIMESTAMP</span>
-                    </label>
-                  </div>
+                  {subscribe.video && (
+                    <div class="flex flex-col lg:col-span-2">
+                      <span class="block text-xs text-slate-500 mb-2">Jitter Buffer</span>
+                      <label
+                        for="jitterBufferEnabled"
+                        class="flex items-center gap-2 min-h-9 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          id="jitterBufferEnabled"
+                          data-testid="settings-jitter-buffer"
+                          checked={settings.jitterBufferEnabled.value}
+                          onChange={(e) =>
+                            (settings.jitterBufferEnabled.value = e.currentTarget.checked)
+                          }
+                          disabled={settings.settingsDisabled.value}
+                          class="rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
+                        />
+                        <span class="text-sm text-slate-600">Play video at LOC TIMESTAMP</span>
+                      </label>
+                    </div>
+                  )}
                   {/* 復号前の再生遅延。接続中も変更できるよう settingsDisabled にしない */}
                   <div class="flex flex-col lg:col-span-2">
                     <label for="preDecodeDelayMs" class="block text-xs text-slate-500 mb-2">
-                      Playback Delay (Audio + Video)
+                      {custom ? "Playback Delay" : "Playback Delay (Audio + Video)"}
                     </label>
                     <select
                       id="preDecodeDelayMs"
@@ -2006,8 +2149,12 @@ export function ConnectionSettings() {
             Publisher / Subscriber の設定の後、接続設定の一番下に置く。設定の実装は
             ClearKeySettings に置く。content key はメモリ上だけで保持し、ログ、エラー、
             共有 URL には載せない */}
-        <ClearKeySettings />
-      </div>
-    </div>
-  );
+        {(publish.media || subscribe.media) && (
+          <ClearKeySettings publisherMode={publish.media} subscriberMode={subscribe.media} />
+        )}
+      </>
+    );
+  }
+
+  return <p class="mt-4 text-sm text-slate-500">Select a track to see its options.</p>;
 }

@@ -1,5 +1,6 @@
 import { buildLabel } from "./buildInfo";
 import { ConnectionSettings } from "./components/ConnectionSettings";
+import { CustomSession } from "./components/CustomSession";
 import { ModeSubtitle } from "./components/ModeSubtitle";
 import { PublisherPanel } from "./components/PublisherPanel";
 import { SubscriberPanel } from "./components/SubscriberPanel";
@@ -36,7 +37,7 @@ export function App() {
   const debugPanelOpen = isDebugPanelOpen.value;
   const currentMode = mode.value;
   const { buttonText: copyButtonText, copy: copyUrlToClipboard } = useCopyUrlButton(() =>
-    buildCopyUrlQueryString(collectSubscriberCandidateSelections()),
+    buildCopyUrlQueryString(currentMode === "custom" ? [] : collectSubscriberCandidateSelections()),
   );
 
   return (
@@ -132,44 +133,50 @@ export function App() {
           {/* Connection Settings */}
           <ConnectionSettings />
 
-          {/* Main Content。パネルを開いて本文が狭くなるときは 1 列にする
+          {currentMode === "custom" ? (
+            <CustomSession />
+          ) : (
+            <>
+              {/* Main Content。パネルを開いて本文が狭くなるときは 1 列にする
               (2 列のままだと入力欄がはみ出す) */}
-          <div
-            class={`grid grid-cols-1 gap-6 ${debugPanelOpen ? "2xl:grid-cols-2" : "lg:grid-cols-2"}`}
-          >
-            {/* Publisher Panel。subscriber モードでは表示しない */}
-            {currentMode !== "subscriber" && <PublisherPanel />}
-
-            {/* Subscriber Panels。publisher モードでは Subscriber を 1 つも作らないため表示しない */}
-            {currentMode !== "publisher" &&
-              subscriberIdList.map((id) => (
-                <SubscriberPanel
-                  key={id}
-                  subscriberId={id}
-                  canRemove={subscriberIdList.length > 1}
-                  onRemove={() => sub.removeSubscriber(id)}
-                />
-              ))}
-          </div>
-
-          {/* Add Subscriber ボタン。publisher モードでは表示しない */}
-          {currentMode !== "publisher" && (
-            <div class="mt-6 flex justify-center">
-              <button
-                onClick={handleAddSubscriber}
-                class="px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white font-medium rounded-xl shadow-lg transition-all flex items-center gap-2"
+              <div
+                class={`grid grid-cols-1 gap-6 ${debugPanelOpen ? "2xl:grid-cols-2" : "lg:grid-cols-2"}`}
               >
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M12 4v16m8-8H4"
-                  />
-                </svg>
-                Add Subscriber
-              </button>
-            </div>
+                {/* Publisher Panel。subscriber モードでは表示しない */}
+                {currentMode !== "subscriber" && <PublisherPanel />}
+
+                {/* Subscriber Panels。publisher モードでは Subscriber を 1 つも作らないため表示しない */}
+                {currentMode !== "publisher" &&
+                  subscriberIdList.map((id) => (
+                    <SubscriberPanel
+                      key={id}
+                      subscriberId={id}
+                      canRemove={subscriberIdList.length > 1}
+                      onRemove={() => sub.removeSubscriber(id)}
+                    />
+                  ))}
+              </div>
+
+              {/* Add Subscriber ボタン。publisher モードでは表示しない */}
+              {currentMode !== "publisher" && (
+                <div class="mt-6 flex justify-center">
+                  <button
+                    onClick={handleAddSubscriber}
+                    class="px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white font-medium rounded-xl shadow-lg transition-all flex items-center gap-2"
+                  >
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="2"
+                        d="M12 4v16m8-8H4"
+                      />
+                    </svg>
+                    Add Subscriber
+                  </button>
+                </div>
+              )}
+            </>
           )}
 
           {/* Footer */}
