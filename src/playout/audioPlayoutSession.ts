@@ -387,7 +387,7 @@ export class AudioPlayoutSession {
   private lastDrainPositionMs = 0;
   private nextRepairId = 1;
   private draining = false;
-  // 音声のみは固定の深さを使う。共有の推定値と実際の適用値を計器で混同しない。
+  // 共有の推定値と、実際に使った予約の深さを計器で混同しない。
   private readonly minDelayMs: number;
   private targetDelayValueMs: number;
 
@@ -407,6 +407,53 @@ export class AudioPlayoutSession {
     });
     this.clock = new AudioClockBridge();
     this.catchUp = new AudioReceiveCatchUp();
+  }
+
+  /** 時計の観測を済ませた音を予約する。実際に投入した長さの確定は PCM の加工後に行う。 */
+  scheduleAudio(
+    request: Pick<
+      AudioPlayoutRequest,
+      "timeline" | "useTimeline" | "enforceTarget" | "timestampKind"
+    >,
+    { arrivalMs, targetMs, durationSeconds }: PlayoutTiming,
+    contextNowSeconds: number,
+    mediaTimestamp: number | null,
+  ): AudioPlayoutDecision {
+    const targetStartSeconds = targetMs === null ? null : this.clock.toAudioSeconds(targetMs);
+    // AudioContext の時計は出力バッファの分だけ進んでいる。到着基準の遅れは今の currentTime
+    // ではなく、到着した時点で聞こえていた位置から数える。
+    const arrivalSeconds = this.clock.toAudioSeconds(arrivalMs) ?? contextNowSeconds;
+    const playoutDelaySeconds =
+      Math.max(request.timeline.playoutDelayMs ?? this.minDelayMs, this.minDelayMs) / 1_000;
+    // 映像と揃えるときの代替予算は、時計のずれを長い待ちに変えないよう上限を設ける。
+    // 音声単独なら、映像との時刻差を含まない反復遅着の推定で深さを決められる。
+    const adaptiveArrival =
+      request.useTimeline &&
+      !request.enforceTarget &&
+      request.timestampKind === "wallClock" &&
+      mediaTimestamp !== null;
+    const arrivalDelaySeconds = request.enforceTarget
+      ? arrivalPlayoutDelaySeconds(playoutDelaySeconds, this.minDelayMs)
+      : (adaptiveArrival ? request.timeline.audioOnlyDelayMs : this.minDelayMs) / 1_000;
+    const enforceTarget = request.enforceTarget && targetStartSeconds !== null;
+    this.targetDelayValueMs = (enforceTarget ? playoutDelaySeconds : arrivalDelaySeconds) * 1_000;
+    return this.playout.schedule(contextNowSeconds, mediaTimestamp, durationSeconds, {
+      targetStartSeconds,
+      holdCompression:
+        (enforceTarget || adaptiveArrival) && request.timeline.awaitingAudioBurstRepeat,
+      // 低遅延の指定より大きい不感帯で、停止後の余分な待ちを固定しない。
+      // 学習が揃う前も指定下限の半分までとし、5 ms 未満の常時加工は避ける。
+      stretchMinSeconds: request.timeline.compressionDeadbandSeconds(
+        Math.min(AUDIO_PLAYOUT_STRETCH_MIN_SECONDS, Math.max(0.005, this.minDelayMs / 2_000)),
+      ),
+      arrivalSeconds,
+      enforceTarget,
+      delaySeconds: playoutDelaySeconds,
+      arrivalDelaySeconds,
+      bufferedJitterSeconds: adaptiveArrival ? request.timeline.bufferedAudioJitterMs / 1_000 : 0,
+      presentationDelaySeconds:
+        (request.timeline.presentationExtraDelayMs ?? this.minDelayMs) / 1_000,
+    });
   }
 
   /**
@@ -522,51 +569,13 @@ export class AudioPlayoutSession {
         wallClockTimestamp === null
           ? null
           : request.timeline.presentationPerformanceMs("audio", wallClockTimestamp);
-      const targetStartSeconds = targetMs === null ? null : this.clock.toAudioSeconds(targetMs);
       // 予約に使う今の時刻 (`AudioContext.currentTime`)。鳴り始める時刻を performance 軸へ
       // 換算するときの基準にも使う
       const contextNowSeconds = context.currentTime;
-      // 到着した音が「まだ鳴っていない位置」(`AudioContext.currentTime` の秒)。AudioContext の
-      // 時計は、既に出力のバッファへ積まれた分だけ実際に鳴る位置より先に進む。到着基準の
-      // 遅れをこれではなく今 (currentTime) から数えると、実際に鳴るのは「到着 + 遅れ +
-      // バッファの分」になる (実測では 100 ms の目標に対して 195.5 ms 鳴っていた)
-      const arrivalSeconds = this.clock.toAudioSeconds(arrivalMs) ?? contextNowSeconds;
-      // 音声を観測していないとき (壁時計の TIMESTAMP を持たない / Track の TIMESCALE を
-      // 使う) は共有の再生遅延に下限が入らないため、ここで下限を必ず適用する
-      const playoutDelaySeconds =
-        Math.max(request.timeline.playoutDelayMs ?? this.minDelayMs, this.minDelayMs) / 1_000;
-      // 音声だけの購読では、共有の推定値によって常時の待ちを増やさず、
-      // 到着基準の深さを音声だけの予算内へ収める。
-      const arrivalDelaySeconds = request.enforceTarget
-        ? arrivalPlayoutDelaySeconds(playoutDelaySeconds, this.minDelayMs)
-        : this.minDelayMs / 1000;
-      this.targetDelayValueMs =
-        (targetStartSeconds !== null && request.enforceTarget
-          ? playoutDelaySeconds
-          : arrivalDelaySeconds) * 1000;
       // 対応が曖昧なラベルから、到着順の予約に新たな穴を作らない。
       const mediaTimestamp = request.ambiguousTimestamp ? null : mediaTimestampMicroseconds;
-      const decision = this.playout.schedule(contextNowSeconds, mediaTimestamp, durationSeconds, {
-        targetStartSeconds,
-        holdCompression: request.timeline.awaitingAudioBurstRepeat,
-        // 低遅延の指定より大きい不感帯で、停止後の余分な待ちを固定しない。
-        // 学習が揃う前も指定下限の半分までとし、5 ms 未満の常時加工は避ける。
-        stretchMinSeconds: request.timeline.compressionDeadbandSeconds(
-          Math.min(AUDIO_PLAYOUT_STRETCH_MIN_SECONDS, Math.max(0.005, this.minDelayMs / 2000)),
-        ),
-        // 到着した音がまだ鳴っていない位置。到着基準の遅れはここから数える
-        arrivalSeconds,
-        // 揃える相手がいて、目標の開始時刻を決められたときだけ目標を守る。決められなかった
-        // ときは到着基準になり、`enforceTarget` の値によらず結果は同じである
-        enforceTarget: request.enforceTarget && targetStartSeconds !== null,
-        delaySeconds: playoutDelaySeconds,
-        // 目標を使えないとき (到着基準) の再生の遅れ。共有の時間軸が学習した値は、
-        // TIMESTAMP が壁時計からずれているトラックではそのずれの分だけ大きく育つため、
-        // 上限で切った小さな値を使う。音声だけの購読は設定した下限を使う
-        arrivalDelaySeconds,
-        presentationDelaySeconds:
-          (request.timeline.presentationExtraDelayMs ?? this.minDelayMs) / 1_000,
-      });
+      const timing = { arrivalMs, targetMs, durationSeconds };
+      const decision = this.scheduleAudio(request, timing, contextNowSeconds, mediaTimestamp);
       if (decision.kind === "drop") {
         // 鳴らさなかった音を、理由と長さと一緒に数える。累積のカウンタ (`playoutDrops`) は
         // 件数しか持たず、何ミリ秒分の音が鳴らなかったかが分からない
@@ -581,7 +590,7 @@ export class AudioPlayoutSession {
         return { status: "dropped", rebased: false, reason: "backlog", catchUpStarted };
       }
       // 鳴らすと決めたが、鳴らし始める前に失敗したら数える (catch 句)
-      planned = { arrivalMs, targetMs, durationSeconds };
+      planned = timing;
       // 時間圧縮・補間・フェードを行い、実際に鳴らすバッファを予約する
       this.presentationTimeline = request.timeline;
       const playResult = this.playSound(

@@ -28,6 +28,26 @@ function feed(
   return untilIndex;
 }
 
+test("目の前の遅着分は前の区間をまたいで測り、一括到着の途中でも音ごとに減る", () => {
+  const estimator = new AudioJitterEstimator(500);
+  assert.equal(estimator.currentJitterMs, 0);
+  // 正常な音の直後、次の区間の先頭に 3 フレームがまとめて遅れてくる。
+  estimator.observe(0, LEVEL_MS, true);
+  estimator.observe(440, LEVEL_MS, true);
+  estimator.observe(520, LEVEL_MS + 60, true);
+  assert.equal(estimator.currentJitterMs, 60);
+  estimator.observe(520, LEVEL_MS + 40, false);
+  assert.equal(estimator.currentJitterMs, 40);
+  estimator.observe(520, LEVEL_MS, false);
+  assert.equal(estimator.currentJitterMs, 0);
+  // 長い無着時間の後やリセット後は、古い区間の水準を引かない。
+  estimator.observe(2_000, LEVEL_MS + 300, true);
+  assert.equal(estimator.currentJitterMs, 0);
+  estimator.observe(2_040, LEVEL_MS + 320, true);
+  estimator.reset();
+  assert.equal(estimator.currentJitterMs, 0);
+});
+
 test("遅着が止まっても約 30 秒は覚えており、十分に経てば忘れる", () => {
   const estimator = new AudioJitterEstimator(500);
   let index = feed(estimator, 0, 60, 60);

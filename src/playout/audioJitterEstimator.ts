@@ -163,6 +163,12 @@ export class AudioJitterEstimator {
     return this.lastBurst !== null && this.pendingBurst !== null;
   }
 
+  /** 区間の最大値ではなく、最後に届いた音が通常の水準から遅れた分 (ミリ秒)。 */
+  get currentJitterMs(): number {
+    if (this.open === null || this.previousOffsetMs === null) return 0;
+    return this.previousOffsetMs - this.baselineMs(this.open);
+  }
+
   /** 区間境界をまたいでも、遅れた先頭とそれに追いつく後続を 1 回だけ数える。 */
   private observeBurst(atMs: number, offsetMs: number, regular: boolean): void {
     if (atMs < this.previousAtMs) {
@@ -269,19 +275,15 @@ export class AudioJitterEstimator {
     this.lastTargetMs = null;
   }
 
-  /**
-   * 区間の最大の遅れ (ミリ秒)。通常の周期の出力がまだ無いか、吸収できない大きさなら null
-   *
-   * 直前の区間の最小値も起点に含める。遅着が区間の境界をまたいでも、遅れる前の水準から
-   * 測るためである。
-   */
+  /** 区間をまたいだ遅着も、遅れる前の水準から測る。予算と個々の音で同じ起点を使う。 */
+  private baselineMs(interval: OpenInterval): number {
+    return Math.min(interval.minOffsetMs, this.previousMinOffsetMs ?? interval.minOffsetMs);
+  }
+
+  /** 区間の最大の遅れ (ミリ秒)。通常の周期の出力がまだ無いか、吸収できない大きさなら null */
   private jitterOf(interval: OpenInterval): number | null {
     if (interval.maxOffsetMs === null) return null;
-    const baselineMs = Math.min(
-      interval.minOffsetMs,
-      this.previousMinOffsetMs ?? interval.minOffsetMs,
-    );
-    const jitterMs = interval.maxOffsetMs - baselineMs;
+    const jitterMs = interval.maxOffsetMs - this.baselineMs(interval);
     return jitterMs <= this.maxJitterMs ? jitterMs : null;
   }
 

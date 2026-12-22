@@ -13,9 +13,9 @@
  * - 表示の遅れ: トラックごとの jitter buffer の遅延 (ミリ秒)。経路の揺らぎから求める
  *   - 音声と映像の揺らぎは直近 2 秒の百分位で求める。映像は揺らぎそのものを使う
  *   - 音声は、繰り返す一時的な遅着を別の推定 (`AudioJitterEstimator`: 500 ms の区間ごとの
- *     最大値を約 30 秒覚える) でも求め、大きい方に出力時計で測った先行量を足す。下限は
- *     50 ms。直近 2 秒の百分位だけでは 100 ms を超えず、繰り返す遅着があるときだけ超える
- *     (`updateAudioDelay`)
+ *     最大値を約 30 秒覚える) でも求める。音声単独ではこの推定に出力時計の先行量を足す
+ *     (`audioOnlyDelayMs`)。共有の時間軸では直近 2 秒の百分位と先行量の和も 100 ms を上限に
+ *     考慮し、大きい方を使う (`updateAudioDelay`)。いずれも既定の下限は 50 ms
  *   - 追いつき中と停滞後のまとめた復号を分布へ混ぜず、古い観測が消えたら必要値へ戻す
  * - A/V 同期: 基準を共有できるときは先行側を同じ表示時刻へ揃える。
  *   合わせる量は「基準の遅れ + 表示の遅れ」の差であり、直近の経路の遅れではない。
@@ -165,7 +165,7 @@ export const PLAYOUT_DISCONTINUITY_MS = 2_000;
 export const AUDIO_PLAYOUT_DELAY_FLOOR_MS = 50;
 
 /**
- * 音声を到着基準で並べるときの再生の遅れの上限 (ミリ秒)
+ * 映像と同期する音声を到着基準で並べるときの予算の上限 (ミリ秒)
  *
  * 音声の予約と、基準を共有できないときに映像を音声の到着基準へ合わせる処理で同じ上限を使う。
  * 時刻基準の自動予算でも、直近 2 秒の百分位だけで決まる分はこの値までにする
@@ -174,12 +174,12 @@ export const AUDIO_PLAYOUT_DELAY_FLOOR_MS = 50;
 export const AUDIO_PLAYOUT_ARRIVAL_DELAY_MS = 100;
 
 /**
- * 到着基準で並べるときの再生の遅れ (ミリ秒)
+ * 映像と同期する音声を到着基準で並べるときの予算 (ミリ秒)
  *
  * 学習した値 (`learnedDelayMs`) は経路の揺らぎを吸収するために必要である。ただし上限
  * (`AUDIO_PLAYOUT_ARRIVAL_DELAY_MS`) を超える分は使わない。TIMESTAMP が壁時計から
  * ずれているトラックでは、ずれそのものを揺らぎとして学習してしまうためである。下限は
- * 共有の時間軸と同じ `AUDIO_PLAYOUT_DELAY_FLOOR_MS` にする。
+ * 共有の時間軸と同じ設定値 (既定 `AUDIO_PLAYOUT_DELAY_FLOOR_MS`) にする。
  *
  * 呼び出し側 (音声を鳴らす時刻を決めるとき) と時間軸 (映像を合わせるとき) の両方がこの
  * 規則を使う。値がずれると A/V の合わせ先がずれる
@@ -799,6 +799,20 @@ export class PlayoutTimeline {
     );
   }
 
+  /**
+   * 音声単独の到着基準で確保する深さ。映像への同期分も、経路の水準の変化に反応する
+   * 短期の百分位も足さない。繰り返す遅着と出力の先行量だけを時刻基準と共有する。
+   */
+  get audioOnlyDelayMs(): number {
+    const peakMs = (this.audioPeakJitterMs ?? 0) + (this.audioOutputLeadMs ?? 0);
+    return Math.min(Math.max(this.audioMinDelayMs, peakMs), MAX_PLAYOUT_DELAY_MS);
+  }
+
+  /** 直近の遅着のうち、既に音声の予算に含めた分だけを到着基準の伸縮から除く。 */
+  get bufferedAudioJitterMs(): number {
+    return Math.min(this.audioPeakJitterMs ?? 0, this.audioPeakJitter.currentJitterMs);
+  }
+
   /** 実出力の時計から、今予約できる最早時刻までの先行量を記録する。 */
   observeAudioOutputLead(leadMs: number, wallClockMs: number): void {
     if (!Number.isFinite(leadMs) || !Number.isFinite(wallClockMs)) return;
@@ -874,11 +888,7 @@ export class PlayoutTimeline {
       (this.audioJitterMs ?? 0) + outputLeadMs,
       AUDIO_PLAYOUT_ARRIVAL_DELAY_MS,
     );
-    const peakMs = (this.audioPeakJitterMs ?? 0) + outputLeadMs;
-    this.streams.audio.delayMs = Math.min(
-      Math.max(recentMs, peakMs, this.audioMinDelayMs),
-      MAX_PLAYOUT_DELAY_MS,
-    );
+    this.streams.audio.delayMs = Math.max(recentMs, this.audioOnlyDelayMs);
   }
 
   /** 音声の待ちを増やす根拠と、共有の時間軸へ適用する予算。 */
@@ -935,7 +945,7 @@ export class PlayoutTimeline {
   /**
    * 音声の jitter buffer の遅延 (ミリ秒)。まだ観測していなければ null
    *
-   * 到着の揺らぎと、出力時計で測った先行量を足す (`updateAudioDelay`)。下限は 50 ms であり、
+   * 到着の揺らぎと、出力時計で測った先行量を足す (`updateAudioDelay`)。既定の下限は 50 ms であり、
    * 100 ms を超えるのは、繰り返す遅着と先行量の和がそれを求めるときだけである。
    * 過去の穴や時間圧縮を理由に、別の上限を広げない。
    *
@@ -1701,7 +1711,7 @@ export class PlayoutTimeline {
   }
 
   /**
-   * 音声を到着基準で並べるときの再生の遅れ (ミリ秒)。まだ観測していなければ null
+   * 映像を音声の到着基準へ合わせるときの再生の遅れ (ミリ秒)。まだ観測していなければ null
    *
    * 音声の TIMESTAMP が信用できないとき (基準を共有できないとき) に、映像を合わせる先の
    * 時刻である。有効な実出力時計による新鮮な予約の深さを使う。まだ実値が無い場合だけ

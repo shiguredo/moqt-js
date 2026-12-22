@@ -34,7 +34,9 @@
 例えば `audio: { context, destination: context.destination, minDelayMs: 10 }` と指定できる。
 同期する時間軸と音声の予約は同じ下限を使う。出力の先行量、到着の揺らぎ、
 同期のために必要な待ち時間は残るため、指定値以下の実遅延を保証する設定ではない。
-音声だけの再生はこの下限を到着基準の目標に使う。低い設定ほど到着の乱れへの余裕が減る。
+音声だけの再生でも、jitter buffer が有効で壁時計の TIMESTAMP を特定できるときは、
+繰り返す遅着の幅と出力の先行量を足し、設定した下限から最大 500 ms まで待ち時間を調整する。
+それ以外の音声単独再生は、設定した下限を到着基準の目標に使う。
 
 この低レイヤー API は復号済みフレームの投入と出力先の管理を利用者が行う。
 受信と復号を SDK に任せる場合は、高レベル API の `audio.output` / `video.output` でも
@@ -196,7 +198,7 @@ interface MediaPlayoutOptions {
   video?: MediaPlayoutVideoOptions | null;
   // 共有の時間軸 (jitter buffer) を使うか。既定は true。
   // false のときは TIMESTAMP の対応付けと表示時刻の決定をせず、届いた順に鳴らし / 表示する
-  // (音声は到着基準の 50 ms の予算で鳴らす。admit 用の入力記録と予約の計器は動く)
+  // (音声の予算は audio.minDelayMs、既定 50 ms。admit 用の入力記録と予約の計器は動く)
   jitterBuffer?: boolean;
   // catalog から解決した総遅延の目標 (エンコーダー入力から表示まで、ミリ秒)。既定は null。
   // 基準の遅れ (TIMESTAMP から復号の出力まで) を差し引いた分を待つ。
@@ -683,9 +685,11 @@ interface MediaPlayoutStats {
 短い欠落中は前の実音の値が残る場合がある。どちらも、スピーカーの音や画面の発光を測定した値ではない。
 
 `jitterMs`、`peakJitterMs`、`outputLeadMs` は観測が無ければ null であり、`targetMs` は実際に
-適用した自動予算である。A/V では `jitterMs` と `peakJitterMs` の大きい方に `outputLeadMs` を足す。
-`jitterMs` だけでは 100 ms を超えず、繰り返す遅着 (`peakJitterMs`) があるときだけ超える。音声だけの購読では `audio.minDelayMs` (既定 50 ms) にする。catalog の下限と同期の補償は別に
-`avSync.delays` で読み、実際の待ちとずれは `audio.timing` と併せて読む。
+適用した予算である。音声だけの自動調整では `peakJitterMs + outputLeadMs` と `audio.minDelayMs`
+の大きい方を使う。例えば繰り返す遅着の推定値が 70 ms、先行量が 34 ms、下限が 50 ms なら
+`targetMs` は 104 ms になる。A/V の時間軸では `jitterMs + outputLeadMs` も 100 ms を上限に
+考慮する。catalog の下限と同期の補償は別に `avSync.delays` で読み、実際の待ちとずれは
+`audio.timing` と併せて読む。
 
 ## 音声出力の準備
 
@@ -711,7 +715,8 @@ CSP でスクリプトの実行を制限する場合は、AudioWorklet のモジ
 `audio.audioDelay` を読む。
 
 `avSync.delays.audioDelay` は時間軸が推定した予算であり、`MediaPlayout` の `audio.delay` は
-その音声に適用した予算を持つ。音声だけの購読では後者の `targetMs` は `audio.minDelayMs` (既定 50 ms) になる。
+その音声に適用した予算を持つ。音声だけの購読では、直近 2 秒の揺らぎ (`jitterMs`) を観測しても
+`targetMs` の計算には使わない。時計の段差で一時的に大きくなるためである。
 両者とも `targetMs` に catalog の明示下限や同期の補償は含めず、実際の待ちは `audio.timing` と
 遅延の内訳を併せて読む。
 
