@@ -111,8 +111,8 @@ export function buildConnectionSettingsSnapshot(): ConnectionSettingsSnapshot {
     namespace:
       settings.mode.value === "custom"
         ? selectedCustomNamespaces(
-            settings.customTracks.value,
-            settings.namespaceLocked.value ? settings.namespace.value : null,
+            settings.customTrackSelection.value.tracks,
+            settings.customTrackSelection.value.fixedNamespace,
           )
         : settings.namespace.value,
     videoTrackName: settings.videoTrackName.value,

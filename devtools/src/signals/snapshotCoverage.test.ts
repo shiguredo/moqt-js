@@ -140,6 +140,9 @@ const CONNECTION_SETTINGS_COVERAGE: CoverageExpectation = {
     microphoneDevices: "選べる音声入力の一覧で、選んだ値は microphoneDeviceId として出す",
     audioOutputDevices: "選べる音声出力の一覧で、選んだ値は audioOutputDeviceId として出す",
     settingsDisabled: "他の接続が設定を使っている間の入力の状態で、設定の値ではない",
+    activeCustomTarget: "接続時に確定した Custom の名前空間と CAT。トークン情報は出力しない",
+    customTrackSelection:
+      "CAT による選択制限と有効な設定の導出値。選択した名前空間は namespace に出す",
     publishStop:
       "Stop Publish の止め方 (操作の仕方) で、購読の状態を表す統計ではない。送るメッセージは Debug パネルのログに出る",
     namespaceLocked:

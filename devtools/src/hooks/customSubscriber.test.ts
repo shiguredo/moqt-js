@@ -2,6 +2,9 @@ import { assert, test } from "vite-plus/test";
 import { createCatalog, type CatalogTrack } from "moqt-js";
 import { SubscriberImpl } from "../../../src/subscriber";
 import { createTestBidiSession } from "../../../src/testSupport/bidi";
+import { decodeC4mTokenInfo } from "../utils/c4m";
+import { buildCatWithTrackNames } from "../utils/c4mTestSupport";
+import { buildCustomPlan, emptyCustomTracks } from "../utils/customTracks";
 import * as settings from "../signals/connectionSettings";
 import * as sub from "../signals/subscriber";
 import {
@@ -63,6 +66,40 @@ test("Custom では同じ Catalog にある 3 種類のうち選択したトラ�
       }
     }
   }
+});
+
+test("Custom では Catalog 内の実名を CAT と照合してから各種類の先頭を選ぶ", async () => {
+  const cat = await buildCatWithTrackNames(["catalog", "audio", "camera-2", "events"]);
+  const claim = decodeC4mTokenInfo(cat)?.moqtClaim;
+  if (!claim) assert.fail("テスト用 CAT のクレームがない");
+  const access = { claim, audio: "audio", video: "video" };
+  const group = { namespace: ["15551", "spam"], audio: true, video: true, events: true, access };
+  // 最初に広告された camera-1 と mic-1、chat はいずれも選べない。
+  const catalog = createCatalog([audio, video, { ...video, name: "camera-2" }, events]);
+  const selected = resolveCustomSubscriberTracks(catalog, group);
+  assert.equal(selected.media?.video?.name, "camera-2");
+  assert.isUndefined(selected.media?.audio);
+  assert.isUndefined(selected.events);
+  assert.deepEqual(selected.missing, ["Audio", "Events"]);
+  assert.throws(
+    () => resolveCustomSubscriberTracks(catalog, { ...group, namespace: ["other"] }),
+    /CAT/,
+  );
+});
+
+test("Custom で CAT が許可する複数の非既定名から選んだ名前を購読する", async () => {
+  const cat = await buildCatWithTrackNames(["catalog", "camera-1", "camera-2"]);
+  const claim = decodeC4mTokenInfo(cat)?.moqtClaim;
+  if (!claim) assert.fail("テスト用 CAT のクレームがない");
+  const tracks = emptyCustomTracks();
+  tracks.video.subscribe = true;
+  const plan = buildCustomPlan(tracks, "15551-spam", { claim, audio: "audio", video: "camera-2" });
+  const group = plan.subscribe[0];
+  if (!group) assert.fail("映像の購読先がない");
+  const catalog = createCatalog([video, { ...video, name: "camera-2" }]);
+  assert.equal(resolveCustomSubscriberTracks(catalog, group).media?.video?.name, "camera-2");
+  // 指定したトラックがなければ、別の許可済みトラックに勝手に切り替えない。
+  assert.throws(() => resolveCustomSubscriberTracks(createCatalog([video]), group), /Video/);
 });
 
 test("Custom では Events だけの Catalog でも購読でき、広告されていない種類を区別する", () => {

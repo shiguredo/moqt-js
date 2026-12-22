@@ -1285,16 +1285,81 @@ function buildTrackPreview() {
 function visibleTracks(direction: "publish" | "subscribe") {
   const mode = settings.mode.value;
   const enabled = direction === "publish" ? mode !== "subscriber" : mode !== "publisher";
-  const tracks = mode === "custom" ? settings.customTracks.value : null;
+  const tracks = mode === "custom" ? settings.customTrackSelection.value.tracks : null;
   const audio = tracks ? tracks.audio[direction] : enabled;
   const video = tracks ? tracks.video[direction] : enabled;
   const events = tracks ? tracks.events[direction] : enabled;
   return { audio, video, events, media: audio || video, any: audio || video || events };
 }
 
+/** CAT の制限でチェックできない場合も、既定名以外を入力して再判定できるようにする。 */
+function TrackNameInput({
+  kind,
+  customDisabled,
+}: {
+  kind: "audio" | "video";
+  customDisabled?: boolean;
+}) {
+  const audio = kind === "audio";
+  const name = audio ? settings.audioTrackName : settings.videoTrackName;
+  const selection = customDisabled === undefined ? undefined : settings.customTrackSelection.value;
+  const choices = selection?.names?.[kind];
+  const locked = selection
+    ? choices?.length === 1 && choices[0] === name.value
+    : audio
+      ? settings.audioTrackNameLocked.value
+      : settings.videoTrackNameLocked.value;
+  const invalid =
+    selection && !selection.allowed[kind].publish && !selection.allowed[kind].subscribe;
+  const id = `${kind}TrackName`;
+  const disabled = customDisabled ?? settings.settingsDisabled.value;
+  const inputClass = `w-full px-3 py-2 mb-3 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed ${locked ? "bg-slate-100 text-slate-500" : "bg-white"}`;
+  return (
+    <>
+      <label for={id} class="block text-xs text-slate-500 mb-1">
+        {selection && (audio ? "Audio " : "Video ")}Track Name
+        {locked && <span class="text-slate-400 ml-1">(fixed by c4m)</span>}
+        {invalid && <span class="text-amber-700 ml-1">(not allowed by CAT)</span>}
+      </label>
+      {choices && !locked ? (
+        <select
+          id={id}
+          data-testid={`${kind}-track-name`}
+          class={inputClass}
+          disabled={disabled || choices.length === 0}
+          value={choices.includes(name.value) ? name.value : ""}
+          onChange={(e) => (name.value = e.currentTarget.value)}
+        >
+          <option value="" disabled>
+            {choices.length > 0 ? "Select a track name" : "None"}
+          </option>
+          {choices.map((choice) => (
+            <option key={choice} value={choice}>
+              {choice}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          id={id}
+          data-testid={`${kind}-track-name`}
+          class={inputClass}
+          disabled={disabled}
+          type="text"
+          value={name.value}
+          onInput={(e) => (name.value = e.currentTarget.value)}
+          readOnly={locked}
+          aria-invalid={invalid}
+        />
+      )}
+    </>
+  );
+}
+
 /** プリセットでは接続設定、Custom では Session の下に置くトラックの設定。 */
-export function TrackOptions() {
+export function TrackOptions({ tracksDisabled = false }: { tracksDisabled?: boolean }) {
   const custom = settings.mode.value === "custom";
+  const restricted = custom && settings.customTrackSelection.value.names !== undefined;
   const publish = visibleTracks("publish");
   const subscribe = visibleTracks("subscribe");
   const cameraSelected = settings.videoSource.value === "camera";
@@ -1302,9 +1367,18 @@ export function TrackOptions() {
   // Custom では名前空間ごとに catalog が異なる。共通の宣言や広告予定は表示しない。
   const preview = publish.any && !custom ? buildTrackPreview() : null;
 
-  if (publish.any || subscribe.any) {
+  if (restricted || publish.any || subscribe.any) {
     return (
       <>
+        {restricted && (
+          <div class="grid gap-x-4 sm:grid-cols-2">
+            {(["audio", "video"] as const).map((kind) => (
+              <div key={kind}>
+                <TrackNameInput kind={kind} customDisabled={tracksDisabled} />
+              </div>
+            ))}
+          </div>
+        )}
         {publish.any && (
           <RoleSettings title="Publisher" tone="publisher">
             <div class="space-y-4">
@@ -1372,26 +1446,7 @@ export function TrackOptions() {
                       <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">audio</span>
                     </div>
-                    <label for="audioTrackName" class="block text-xs text-slate-500 mb-1">
-                      Track Name
-                      {settings.audioTrackNameLocked.value && (
-                        <span class="text-slate-400 ml-1">(fixed by c4m)</span>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      id="audioTrackName"
-                      data-testid="audio-track-name"
-                      value={settings.audioTrackName.value}
-                      onInput={(e) => (settings.audioTrackName.value = e.currentTarget.value)}
-                      readOnly={settings.audioTrackNameLocked.value}
-                      disabled={settings.settingsDisabled.value}
-                      class={`w-full px-3 py-2 mb-3 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed ${
-                        settings.audioTrackNameLocked.value
-                          ? "bg-slate-100 text-slate-500"
-                          : "bg-white"
-                      }`}
-                    />
+                    {!restricted && <TrackNameInput kind="audio" />}
                     <label for="audioCodec" class="block text-xs text-slate-500 mb-1">
                       Codec
                     </label>
@@ -1450,26 +1505,7 @@ export function TrackOptions() {
                       <span class="w-32 shrink-0 text-slate-500">Role</span>
                       <span class="font-mono text-slate-700">video</span>
                     </div>
-                    <label for="videoTrackName" class="block text-xs text-slate-500 mb-1">
-                      Track Name
-                      {settings.videoTrackNameLocked.value && (
-                        <span class="text-slate-400 ml-1">(fixed by c4m)</span>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      id="videoTrackName"
-                      data-testid="video-track-name"
-                      value={settings.videoTrackName.value}
-                      onInput={(e) => (settings.videoTrackName.value = e.currentTarget.value)}
-                      readOnly={settings.videoTrackNameLocked.value}
-                      disabled={settings.settingsDisabled.value}
-                      class={`w-full px-3 py-2 mb-3 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-colors disabled:bg-slate-100 disabled:cursor-not-allowed ${
-                        settings.videoTrackNameLocked.value
-                          ? "bg-slate-100 text-slate-500"
-                          : "bg-white"
-                      }`}
-                    />
+                    {!restricted && <TrackNameInput kind="video" />}
                     <label for="videoCodec" class="block text-xs text-slate-500 mb-1">
                       Codec
                     </label>

@@ -112,7 +112,7 @@ import {
 } from "../utils/publishTracks";
 import { browserIsChromium, resolvePanelHttpVersion } from "../utils/httpVersion";
 import { publishAuthorizationTokenOptions } from "../utils/trackAuthorization";
-import type { CustomTrackGroup } from "../utils/customTracks";
+import { catAllowsTrack, type CustomTrackGroup } from "../utils/customTracks";
 import * as settings from "../signals/connectionSettings";
 import * as pub from "../signals/publisher";
 import * as sub from "../signals/subscriber";
@@ -4063,7 +4063,9 @@ export function usePublisher() {
       );
       signal.throwIfAborted();
     }
-    for (const { namespace } of groups) {
+    for (const { namespace, access } of groups) {
+      // トラックの PUBLISH ができても、名前空間の告知には別の許可が必要。
+      if (access && !catAllowsTrack(access.claim, "PublishNamespace", namespace, "")) continue;
       const announcement = new PublisherNamespaceAnnouncement();
       signal.addEventListener("abort", () => announcement.dispose(), { once: true });
       await announcement.start({

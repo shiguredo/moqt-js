@@ -257,8 +257,9 @@ function namesFor(row: TrackRow, fixed: string | null): string[] {
 
 function Media({ controls }: { controls: SessionControls }) {
   const empty = useMemo(createEmptyMeters, []);
-  const { audio, video, events } = settings.customTracks.value;
-  const { fixedNamespace, receivers } = controls;
+  const { tracks, fixedNamespace } = settings.customTrackSelection.value;
+  const { audio, video, events } = tracks;
+  const { receivers } = controls;
   const videos = namesFor(video, fixedNamespace);
   return (
     <div class="space-y-4 p-5">
@@ -301,9 +302,12 @@ function Media({ controls }: { controls: SessionControls }) {
 
 const sections = ["Track options", "Catalog", "Statistics"] as const;
 
-function SessionDetails({ receivers }: { receivers: CustomReceiver[] }) {
+function SessionDetails({ controls }: { controls: SessionControls }) {
+  const { receivers, tracksDisabled } = controls;
   const [open, setOpen] = useState<string | null>(null);
-  const publishing = Object.values(settings.customTracks.value).some((row) => row.publish);
+  const publishing = Object.values(settings.customTrackSelection.value.tracks).some(
+    (row) => row.publish,
+  );
   return (
     <div class="border-t border-slate-200 px-5 py-3.5">
       <div class="flex flex-wrap gap-x-8 gap-y-3">
@@ -329,7 +333,7 @@ function SessionDetails({ receivers }: { receivers: CustomReceiver[] }) {
       </div>
       {open === "Track options" && (
         <div class="mt-4 space-y-4">
-          <TrackOptions />
+          <TrackOptions tracksDisabled={tracksDisabled} />
         </div>
       )}
       {open === "Catalog" && (
@@ -469,8 +473,6 @@ export function CustomSession() {
   return (
     <>
       <CustomTrackSelection
-        tracks={settings.customTracks.value}
-        fixedNamespace={controls.fixedNamespace}
         disabled={controls.tracksDisabled}
         onChange={controls.handleChangeTracks}
       />
@@ -496,7 +498,7 @@ export function CustomSession() {
             Select tracks to publish or subscribe to.
           </p>
         )}
-        <SessionDetails receivers={controls.receivers} />
+        <SessionDetails controls={controls} />
       </section>
     </>
   );

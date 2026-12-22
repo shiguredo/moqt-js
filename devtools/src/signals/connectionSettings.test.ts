@@ -815,6 +815,9 @@ test("Custom に切り替えると、配信しない指定は Source ではな�
 });
 
 test("Custom の共有 URL は配信先と複数の購読先を種類ごとに復元し、他のモードには渡さない", () => {
+  // このテストは CAT による制限も MSF による名前空間の固定もない状態で往復する。
+  resetAuthorizationTokenSettings();
+  resetMsfFragmentSettings();
   try {
     initFromUrl(
       "mode=custom&publishVideo=alice&subscribeVideo=alice&subscribeVideo=bob&subscribeEvents=",

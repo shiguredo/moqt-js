@@ -161,6 +161,7 @@ import {
 } from "./subscriberLocmaf";
 import { parseClearKeyEntries, type ClearKeyEntry } from "../utils/clearKey";
 import {
+  catAllowsTrack,
   type CustomTrackGroup,
   type TrackKind,
   TRACK_KINDS,
@@ -300,9 +301,26 @@ export function resolveCustomSubscriberTracks(
   catalog: MediaSubscriberCatalog,
   group: CustomTrackGroup,
 ): SelectedTracks & { missing: string[] } {
-  const audio = group.audio ? resolveAudioTrack(catalog) : undefined;
-  const video = group.video ? getVideoTracks<MediaSubscriberTrack>(catalog)[0] : undefined;
-  const events = group.events ? resolveEventTimelineTrack(catalog) : undefined;
+  // CAT は種類でなく実名を指定する。先頭が対象外でも後続の候補を捨てない。
+  const { access, namespace } = group;
+  const claim = access?.claim;
+  const allowed = (kind: "audio" | "video" | "events", track: MediaSubscriberTrack) => {
+    if (!access) return true;
+    // 既定名のときは Catalog が示す種類を使う。別名を選んだときはその名前に限定する。
+    if (kind !== "events" && access[kind] !== kind && access[kind] !== track.name) return false;
+    return catAllowsTrack(access.claim, "Subscribe", namespace, track.name);
+  };
+  const audio = group.audio
+    ? getAudioTracks<MediaSubscriberTrack>(catalog).find((track) => allowed("audio", track))
+    : undefined;
+  const video = group.video
+    ? getVideoTracks<MediaSubscriberTrack>(catalog).find((track) => allowed("video", track))
+    : undefined;
+  const events = group.events
+    ? catalog.tracks.find(
+        (track) => track.packaging === "eventtimeline" && allowed("events", track),
+      )
+    : undefined;
   const selected = { audio, video, events };
   const missing = TRACK_KINDS.filter((kind) => group[kind] && !selected[kind]).map(
     (kind) => TRACK_LABELS[kind],
@@ -314,7 +332,10 @@ export function resolveCustomSubscriberTracks(
     return { media: { video, audio }, events, missing };
   }
   if (events !== undefined) return { media: null, events, missing };
-  throw new Error(`No selected tracks in catalog: ${missing.join(", ")}`);
+  const reason = claim
+    ? "No selected tracks allowed by CAT in catalog"
+    : "No selected tracks in catalog";
+  throw new Error(`${reason}: ${missing.join(", ")}`);
 }
 
 /** プリセットと Custom で、Catalog を受け取った後の購読対象を決める。 */
@@ -328,7 +349,7 @@ function selectSubscriptionTracks(
     if (selected.missing.length > 0) {
       instance.customTrackErrors.set(
         "catalog",
-        `Missing from catalog: ${selected.missing.join(", ")}`,
+        `${group.access ? "Missing from catalog or excluded by CAT" : "Missing from catalog"}: ${selected.missing.join(", ")}`,
       );
     }
     return { ...selected, subscribedTracks: [] };
@@ -4153,6 +4174,11 @@ export function useSubscriber(
                 });
               }, CATALOG_RECOVERY_DELAY_MS);
             }
+
+            // SUBSCRIBE の許可だけなら、上記の再要求と live で Catalog を待つ。
+            const claim = custom?.group.access?.claim;
+            if (claim && !catAllowsTrack(claim, "Fetch", namespaceArray, CATALOG_TRACK_NAME))
+              return;
 
             // 過去の Catalog を FETCH で取得する。要求範囲は SUBSCRIBE_OK の
             // LARGEST_OBJECT が示す Group の先頭 Object から Largest Object まで

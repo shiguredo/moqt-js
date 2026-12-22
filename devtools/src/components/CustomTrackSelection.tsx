@@ -1,4 +1,5 @@
 import { useState } from "preact/hooks";
+import { customTrackSelection } from "../signals/connectionSettings";
 import {
   TRACK_KINDS,
   TRACK_LABELS,
@@ -120,18 +121,13 @@ function NamespaceList({ label, disabled, fixed, names, onChange }: NamespaceLis
 }
 
 interface SelectionProps {
-  tracks: CustomTracks;
-  fixedNamespace: string | null;
   disabled: boolean;
   onChange: (tracks: CustomTracks) => void;
 }
 
-export function CustomTrackSelection({
-  tracks,
-  fixedNamespace,
-  disabled,
-  onChange,
-}: SelectionProps) {
+export function CustomTrackSelection({ disabled, onChange }: SelectionProps) {
+  const { tracks, allowed, fixedNamespace, pending, access } = customTrackSelection.value;
+  const selectable = TRACK_KINDS.some((kind) => allowed[kind].publish || allowed[kind].subscribe);
   const cell = "flex min-w-0 items-center gap-3.5 px-4 py-2.5";
   const grid = "grid grid-cols-[17%_34%_minmax(0,1fr)] divide-x divide-slate-200";
   return (
@@ -145,8 +141,8 @@ export function CustomTrackSelection({
           <button
             type="button"
             class="hover:underline disabled:text-slate-400"
-            disabled={disabled}
-            onClick={() => onChange(selectCustomTracks(tracks, true))}
+            disabled={disabled || !selectable}
+            onClick={() => onChange(allowed)}
           >
             Select all
           </button>
@@ -161,6 +157,18 @@ export function CustomTrackSelection({
           </button>
         </div>
       </div>
+      {pending && (
+        <p class="mb-3 text-sm text-slate-600">
+          Choose a relay or use Setup to check its CAT permissions.
+        </p>
+      )}
+      {access && (
+        <p class="mb-3 text-sm text-slate-600">
+          {access.claim.scopes.length === 0
+            ? "The CAT has no readable MOQT permissions. Check the MOQT URI."
+            : "The CAT must allow both the track and its catalog in each direction. Set custom names in Track options."}
+        </p>
+      )}
       <div class="overflow-x-auto rounded-lg border border-slate-200">
         <div class="min-w-[680px] divide-y divide-slate-200">
           <div class={`${grid} text-sm font-semibold text-slate-600 bg-slate-50`}>
@@ -195,10 +203,10 @@ export function CustomTrackSelection({
                 <div class={cell}>
                   <input
                     type="checkbox"
-                    class="size-5 shrink-0 accent-green-600"
+                    class="size-5 shrink-0 accent-green-600 disabled:cursor-not-allowed disabled:opacity-50"
                     aria-label={`Publish ${label}`}
                     checked={row.publish}
-                    disabled={disabled}
+                    disabled={disabled || !allowed[kind].publish}
                     onChange={(e) => update({ publish: e.currentTarget.checked })}
                   />
                   <input
@@ -217,10 +225,10 @@ export function CustomTrackSelection({
                 <div class={cell}>
                   <input
                     type="checkbox"
-                    class="size-5 shrink-0 accent-blue-600"
+                    class="size-5 shrink-0 accent-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
                     aria-label={`Subscribe ${label}`}
                     checked={row.subscribe}
-                    disabled={disabled}
+                    disabled={disabled || !allowed[kind].subscribe}
                     onChange={(e) => update({ subscribe: e.currentTarget.checked })}
                   />
                   <NamespaceList

@@ -113,6 +113,12 @@ export function resolveMoqtClaim(
  * undefined を返す (入力途中の値を渡しても例外を投げない)。
  */
 export function extractC4mBase64(input: string): string | undefined {
+  const value = extractCatParameter(input);
+  return value !== undefined && isBase64(value) ? value : undefined;
+}
+
+/** 空や不正な cat も、トラック制限のない「未指定」とは区別する。 */
+export function extractCatParameter(input: string): string | undefined {
   // `#` 以降を fragment として扱う。`#` が無い場合は入力全体を fragment とみなす
   const hashIndex = input.indexOf("#");
   const fragment = hashIndex === -1 ? input : input.slice(hashIndex + 1);
@@ -123,15 +129,12 @@ export function extractC4mBase64(input: string): string | undefined {
   // `msf:` の後は track-identifier *( "&" parameter ) のため、parameter は 2 番目以降
   const parameterList = fragment.slice("msf:".length);
   for (const segment of parameterList.split("&").slice(1)) {
+    if (segment === "cat") return "";
     const equalsIndex = segment.indexOf("=");
     if (equalsIndex === -1 || segment.slice(0, equalsIndex) !== "cat") {
       continue;
     }
-    const value = segment.slice(equalsIndex + 1);
-    if (!isBase64(value)) {
-      return undefined;
-    }
-    return value;
+    return segment.slice(equalsIndex + 1);
   }
   return undefined;
 }
@@ -268,6 +271,8 @@ export interface C4mTokenInfo {
   notBefore: string | undefined;
   /** `iat` の表示 (`exp` と同じ書式)。無い場合は undefined */
   issuedAt: string | undefined;
+  /** トラック設定の照合用。表示用に文字列へ変換する前のバイト列を保持する。 */
+  moqtClaim: C4M.MoqtClaim | undefined;
   /** `moqt` クレームのスコープ。クレームが無い場合は空配列 */
   scopes: C4mTokenScopeInfo[];
   /**
@@ -330,6 +335,7 @@ export function decodeC4mTokenInfo(base64: string): C4mTokenInfo | undefined {
     expiration: claims.expiration !== undefined ? formatUnixTime(claims.expiration) : undefined,
     notBefore: claims.notBefore !== undefined ? formatUnixTime(claims.notBefore) : undefined,
     issuedAt: claims.issuedAt !== undefined ? formatUnixTime(claims.issuedAt) : undefined,
+    moqtClaim: resolved.claim,
     scopes,
     trackNames,
     claimLabels: CLAIM_LABELS,

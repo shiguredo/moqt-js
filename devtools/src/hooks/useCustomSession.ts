@@ -10,7 +10,6 @@ import * as sub from "../signals/subscriber";
 import { buildSubscriberStats } from "../signals/statsSnapshot";
 import { createStatsSignal } from "../signals/statsTick";
 import { buildCustomPlan, type CustomTrackGroup } from "../utils/customTracks";
-import { parseMsfFragmentFromInput } from "../utils/msfFragment";
 import { logDebugMessage } from "./debugMessageLog";
 import { usePublisher } from "./usePublisher";
 import { useSubscriber } from "./useSubscriber";
@@ -21,25 +20,6 @@ type Phase = "Ready" | "Connecting" | "Connected" | "Starting" | "Running" | "Di
 interface Connection {
   session: Session | null;
   controller: AbortController;
-  fixedNamespace: string | null;
-}
-
-function fixedNamespaceOf(url: string): string | null {
-  const msf = parseMsfFragmentFromInput(url);
-  return msf ? formatTrackNamespace(msf.trackNamespace) : null;
-}
-
-/** 候補を固定している場合は、その候補の MSF の指定を接続前から表示する。 */
-function configuredNamespace(): string | null {
-  const selection = pub.pubCandidateSelection.value;
-  if (
-    settings.serverUrlPoolEnabled.value &&
-    settings.enabledServerUrlCandidateUrls.value.length > 1 &&
-    selection.mode === "fixed"
-  ) {
-    return fixedNamespaceOf(selection.url);
-  }
-  return settings.namespaceLocked.value ? settings.namespace.value : null;
 }
 
 function createReceiver(session: Session, group: CustomTrackGroup, signal: AbortSignal) {
@@ -107,6 +87,7 @@ export function useCustomSession() {
       addLog("warn", "[custom] failed to close session", { message: String(error) });
     } finally {
       connection.value = null;
+      settings.activeCustomTarget.value = null;
       settings.settingsDisabled.value = false;
       phase.value = "Ready";
     }
@@ -126,9 +107,9 @@ export function useCustomSession() {
     const error = settings.connectTargetProblem(target.connectUrl, selection);
     if (error) throw new Error(error);
     const options = settings.buildConnectOptions(settings.resolveConnectAuthorizationToken(target));
-    const fixedNamespace = fixedNamespaceOf(target.connectUrl) ?? configuredNamespace();
+    const actual = settings.customTargetFor(target.connectUrl);
     // 自動選択で、入力時には見えなかった名前空間に黙って配信しない。
-    if (startTracks && fixedNamespace !== configuredNamespace()) {
+    if (startTracks && actual.fixedNamespace !== fixedNamespace) {
       throw new Error(
         "The selected candidate specifies a different namespace. Use Setup first to confirm it.",
       );
@@ -136,8 +117,8 @@ export function useCustomSession() {
     const current: Connection = {
       session: null,
       controller: new AbortController(),
-      fixedNamespace,
     };
+    settings.activeCustomTarget.value = actual;
     connection.value = current;
     pub.pubSelectedServerUrl.value = target.selectedServerUrl;
     settings.settingsDisabled.value = true;
@@ -174,11 +155,14 @@ export function useCustomSession() {
     phase.value = "Connected";
   }
 
-  const fixedNamespace = connection.value ? connection.value.fixedNamespace : configuredNamespace();
-  const tracks = settings.customTracks.value;
+  const { fixedNamespace, tracks, access } = settings.customTrackSelection.value;
+  // チェックの変更だけでなく、URI や候補の変更で配信が対象外になった場合も
+  // プレビュー中のデバイスを解放し、表示のないまま取得を続けない。
+  useEffect(() => {
+    if (pub.isPreviewActive.value || previewPending.value) publisher.stopPreview();
+  }, [tracks.audio.publish, tracks.video.publish]);
   const selected = Object.values(tracks).some((row) => row.publish || row.subscribe);
   let selectionProblem = "";
-  let plan: ReturnType<typeof buildCustomPlan> | undefined;
   try {
     if (tracks.audio.publish && settings.audioSource.value === "none") {
       throw new Error("Select an audio source in Track options.");
@@ -186,14 +170,14 @@ export function useCustomSession() {
     if (tracks.video.publish && settings.videoSource.value === "none") {
       throw new Error("Select a video source in Track options.");
     }
-    plan = buildCustomPlan(tracks, fixedNamespace);
+    buildCustomPlan(tracks, fixedNamespace, access);
   } catch (error) {
     selectionProblem = error instanceof Error ? error.message : String(error);
   }
 
   async function start(startTracks: boolean): Promise<void> {
     if (previewPending.value || (phase.value !== "Ready" && phase.value !== "Connected")) return;
-    if (startTracks && (!selected || !plan)) return;
+    if (startTracks && (!selected || selectionProblem)) return;
     problem.value = "";
     let current = connection.value;
     try {
@@ -202,7 +186,10 @@ export function useCustomSession() {
         current = attempt.current;
         await setup(attempt);
       }
-      if (!current.session || !startTracks || !plan || current.controller.signal.aborted) return;
+      if (!current.session || !startTracks || current.controller.signal.aborted) return;
+      // 表示時の候補ではなく SETUP に使った CAT で、選択済みの全トラックを再検証する。
+      const target = settings.customTrackSelection.value;
+      const plan = buildCustomPlan(tracks, target.fixedNamespace, target.access);
       const { session, controller } = current;
       phase.value = "Starting";
       // 自分の配信を購読するとき、Catalog が出る前に購読を開始しない。
@@ -241,7 +228,6 @@ export function useCustomSession() {
     phase: phase.value,
     receivers: receivers.value,
     problem: problem.value,
-    fixedNamespace,
     selected,
     selectionProblem,
     tracksDisabled:
@@ -254,12 +240,6 @@ export function useCustomSession() {
     togglePreview,
     sendEventMessage: publisher.sendEventMessage,
     handleChangeTracks: (next: typeof tracks) => {
-      if (
-        pub.isPreviewActive.value &&
-        (tracks.audio.publish !== next.audio.publish || tracks.video.publish !== next.video.publish)
-      ) {
-        publisher.stopPreview();
-      }
       problem.value = "";
       settings.customTracks.value = next;
     },
