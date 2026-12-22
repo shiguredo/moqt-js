@@ -51,9 +51,11 @@ export interface AudioPlayoutTarget {
   enforceTarget: boolean;
   delaySeconds: number;
   arrivalDelaySeconds: number;
+  /** 音声単独で予算に織り込んだ、今回の音の遅着分。固定の深さでは 0 秒。 */
+  bufferedJitterSeconds?: number;
   presentationDelaySeconds: number;
   stretchMinSeconds?: number;
-  /** 一括遅着の反復かを判別している間、時刻基準で追いついてきた音を圧縮しない。 */
+  /** 一括遅着の反復かを判別している間、後続の音を圧縮して深さを削らない。 */
   holdCompression?: boolean;
 }
 export type AudioPlayoutBasis = "timestamp" | "arrival";
@@ -113,6 +115,24 @@ interface StretchInput {
   mayCompress: boolean;
   /** 合わせ先より早い音を伸長してよいか */
   mayExpand: boolean;
+}
+
+/**
+ * 伸縮の合わせ先だけを補正する。予約の開始位置、書き込める締切、目標超過の統計には使わない。
+ * 到着基準では、予算が既に吸収した遅着を「今の到着 + 予算」として再び足すと、
+ * 一括到着の先頭を伸ばし、後続をすぐ縮めてしまうため、通常の到着水準に合わせる。
+ * 時刻基準では、供給不足の間だけ、到着から予算の深さを確保する。
+ */
+function stretchTargetSeconds(
+  basis: AudioPlayoutBasis,
+  targetSeconds: number,
+  bufferedJitterSeconds: number | undefined,
+  protectedTargetSeconds: number | null,
+): number {
+  if (basis === "arrival") return targetSeconds - (bufferedJitterSeconds ?? 0);
+  return protectedTargetSeconds === null
+    ? targetSeconds
+    : Math.max(targetSeconds, protectedTargetSeconds);
 }
 
 /**
@@ -309,17 +329,21 @@ export class AudioPlayoutScheduler {
     }
     const totalGapSeconds = previousEnd === null ? 0 : Math.max(0, startAt - previousEnd);
     const targetSeconds = basis === "timestamp" ? desired : arrivalTarget;
+    const stretchTarget = stretchTargetSeconds(
+      basis,
+      targetSeconds,
+      target.bufferedJitterSeconds,
+      protectsDepth ? depthTarget : null,
+    );
     const { compressSeconds, expandSeconds } = planStretch({
-      errorSeconds:
-        startAt - (protectsDepth ? Math.max(targetSeconds, depthTarget) : targetSeconds),
+      errorSeconds: startAt - stretchTarget,
       deadbandSeconds: target.stretchMinSeconds ?? AUDIO_PLAYOUT_STRETCH_MIN_SECONDS,
       durationSeconds,
       slackSeconds: Math.max(0, (previousEnd ?? -Infinity) - nowSeconds - this.minLeadSeconds),
       roomSeconds: Math.max(0, nowSeconds + limit - startAt - durationSeconds),
       // 一括遅着の途中で削ると、予算が広がっても伸長の不感帯の分だけ浅いままになる。
-      // 到着基準の再生は共有の予算へ合わせないため、判別を待たない。
       mayCompress:
-        basis === "timestamp" ? !target.holdCompression : totalGapSeconds <= EPSILON_SECONDS,
+        !target.holdCompression && (basis === "timestamp" || totalGapSeconds <= EPSILON_SECONDS),
       // 時刻基準では、穴を空けずに終端へつないだ音と、供給不足の間の音だけが合わせ先より
       // 早くなる。
       mayExpand: basis === "arrival" || continuous || protectsDepth,
