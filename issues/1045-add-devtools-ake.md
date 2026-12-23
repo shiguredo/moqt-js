@@ -1,7 +1,7 @@
 # moqt-devtools に Ake の保存機能と閲覧 UI を追加する
 
 - Created: 2026-12-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-23
 - Branch: feature/add-ake
 - Polished: {YYYY-MM-DD}
 
@@ -121,4 +121,8 @@ moqt-devtools で観測した統計とデバッグログをブラウザ内の Ak
 
 ## 解決方法
 
-{未着手}
+- `devtools/src/ake/` にスキーマ、JSON 化と伏せ字、記録、閲覧の実装を追加した
+- `devtools/src/main.tsx` から記録を開始し、`devtools/src/components/AkeStorageStatus.tsx` をデバッグパネルへ追加した
+- `devtools/data-devtools.html` と `devtools/src/data-devtools/` にセッション一覧と詳細の UI を追加した
+- デバッグパネルを本文に重ねる表示にし、開閉で本文の幅とグリッドの列数を変えないようにした
+- 単体テストと実ブラウザの E2E テストを追加し、README を更新した
