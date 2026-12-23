@@ -627,17 +627,23 @@ test("狭い画面ではパネルが全幅になり、パネル内で横には�
 });
 
 test("パネルを開いても右上のボタンがタイトルに重ならない", async ({ page }) => {
-  // パネルを開くと本文の幅が狭くなるため、右上固定の Copy URL / Debug ボタンが
-  // 見出しに重なることがある。ボタンと見出しの矩形が交差しないことを確かめる
+  // パネルは本文に重ねて表示し、本文の幅を変えない。右上固定の Copy URL / Debug
+  // ボタンと見出しの文字が重ならないことを確かめる。h1 はブロック要素なので、
+  // 文字の矩形は Range で取る
   await page.goto(DEVTOOLS_URL);
   await openDebugPanel(page);
 
   // レイアウトの反映を待ってから矩形を比べる
   await expect
     .poll(async () => {
-      const headingBox = await page.locator("h1").boundingBox();
+      const headingBox = await page.locator("h1").evaluate((element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      });
       const buttonBox = await page.getByTestId("copy-url").boundingBox();
-      if (headingBox === null || buttonBox === null) {
+      if (buttonBox === null) {
         return false;
       }
       return (
@@ -648,7 +654,7 @@ test("パネルを開いても右上のボタンがタイトルに重ならな�
       );
     })
     .toBe(true);
-  // 本文の 2 列を 1 列にして、パネルを開いた状態で横スクロールを起こさない
+  // パネルを開いた状態でも横スクロールを起こさない
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
