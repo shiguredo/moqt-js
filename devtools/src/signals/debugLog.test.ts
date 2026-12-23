@@ -8,6 +8,7 @@ import {
   clearLog,
   getLogBuffer,
   logSequence,
+  subscribeLog,
 } from "./debugLog";
 import { autoScroll } from "./debug";
 import { formatElapsedTime } from "../utils/logFormatters";
@@ -43,6 +44,24 @@ test("addLog: 追加した件数だけログが溜まり、連番が進む", () 
   assert.equal(logSequence.value, 2);
   assert.equal(getLogBuffer()[0]?.message, "a");
   assert.equal(getLogBuffer()[1]?.message, "b");
+});
+
+test("subscribeLog: 追加されたログを購読者へ渡し、購読者の失敗でログを失わない", () => {
+  const received: string[] = [];
+  const unsubscribe = subscribeLog((entry) => {
+    received.push(entry.message);
+    if (entry.message === "first") {
+      throw new Error("listener failed");
+    }
+  });
+
+  addLog("info", "first");
+  addLog("info", "second");
+  unsubscribe();
+  addLog("info", "third");
+
+  assert.deepEqual(received, ["first", "second"]);
+  assert.equal(getLogBuffer().length, 3);
 });
 
 test("addLog: 表示用の時刻を追加時に 1 回だけ整形して持つ", () => {

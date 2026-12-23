@@ -28,6 +28,9 @@ export const WEBCODECS_DEVTOOLS_URL = `${DEVTOOLS_ORIGIN}/webcodecs-devtools.htm
 /** devtools の codec のページ */
 export const CODEC_TEST_URL = `${DEVTOOLS_ORIGIN}/codec-test.html`;
 
+/** devtools の保存データ閲覧ページ */
+export const DATA_DEVTOOLS_URL = `${DEVTOOLS_ORIGIN}/data-devtools.html`;
+
 /** production 検証用アプリの起点 (末尾に `/` は付けない) */
 export const PRODUCTION_ORIGIN = process.env.MOQT_PRODUCTION_ORIGIN ?? "http://localhost:5190";
 

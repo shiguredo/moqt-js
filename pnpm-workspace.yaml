@@ -20,6 +20,8 @@ overrides:
 allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
+  # 自社の canary を確認するため、公開直後でも @shiguredo/ake は除外する
+  - "@shiguredo/ake"
   - "@preact/signals"
   - "vite-plus"
   - "@voidzero-dev/vite-plus-core"

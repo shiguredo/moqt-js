@@ -255,6 +255,7 @@ vp run build:devtools
 publisher の namespace 告知 (PUBLISH_NAMESPACE) は既定で有効です。Publisher パネルの Announce namespace で無効にできます。relay が NAMESPACE / NAMESPACE_DONE を返さない場合、告知は購読者へ伝わりません。
 
 - <https://moqt-devtools.shiguredo.app/>: moqt-devtools
+- <https://moqt-devtools.shiguredo.app/data-devtools.html>: Saved Data
 - <https://moqt-devtools.shiguredo.app/shaka-player.html>: Shaka Player
 - <https://moqt-devtools.shiguredo.app/c4m-devtools.html>: c4m-devtools
 - <https://moqt-devtools.shiguredo.app/webcodecs-devtools.html>: webcodecs-devtools
@@ -296,6 +297,7 @@ experimental build は pinned commit から作ります。
   - [Oxc](https://github.com/oxc-project/oxc)
 - [Playwright](https://github.com/microsoft/playwright)
 - [fast-check](https://github.com/dubzzz/fast-check)
+- [Ake](https://github.com/shiguredo/ake)
 - moqt-js (devtools は `src/index.ts` を直接参照する)
 
 ### moqt-devtools
@@ -331,7 +333,7 @@ moqt-js を利用した MOQT の動作確認ツールです。
 - 再生遅延 (Playback Delay) の動的設定 (Off / 500 / 1,000 / 2,000 / 3,000 / 5,000 / 10,000 ms。接続中も変更できる)
 - 音声の再生先の選択
 - event timeline のメッセージ送受信
-- デバッグパネル (MOQT プロトコルメッセージのログ表示)
+- デバッグパネル (MOQT プロトコルメッセージのログ表示。本文に重ねて開き、開閉でレイアウトを動かさない)
 - 統計情報の表示 (音声 / 映像 / メッセージ / A/V 同期 / セッション)
   - 遅延の内訳 (到着 / 復号 / 表示の待ち)、音声の再生タイミング、追いつき、損失
   - 音声出力の状態と遅延 (AudioContext の state / サンプルレート / baseLatency / outputLatency)
@@ -343,6 +345,20 @@ moqt-js を利用した MOQT の動作確認ツールです。
 - キーフレームリクエスト (NEW_GROUP_REQUEST)
 - SUBSCRIBE_TRACKS の送信 (既定で送信、チェックで無効化) と PUBLISH の受理
 - 設定を URL クエリパラメータで共有
+- 統計スナップショットとデバッグログを Ake でこのブラウザに保存する。保持期間は 30 日で、ページを再読み込みしても残る
+- Saved Data ページ (セッション一覧、Overview / Statistics / Debug Logs、検索と絞り込み、JSONL ダウンロード、セッション削除、全削除)
+
+### Saved Data
+
+moqt-devtools が Ake に保存した統計とデバッグログを閲覧するページです。MOQT DevTools のヘッダーの Saved Data から新しいタブで開きます。
+
+- このブラウザの OPFS と IndexedDB に保存したデータだけを読む
+- セッションごとに開始時刻、継続時間、Live / Saved の状態、統計とログの行数を一覧表示する
+- Overview で最新の Publisher / Subscriber の状態、警告、接続設定を表示する
+- Statistics で 1 秒ごとのスナップショットを並べ、行を開くと JSON を表示する
+- Debug Logs を検索語、重要度、接続元で絞り込み、data と payload を開いて読む
+- セッションを JSONL としてダウンロードし、セッション単位または全データを削除する
+- 保存データは Ake の既定の 30 日で期限切れになり、自動で削除される
 
 ### c4m-devtools
 

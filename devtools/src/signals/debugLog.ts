@@ -20,6 +20,9 @@ import {
 /** ログの重要度 */
 export type LogLevel = "info" | "warn" | "error" | "debug";
 
+/** ログが追加されたときに呼ばれる関数 */
+export type LogListener = (entry: LogEntry) => void;
+
 /** ログ 1 件 */
 export interface LogEntry {
   // ログごとの連番。表示の key と展開状態の識別に使う。配列の添字を使うと、
@@ -64,6 +67,22 @@ let firstTimestamp: number | null = null;
 // 追加・クリアのたびに増える連番。値は表示に使わず、再描画のトリガにだけ使う
 export const logSequence = signal(0);
 
+// 保存先など、画面の外でログを購読する関数
+const logListeners = new Set<LogListener>();
+
+/**
+ * 新しく追加されたログを受け取る
+ *
+ * 画面の表示とは別に、保存先へログを渡すために使う。返した関数を呼ぶと購読をやめる。
+ * 購読側が例外を投げても、ログの追加と画面の更新は止めない。
+ */
+export function subscribeLog(listener: LogListener): () => void {
+  logListeners.add(listener);
+  return () => {
+    logListeners.delete(listener);
+  };
+}
+
 /**
  * 保持しているログを古い順に返す
  *
@@ -80,6 +99,7 @@ export function __resetLogStateForTest(): void {
   logIdCounter = 0;
   firstTimestamp = null;
   logSequence.value = 0;
+  logListeners.clear();
 }
 
 /**
@@ -170,6 +190,15 @@ export function addLog(
     logBuffer.shift();
   }
   logSequence.value += 1;
+
+  // 保存先へ渡す。購読側の失敗で画面のログ追加を止めない
+  for (const listener of logListeners) {
+    try {
+      listener(entry);
+    } catch (error) {
+      console.warn("log listener failed", error);
+    }
+  }
 }
 
 /** ログをすべて捨てる */

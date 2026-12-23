@@ -28,6 +28,7 @@ import {
 import { pruneLogIds, pruneViewModes, type ViewMode } from "../utils/logRowState";
 import { DebugLogCount, DebugLogNewCount, DebugLogVisibleCount } from "./DebugLogCount";
 import { DebugLogList } from "./DebugLogList";
+import { AkeStorageStatus } from "./AkeStorageStatus";
 
 /** 一時停止した時点の表示 */
 interface PausedLogView {
@@ -280,6 +281,8 @@ export function DebugPanel() {
           </svg>
         </button>
       </div>
+
+      <AkeStorageStatus />
 
       {/* コントロール */}
       <div class="flex flex-wrap items-center justify-between gap-2 p-3 border-b border-slate-100">
