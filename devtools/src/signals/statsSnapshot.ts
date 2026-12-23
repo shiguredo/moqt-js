@@ -476,6 +476,21 @@ export interface SubscriberStats {
   catalog: JsonValue | null;
 }
 
+/**
+ * Publisher の統計を使っているかどうか
+ *
+ * 起動したまま何も配信していないページでは、全て 0 の統計を保存しても読む側の
+ * 役に立たない。配信を始めたか、Catalog を送ったことがあれば使っているとみなす。
+ */
+export function isPublisherUsed(stats: PublisherStats): boolean {
+  return (
+    stats.status !== "disconnected" ||
+    stats.codec !== "" ||
+    stats.framesEncoded > 0 ||
+    stats.catalog !== null
+  );
+}
+
 /** Publisher の統計を現在の signal から組み立てる */
 export function buildPublisherStats(): PublisherStats {
   const session = pubSession.value;

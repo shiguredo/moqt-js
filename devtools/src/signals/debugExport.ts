@@ -2,7 +2,7 @@ import { buildDebugExportText } from "../utils/debugExportText";
 import { maskC4mValue } from "../utils/c4m";
 import { buildConnectionSettingsSnapshot } from "./connectionSettingsSnapshot";
 import { getLogBuffer } from "./debugLog";
-import { buildPublisherStats, buildSubscriberStats, type PublisherStats } from "./statsSnapshot";
+import { buildPublisherStats, buildSubscriberStats, isPublisherUsed } from "./statsSnapshot";
 import { getSubscriber, subscriberInstances } from "./subscriber";
 
 /**
@@ -16,21 +16,6 @@ import { getSubscriber, subscriberInstances } from "./subscriber";
  * `serverUrl` のように同じ MOQT URI が別の節からも入るため、節ごとではなく
  * テキスト全体に対して行う。
  */
-
-/**
- * Publisher の統計を出すかどうか
- *
- * 起動したまま何も配信していないページでは、全て 0 の統計を出しても読む側の
- * 役に立たないため節ごと省く。配信を始めたか、Catalog を送ったことがあれば出す。
- */
-function isPublisherUsed(stats: PublisherStats): boolean {
-  return (
-    stats.status !== "disconnected" ||
-    stats.codec !== "" ||
-    stats.framesEncoded > 0 ||
-    stats.catalog !== null
-  );
-}
 
 /** 全節 (接続設定・publisher・全 subscriber・ログ) のテキストを組み立てる */
 export function buildAllExportText(): string {

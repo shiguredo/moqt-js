@@ -42,11 +42,9 @@ export function App() {
 
   return (
     <div class="flex min-h-screen bg-slate-100">
-      {/* メインコンテンツ。十分に広い画面でパネルを開いている間だけ幅を空ける
-          (狭い画面ではパネルが全幅になるため、空けると本文が読めない) */}
-      <div
-        class={`flex-1 bg-slate-100 min-h-screen transition-all duration-300 ${debugPanelOpen ? "mr-0 lg:mr-[640px]" : ""}`}
-      >
+      {/* メインコンテンツ。デバッグパネルは右に重ねて表示し、本文の幅を変えない。
+          パネルの開閉でレイアウトが動くと操作対象がずれてしまうためである */}
+      <div class="flex-1 bg-slate-100 min-h-screen">
         {/* 右上固定のボタン群。パネルの開閉で位置を変えない (押した場所から
             動くと押し直しづらい)。パネルはこのボタン群より下に開く。
             2 つのボタンは幅を揃え、背景を薄くして本文の邪魔をしないようにする */}
@@ -127,6 +125,14 @@ export function App() {
               >
                 WebTransport DevTools
               </a>
+              <a
+                href="/data-devtools.html"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-blue-500 hover:text-blue-600 underline"
+              >
+                Saved Data
+              </a>
             </p>
           </header>
 
@@ -139,9 +145,7 @@ export function App() {
             <>
               {/* Main Content。パネルを開いて本文が狭くなるときは 1 列にする
               (2 列のままだと入力欄がはみ出す) */}
-              <div
-                class={`grid grid-cols-1 gap-6 ${debugPanelOpen ? "2xl:grid-cols-2" : "lg:grid-cols-2"}`}
-              >
+              <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
                 {/* Publisher Panel。subscriber モードでは表示しない */}
                 {currentMode !== "subscriber" && <PublisherPanel />}
 

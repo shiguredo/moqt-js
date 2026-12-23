@@ -1,0 +1,250 @@
+import { signal } from "@preact/signals";
+import { buildConnectionSettingsSnapshot } from "../signals/connectionSettingsSnapshot";
+import { subscribeLog, type LogEntry } from "../signals/debugLog";
+import {
+  buildPublisherStats,
+  buildSubscriberStats,
+  isPublisherUsed,
+} from "../signals/statsSnapshot";
+import { subscriberInstances } from "../signals/subscriber";
+import {
+  buildLogRow,
+  buildSessionRow,
+  buildStatsRow,
+  type StoredSessionEvent,
+} from "./serialization";
+import { openAkeStore, openAkeTables, type AkeStore, type AkeTables } from "./store";
+
+/**
+ * Ake への記録
+ *
+ * MOQT DevTools のページでだけ動かす。閲覧ページ (data-devtools) はこのモジュールを
+ * 使わず、reader.ts から同じストアを読む。
+ */
+
+/** Ake へ保存する処理の状態 */
+export type AkeRecorderStatus = "idle" | "opening" | "ready" | "error";
+
+/** デバッグパネルに出す保存状態 */
+export interface AkeRecorderState {
+  readonly status: AkeRecorderStatus;
+  readonly error: string | null;
+  readonly statsRows: number;
+  readonly logRows: number;
+  readonly sessionRows: number;
+  readonly droppedRows: number;
+}
+
+/** 保存状態の signal */
+export const akeRecorderState = signal<AkeRecorderState>({
+  status: "idle",
+  error: null,
+  statsRows: 0,
+  logRows: 0,
+  sessionRows: 0,
+  droppedRows: 0,
+});
+
+/** エラーを画面に出せる短い文字列にする */
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message === "" ? error.name : error.message;
+  }
+  return String(error);
+}
+
+/** 状態の一部を更新する */
+function updateState(patch: Partial<AkeRecorderState>): void {
+  akeRecorderState.value = { ...akeRecorderState.value, ...patch };
+}
+
+let started = false;
+let sessionId = "";
+let startedAt = 0;
+let store: AkeStore | null = null;
+let tables: AkeTables | null = null;
+let pageHideHandler: (() => void) | null = null;
+
+let storedStatsSequence = 0;
+let storedLogSequence = 0;
+let storedSessionSequence = 0;
+let storedStatsRows = 0;
+let storedLogRows = 0;
+let storedSessionRows = 0;
+let previousActive = false;
+
+/** 開く前に追加されたログを溜める。開けたら順に保存する */
+const pendingLogs: LogEntry[] = [];
+
+/** Ake に統計とログを保存し始める (最初の 1 回だけ動く) */
+export async function startAkeRecorder(): Promise<void> {
+  if (started) {
+    return;
+  }
+  started = true;
+  sessionId = crypto.randomUUID();
+  startedAt = Date.now();
+  updateState({ status: "opening", error: null });
+
+  // ストアを開く前に追加されたログも落とさない
+  subscribeLog((entry) => {
+    if (tables === null) {
+      pendingLogs.push(entry);
+      return;
+    }
+    appendLogRow(entry);
+  });
+
+  try {
+    const openedStore = await openAkeStore();
+    store = openedStore;
+    openedStore.onDropped = (dropped) => {
+      const current = akeRecorderState.peek();
+      updateState({
+        droppedRows: current.droppedRows + dropped.rows,
+        error: `dropped ${dropped.rows} rows from ${dropped.table}: ${dropped.reason}`,
+      });
+      console.warn("Ake dropped rows", dropped);
+    };
+    openedStore.onCommitError = (error) => {
+      updateState({ error: `Ake commit failed: ${describeError(error)}` });
+      console.warn("Ake commit failed", error);
+    };
+    openedStore.onStorageError = (failure) => {
+      updateState({
+        error: `Ake storage error at ${failure.path}: ${failure.message}`,
+      });
+      console.warn("Ake storage error", failure);
+    };
+
+    const openedTables = await openAkeTables(openedStore);
+    tables = openedTables;
+    updateState({ status: "ready" });
+
+    appendSessionRow("start");
+    for (const entry of pendingLogs.splice(0)) {
+      appendLogRow(entry);
+    }
+
+    setInterval(recordStats, 1000);
+    setInterval(() => {
+      appendSessionRow("heartbeat");
+    }, 5000);
+
+    pageHideHandler = () => {
+      appendSessionRow("close");
+      tables?.stats.flush();
+      tables?.logs.flush();
+      tables?.sessions.flush();
+      if (store !== null) {
+        void store.commit().catch((error: unknown) => {
+          console.warn("Ake commit on pagehide failed", error);
+        });
+      }
+    };
+    window.addEventListener("pagehide", pageHideHandler);
+  } catch (error) {
+    updateState({ status: "error", error: describeError(error) });
+    console.warn("failed to open Ake store", error);
+  }
+}
+
+/** ログを 1 件保存する */
+function appendLogRow(entry: LogEntry): void {
+  if (tables === null) {
+    pendingLogs.push(entry);
+    return;
+  }
+  try {
+    const row = buildLogRow(entry, sessionId, storedLogSequence);
+    tables.logs.appendJson(JSON.stringify(row));
+    storedLogSequence += 1;
+    storedLogRows += 1;
+    updateState({ logRows: storedLogRows });
+  } catch (error) {
+    updateState({ error: `failed to save debug log: ${describeError(error)}` });
+    console.warn("failed to save debug log", error);
+  }
+}
+
+/** 現在の Publisher と Subscriber の統計を 1 行保存する */
+function recordStats(): void {
+  if (tables === null) {
+    return;
+  }
+  try {
+    const publisherStats = buildPublisherStats();
+    const subscribers = Array.from(subscriberInstances.value.values()).map((subscriber) =>
+      buildSubscriberStats(subscriber),
+    );
+    const publisher = isPublisherUsed(publisherStats) ? publisherStats : null;
+    const active =
+      publisherStats.status !== "disconnected" ||
+      subscribers.some((subscriber) => subscriber.status !== "disconnected");
+
+    // 何も接続していない間は記録しない。接続が切れた最初の 1 回だけ最終状態を残す
+    if (!active && !previousActive) {
+      return;
+    }
+    previousActive = active;
+
+    const row = buildStatsRow({
+      recordedAt: Date.now(),
+      sessionId,
+      sequence: storedStatsSequence,
+      connection: buildConnectionSettingsSnapshot(),
+      publisher,
+      subscribers,
+    });
+    tables.stats.appendJson(JSON.stringify(row));
+    storedStatsSequence += 1;
+    storedStatsRows += 1;
+    updateState({ statsRows: storedStatsRows });
+  } catch (error) {
+    updateState({ error: `failed to save statistics: ${describeError(error)}` });
+    console.warn("failed to save statistics", error);
+  }
+}
+
+/** セッションの状態遷移を 1 行保存する */
+function appendSessionRow(event: StoredSessionEvent): void {
+  if (tables === null) {
+    return;
+  }
+  try {
+    const publisherStats = buildPublisherStats();
+    const subscribers = Array.from(subscriberInstances.value.values()).map((subscriber) =>
+      buildSubscriberStats(subscriber),
+    );
+    const row = buildSessionRow({
+      recordedAt: Date.now(),
+      sessionId,
+      sequence: storedSessionSequence,
+      startedAt,
+      event,
+      statsRows: storedStatsRows,
+      logRows: storedLogRows,
+      publisherStatus: isPublisherUsed(publisherStats) ? publisherStats.status : null,
+      subscriberCount: subscribers.length,
+    });
+    tables.sessions.appendJson(JSON.stringify(row));
+    storedSessionSequence += 1;
+    storedSessionRows += 1;
+    updateState({ sessionRows: storedSessionRows });
+  } catch (error) {
+    updateState({ error: `failed to save session: ${describeError(error)}` });
+    console.warn("failed to save session", error);
+  }
+}
+
+/** テスト用に保存状態を初期化する (実際の保存処理は止めない) */
+export function __resetAkeRecorderStateForTest(): void {
+  updateState({
+    status: "idle",
+    error: null,
+    statsRows: 0,
+    logRows: 0,
+    sessionRows: 0,
+    droppedRows: 0,
+  });
+}

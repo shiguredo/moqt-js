@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@preact/signals": "2.11.4",
+    "@shiguredo/ake": "2026.1.0-canary.8",
     "moqt-js": "workspace:*",
     "preact": "11.2.0",
     "preact-iso": "2.12.2"

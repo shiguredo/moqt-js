@@ -11,6 +11,7 @@ import * as sub from "./signals/subscriber";
 import { initTestApi } from "./testApi";
 import { startPreconditionWatch } from "./signals/preconditionWatch";
 import { readServerUrlPool } from "./utils/serverUrlStore";
+import { startAkeRecorder } from "./ake/recorder";
 import "./index.css";
 
 async function start(): Promise<void> {
@@ -28,6 +29,9 @@ async function start(): Promise<void> {
 
   // テスト用 API を初期化 (window.moqtDevTools を公開)
   initTestApi();
+
+  // 統計とデバッグログを Ake に保存し始める。保存できない環境でも画面は止めない
+  void startAkeRecorder();
 
   // A/V 同期と再生の判断が前提から外れていないかの判定を始める (1 秒ごと)。パネルの
   // 開け閉めや購読の有無に依らず動かし、「Copy for LLM」にも同じ値を出す
