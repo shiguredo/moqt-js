@@ -17,9 +17,6 @@ test("Setup は SETUP だけを送り、Publish と Subscribe は確立済みの
     audioSource: "none",
   });
   await page.goto(`${DEVTOOLS_URL}?${params}`);
-  await page.getByRole("button", { name: /^Debug/ }).click();
-  const sentMessages = page.getByTestId("debug-log-row").filter({ hasText: "[SEND]" });
-  const setupMessages = sentMessages.filter({ hasText: "[SEND] SETUP" });
 
   for (const panel of ["publisher", "subscriber"]) {
     const setupButton = page.getByTestId(`${panel}-setup-button`);
@@ -31,8 +28,16 @@ test("Setup は SETUP だけを送り、Publish と Subscribe は確立済みの
     await expect(page.getByTestId(`${panel}-stop-button`)).toHaveCount(0);
   }
 
+  // デバッグパネルは本文に重ねて表示されるため、本文の操作をするときは閉じる。
+  // 開いたままでは右側のパネルが Subscriber の操作を覆う
+  await page.getByRole("button", { name: /^Debug/ }).click();
+  const sentMessages = page.getByTestId("debug-log-row").filter({ hasText: "[SEND]" });
+  const setupMessages = sentMessages.filter({ hasText: "[SEND] SETUP" });
   await expect(sentMessages).toHaveCount(2);
   await expect(setupMessages).toHaveCount(2);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("debug-panel")).toHaveCount(0);
+
   await expect(page.getByTestId("publisher-publish-button")).toBeEnabled();
   await expect(page.getByTestId("subscriber-subscribe-button")).toBeEnabled();
 
@@ -45,9 +50,12 @@ test("Setup は SETUP だけを送り、Publish と Subscribe は確立済みの
   await expect(page.getByTestId("subscriber-stop-button")).toHaveText("Stop");
 
   // 開始時に接続し直すと SETUP が増える。SETUP が 2 件のまま、通常の要求だけが増える。
+  await page.getByRole("button", { name: /^Debug/ }).click();
   await expect(setupMessages).toHaveCount(2);
   await expect(sentMessages.filter({ hasText: "[SEND] PUBLISH" }).first()).toBeVisible();
   await expect(sentMessages.filter({ hasText: "[SEND] SUBSCRIBE" }).first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("debug-panel")).toHaveCount(0);
 
   await page.getByTestId("subscriber-stop-button").click();
   await expect(page.getByTestId("subscriber-setup-button")).toBeEnabled();
