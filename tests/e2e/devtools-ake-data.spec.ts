@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { expectNoAkeStore } from "./akeStorage";
 import { DATA_DEVTOOLS_URL, DEVTOOLS_URL } from "./urls";
-import { readDownloadBytes, readStoredZipEntries } from "./zipArchive";
+import { readDownloadBytes, readTarEntries } from "./tarArchive";
 
 // Ake への保存を始める条件を確かめる。
 //
@@ -105,14 +105,14 @@ interface IcebergMetadata {
   }[];
 }
 
-/** ZIP の中からテーブルの metadata.json を読む */
+/** tar の中からテーブルの metadata.json を読む */
 function readIcebergMetadata(
   entries: ReadonlyMap<string, Uint8Array>,
   table: string,
 ): IcebergMetadata {
   const bytes = entries.get(`tables/${table}/metadata/v1.metadata.json`);
 
-  expect(bytes, `${table} の metadata.json が ZIP にある`).not.toBeUndefined();
+  expect(bytes, `${table} の metadata.json が tar にある`).not.toBeUndefined();
 
   if (bytes === undefined) {
     throw new Error(`metadata.json が無い: table=${table}`);
@@ -120,20 +120,20 @@ function readIcebergMetadata(
   return JSON.parse(new TextDecoder().decode(bytes)) as IcebergMetadata;
 }
 
-/** ZIP に入っている Iceberg のテーブル名を集める */
+/** tar に入っている Iceberg のテーブル名を集める */
 function tableNamesOf(entries: ReadonlyMap<string, Uint8Array>): string[] {
   const tableNames = new Set<string>();
   for (const path of entries.keys()) {
     const match = /^tables\/([^/]+)\//u.exec(path);
     if (match === null || match[1] === undefined) {
-      throw new Error(`ZIP のエントリーがテーブルのディレクトリにない: path=${path}`);
+      throw new Error(`tar のエントリーがテーブルのディレクトリにない: path=${path}`);
     }
     tableNames.add(match[1]);
   }
   return [...tableNames].sort();
 }
 
-test("選択したセッションを無圧縮 ZIP の Iceberg テーブルとしてダウンロードできる", async ({
+test("選択したセッションを無圧縮 tar の Iceberg テーブルとしてダウンロードできる", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -262,16 +262,16 @@ test("選択したセッションを無圧縮 ZIP の Iceberg テーブルとし
     await dataPage.locator(`[data-session-id="${sessionA}"]`).click();
 
     await expect(dataPage.getByTestId("download-session")).toBeEnabled({ timeout: 15_000 });
-    await expect(dataPage.getByTestId("download-session")).toHaveText("Download Iceberg ZIP");
+    await expect(dataPage.getByTestId("download-session")).toHaveText("Download Iceberg tar");
 
     const [download] = await Promise.all([
       dataPage.waitForEvent("download"),
       dataPage.getByTestId("download-session").click(),
     ]);
 
-    expect(download.suggestedFilename()).toMatch(/^moqt-devtools-0f3c2a1b-\d{8}T\d{6}Z\.zip$/u);
+    expect(download.suggestedFilename()).toMatch(/^moqt-devtools-0f3c2a1b-\d{8}T\d{6}Z\.tar$/u);
 
-    const entries = readStoredZipEntries(await readDownloadBytes(download));
+    const entries = readTarEntries(await readDownloadBytes(download));
 
     expect(tableNamesOf(entries)).toEqual(["moqt_debug_logs", "moqt_sessions", "moqt_stats"]);
 
@@ -304,7 +304,7 @@ test("選択したセッションを無圧縮 ZIP の Iceberg テーブルとし
           snapshot["manifest-list"].replace("opfs://moqt-devtools/", ""),
         );
 
-        expect(manifestListBytes, `${table} の manifest list が ZIP にある`).not.toBeUndefined();
+        expect(manifestListBytes, `${table} の manifest list が tar にある`).not.toBeUndefined();
 
         if (manifestListBytes !== undefined) {
           const manifestListText = new TextDecoder().decode(manifestListBytes);
@@ -386,9 +386,9 @@ test("選択したセッションを無圧縮 ZIP の Iceberg テーブルとし
       dataPage.getByTestId("download-session").click(),
     ]);
 
-    expect(downloadB.suggestedFilename()).toMatch(/^moqt-devtools-1a2b3c4d-\d{8}T\d{6}Z\.zip$/u);
+    expect(downloadB.suggestedFilename()).toMatch(/^moqt-devtools-1a2b3c4d-\d{8}T\d{6}Z\.tar$/u);
 
-    const entriesB = readStoredZipEntries(await readDownloadBytes(downloadB));
+    const entriesB = readTarEntries(await readDownloadBytes(downloadB));
 
     expect(tableNamesOf(entriesB)).toEqual(["moqt_sessions"]);
 

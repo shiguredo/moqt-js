@@ -12,13 +12,13 @@ import {
   STATS_TABLE,
 } from "./schema";
 import { openAkeTables, type AkeStore, type AkeTables } from "./store";
-import { createStoredZip } from "./zip";
+import { createTar } from "./tar";
 
 /**
- * 選択したセッションの Iceberg テーブルを無圧縮 ZIP にまとめる
+ * 選択したセッションの Iceberg テーブルを無圧縮 tar にまとめる
  *
  * 保存側のストアとは別の一時ストアへ、選択したセッションの行だけを書き直す。
- * Ake の Iceberg の組み立て API で metadata.json と manifest を作り、ZIP の
+ * Ake の Iceberg の組み立て API で metadata.json と manifest を作り、tar の
  * ルートに `tables/<テーブル名>/metadata/` と `tables/<テーブル名>/data/` の形で
  * 入れる。展開するとそのまま Iceberg のテーブルとして読める。行が 1 行も無い
  * テーブルは含めない。
@@ -34,14 +34,14 @@ const ARCHIVE_STORE_PATH = `opfs://${AKE_STORE_DIRECTORY}`;
 /**
  * 書き出しを組み立てる間だけ使うストアの場所
  *
- * Ake はデータファイルを p/ に置く。ZIP では data/ に移すため manifest のパスを
+ * Ake はデータファイルを p/ に置く。tar でも data/ に移すため manifest のパスを
  * 書き換えるとファイルの長さが変わる。manifest list の manifest_length と食い違わない
  * よう、組み立て時だけストアの場所を 3 バイト長くし、p/ (3 バイト) を data/ (6 バイト) に
  * 置き換えても長さが変わらないようにする。
  */
 const ARCHIVE_BUILD_STORE_PATH = `${ARCHIVE_STORE_PATH}/v1`;
 
-/** ZIP のルートに置くテーブルのディレクトリ */
+/** tar のルートに置くテーブルのディレクトリ */
 const TABLE_DIRECTORY_PREFIX = "tables/";
 
 /** 書き出し用の一時ストアのディレクトリ名に付ける接頭辞 */
@@ -55,7 +55,7 @@ interface ArchiveTableDefinition {
   readonly table: (tables: AkeTables) => JsonTable;
 }
 
-/** 書き出す 3 テーブル。ZIP にもこの順で入れる */
+/** 書き出す 3 テーブル。tar にもこの順で入れる */
 const ARCHIVE_TABLES: readonly ArchiveTableDefinition[] = [
   {
     name: STATS_TABLE,
@@ -77,7 +77,7 @@ const ARCHIVE_TABLES: readonly ArchiveTableDefinition[] = [
   },
 ];
 
-/** 選択したセッションの Iceberg テーブルをまとめた ZIP */
+/** 選択したセッションの Iceberg テーブルをまとめた tar */
 export interface SessionIcebergArchive {
   readonly blob: Blob;
   readonly fileName: string;
@@ -88,9 +88,9 @@ export function formatArchiveTimestamp(date: Date): string {
   return `${date.toISOString().slice(0, 19).replaceAll("-", "").replaceAll(":", "")}Z`;
 }
 
-/** セッションの Iceberg テーブルをまとめた ZIP のファイル名を返す */
+/** セッションの Iceberg テーブルをまとめた tar のファイル名を返す */
 export function sessionIcebergArchiveFileName(sessionId: string, now: Date): string {
-  return `moqt-devtools-${sessionId.slice(0, 8)}-${formatArchiveTimestamp(now)}.zip`;
+  return `moqt-devtools-${sessionId.slice(0, 8)}-${formatArchiveTimestamp(now)}.tar`;
 }
 
 /** 書き出し用の一時ストアのディレクトリ名を作る */
@@ -99,9 +99,9 @@ function temporaryStoreDirectory(): string {
 }
 
 /**
- * Iceberg のパスを ZIP の中のパスにする
+ * Iceberg のパスを tar の中のパスにする
  *
- * metadata と manifest にはストアの場所を含むパスが書かれる。ZIP はストアのルートを
+ * metadata と manifest にはストアの場所を含むパスが書かれる。tar はストアのルートを
  * 基準にした構成にするため、ストアの場所の接頭辞を取り除く。
  */
 function archiveEntryPath(storePath: string, path: string): string {
@@ -116,7 +116,7 @@ function archiveEntryPath(storePath: string, path: string): string {
   return relativePath;
 }
 
-/** Iceberg の相対パスが ZIP の tables ディレクトリの下にあることを確かめる */
+/** Iceberg の相対パスが tar の tables ディレクトリの下にあることを確かめる */
 function archiveDataPath(relativePath: string): string {
   if (!relativePath.startsWith(TABLE_DIRECTORY_PREFIX)) {
     throw new Error(`iceberg data file is outside the tables directory: path=${relativePath}`);
@@ -125,7 +125,7 @@ function archiveDataPath(relativePath: string): string {
 }
 
 /**
- * Ake のパーティションディレクトリを ZIP の data ディレクトリへ移した相対パスを返す
+ * Ake のパーティションディレクトリを tar の data ディレクトリへ移した相対パスを返す
  *
  * DuckDB の allow_moved_paths は manifest のデータファイルのパスを /data/ の位置で
  * テーブルの場所へ付け替える。そのため書き出しでは Ake の p/ ではなく data/ に置く。
@@ -171,7 +171,7 @@ function rewriteMetadataStorePath(metadataBytes: Uint8Array, tableName: string):
   return new TextEncoder().encode(rewritten);
 }
 
-/** 組み立てた Iceberg テーブルのファイルを ZIP のエントリーへ入れる */
+/** 組み立てた Iceberg テーブルのファイルを tar のエントリーへ入れる */
 async function addIcebergTableEntries(
   entries: Map<string, Uint8Array>,
   built: IcebergTableData,
@@ -245,9 +245,9 @@ async function addIcebergTableEntries(
 }
 
 /**
- * 選択したセッションの Iceberg テーブルを無圧縮 ZIP にまとめる
+ * 選択したセッションの Iceberg テーブルを無圧縮 tar にまとめる
  *
- * 一時ストアは処理の成否にかかわらず閉じて破棄する。ZIP には選択したセッションの
+ * 一時ストアは処理の成否にかかわらず閉じて破棄する。tar には選択したセッションの
  * 行だけを持つテーブルが入り、行が無いテーブルと他のセッションの行は入らない。
  */
 export async function createSessionIcebergArchive(
@@ -308,10 +308,10 @@ export async function createSessionIcebergArchive(
     }
   }
 
-  // Parquet は既に Zstandard で圧縮されているため、ZIP でも再圧縮しない (stored)
-  const zipped = createStoredZip(entries);
+  // Parquet は既に Zstandard で圧縮されているため、tar でも再圧縮しない (無圧縮)
+  const tarBytes = createTar(entries);
   return {
-    blob: new Blob([new Uint8Array(zipped)], { type: "application/zip" }),
+    blob: new Blob([new Uint8Array(tarBytes)], { type: "application/x-tar" }),
     fileName: sessionIcebergArchiveFileName(sessionId, now),
   };
 }

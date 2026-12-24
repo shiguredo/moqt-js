@@ -364,7 +364,7 @@ export function App() {
                           data-testid="download-session"
                           class="min-w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-center text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
-                          {downloading ? "Preparing ZIP..." : "Download Iceberg ZIP"}
+                          {downloading ? "Preparing tar..." : "Download Iceberg tar"}
                         </button>
                         <button
                           type="button"

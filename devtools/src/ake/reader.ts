@@ -244,7 +244,7 @@ export async function readSession(sessionId: string): Promise<SessionData> {
 /**
  * 選択したセッションの、3 テーブルの行をすべて読む
  *
- * Iceberg の ZIP を作るときに使う。統計とログは画面に表示する行と同じ形で返し、
+ * Iceberg の tar を作るときに使う。統計とログは画面に表示する行と同じ形で返し、
  * セッションの行も含める。どのテーブルも sequence の昇順に並べる。
  */
 export async function readSessionArchiveData(sessionId: string): Promise<SessionArchiveData> {

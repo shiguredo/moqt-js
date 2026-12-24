@@ -2,7 +2,7 @@ import { expect, test, type Browser, type Page } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import { expectAkeStore, expectNoAkeStore } from "../akeStorage";
 import { DATA_DEVTOOLS_URL, DEVTOOLS_URL } from "../urls";
-import { readDownloadBytes, readStoredZipEntries } from "../zipArchive";
+import { readDownloadBytes, readTarEntries } from "../tarArchive";
 import { RELAY_TEST_TIMEOUT_MS, createTestNamespace, requireRelayUri } from "./support";
 
 /**
@@ -156,19 +156,19 @@ test("Publisher は SETUP だけでは保存せず、Publish を開始してか�
 
     await expect(dataPage.getByTestId("download-session")).toBeEnabled({ timeout: 15_000 });
 
-    // ダウンロードした Iceberg の ZIP が無圧縮で、統計とログのテーブルが入っている
+    // ダウンロードした Iceberg の tar が無圧縮で、統計とログのテーブルが入っている
     const [download] = await Promise.all([
       dataPage.waitForEvent("download"),
       dataPage.getByTestId("download-session").click(),
     ]);
 
-    expect(download.suggestedFilename()).toMatch(/\.zip$/u);
+    expect(download.suggestedFilename()).toMatch(/\.tar$/u);
 
-    const entries = readStoredZipEntries(await readDownloadBytes(download));
+    const entries = readTarEntries(await readDownloadBytes(download));
     for (const table of ["moqt_stats", "moqt_debug_logs", "moqt_sessions"]) {
       expect(
         entries.has(`tables/${table}/metadata/v1.metadata.json`),
-        `${table} の metadata.json が ZIP にある`,
+        `${table} の metadata.json が tar にある`,
       ).toBe(true);
     }
     for (const table of ["moqt_stats", "moqt_debug_logs"]) {
@@ -176,7 +176,7 @@ test("Publisher は SETUP だけでは保存せず、Publish を開始してか�
         [...entries.keys()].some(
           (path) => path.startsWith(`tables/${table}/data/`) && path.endsWith(".parquet"),
         ),
-        `${table} の Parquet が ZIP にある`,
+        `${table} の Parquet が tar にある`,
       ).toBe(true);
     }
 

@@ -346,7 +346,7 @@ moqt-js を利用した MOQT の動作確認ツールです。
 - SUBSCRIBE_TRACKS の送信 (既定で送信、チェックで無効化) と PUBLISH の受理
 - 設定を URL クエリパラメータで共有
 - 統計スナップショットとデバッグログを Ake でこのブラウザに保存する。保存は Publisher または Subscriber の実行を開始したときから始まり、ページを開いただけでは始まらない。保持期間は 30 日で、ページを再読み込みしても残る
-- Session History ページ (セッション一覧、Overview / Statistics / Debug Logs、検索と絞り込み、Iceberg テーブルの ZIP ダウンロード、セッション削除、全削除)
+- Session History ページ (セッション一覧、Overview / Statistics / Debug Logs、検索と絞り込み、Iceberg テーブルの tar ダウンロード、セッション削除、全削除)
 
 ### Session History
 
@@ -357,8 +357,8 @@ moqt-devtools が Ake に保存した統計とデバッグログを、セッシ�
 - Overview で最新の Publisher / Subscriber の状態、警告、接続設定を表示する
 - Statistics で 1 秒ごとのスナップショットを並べ、行を開くと JSON を表示する
 - Debug Logs を検索語、重要度、接続元で絞り込み、data と payload を開いて読む
-- 選択したセッションの行を Iceberg テーブル (`moqt_stats`、`moqt_debug_logs`、`moqt_sessions`) としてまとめた無圧縮 ZIP をダウンロードする。ZIP の `tables/<テーブル名>/` 以下にある `metadata/` と `data/` が各 Iceberg テーブルを構成し、行が無いテーブルは含まない。Parquet は再圧縮せずにそのまま入れる
-- 展開した ZIP は DuckDB の `iceberg_scan('tables/moqt_stats', allow_moved_paths = true)` のように `allow_moved_paths = true` を指定して読める
+- 選択したセッションの行を Iceberg テーブル (`moqt_stats`、`moqt_debug_logs`、`moqt_sessions`) としてまとめた無圧縮 tar をダウンロードする。tar の `tables/<テーブル名>/` 以下にある `metadata/` と `data/` が各 Iceberg テーブルを構成し、行が無いテーブルは含まない。Parquet は再圧縮せずにそのまま入れる
+- 展開した tar は DuckDB の `iceberg_scan('tables/moqt_stats', allow_moved_paths = true)` のように `allow_moved_paths = true` を指定して読める
 - セッション単位または全データを削除する
 - 保存データは Ake の既定の 30 日で期限切れになり、自動で削除される
 
