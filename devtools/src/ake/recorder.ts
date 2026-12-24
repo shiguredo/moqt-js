@@ -64,6 +64,7 @@ let startedAt = 0;
 let store: AkeStore | null = null;
 let tables: AkeTables | null = null;
 let pageHideHandler: (() => void) | null = null;
+let unsubscribeLog: (() => void) | null = null;
 
 let storedStatsSequence = 0;
 let storedLogSequence = 0;
@@ -76,9 +77,20 @@ let previousActive = false;
 /** 開く前に追加されたログを溜める。開けたら順に保存する */
 const pendingLogs: LogEntry[] = [];
 
-/** Ake に統計とログを保存し始める (最初の 1 回だけ動く) */
-export async function startAkeRecorder(): Promise<void> {
+/**
+ * Ake に統計とログを保存し始める
+ *
+ * Publisher または Subscriber の実行を開始するときに呼ぶ。ページを開いただけでは
+ * 呼ばず、Ake のストアも作らない。最初の 1 回だけ動き、2 回目以降の呼び出しは
+ * 何もしない。ストアを開けなかった場合は状態をエラーにし、次の実行開始で再試行する。
+ */
+export async function activateAkeRecorder(): Promise<void> {
   if (started) {
+    return;
+  }
+  // 単体テストの Node 環境には window が無く、OPFS も IndexedDB も使えない。
+  // 実行開始の経路をテストしても、保存を始めずに済ませる。
+  if (typeof window === "undefined") {
     return;
   }
   started = true;
@@ -87,7 +99,7 @@ export async function startAkeRecorder(): Promise<void> {
   updateState({ status: "opening", error: null });
 
   // ストアを開く前に追加されたログも落とさない
-  subscribeLog((entry) => {
+  unsubscribeLog = subscribeLog((entry) => {
     if (tables === null) {
       pendingLogs.push(entry);
       return;
@@ -144,6 +156,20 @@ export async function startAkeRecorder(): Promise<void> {
     };
     window.addEventListener("pagehide", pageHideHandler);
   } catch (error) {
+    // 失敗したら、次に実行を開始したときにやり直せるよう状態を戻す
+    unsubscribeLog?.();
+    unsubscribeLog = null;
+    pendingLogs.length = 0;
+    if (store !== null) {
+      const failedStore = store;
+      store = null;
+      // 次の実行開始で開き直せるよう、閉じ終えるまで待つ
+      await failedStore.close().catch(() => {
+        // 閉じる途中の失敗は、次に開き直したときの失敗として報告する
+      });
+    }
+    tables = null;
+    started = false;
     updateState({ status: "error", error: describeError(error) });
     console.warn("failed to open Ake store", error);
   }

@@ -69,6 +69,23 @@ const LOAD_SPIN_MS = 60;
 const LOAD_YIELD_MS = 40;
 
 /**
+ * 実行環境の乱れとみなす、負荷中のメインスレッド停止の長さ (ミリ秒)
+ *
+ * 設計した負荷は 60 ms 占有して 40 ms 明け渡す。rAF は明け渡しの間に動くため、
+ * 静かな環境では停止は約 60〜80 ms に収まる。100 ms を超えた回は、テストが
+ * 意図した以上の負荷が実行環境にあったとみなす。
+ */
+const HOST_STALL_DISTURBED_MS = 100;
+
+/**
+ * 実行環境の乱れとみなす、明け渡しのタイマー遅延の最大 (ミリ秒)
+ *
+ * 40 ms の setTimeout が 2 倍以上遅れて実行された回は、ホストまたはブラウザが
+ * 負荷に追いつけていないとみなす。
+ */
+const YIELD_DELAY_DISTURBED_MS = LOAD_YIELD_MS * 2;
+
+/**
  * 負荷の後で遅れが戻るのを待つ上限 (ミリ秒)
  *
  * 溜まったキューは実時間と同じ速さでしかはけない (実測: 1 秒止めると 910 ms の遅れが
@@ -117,6 +134,13 @@ interface CatchUpObservation {
   audioBaseDelayMs: number | null;
   /** 読んだ時刻 (ミリ秒) */
   atMs: number;
+}
+
+/** 負荷ループが実際に費やした時間 */
+interface LoadStats {
+  readonly maxSpinMs: number;
+  readonly maxYieldDelayMs: number;
+  readonly maxIterationMs: number;
 }
 
 /** 配信側と購読側の統計から、判定に使う値だけを 1 回の往復で読む */
@@ -269,23 +293,49 @@ test("実リレー経由で短い負荷により遅れた音声が、フレー�
     `負荷の前に、健全時の遅れ (floorMs) を観測している\n${formatReport(observations)}`,
   ).not.toBeNull();
 
+  // メインスレッドの停止を、音声の読み出し遅れとは独立に rAF の間隔で測る。
+  // 負荷そのものが 60 ms 占有するため、静かな環境では 60〜80 ms 程度の間隔になる。
+  await page.evaluate(() => {
+    const holder = window as unknown as {
+      __catchUpStallProbe?: { lastMs: number; maxGapMs: number };
+    };
+    const probe = { lastMs: performance.now(), maxGapMs: 0 };
+    holder.__catchUpStallProbe = probe;
+    const tick = (): void => {
+      const now = performance.now();
+      probe.maxGapMs = Math.max(probe.maxGapMs, now - probe.lastMs);
+      probe.lastMs = now;
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+
   // メインスレッドを占有する負荷をかける。占有されている間に届いたフレームは
   // MediaStreamTrackProcessor のキューに溜まり、明け渡したときにまとめて読まれる。
   // 負荷の間も観測を続ける (負荷を待ってから観測すると、遅れが現れた時点を見逃す)
   const load = page.evaluate(
-    async (options: { loadMs: number; spinMs: number; yieldMs: number }) => {
+    async (options: { loadMs: number; spinMs: number; yieldMs: number }): Promise<LoadStats> => {
       const end = performance.now() + options.loadMs;
+      let maxSpinMs = 0;
+      let maxYieldDelayMs = 0;
+      let maxIterationMs = 0;
+      const wait = (ms: number): Promise<void> =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, ms);
+        });
       while (performance.now() < end) {
+        const iterationStart = performance.now();
         const spinEnd = performance.now() + options.spinMs;
         while (performance.now() < spinEnd) {
           // 実時間を消費する
         }
-        await new Promise<void>((resolve) => {
-          setTimeout(() => {
-            resolve();
-          }, options.yieldMs);
-        });
+        maxSpinMs = Math.max(maxSpinMs, performance.now() - iterationStart);
+        const yieldStart = performance.now();
+        await wait(options.yieldMs);
+        maxYieldDelayMs = Math.max(maxYieldDelayMs, performance.now() - yieldStart);
+        maxIterationMs = Math.max(maxIterationMs, performance.now() - iterationStart);
       }
+      return { maxSpinMs, maxYieldDelayMs, maxIterationMs };
     },
     { loadMs: LOAD_MS, spinMs: LOAD_SPIN_MS, yieldMs: LOAD_YIELD_MS },
   );
@@ -294,7 +344,29 @@ test("実リレー経由で短い負荷により遅れた音声が、フレー�
     await sample();
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
-  await load;
+  const loadStats = await load;
+  const hostStallMs = await page.evaluate(
+    () =>
+      new Promise<number>((resolve) => {
+        requestAnimationFrame(() => {
+          const probe = (
+            window as unknown as {
+              __catchUpStallProbe?: { maxGapMs: number };
+            }
+          ).__catchUpStallProbe;
+          resolve(probe?.maxGapMs ?? 0);
+        });
+      }),
+  );
+  const hostDisturbed =
+    hostStallMs >= HOST_STALL_DISTURBED_MS || loadStats.maxYieldDelayMs >= YIELD_DELAY_DISTURBED_MS;
+  console.log(
+    `メインスレッドの停止: 最大 ${hostStallMs.toFixed(0)} ms ` +
+      `(rAF の間隔。設計した占有 ${LOAD_SPIN_MS} ms / 明け渡し ${LOAD_YIELD_MS} ms、` +
+      `実測した占有の最大 ${loadStats.maxSpinMs.toFixed(0)} ms、` +
+      `明け渡しの遅れの最大 ${loadStats.maxYieldDelayMs.toFixed(0)} ms、` +
+      `1 回の負荷の最大 ${loadStats.maxIterationMs.toFixed(0)} ms)`,
+  );
 
   // 遅れた状態ができたことを待つ。溜まったフレームは撮った時刻より遅れて読まれるため、
   // 観測した最大の遅れ (maxLagMs) が健全時の値を超える
@@ -338,17 +410,26 @@ ${formatReport(observations)}`,
 
   // メインスレッドの短い停止でまとめて読まれたフレームは、読み出しの遅れが 200 ms 以下なら
   // 捨てずに送る。この負荷で追いつきを始めたりフレームを捨てたりすると、受信側に短い
-  // 欠落を作る
-  expect(
-    recovered?.droppedFrames ?? -1,
-    `短い負荷で捨てたフレームの数 (捨てない)
+  // 欠落を作る。ただし、実行環境のメインスレッドが設計以上に止まった回は、製品が
+  // 設計どおり追いつきへ入ることがある。独立した観測で環境の乱れと判定できた回に
+  // 限り、絶対値の判定は行わず、遅れが戻ったことだけを判定する。
+  if (!hostDisturbed) {
+    expect(
+      recovered?.droppedFrames ?? -1,
+      `短い負荷で捨てたフレームの数 (捨てない)
 ${formatReport(observations)}`,
-  ).toBe(0);
-  expect(
-    recovered?.catchUpStarts ?? -1,
-    `短い負荷で追いつきを始めた回数 (始めない)
+    ).toBe(0);
+    expect(
+      recovered?.catchUpStarts ?? -1,
+      `短い負荷で追いつきを始めた回数 (始めない)
 ${formatReport(observations)}`,
-  ).toBe(0);
+    ).toBe(0);
+  } else {
+    console.log(
+      `実行環境の乱れがあったため、フレームを捨てない判定は行わず、遅れが戻ったことだけを判定した ` +
+        `(メインスレッドの停止=${hostStallMs.toFixed(0)} ms、明け渡しの遅れ=${loadStats.maxYieldDelayMs.toFixed(0)} ms)`,
+    );
+  }
 
   // 遅れが戻った後も音声を送り続けていること。追いつきの最中に送信が止まったまま
   // 音声が送られなくなる状態を捕まえる

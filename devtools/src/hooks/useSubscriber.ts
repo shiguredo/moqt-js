@@ -53,10 +53,11 @@ import {
   type MediaSubscriberTrack,
 } from "moqt-js";
 import { addLog } from "../signals/debugLog";
+import { activateAkeRecorder } from "../ake/recorder";
 import { type CandidateSelection } from "../utils/candidateSelection.ts";
 import {
   VIDEO_INITIAL_FILL_OPTIONS,
-  VIDEO_INITIAL_FILL_TIMEOUT_MS,
+  VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS,
   VideoInitialFill,
   type ReceivedVideoObject,
 } from "../../../src/mediaSubscriber/videoInitialFill";
@@ -2058,7 +2059,7 @@ export function useSubscriber(
         addLog("warn", `[${subscriberId}] initial video fill timed out`);
         fill.abandon();
         updateInitialVideoFill();
-      }, VIDEO_INITIAL_FILL_TIMEOUT_MS);
+      }, VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS);
     }
     updateInitialVideoFill();
   }
@@ -3653,10 +3654,12 @@ export function useSubscriber(
     instance: sub.SubscriberInstance,
     signal: AbortSignal,
     isCurrentAttempt: () => boolean,
+    recordStart = false,
   ): Promise<{ session: Session; namespaceArray: string[] } | null> => {
     if (instance.session.value !== null) {
       const namespaceArray = instance.connectedNamespace.value;
       if (namespaceArray === null) throw new Error("Session namespace is not available");
+      if (recordStart) void activateAkeRecorder();
       return { session: instance.session.value, namespaceArray };
     }
     instance.httpVersion.value = null;
@@ -3669,6 +3672,9 @@ export function useSubscriber(
     // 接続先が決まっていることを確かめる (MOQT URI 欄は候補の表示欄で、手入力は無い)
     assertConnectUrl(connectUrl, instance.candidateSelection.value);
 
+    // 接続先と入力の検証が通ったので、これから購読を始める。SETUP だけでは記録を
+    // 始めず、Subscribe の経路から呼ばれたときだけ Ake への保存を始める
+    if (recordStart) void activateAkeRecorder();
     instance.connectedNamespace.value = namespaceArray;
 
     // MOQT サーバへ接続する
@@ -4052,10 +4058,12 @@ export function useSubscriber(
         namespaceArray = custom.group.namespace;
         instance.session.value = session;
         instance.connectedNamespace.value = namespaceArray;
+        // 親の SETUP は済んでいる。購読の実行を始めるときに Ake への保存を始める
+        void activateAkeRecorder();
       } else {
         instance.statusMessage.value = "Connecting...";
         settings.settingsDisabled.value = true;
-        const connected = await connectSubscriberSession(instance, signal, isCurrentAttempt);
+        const connected = await connectSubscriberSession(instance, signal, isCurrentAttempt, true);
         if (connected === null || signal.aborted) return;
         ({ session, namespaceArray } = connected);
       }

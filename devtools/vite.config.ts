@@ -78,8 +78,9 @@ const config: UserConfig = {
   },
   optimizeDeps: {
     // alias でソースを直接参照するため、依存スキャンから除外
-    // @shiguredo/ake は Worker と Wasm をパッケージ内の相対 URL で読むため、事前変換しない
-    exclude: ["moqt-js", "@shiguredo/ake"],
+    // @shiguredo/ake と @shiguredo/ake/api は Worker と Wasm をパッケージ内の相対 URL で
+    // 読むため、事前変換しない
+    exclude: ["moqt-js", "@shiguredo/ake", "@shiguredo/ake/api"],
   },
   build: {
     outDir: "dist",

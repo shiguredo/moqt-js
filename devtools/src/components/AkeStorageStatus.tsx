@@ -45,6 +45,9 @@ export function AkeStorageStatus() {
       </div>
       {state.error !== null && <p class="mt-1 break-words text-amber-800">{state.error}</p>}
       <p class="mt-1 text-slate-500">
+        Saving starts when a Publisher or Subscriber starts running.
+      </p>
+      <p class="mt-1 text-slate-500">
         Clear only clears the screen. Saved data remains in this browser.
       </p>
     </div>

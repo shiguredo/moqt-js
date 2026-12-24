@@ -2,6 +2,7 @@ import { assert, test } from "vite-plus/test";
 import { ObjectStatus } from "../message";
 import type { MoqtObject } from "../dataStream";
 import {
+  VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS,
   VIDEO_INITIAL_FILL_OPTIONS,
   VIDEO_INITIAL_FILL_TIMEOUT_MS,
   VideoInitialFill,
@@ -25,6 +26,7 @@ test("初回 fill は relay が上流の cache まで取りに行ける予算を
   // キーフレームまで復号できない。クライアントが fill を待つ 5 秒と同じ予算を要求する。
   assert.equal(VIDEO_INITIAL_FILL_OPTIONS.fill.fillTimeout, BigInt(VIDEO_INITIAL_FILL_TIMEOUT_MS));
   assert.isTrue(VIDEO_INITIAL_FILL_OPTIONS.fill.fillTimeout > 0n);
+  assert.isAbove(VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS, VIDEO_INITIAL_FILL_TIMEOUT_MS);
 });
 
 test("補完の境界が確定する前に届いたライブを、キャッシュの後から一度だけ復号へ渡す", () => {

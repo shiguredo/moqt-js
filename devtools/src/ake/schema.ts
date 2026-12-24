@@ -10,6 +10,15 @@ import type { JsonSchema } from "@shiguredo/ake";
 /** OPFS に作るストアのディレクトリ名 */
 export const AKE_STORE_DIRECTORY = "moqt-devtools";
 
+/**
+ * Ake がストアのディレクトリ名から作る Iceberg のカタログ名
+ *
+ * Ake の既定のカタログ名は `ake-${directory}` である。閲覧ページがストアの存在を
+ * 確かめるときに IndexedDB のデータベース名として使う。Ake の既定が変わったら
+ * ここも合わせる。
+ */
+export const AKE_CATALOG_NAME = `ake-${AKE_STORE_DIRECTORY}`;
+
 /** すべての行に入れるアプリの識別子 */
 export const AKE_APP_NAME = "moqt-devtools";
 

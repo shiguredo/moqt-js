@@ -78,6 +78,7 @@ import {
 } from "../../../src/createMediaPublisher.ts";
 import { formatFullTrackName } from "../../../src/fullTrackName.ts";
 import { addLog } from "../signals/debugLog";
+import { activateAkeRecorder } from "../ake/recorder";
 import { logDebugMessage } from "./debugMessageLog";
 import { EncoderWrapper, type EncodedChunkData } from "../utils/EncoderWrapper";
 import { WallClockMapper } from "../../../src/mediaClock.ts";
@@ -3778,13 +3779,15 @@ export function usePublisher() {
    * 接続と SETUP の交換だけを行う。Catalog、メディア、namespace の要求は送らない。
    * SETUP 後に Publish を押した場合も、この接続と namespace をそのまま使う。
    */
-  const connectPublisherSession = async ({
-    connectUrl,
-    namespaceArray,
-    connectOptions,
-  }: PublisherConnectSettings): Promise<Session> => {
+  const connectPublisherSession = async (
+    { connectUrl, namespaceArray, connectOptions }: PublisherConnectSettings,
+    recordStart = false,
+  ): Promise<Session> => {
     const problem = settings.connectTargetProblem(connectUrl, pub.pubCandidateSelection.value);
     if (problem !== null) throw new Error(problem);
+    // 接続先と入力の検証が通ったので、これから実行を始める。SETUP だけでは記録を
+    // 始めず、Publish の経路から呼ばれたときだけ Ake への保存を始める
+    if (recordStart) void activateAkeRecorder();
     pub.pubConnectedNamespace.value = namespaceArray;
     pub.httpVersion.value = null;
     // 古い接続の終了通知が、新しい接続の状態を巻き戻さないように実体を照合する。
@@ -4017,7 +4020,7 @@ export function usePublisher() {
     const session =
       custom?.session ??
       pub.pubSession.value ??
-      (connectSettings === null ? null : await connectPublisherSession(connectSettings));
+      (connectSettings === null ? null : await connectPublisherSession(connectSettings, true));
     if (session === null) throw new Error("Publisher session is not available");
 
     if (custom) {
@@ -4025,6 +4028,9 @@ export function usePublisher() {
       await checkForExistingPublishers(session, groups, custom.signal);
       custom.signal.throwIfAborted();
     }
+    // 既存の SETUP セッションを使う経路と Custom の経路では、ここまで来て初めて
+    // 実行を始める。新しく接続した経路では接続の前に始めている (冪等)
+    void activateAkeRecorder();
     pub.pubStatus.value = "connected";
     pub.pubStatusMessage.value = "Connected, publishing catalog...";
 
