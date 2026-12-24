@@ -4,6 +4,10 @@ import { test } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import { DEVTOOLS_URL, SHAKA_PLAYER_URL } from "../urls";
 import { createTestNamespace, requireRelayUri, setMoqtUri, RELAY_TEST_TIMEOUT_MS } from "./support";
+import {
+  observeShakaPlaybackAfterKeyframe,
+  readShakaPublisherObservation,
+} from "./shakaPlaybackObservation";
 
 test("Shaka Player は既定設定でキーフレーム間隔 10 秒の LOC 映像を再生し続ける", async ({
   page: publisher,
@@ -41,34 +45,21 @@ test("Shaka Player は既定設定でキーフレーム間隔 10 秒の LOC 映�
     return video !== null && video.getVideoPlaybackQuality().totalVideoFrames > 0;
   });
 
-  // 再生開始後に 10 秒以上を観測し、キーフレームをまたぐ。再生時刻ではなく実際の
-  // 映像提示を計測するため、次のキーフレームへシークしても停止時間を見落とさない。
-  const playback = await player.evaluate(async () => {
-    const video = document.querySelector("video");
-    if (video === null) throw new Error("再生を観測する映像要素が見つからない");
-    let presentedFrames = 0;
-    let lastFrameAt = performance.now();
-    let longestFrameGapMs = 0;
-    let callback = video.requestVideoFrameCallback(function observe(now) {
-      longestFrameGapMs = Math.max(longestFrameGapMs, now - lastFrameAt);
-      lastFrameAt = now;
-      presentedFrames += 1;
-      callback = video.requestVideoFrameCallback(observe);
-    });
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 15_000);
-    });
-    video.cancelVideoFrameCallback(callback);
-    return {
-      presentedFrames,
-      // 最後の提示以降ずっと停止した場合も、観測結果に含める。
-      longestFrameGapMs: Math.max(longestFrameGapMs, performance.now() - lastFrameAt),
-    };
-  });
-  assert.ok(playback.presentedFrames > 0, "実際に映像が提示されること");
+  // 再生開始直後のキーフレーム境界待ちを周期停止と混同しないよう、キーフレームを
+  // 1 つ越えてから観測する。待ちが長引いた場合も観測と失敗メッセージに残す。
+  const publisherAtStart = await readShakaPublisherObservation(publisher);
+  const playback = await observeShakaPlaybackAfterKeyframe(player, 10);
+  const publisherAtEnd = await readShakaPublisherObservation(publisher);
+  console.log(
+    `映像の周期停止の観測: ${JSON.stringify({ ...playback, publisherAtStart, publisherAtEnd })}`,
+  );
+  assert.ok(
+    playback.presentedFrames > 0,
+    `実際に映像が提示されること: ${JSON.stringify(playback)}`,
+  );
   // 短いスケジューリングのゆらぎは許し、従来の約 4 秒の欠落は検出する。
   assert.ok(
     playback.longestFrameGapMs < 2_000,
-    `映像が周期停止しないこと: ${JSON.stringify(playback)}`,
+    `映像が周期停止しないこと: ${JSON.stringify({ ...playback, publisherAtStart, publisherAtEnd })}`,
   );
 });

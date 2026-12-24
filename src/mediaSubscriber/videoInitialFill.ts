@@ -5,6 +5,15 @@ import { compareLocations } from "../session/params";
 
 export const VIDEO_INITIAL_FILL_TIMEOUT_MS = 5_000;
 
+/**
+ * クライアントが初期 fill の完了を待つ上限 (ミリ秒)
+ *
+ * relay へ渡す FILL_TIMEOUT と同時に打ち切ると、relay が送った最後の fill や FIN が
+ * 届く前にクライアントが諦める競合が起きる。relay のタイムアウト後に届く応答を
+ * 受け取れるよう、ネットワークの遅延分の余裕を持たせる。
+ */
+export const VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS = VIDEO_INITIAL_FILL_TIMEOUT_MS + 1_000;
+
 // §9.19.5: FILL_TIMEOUT は relay が不足分を上流から取得するために待つ最大時間である。
 // 0 を送ると relay は上流を待たず、MUST で不足分を Timed-Out gap にする。購読ノードの
 // cache が冷えているだけで現在の Group の先頭が gap になり、次のキーフレームまで復号

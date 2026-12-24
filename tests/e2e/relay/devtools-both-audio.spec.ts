@@ -435,6 +435,41 @@ function summarizeQuality(samples: readonly AudioQualitySample[], label: string)
   ].join(", ");
 }
 
+/**
+ * 受信した音の波形がサイン波のままかを、複数サンプルの分布で確かめる
+ *
+ * peakDbfs / rmsDbfs は直近に復号した 1 フレーム (20 ms) の値であり、経路の跳ねや
+ * 復号器の作り直しの直後は崩れたフレームが混ざる。1 フレームで判断せず、観測した
+ * 中央値と許容の内側にある割合で、定常的に崩れていないかを見る。
+ */
+function expectToneWaveform(samples: readonly AudioQualitySample[], label: string): void {
+  const crests = samples
+    .map((sample) => sample.crestDb)
+    .filter((crest): crest is number => crest !== null)
+    .sort((left, right) => left - right);
+  const medianCrestDb =
+    crests.length === 0 ? null : (crests[Math.floor(crests.length / 2)] ?? null);
+  expect(
+    medianCrestDb,
+    `${label}: 受信した音声の peak - rms が読めない (${summarizeQuality(samples, label)})`,
+  ).not.toBeNull();
+  expect(
+    Math.abs((medianCrestDb ?? 0) - TONE_CREST_DB),
+    `${label}: 受信した音声の波形が崩れている (peak - rms の中央値が ${medianCrestDb?.toFixed(1)} dB。` +
+      `サイン波は ${TONE_CREST_DB.toFixed(1)} dB。${summarizeQuality(samples, label)})`,
+  ).toBeLessThan(TONE_CREST_TOLERANCE_DB);
+  // 崩れたフレームが混ざることはある (経路の跳ねと復号器の作り直し)。実装の不具合なら
+  // 定常的に崩れるため、8 割は許容の内側にあることを要求する
+  const withinTolerance = crests.filter(
+    (crest) => Math.abs(crest - TONE_CREST_DB) <= TONE_CREST_TOLERANCE_DB,
+  ).length;
+  expect(
+    withinTolerance / crests.length,
+    `${label}: 崩れたフレームが多い (許容の内側が ${withinTolerance} / ${crests.length}。` +
+      `${summarizeQuality(samples, label)})`,
+  ).toBeGreaterThanOrEqual(0.8);
+}
+
 /** 配信と購読を始める (both モードのページ) */
 
 async function startBoth(page: Page, moqtUri: string, namespace: string): Promise<void> {
@@ -674,31 +709,7 @@ test("配信した音声が、レベルと波形を保ったまま購読側で�
   // 1 回働いた回で peak −25.0 / rms −30.6 のフレームを引いた)。6 秒の観測の分布で見る
   const baselineQuality = await monitorAudio(page, 6_000);
   console.log(`定常の音の質: ${summarizeQuality(baselineQuality, "定常")}`);
-  const crests = baselineQuality
-    .map((sample) => sample.crestDb)
-    .filter((crest): crest is number => crest !== null)
-    .sort((left, right) => left - right);
-  const medianCrestDb =
-    crests.length === 0 ? null : (crests[Math.floor(crests.length / 2)] ?? null);
-  expect(
-    medianCrestDb,
-    `受信した音声の peak - rms が読めない (${summarizeQuality(baselineQuality, "定常")})`,
-  ).not.toBeNull();
-  expect(
-    Math.abs((medianCrestDb ?? 0) - TONE_CREST_DB),
-    `受信した音声の波形が崩れている (peak - rms の中央値が ${medianCrestDb?.toFixed(1)} dB。` +
-      `サイン波は ${TONE_CREST_DB.toFixed(1)} dB。${summarizeQuality(baselineQuality, "定常")})`,
-  ).toBeLessThan(TONE_CREST_TOLERANCE_DB);
-  // 崩れたフレームが混ざることはある (経路の跳ねと復号器の作り直し)。実装の不具合なら
-  // 定常的に崩れるため、8 割は許容の内側にあることを要求する
-  const withinTolerance = crests.filter(
-    (crest) => Math.abs(crest - TONE_CREST_DB) <= TONE_CREST_TOLERANCE_DB,
-  ).length;
-  expect(
-    withinTolerance / crests.length,
-    `崩れたフレームが多い (許容の内側が ${withinTolerance} / ${crests.length}。` +
-      `${summarizeQuality(baselineQuality, "定常")})`,
-  ).toBeGreaterThanOrEqual(0.8);
+  expectToneWaveform(baselineQuality, "定常");
 
   // レベルの目安: 入力 (-6 dBFS) と受信の peak が大きく離れていない
   expect(
@@ -832,13 +843,6 @@ test("配信の途中から購読しても、cache から配られた分を飛�
         subscriber.audio.peakDbfs ?? -100,
         `後から購読した側の音声が無音に近い (${summarizeSubscriber(subscriber)})`,
       ).toBeGreaterThan(AUDIBLE_PEAK_DBFS);
-      // 波形が崩れていない
-      const subscriberCrest = crestDb(subscriber.audio.peakDbfs, subscriber.audio.rmsDbfs);
-      expect(
-        Math.abs((subscriberCrest ?? 0) - TONE_CREST_DB),
-        `後から購読した側の音声の波形が崩れている (peak - rms が ${subscriberCrest?.toFixed(1)} dB。` +
-          `${summarizeSubscriber(subscriber)})`,
-      ).toBeLessThan(TONE_CREST_TOLERANCE_DB);
       // cache から配られた分を飛ばした後、追いつきが終わっている
       expect(
         subscriber.audio.playoutCatchUp.catchingUp,
@@ -855,6 +859,10 @@ test("配信の途中から購読しても、cache から配られた分を飛�
         shared.warnings.length,
         `後から購読した側で警告が出ている (${summarizeSubscriber(shared)})`,
       ).toBe(0);
+      // 波形は 1 フレームで判断せず、定常判定と同じく複数サンプルの分布で見る
+      const subscriberQuality = await monitorAudio(subscriberPage, 6_000);
+      console.log(`後から購読した側の音の質: ${summarizeQuality(subscriberQuality, "後から購読")}`);
+      expectToneWaveform(subscriberQuality, "後から購読");
       // 後から購読しても、cache から配られた分は鳴らさず live へ戻っている
       await expectLive(subscriberPage, "後から購読");
     } finally {

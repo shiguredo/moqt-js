@@ -47,7 +47,7 @@ import {
 } from "./mediaSubscriber/locAudioObject";
 import {
   VIDEO_INITIAL_FILL_OPTIONS,
-  VIDEO_INITIAL_FILL_TIMEOUT_MS,
+  VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS,
   VideoInitialFill,
   type ReceivedVideoObject,
 } from "./mediaSubscriber/videoInitialFill";
@@ -2781,7 +2781,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         if (this.videoInitialFill !== fill) return;
         fill.abandon();
         this.releaseInitialVideoFill([]);
-      }, VIDEO_INITIAL_FILL_TIMEOUT_MS);
+      }, VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS);
     }
   }
 

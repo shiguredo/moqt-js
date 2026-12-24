@@ -57,7 +57,7 @@ import { activateAkeRecorder } from "../ake/recorder";
 import { type CandidateSelection } from "../utils/candidateSelection.ts";
 import {
   VIDEO_INITIAL_FILL_OPTIONS,
-  VIDEO_INITIAL_FILL_TIMEOUT_MS,
+  VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS,
   VideoInitialFill,
   type ReceivedVideoObject,
 } from "../../../src/mediaSubscriber/videoInitialFill";
@@ -2059,7 +2059,7 @@ export function useSubscriber(
         addLog("warn", `[${subscriberId}] initial video fill timed out`);
         fill.abandon();
         updateInitialVideoFill();
-      }, VIDEO_INITIAL_FILL_TIMEOUT_MS);
+      }, VIDEO_INITIAL_FILL_ABANDON_TIMEOUT_MS);
     }
     updateInitialVideoFill();
   }
