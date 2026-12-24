@@ -68,6 +68,26 @@ function readNumber(row: Readonly<Record<string, unknown>>, key: string): number
   return typeof value === "number" ? value : undefined;
 }
 
+/** 閲覧のストア操作を順番に実行するための待ち行列 */
+let storeOperationQueue: Promise<void> = Promise.resolve();
+
+/**
+ * 閲覧のストア操作を直列に実行する
+ *
+ * Ake は同じタブで同じカタログのストアを同時に 2 つ開けない。セッションを素早く
+ * 切り替えると前の読み込みが終わる前に次の読み込みが始まり、ストアを開くところで
+ * 失敗する。操作を待ち行列に並べ、ストアを開いている区間が重ならないようにする。
+ * 前の操作が失敗しても次の操作は実行する。
+ */
+function serializeStoreOperation<Result>(operation: () => Promise<Result>): Promise<Result> {
+  const result = storeOperationQueue.then(operation, operation);
+  storeOperationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
 /** セッションの行かどうか */
 function isSessionRow(row: Readonly<Record<string, unknown>>): boolean {
   const event = readString(row, "event");
@@ -146,15 +166,17 @@ async function readSessionTableRows<Row>(
 async function withStore<Result>(
   operation: (store: AkeStore) => Promise<Result>,
 ): Promise<Result | null> {
-  if (!(await hasAkeStore())) {
-    return null;
-  }
-  const store = await openAkeStore();
-  try {
-    return await operation(store);
-  } finally {
-    await store.close();
-  }
+  return serializeStoreOperation(async () => {
+    if (!(await hasAkeStore())) {
+      return null;
+    }
+    const store = await openAkeStore();
+    try {
+      return await operation(store);
+    } finally {
+      await store.close();
+    }
+  });
 }
 
 /** セッションの一覧を読む。最新の heartbeat の行をセッションの代表とする */
@@ -281,12 +303,14 @@ export async function deleteSession(sessionId: string): Promise<void> {
 
 /** 保存したデータをすべて削除する。ストアが無ければ何もしない */
 export async function deleteAllAkeData(): Promise<void> {
-  const presence = await readAkeStoragePresence();
-  // 片方だけが残っている場合も、削除は両方を片付ける。どちらも無ければ何もしない
-  if (!presence.directory && !presence.database) {
-    return;
-  }
-  await Store.destroy(AKE_STORE_DIRECTORY);
+  await serializeStoreOperation(async () => {
+    const presence = await readAkeStoragePresence();
+    // 片方だけが残っている場合も、削除は両方を片付ける。どちらも無ければ何もしない
+    if (!presence.directory && !presence.database) {
+      return;
+    }
+    await Store.destroy(AKE_STORE_DIRECTORY);
+  });
 }
 
 /** ストレージの利用状況を読む */
