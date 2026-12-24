@@ -15,6 +15,29 @@ const END_OF_CENTRAL_DIRECTORY_SIZE = 22;
 /** ZIP のコメントの最大のバイト数 */
 const MAXIMUM_COMMENT_LENGTH = 0xffff;
 
+/** CRC-32 の計算に使う表 */
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < table.length; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) === 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+/** CRC-32 を計算する */
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    const tableValue = CRC32_TABLE[(crc ^ byte) & 0xff] ?? 0;
+    crc = tableValue ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 /** ダウンロードしたファイルのバイト列をすべて読む */
 export async function readDownloadBytes(download: Download): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
@@ -73,6 +96,7 @@ export function readStoredZipEntries(bytes: Uint8Array): Map<string, Uint8Array>
     }
     const compressedSize = view.getUint32(offset + 20, true);
     const uncompressedSize = view.getUint32(offset + 24, true);
+    const expectedCrc32 = view.getUint32(offset + 16, true);
     if (compressedSize !== uncompressedSize) {
       throw new Error(
         `無圧縮のエントリーのサイズが一致しない: compressed=${compressedSize}, uncompressed=${uncompressedSize}`,
@@ -92,7 +116,11 @@ export function readStoredZipEntries(bytes: Uint8Array): Map<string, Uint8Array>
     if (dataStart + uncompressedSize > bytes.byteLength) {
       throw new Error(`ZIP のエントリーのデータがファイルの外にある: path=${name}`);
     }
-    entries.set(name, bytes.slice(dataStart, dataStart + uncompressedSize));
+    const data = bytes.slice(dataStart, dataStart + uncompressedSize);
+    if (crc32(data) !== expectedCrc32) {
+      throw new Error(`ZIP のエントリーの CRC-32 が一致しない: path=${name}`);
+    }
+    entries.set(name, data);
     offset += 46 + nameLength + extraLength + commentLength;
   }
   return entries;

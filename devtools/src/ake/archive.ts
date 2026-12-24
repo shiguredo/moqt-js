@@ -1,6 +1,5 @@
 import { Store, type CatalogSnapshot, type JsonSchema, type JsonTable } from "@shiguredo/ake";
 import { buildIcebergJsonTable, type IcebergTableData } from "@shiguredo/ake/api";
-import { zipSync } from "fflate";
 import { rewriteAvroManifestPaths } from "./avro";
 import { readSessionArchiveData, type SessionArchiveData } from "./reader";
 import {
@@ -13,6 +12,7 @@ import {
   STATS_TABLE,
 } from "./schema";
 import { openAkeTables, type AkeStore, type AkeTables } from "./store";
+import { createStoredZip } from "./zip";
 
 /**
  * 選択したセッションの Iceberg テーブルを無圧縮 ZIP にまとめる
@@ -308,14 +308,8 @@ export async function createSessionIcebergArchive(
     }
   }
 
-  // ZIP のエントリーの並びを実行のたびに変えない
-  const sorted = [...entries.entries()].sort(([left], [right]) => left.localeCompare(right));
-  const zippable: Record<string, Uint8Array> = {};
-  for (const [path, bytes] of sorted) {
-    zippable[path] = bytes;
-  }
-  // Parquet は既に Zstandard で圧縮されているため、ZIP では再圧縮しない (level 0)
-  const zipped = zipSync(zippable, { level: 0 });
+  // Parquet は既に Zstandard で圧縮されているため、ZIP でも再圧縮しない (stored)
+  const zipped = createStoredZip(entries);
   return {
     blob: new Blob([new Uint8Array(zipped)], { type: "application/zip" }),
     fileName: sessionIcebergArchiveFileName(sessionId, now),
