@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
+import { createSessionIcebergArchive } from "../ake/archive";
 import {
   deleteAllAkeData,
   deleteSession,
@@ -50,6 +51,7 @@ export function App() {
   const [reloadToken, setReloadToken] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState<"session" | "all" | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -134,23 +136,25 @@ export function App() {
   const visibleSessionData =
     sessionData !== null && sessionData.sessionId === selectedSessionId ? sessionData.data : null;
 
-  const downloadSession = () => {
-    if (selectedSession === null || visibleSessionData === null) {
+  const downloadSession = async () => {
+    if (selectedSession === null || downloading) {
       return;
     }
-    const lines = [
-      ...visibleSessionData.stats.map((row) => JSON.stringify({ table: "moqt_stats", ...row })),
-      ...visibleSessionData.logs.map((row) => JSON.stringify({ table: "moqt_debug_logs", ...row })),
-    ];
-    const blob = new Blob([`${lines.join("\n")}\n`], {
-      type: "application/x-ndjson",
-    });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `moqt-devtools-${selectedSession.sessionId.slice(0, 8)}.jsonl`;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    setDownloading(true);
+    setActionError(null);
+    try {
+      const archive = await createSessionIcebergArchive(selectedSession.sessionId);
+      const url = URL.createObjectURL(archive.blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = archive.fileName;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (error) {
+      setActionError(describeError(error));
+    } finally {
+      setDownloading(false);
+    }
   };
 
   const confirmDelete = async () => {
@@ -186,7 +190,7 @@ export function App() {
       <header class="border-b border-slate-200 bg-white">
         <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-4">
           <div>
-            <h1 class="text-xl font-semibold text-slate-800">Saved Data</h1>
+            <h1 class="text-xl font-semibold text-slate-800">Session History</h1>
             <p class="mt-0.5 text-sm text-slate-500">
               Statistics and debug logs saved by MOQT DevTools in this browser
             </p>
@@ -355,12 +359,12 @@ export function App() {
                       <div class="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          onClick={downloadSession}
-                          disabled={visibleSessionData === null}
+                          onClick={() => void downloadSession()}
+                          disabled={visibleSessionData === null || downloading}
                           data-testid="download-session"
-                          class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          class="min-w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-center text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
-                          Download JSONL
+                          {downloading ? "Preparing ZIP..." : "Download Iceberg ZIP"}
                         </button>
                         <button
                           type="button"

@@ -255,7 +255,7 @@ vp run build:devtools
 publisher の namespace 告知 (PUBLISH_NAMESPACE) は既定で有効です。Publisher パネルの Announce namespace で無効にできます。relay が NAMESPACE / NAMESPACE_DONE を返さない場合、告知は購読者へ伝わりません。
 
 - <https://moqt-devtools.shiguredo.app/>: moqt-devtools
-- <https://moqt-devtools.shiguredo.app/data-devtools.html>: Saved Data
+- <https://moqt-devtools.shiguredo.app/data-devtools.html>: Session History
 - <https://moqt-devtools.shiguredo.app/shaka-player.html>: Shaka Player
 - <https://moqt-devtools.shiguredo.app/c4m-devtools.html>: c4m-devtools
 - <https://moqt-devtools.shiguredo.app/webcodecs-devtools.html>: webcodecs-devtools
@@ -345,19 +345,21 @@ moqt-js を利用した MOQT の動作確認ツールです。
 - キーフレームリクエスト (NEW_GROUP_REQUEST)
 - SUBSCRIBE_TRACKS の送信 (既定で送信、チェックで無効化) と PUBLISH の受理
 - 設定を URL クエリパラメータで共有
-- 統計スナップショットとデバッグログを Ake でこのブラウザに保存する。保持期間は 30 日で、ページを再読み込みしても残る
-- Saved Data ページ (セッション一覧、Overview / Statistics / Debug Logs、検索と絞り込み、JSONL ダウンロード、セッション削除、全削除)
+- 統計スナップショットとデバッグログを Ake でこのブラウザに保存する。保存は Publisher または Subscriber の実行を開始したときから始まり、ページを開いただけでは始まらない。保持期間は 30 日で、ページを再読み込みしても残る
+- Session History ページ (セッション一覧、Overview / Statistics / Debug Logs、検索と絞り込み、Iceberg テーブルの ZIP ダウンロード、セッション削除、全削除)
 
-### Saved Data
+### Session History
 
-moqt-devtools が Ake に保存した統計とデバッグログを閲覧するページです。MOQT DevTools のヘッダーの Saved Data から新しいタブで開きます。
+moqt-devtools が Ake に保存した統計とデバッグログを、セッションの履歴として閲覧するページです。MOQT DevTools のヘッダーの Session History から新しいタブで開きます。
 
-- このブラウザの OPFS と IndexedDB に保存したデータだけを読む
+- このブラウザの OPFS と IndexedDB に保存したデータだけを読む。保存したデータが無いときは Ake のストアを作らない
 - セッションごとに開始時刻、継続時間、Live / Saved の状態、統計とログの行数を一覧表示する
 - Overview で最新の Publisher / Subscriber の状態、警告、接続設定を表示する
 - Statistics で 1 秒ごとのスナップショットを並べ、行を開くと JSON を表示する
 - Debug Logs を検索語、重要度、接続元で絞り込み、data と payload を開いて読む
-- セッションを JSONL としてダウンロードし、セッション単位または全データを削除する
+- 選択したセッションの行を Iceberg テーブル (`moqt_stats`、`moqt_debug_logs`、`moqt_sessions`) としてまとめた無圧縮 ZIP をダウンロードする。ZIP の `tables/<テーブル名>/` 以下にある `metadata/` と `data/` が各 Iceberg テーブルを構成し、行が無いテーブルは含まない。Parquet は再圧縮せずにそのまま入れる
+- 展開した ZIP は DuckDB の `iceberg_scan('tables/moqt_stats', allow_moved_paths = true)` のように `allow_moved_paths = true` を指定して読める
+- セッション単位または全データを削除する
 - 保存データは Ake の既定の 30 日で期限切れになり、自動で削除される
 
 ### c4m-devtools

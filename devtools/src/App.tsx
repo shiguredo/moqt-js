@@ -131,7 +131,7 @@ export function App() {
                 rel="noopener noreferrer"
                 class="text-blue-500 hover:text-blue-600 underline"
               >
-                Saved Data
+                Session History
               </a>
             </p>
           </header>

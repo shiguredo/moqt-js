@@ -1,4 +1,4 @@
-import { Store } from "@shiguredo/ake";
+import { Store, type JsonTable } from "@shiguredo/ake";
 import type {
   StoredLogRow,
   StoredSessionEvent,
@@ -6,13 +6,20 @@ import type {
   StoredStatsRow,
 } from "./serialization";
 import { AKE_STORE_DIRECTORY, DEBUG_LOGS_TABLE, SESSIONS_TABLE, STATS_TABLE } from "./schema";
-import { openAkeStore, openAkeTables, type AkeStore, type AkeTables } from "./store";
+import {
+  hasAkeStore,
+  openAkeStore,
+  openExistingAkeTables,
+  readAkeStoragePresence,
+  type AkeStore,
+} from "./store";
 
 /**
  * 保存したデータを読む
  *
- * 閲覧ページは記録側と同じストアを開くが、行は追記しない。操作ごとにストアを
- * 開いて閉じるため、閲覧ページを閉じても記録側のタブはそのまま動き続ける。
+ * 閲覧ページは記録側と同じストアを使うが、ストアが無ければ作らない。既存の
+ * ストアとテーブルだけを開き、行は追記しない。操作ごとにストアを開いて閉じるため、
+ * 閲覧ページを閉じても記録側のタブはそのまま動き続ける。
  */
 
 /** セッション一覧に出す概要 */
@@ -33,6 +40,13 @@ export interface SessionSummary {
 export interface SessionData {
   readonly stats: readonly StoredStatsRow[];
   readonly logs: readonly StoredLogRow[];
+}
+
+/** 選択したセッションの、Iceberg に書き出す 3 テーブルの行 */
+export interface SessionArchiveData {
+  readonly stats: readonly StoredStatsRow[];
+  readonly logs: readonly StoredLogRow[];
+  readonly sessions: readonly StoredSessionRow[];
 }
 
 /** ストレージの利用状況 */
@@ -98,14 +112,46 @@ function isLogRow(row: Readonly<Record<string, unknown>>): boolean {
   );
 }
 
-/** ストアを開き、処理が終わったら必ず閉じる */
+/**
+ * 1 つのテーブルから、指定したセッションの行だけを読む
+ *
+ * テーブルが無い場合は空を返す。読み取った行がそのテーブルの形に合わない場合は
+ * 読み飛ばし、壊れた行を画面や書き出しに混ぜない。
+ */
+async function readSessionTableRows<Row>(
+  store: AkeStore,
+  table: JsonTable | null,
+  tableName: string,
+  sessionId: string,
+  isRow: (row: Readonly<Record<string, unknown>>) => boolean,
+): Promise<Row[]> {
+  if (table === null) {
+    return [];
+  }
+  const rows: Row[] = [];
+  for await (const row of store.readStream(tableName)) {
+    if (row["session_id"] === sessionId && isRow(row)) {
+      rows.push(row as unknown as Row);
+    }
+  }
+  return rows;
+}
+
+/**
+ * 既存のストアを開き、処理が終わったら必ず閉じる
+ *
+ * ストアが無ければ開かずに null を返す。Store.open() はストアが無いときに
+ * 新しいストアを作るため、閲覧ページはここで存在を確かめてから開く。
+ */
 async function withStore<Result>(
-  operation: (store: AkeStore, tables: AkeTables) => Promise<Result>,
-): Promise<Result> {
+  operation: (store: AkeStore) => Promise<Result>,
+): Promise<Result | null> {
+  if (!(await hasAkeStore())) {
+    return null;
+  }
   const store = await openAkeStore();
   try {
-    const tables = await openAkeTables(store);
-    return await operation(store, tables);
+    return await operation(store);
   } finally {
     await store.close();
   }
@@ -113,7 +159,13 @@ async function withStore<Result>(
 
 /** セッションの一覧を読む。最新の heartbeat の行をセッションの代表とする */
 export async function readSessions(): Promise<readonly SessionSummary[]> {
-  const rows = await withStore((store) => store.read(SESSIONS_TABLE));
+  const rows = await withStore(async (store) => {
+    const tables = await openExistingAkeTables(store);
+    return tables.sessions === null ? [] : store.read(SESSIONS_TABLE);
+  });
+  if (rows === null) {
+    return [];
+  }
   const latestBySession = new Map<string, StoredSessionRow>();
   for (const row of rows) {
     if (!isSessionRow(row)) {
@@ -144,39 +196,96 @@ export async function readSessions(): Promise<readonly SessionSummary[]> {
 
 /** 1 つのセッションの統計とログを読む */
 export async function readSession(sessionId: string): Promise<SessionData> {
-  const stats: StoredStatsRow[] = [];
-  const logs: StoredLogRow[] = [];
-  await withStore(async (store) => {
-    for await (const row of store.readStream(STATS_TABLE)) {
-      if (row["session_id"] === sessionId && isStatsRow(row)) {
-        stats.push(row as unknown as StoredStatsRow);
-      }
-    }
-    for await (const row of store.readStream(DEBUG_LOGS_TABLE)) {
-      if (row["session_id"] === sessionId && isLogRow(row)) {
-        logs.push(row as unknown as StoredLogRow);
-      }
-    }
+  const result = await withStore(async (store) => {
+    const tables = await openExistingAkeTables(store);
+    const stats = await readSessionTableRows<StoredStatsRow>(
+      store,
+      tables.stats,
+      STATS_TABLE,
+      sessionId,
+      isStatsRow,
+    );
+    const logs = await readSessionTableRows<StoredLogRow>(
+      store,
+      tables.logs,
+      DEBUG_LOGS_TABLE,
+      sessionId,
+      isLogRow,
+    );
+    stats.sort((left, right) => left.sequence - right.sequence);
+    logs.sort((left, right) => left.sequence - right.sequence);
+    return { stats, logs };
   });
-  stats.sort((left, right) => left.sequence - right.sequence);
-  logs.sort((left, right) => left.sequence - right.sequence);
-  return { stats, logs };
+  return result ?? { stats: [], logs: [] };
+}
+
+/**
+ * 選択したセッションの、3 テーブルの行をすべて読む
+ *
+ * Iceberg の ZIP を作るときに使う。統計とログは画面に表示する行と同じ形で返し、
+ * セッションの行も含める。どのテーブルも sequence の昇順に並べる。
+ */
+export async function readSessionArchiveData(sessionId: string): Promise<SessionArchiveData> {
+  const result = await withStore(async (store) => {
+    const tables = await openExistingAkeTables(store);
+    const stats = await readSessionTableRows<StoredStatsRow>(
+      store,
+      tables.stats,
+      STATS_TABLE,
+      sessionId,
+      isStatsRow,
+    );
+    const logs = await readSessionTableRows<StoredLogRow>(
+      store,
+      tables.logs,
+      DEBUG_LOGS_TABLE,
+      sessionId,
+      isLogRow,
+    );
+    const sessions = await readSessionTableRows<StoredSessionRow>(
+      store,
+      tables.sessions,
+      SESSIONS_TABLE,
+      sessionId,
+      isSessionRow,
+    );
+    stats.sort((left, right) => left.sequence - right.sequence);
+    logs.sort((left, right) => left.sequence - right.sequence);
+    sessions.sort((left, right) => left.sequence - right.sequence);
+    return { stats, logs, sessions };
+  });
+  return result ?? { stats: [], logs: [], sessions: [] };
 }
 
 /** 1 つのセッションを削除する */
 export async function deleteSession(sessionId: string): Promise<void> {
   await withStore(async (store) => {
+    const tables = await openExistingAkeTables(store);
     const matches = (row: Readonly<Record<string, unknown>>): boolean =>
       row["session_id"] === sessionId;
-    await store.deleteWhere(STATS_TABLE, matches);
-    await store.deleteWhere(DEBUG_LOGS_TABLE, matches);
-    await store.deleteWhere(SESSIONS_TABLE, matches);
-    await store.commit();
+    let deletedRows = 0;
+    if (tables.stats !== null) {
+      deletedRows += await store.deleteWhere(STATS_TABLE, matches);
+    }
+    if (tables.logs !== null) {
+      deletedRows += await store.deleteWhere(DEBUG_LOGS_TABLE, matches);
+    }
+    if (tables.sessions !== null) {
+      deletedRows += await store.deleteWhere(SESSIONS_TABLE, matches);
+    }
+    if (deletedRows > 0) {
+      await store.commit();
+    }
   });
 }
 
-/** 保存したデータをすべて削除する */
+/** 保存したデータをすべて削除する。ストアが無ければ何もしない */
 export async function deleteAllAkeData(): Promise<void> {
+  const presence = await readAkeStoragePresence();
+  // 片方だけが残っている場合も、削除は両方を片付ける。どちらも無ければ何もしない
+  if (!presence.directory && !presence.database) {
+    return;
+  }
   await Store.destroy(AKE_STORE_DIRECTORY);
 }
 
