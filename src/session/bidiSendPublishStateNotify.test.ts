@@ -132,7 +132,9 @@ test("PUBLISH_STATE_NOTIFY: 送信前に拒否した通知の後もキューを�
     filter: { startGroup: -1n, startObject: 0n },
   });
   const valid = publisher.notifyStateChange({ paused: true });
+
   await expect(invalid).rejects.toThrow(/negative value not allowed/);
+
   await valid;
   // 不正なフィルタを拒否しても、後続の停止通知は 1 回届く。
   assert.lengthOf(written, 1);

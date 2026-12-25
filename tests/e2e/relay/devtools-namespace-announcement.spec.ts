@@ -71,21 +71,26 @@ async function startDevtoolsPublisher(
   });
   try {
     await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(page.getByTestId("moqt-uri")).toHaveValue(url);
     await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
+
     // 接続先の URI の msf fragment が namespace を上書きすることがあるため、
     // 告知に使われる欄の実効値を使う
     const effectiveNamespaceName = await page.getByTestId("namespace").inputValue();
     const namespace = parseTrackNamespace(effectiveNamespaceName);
+
     expect(namespace.length, "告知する namespace が空である").toBeGreaterThan(0);
 
     // devtools の既定では告知が有効である (subscriber の SUBSCRIBE_TRACKS も既定で
     // 有効なため、既定同士で別ノードの prefix 購読が成立するようにする)
     const announceCheckbox = page.getByTestId("publisher-announce-namespace");
+
     await expect(announceCheckbox).toBeEnabled();
     await expect(announceCheckbox).toBeChecked();
 
     await page.getByTestId("publisher-publish-button").click();
+
     // 送る設定 (announceNamespace) だけでなく、relay の REQUEST_OK で告知が確立したこと
     // (namespaceAnnouncement が "active") を待つ。告知はすべての PUBLISH の後に始まり、
     // 最初の映像 Object の送信より前なので、objectsSent > 0 は告知の確立後である
@@ -116,6 +121,7 @@ async function startDevtoolsPublisher(
         announceNamespace: true,
         namespaceAnnouncement: "active",
       });
+
     return { page, namespace };
   } catch (error) {
     await closeRelayPage(page);
@@ -127,6 +133,7 @@ test("moqt-devtools の publisher の namespace 告知が実リレーで受理�
   browser,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -154,6 +161,7 @@ test("moqt-devtools の publisher の namespace 告知が実リレーで受理�
 
     // 購読そのものが失敗していないことを先に確かめる (失敗を隠さない)
     const subscription = await readNamespaceSubscription(observerPage, activeSubscriptionId);
+
     expect(subscription.state).toBe("active");
     expect(subscription.errors).toEqual([]);
 
@@ -165,12 +173,15 @@ test("moqt-devtools の publisher の namespace 告知が実リレーで受理�
       observerPage,
       activeSubscriptionId,
     );
+
     expect(observedSubscription.errors).toEqual([]);
 
     // 停止すると告知が done() で撤回され、購読者へ NAMESPACE_DONE が届く (§9.16)。
     // 告知の受理だけでなく撤回も実リレーで確かめる
     const stopButton = publisher.page.getByTestId("publisher-stop-button");
+
     await expect(stopButton).toBeEnabled();
+
     await stopButton.click();
     await waitForNamespaceDone(observerPage, activeSubscriptionId, publisher.namespace);
     publisherStopped = true;

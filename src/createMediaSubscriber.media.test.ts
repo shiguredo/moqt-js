@@ -31,9 +31,10 @@ import { ControlStreamWriter } from "./controlStream";
 
 import type { MediaSubscriberState } from "./codec/types";
 
-import { TrackPropertyId } from "./properties";
+import { MSFPropertyId, TrackPropertyId, encodeProperties } from "./properties";
 
 import {
+  compressGzip,
   encodeCatalog,
   encodeCatalogDelta,
   planTrackSwitch,
@@ -55,7 +56,6 @@ import {
   MessageType,
   PublishDoneStatusCode,
   type AuthorizationToken,
-  type Location,
 } from "./message";
 import { createTestWebTransport, waitForCondition } from "./testSupport/bidi";
 
@@ -1979,22 +1979,7 @@ test("handleAudioDecodedData: 音声再生開始の失敗時も onError 通知�
 });
 
 /**
- * fill fetch を無視する relay を模す
- *
- * subscribe の前に呼ぶ。猶予が過ぎるまで待つと FETCH が送られている。
- * タイマーを差し替えず、猶予を短縮して実時間で駆動する。
- */
-function useShortCatalogFillGrace(control: SubscriberCatalogControl, ms = 5): void {
-  control.catalogFillGraceMs = ms;
-}
-
-/** 猶予 (既定 5 ms) を確実に過ぎるまで待つ */
-async function waitForCatalogFillGrace(): Promise<void> {
-  await sleep(30);
-}
-
-/**
- * subscribe / fetch の登録が終わるまで microtask を進める
+ * subscribe の登録が終わるまで microtask を進める
  *
  * 実時間の待機を使わず、タイマー発火に依存せずに登録完了を待つ。
  */
@@ -2015,12 +2000,11 @@ test("タイムアウト reject 後に遅延オブジェクトが届いても ca
   const thrown = await captureThrown(control.subscribeCatalog(control.sessionGeneration, 10));
   assert.isTrue(thrown instanceof Error);
   assert.match((thrown as Error).message, /catalog receive timeout/);
-  // fill fetch の猶予より短い timeout では FETCH へフォールバックしない
+  // catalog の取得は SUBSCRIBE の fill fetch だけを使い、明示 FETCH は送らない
   assert.deepEqual(calls, ["subscribe"]);
-  // フェーズ状態が掃除されていること
-  assert.isFalse(control.catalogFetchInProgress);
+  // fill の待ち受け状態が掃除されていること
+  assert.isFalse(control.catalogFillInProgress);
   assert.equal(control.pendingCatalogObjects.length, 0);
-  assert.isNull(control.catalogFetchLastLocation);
   assert.isNull(control.catalogResolve);
   assert.isNull(control.catalogTimer);
   assert.isTrue(control.catalogReceiveFailed);
@@ -2030,26 +2014,23 @@ test("タイムアウト reject 後に遅延オブジェクトが届いても ca
   liveObject(lateObject);
   assert.isNull(subscriber.catalog);
   assert.equal(catalogs.length, 0);
-  // FETCH 側の Location 記録も復活しないこと
-  assert.isNull(control.catalogFetchLastLocation);
 });
 
-test("FETCH の応答が終わらないまま期限に達しても live のフル catalog で resolve する", async () => {
-  // FETCH が end も error も通知しないリレーでは、バッファした catalog が
-  // 適用されないまま期限に達していた。期限では破棄せずドレインして resolve する。
+test("fill が完了しないまま期限に達しても、バッファした live のフル catalog で resolve する", async () => {
+  // fill の FIN / reset が届かないまま期限に達した場合も、バッファした catalog を
+  // 破棄しない。期限ではドレインして resolve する。
   // 50 ms は短い実時間 timeout (タイマーを差し替えず、短い待ちで駆動する)
   const { subscriber, catalogs } = createTestSubscriber({});
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, fetchObject, fetchEnd } = createCatalogTestSession({});
+  const { session, liveObject, fillObject, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
   control.session = session;
 
-  useShortCatalogFillGrace(control);
   const pending = control.subscribeCatalog(control.sessionGeneration, 50);
   await flushMicrotasks();
-  // 猶予を過ぎるまで待ち、FETCH へフォールバックさせる
-  await waitForCatalogFillGrace();
 
-  // FETCH フェーズ中の live のフル catalog はバッファされる (この時点では未適用)
+  // fill の完了を待つ間の live のフル catalog はバッファされる (この時点では未適用)
   liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
   assert.equal(control.pendingCatalogObjects.length, 1);
   assert.isNull(subscriber.catalog);
@@ -2058,25 +2039,25 @@ test("FETCH の応答が終わらないまま期限に達しても live のフ�
   assert.isNotNull(subscriber.catalog);
   // ドレインは catalog を適用するため onCatalog が 1 回発火する (変更前は破棄していた)
   assert.deepEqual(catalogs, [subscriber.catalog]);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.isFalse(control.catalogReceiveFailed);
   assert.equal(control.pendingCatalogObjects.length, 0);
   assert.isNull(control.catalogTimer);
   assert.isNull(control.catalogResolve);
+  assert.deepEqual(calls, ["subscribe"]);
 
-  // フェーズが終わったあとの live の catalog 更新は適用され続ける
+  // fill 待ちが終わったあとの live の catalog 更新は適用され続ける
   const updatedCatalog = makeCatalog([{ name: "video", packaging: "loc", isLive: false }]);
   liveObject({ ...makeCatalogObject(1n, 0n), payload: encodeCatalog(updatedCatalog) });
   assert.deepEqual(subscriber.catalog, updatedCatalog);
 
-  // フェーズ終了後に届いた FETCH のオブジェクトは適用しない。適用すると live で
-  // 得た catalog が古い内容へ巻き戻る (適用済みの live は FETCH が運ぶ Location より新しい)
+  // fill の完了が確定した後に届いた fill-delivered のオブジェクトは適用しない。
+  // 適用すると live で得た catalog が古い内容へ巻き戻る
   const catalogAfterLiveUpdate = subscriber.catalog;
-  fetchObject({
+  fillObject({
     ...makeCatalogObject(0n, 0n),
     payload: encodeCatalog(makeCatalog([{ name: "video", packaging: "loc", isLive: true }])),
   });
-  fetchEnd();
   assert.strictEqual(subscriber.catalog, catalogAfterLiveUpdate);
 });
 
@@ -2094,14 +2075,14 @@ test("ドレイン中に onCatalog が throw したら onError へ通知して�
     },
   );
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject } = createCatalogTestSession({});
+  const { session, liveObject } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
   control.session = session;
 
-  useShortCatalogFillGrace(control);
   const pending = control.subscribeCatalog(control.sessionGeneration, 50);
   await flushMicrotasks();
-  // 猶予を過ぎるまで待ち、FETCH フェーズへ入ってから live をバッファさせる
-  await waitForCatalogFillGrace();
+  // fill の完了待ちの間に live のフル catalog をバッファさせる
   liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
 
   const thrown = await captureThrown(pending);
@@ -2109,17 +2090,19 @@ test("ドレイン中に onCatalog が throw したら onError へ通知して�
   assert.isTrue(thrown instanceof Error);
   assert.match((thrown as Error).message, /catalog receive timeout/);
   assert.isTrue(control.catalogReceiveFailed);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.equal(control.pendingCatalogObjects.length, 0);
 });
 
-test("FETCH の応答が終わらないまま期限に達し live がフル catalog でなければ reject する", async () => {
+test("fill が完了しないまま期限に達し live がフル catalog でなければ reject する", async () => {
   // バッファが delta だけ (適用の基準になるフルが無い) の場合は resolve しない。
   // ドレインの誤解決を防ぐガードであり、回帰ガードは上のフル catalog のテストが担う。
   // 50 ms は短い実時間 timeout (タイマーを差し替えず、短い待ちで駆動する)
   const subscriber = createTestSubscriber({}).subscriber;
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject } = createCatalogTestSession({});
+  const { session, liveObject } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
   control.session = session;
 
   const pending = control.subscribeCatalog(control.sessionGeneration, 50);
@@ -2154,16 +2137,15 @@ test("session.subscribe の失敗時に受信タイマーが作られない", as
   assert.strictEqual(thrown, subscribeError);
   // 失敗後に受信タイマーと待ちが残らないこと (タイマーの作成順序は
   // lifecycle の「受信タイマーは SUBSCRIBE_OK の後に始まる」テストが固定する)
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.equal(control.pendingCatalogObjects.length, 0);
-  assert.isNull(control.catalogFetchLastLocation);
   assert.isNull(control.catalogResolve);
   assert.isNull(control.catalogTimer);
 
   // 実装が誤ってタイマーを作った場合に備え、timeout を超えて待っても副作用がないこと。
   // 30 ms は timeout (10 ms) を上回る待ち (タイマーを差し替えず実時間で待つ)
   await sleep(30);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.isFalse(control.catalogReceiveFailed);
   assert.isNull(subscriber.catalog);
 });
@@ -2173,7 +2155,7 @@ test("成功時は catalog が解決されタイマーが解除される", async
   // 遅延注入テストのペイロードが適用可能であることの裏付けにもなる
   const { subscriber, catalogs } = createTestSubscriber({});
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, fetchEnd } = createCatalogTestSession({});
+  const { session, liveObject, calls } = createCatalogTestSession({});
   control.session = session;
 
   const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
@@ -2182,17 +2164,17 @@ test("成功時は catalog が解決されタイマーが解除される", async
     ...makeCatalogObject(0n, 0n),
     payload: encodeCatalog(makeVideoCatalog()),
   });
-  fetchEnd();
   await pending;
 
   assert.isNotNull(subscriber.catalog);
   assert.equal(subscriber.catalog?.tracks.length, 1);
   assert.equal(catalogs.length, 1);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.equal(control.pendingCatalogObjects.length, 0);
   assert.isNull(control.catalogResolve);
   assert.isNull(control.catalogTimer);
   assert.isFalse(control.catalogReceiveFailed);
+  assert.deepEqual(calls, ["subscribe"]);
 });
 
 test("catalogFetchFilter: LARGEST_OBJECT の Group の先頭 Object から要求する", () => {
@@ -2217,72 +2199,36 @@ test("catalogFetchFilter: LARGEST_OBJECT が不明 / Group 0 でも絶対位置 
   assert.deepEqual(catalogFetchFilter(null), { startGroup: 0n, startObject: 0n });
 });
 
-test("subscribeCatalog: LARGEST_OBJECT の Group を FETCH の開始位置にする", async () => {
-  // 開始位置を最新 Group の先頭にすると、relay の object cache が覆える範囲
-  // (cache が持つ最新 Group) と一致する。catalog track の Group ID は Unix epoch
-  // ミリ秒から始まることが多く、{0, 0} 起点の要求は cache で覆えない
+test("subscribeCatalog: LARGEST_OBJECT が無い場合は fill を待たずに live の catalog で解決する", async () => {
+  // draft-ietf-moq-transport-23 §3.4: fill 範囲が空なら publisher は fill fetch stream を
+  // 開かない。LARGEST_OBJECT が無い場合はまだ何も publish されていないため、fill を
+  // 待たずに購読で届く catalog を適用して解決する
   const subscriber = createTestSubscriber({}).subscriber;
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, fetchEnd, subscribeOptions, fetchOptions } =
-    createCatalogTestSession({
-      subscribeLargestLocation: { group: 7n, object: 3n },
-    });
+  const { session, liveObject, subscribeOptions, calls } = createCatalogTestSession({});
   control.session = session;
-  useShortCatalogFillGrace(control);
 
   const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
   await flushMicrotasks();
-  // fill fetch の猶予を過ぎるまで待ち、FETCH へフォールバックさせる
-  await waitForCatalogFillGrace();
 
-  assert.deepEqual(fetchOptions()?.filter, { startGroup: 7n, startObject: 0n });
   // live の catalog 購読は Next Object (Location Filter Type 0x05) で開始する。
   // 0:0 の 2 フィールドに戻すと絶対位置 {0, 0} の指定になり、トラック先頭から
   // 全 Object を受信してしまう
   assert.deepEqual(subscribeOptions()?.filter, { nextObject: true });
+  // LARGEST_OBJECT が無くても fill は要求する (publisher が fill 範囲を空と判断して
+  // stream を開かない)
+  assert.deepEqual(subscribeOptions()?.fill?.filter, { startGroup: 1n });
+  assert.isFalse(control.catalogFillInProgress);
 
-  // 解決させて timer を残さない
+  // fill fetch stream は開かれないため、購読で届いた完全な catalog で解決する
   liveObject({
-    ...makeCatalogObject(7n, 0n),
+    ...makeCatalogObject(0n, 0n),
     payload: encodeCatalog(makeVideoCatalog()),
   });
-  fetchEnd();
   await pending;
-});
-
-test("subscribeCatalog: LARGEST_OBJECT が不明 / Group 0 でも絶対位置 {0, 0} のフィルタを載せる", async () => {
-  // LOCATION FILTER を省略した FETCH はリレーから応答が返らない (実測) ため、
-  // フィルタ無しと同じ範囲でも形式を明示する。Group 0 の catalog は {0, 0} 起点の
-  // 要求になり省略しても同じ範囲だが、同じ理由で明示する
-  const cases: { largest: Location | null }[] = [
-    { largest: null },
-    { largest: { group: 0n, object: 4n } },
-  ];
-  for (const testCase of cases) {
-    const subscriber = createTestSubscriber({}).subscriber;
-    const control = subscriber as unknown as SubscriberCatalogControl;
-    const { session, fetchEnd, fetchObject, fetchOptions } = createCatalogTestSession(
-      testCase.largest === null ? {} : { subscribeLargestLocation: testCase.largest },
-    );
-    control.session = session;
-    useShortCatalogFillGrace(control);
-
-    const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
-    await flushMicrotasks();
-    // fill fetch の猶予を過ぎるまで待ち、FETCH へフォールバックさせる
-    await waitForCatalogFillGrace();
-
-    assert.deepEqual(fetchOptions()?.filter, { startGroup: 0n, startObject: 0n });
-
-    // §5: Group 内の Object ID 0 だけが independent な catalog を持つ。FETCH で independent を
-    // 受ける位置も Object ID 0 になる
-    fetchObject({
-      ...makeCatalogObject(0n, 0n),
-      payload: encodeCatalog(makeVideoCatalog()),
-    });
-    fetchEnd();
-    await pending;
-  }
+  assert.isNotNull(subscriber.catalog);
+  // 明示 FETCH は送らない
+  assert.deepEqual(calls, ["subscribe"]);
 });
 
 /**
@@ -2290,56 +2236,50 @@ test("subscribeCatalog: LARGEST_OBJECT が不明 / Group 0 でも絶対位置 {0
  * AUTHORIZATION TOKEN パラメータを受け付けるすべての制御メッセージへ MUST 付与する。
  * catalog の authInfo (§5.2.42) は catalog を受信するまで分からないため、SETUP Option (0x03)
  * として送ったトークン (MOQT URI の msf fragment の c4m を含む) を catalog の
- * SUBSCRIBE と FETCH にも付与する。
+ * SUBSCRIBE に付与する。fill fetch stream は購読のパラメータ (認可を含む) を継承する
+ * ため (draft-ietf-moq-transport-23 §3.4)、fill 用の別リクエストは送らない。
  */
-test("subscribeCatalog: SETUP に載せたトークンを SUBSCRIBE と FETCH に付与する", async () => {
+test("subscribeCatalog: SETUP に載せたトークンを SUBSCRIBE に付与し、FETCH を送らない", async () => {
   const subscriber = createTestSubscriber({}).subscriber;
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, fetchEnd, subscribeOptions, fetchOptions } =
-    createCatalogTestSession({});
+  const { session, liveObject, subscribeOptions, calls } = createCatalogTestSession({});
   const token = useValueToken();
   // 実セッションは initialize() で SETUP のトークンを保持する
   (
     session as unknown as { setupAuthorizationToken: AuthorizationToken | undefined }
   ).setupAuthorizationToken = token;
   control.session = session;
-  useShortCatalogFillGrace(control);
 
   const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
   await flushMicrotasks();
-  // fill fetch の猶予を過ぎるまで待ち、FETCH へフォールバックさせる
-  await waitForCatalogFillGrace();
 
   assert.equal(subscribeOptions()?.authorizationToken, token);
-  assert.equal(fetchOptions()?.authorizationToken, token);
+  assert.deepEqual(calls, ["subscribe"]);
 
   liveObject({
     ...makeCatalogObject(0n, 0n),
     payload: encodeCatalog(makeVideoCatalog()),
   });
-  fetchEnd();
   await pending;
 });
 
 // SETUP にトークンを送っていない場合は、catalog にもトークンを付与しない
-test("subscribeCatalog: SETUP にトークンが無ければ SUBSCRIBE と FETCH に付与しない", async () => {
+test("subscribeCatalog: SETUP にトークンが無ければ SUBSCRIBE に付与しない", async () => {
   const subscriber = createTestSubscriber({}).subscriber;
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, fetchEnd, subscribeOptions, fetchOptions } =
-    createCatalogTestSession({});
+  const { session, liveObject, subscribeOptions, calls } = createCatalogTestSession({});
   control.session = session;
 
   const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
   await flushMicrotasks();
 
   assert.isUndefined(subscribeOptions()?.authorizationToken);
-  assert.isUndefined(fetchOptions()?.authorizationToken);
+  assert.deepEqual(calls, ["subscribe"]);
 
   liveObject({
     ...makeCatalogObject(0n, 0n),
     payload: encodeCatalog(makeVideoCatalog()),
   });
-  fetchEnd();
   await pending;
 });
 
@@ -2561,29 +2501,315 @@ test("handleAudioObject / handleVideoObject: 復号へ duration を渡さない"
 });
 
 /**
- * fill fetch が機能する relay では、SUBSCRIBE の fill fetch stream で catalog が届く。
- * 猶予の間に届けば FETCH へフォールバックしない。
+ * fill fetch が機能する relay では、SUBSCRIBE の fill fetch stream で fill-delivered の
+ * catalog が届く。現行 Group の先頭から届いた完全な catalog を適用して解決し、
+ * 明示 FETCH は送らない。
  */
-test("subscribeCatalog: fill fetch で catalog が届けば FETCH を送らない", async () => {
+test("subscribeCatalog: fill-delivered の完全な catalog を適用して FETCH を送らない", async () => {
   const { subscriber, catalogs } = createTestSubscriber({});
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, subscribeOptions, calls } = createCatalogTestSession({});
+  const { session, fillObject, fillEnd, subscribeOptions, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
   control.session = session;
-  useShortCatalogFillGrace(control);
 
   const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
   await flushMicrotasks();
 
-  // SUBSCRIBE には fill の Location Filter None が載る
-  assert.deepEqual(subscribeOptions()?.fill?.filter, { reset: true });
+  // SUBSCRIBE には Next Object と、fill の Location Filter Relative Start (Type 0x01) の
+  // StartGroup=1 が載る。draft-ietf-moq-transport-23 §9.19.9 のとおり、開始位置は
+  // 現行 Group の先頭 Object になる
+  assert.deepEqual(subscribeOptions()?.filter, { nextObject: true });
+  assert.deepEqual(subscribeOptions()?.fill?.filter, { startGroup: 1n });
 
-  // fill fetch stream の Object が届いたら、そのまま適用して解決する
-  liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
+  // fill fetch stream で届いた Object は fillDelivered を付けて適用され、そのまま解決する
+  fillObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
   await pending;
-  // 猶予を過ぎても FETCH は送られない
-  await waitForCatalogFillGrace();
+  // fill が FIN しても、完全な catalog が適用済みなので明示 FETCH は送らない
+  fillEnd(0n);
+  await flushMicrotasks();
 
-  assert.equal(calls.filter((call) => call === "fetch").length, 0);
+  assert.deepEqual(calls, ["subscribe"]);
   assert.isNotNull(subscriber.catalog);
   assert.equal(catalogs.length, 1);
+  assert.isFalse(control.catalogFillInProgress);
+});
+
+/**
+ * 映像の初回 FILL (`video.initialFill`) を使う場合も、catalog の取得は SUBSCRIBE の
+ * fill fetch だけで行う。catalog の SUBSCRIBE から fill を省略して明示 FETCH へ
+ * 切り替えることはしない。
+ */
+test("subscribeCatalog: video.initialFill でも catalog の fill fetch を要求する", async () => {
+  const { subscriber } = createTestSubscriber({ video: { initialFill: true } });
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, fillObject, subscribeOptions, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
+  control.session = session;
+
+  const pending = control.subscribeCatalog(control.sessionGeneration, 1000);
+  await flushMicrotasks();
+
+  assert.deepEqual(subscribeOptions()?.fill?.filter, { startGroup: 1n });
+  fillObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
+  await pending;
+  assert.deepEqual(calls, ["subscribe"]);
+});
+
+/**
+ * fill fetch stream の reset (fillError) は購読の失敗ではなく fill の失敗である
+ * (draft-ietf-moq-transport-23 §3.4.1)。購読は継続し、fill 完了までバッファしていた
+ * live の catalog を適用する。明示 FETCH は送らない。
+ */
+test("subscribeCatalog: fillError は購読を失敗させず、バッファした live の catalog を適用する", async () => {
+  const { subscriber, catalogs, errors } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, liveObject, fillError, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
+  control.session = session;
+
+  const pending = control.subscribeCatalog(control.sessionGeneration, 60_000);
+  await flushMicrotasks();
+
+  // fill の完了を待つ間の live のフル catalog はバッファされる
+  liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
+  assert.equal(control.pendingCatalogObjects.length, 1);
+  assert.isNull(subscriber.catalog);
+
+  // fill の失敗は購読の失敗として onError へ通知しない
+  fillError(new Error("fill fetch stream reset"));
+  await pending;
+  await flushMicrotasks();
+
+  assert.deepEqual(errors, []);
+  assert.isNotNull(subscriber.catalog);
+  assert.equal(catalogs.length, 1);
+  assert.deepEqual(calls, ["subscribe"]);
+  assert.isFalse(control.catalogFillInProgress);
+  assert.equal(control.pendingCatalogObjects.length, 0);
+});
+
+/**
+ * fill fetch stream が完全な catalog を得ないまま FIN した場合 (fillEnd) も、購読は
+ * 継続する。バッファしていた live の catalog を適用して解決し、明示 FETCH は送らない。
+ */
+test("subscribeCatalog: 完全な catalog を得ない fillEnd でも FETCH を送らず、live の catalog で解決する", async () => {
+  const { subscriber, catalogs, errors } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, liveObject, fillEnd, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
+  control.session = session;
+
+  const pending = control.subscribeCatalog(control.sessionGeneration, 60_000);
+  await flushMicrotasks();
+  liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
+  assert.equal(control.pendingCatalogObjects.length, 1);
+
+  fillEnd(0n);
+  await pending;
+  await flushMicrotasks();
+
+  assert.deepEqual(errors, []);
+  assert.isNotNull(subscriber.catalog);
+  assert.equal(catalogs.length, 1);
+  assert.deepEqual(calls, ["subscribe"]);
+  assert.isFalse(control.catalogFillInProgress);
+});
+
+/**
+ * 購読 (Next Object) で届いた delta は、fill fetch stream の完全な catalog より先に
+ * 適用してはならない。先に適用すると完全な catalog が無い状態の delta として無視され、
+ * 更新が失われる。fill の完全な catalog を適用してからバッファをドレインする。
+ */
+test("subscribeCatalog: fill 完了前に届いた live の delta を fill の完全な catalog 適用後に適用する", async () => {
+  const { subscriber, catalogs } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, liveObject, fillObject, fillEnd, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
+  control.session = session;
+
+  const pending = control.subscribeCatalog(control.sessionGeneration, 60_000);
+  await flushMicrotasks();
+
+  // fill の完全な catalog より先に、購読の delta (audio トラックの追加) が届く
+  liveObject({
+    ...makeCatalogObject(0n, 1n),
+    payload: encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [{ type: "add", tracks: [{ name: "audio", packaging: "loc", isLive: true }] }],
+    }),
+  });
+  assert.equal(control.pendingCatalogObjects.length, 1);
+  assert.isNull(control.receivedCatalog);
+
+  // fill の完全な catalog (video トラック) を適用して解決する
+  fillObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
+  await pending;
+  // fill の FIN 後に、バッファした delta が完全な catalog へ適用される
+  fillEnd(0n);
+  await flushMicrotasks();
+
+  assert.isNotNull(subscriber.catalog);
+  assert.deepEqual(
+    subscriber.catalog.tracks.map((track) => track.name),
+    ["video", "audio"],
+    "delta が失われずに完全な catalog へ適用されること",
+  );
+  assert.equal(catalogs.length, 2);
+  assert.deepEqual(calls, ["subscribe"]);
+});
+
+/**
+ * fill の Object に MSF_COMPRESSION が付いている場合は展開が非同期になる。fillEnd の
+ * 時点で展開が終わっていなくても、fill の Object の適用完了を待ってからバッファした
+ * live を適用する。待たずに live を適用すると、展開の遅い古い fill の catalog が
+ * 新しい live の catalog を上書きする。
+ */
+test("subscribeCatalog: 展開待ちの fill の catalog とバッファした live の catalog を到着順に適用する", async () => {
+  const { subscriber, catalogs, errors } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, liveObject, fillObject, fillEnd, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
+  control.session = session;
+
+  const fillCatalog = makeCatalog([{ name: "video", packaging: "loc", isLive: true }]);
+  const liveCatalog = makeCatalog([{ name: "video", packaging: "loc", isLive: false }]);
+  const compressed = await compressGzip(encodeCatalog(fillCatalog));
+  const pending = control.subscribeCatalog(control.sessionGeneration, 60_000);
+  await flushMicrotasks();
+
+  // fill の完全な catalog (古い Group 0) を圧縮して届ける
+  fillObject({
+    ...makeCatalogObject(0n, 0n),
+    payload: compressed,
+    properties: encodeProperties([{ id: MSFPropertyId.MSF_COMPRESSION, value: 1n }]),
+  });
+  // 展開の完了を待たずに、新しい Group 1 の live の完全な catalog を届ける
+  liveObject({ ...makeCatalogObject(1n, 0n), payload: encodeCatalog(liveCatalog) });
+  assert.equal(control.pendingCatalogObjects.length, 1);
+  fillEnd(0n);
+
+  await pending;
+  await flushMicrotasks();
+
+  assert.deepEqual(errors, []);
+  assert.equal(catalogs.length, 2);
+  assert.deepEqual(
+    subscriber.catalog,
+    liveCatalog,
+    "古い fill の catalog が新しい live を上書きしないこと",
+  );
+  assert.deepEqual(calls, ["subscribe"]);
+});
+
+/**
+ * FILL_PARAMETERS を解釈しない relay では fill fetch stream が開かれず、fillError も
+ * fillEnd も届かない。明示 FETCH へはフォールバックせず、受信タイムアウトで失敗する。
+ */
+test("subscribeCatalog: fill が開かれない relay では FETCH を送らず catalog receive timeout で失敗する", async () => {
+  const { subscriber } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
+  control.session = session;
+
+  // 50 ms は短い実時間 timeout (タイマーを差し替えず、短い待ちで駆動する)
+  const thrown = await captureThrown(control.subscribeCatalog(control.sessionGeneration, 50));
+
+  assert.instanceOf(thrown, Error);
+  assert.match((thrown as Error).message, /catalog receive timeout/);
+  assert.deepEqual(calls, ["subscribe"]);
+  assert.isTrue(control.catalogReceiveFailed);
+  assert.isFalse(control.catalogFillInProgress);
+});
+
+/**
+ * fill fetch stream は SUBSCRIBE_OK と同じタイミングで開かれ得るため、fill の終了通知が
+ * SUBSCRIBE_OK の処理より先に届くことがある。SUBSCRIBE_OK の後に受信待ちを作った時点で
+ * fill 待ちを終え、バッファした live の catalog を適用する。
+ */
+test("subscribeCatalog: SUBSCRIBE_OK より前に届いた fillEnd でバッファした live を適用する", async () => {
+  const { subscriber, catalogs, errors } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+    beforeSubscribeResolve: (callbacks) => {
+      // SUBSCRIBE_OK より前に live の完全な catalog と fill の FIN が届いたことを再現する
+      callbacks.object({
+        ...makeCatalogObject(0n, 0n),
+        payload: encodeCatalog(makeVideoCatalog()),
+      });
+      callbacks.fillEnd?.(0n);
+    },
+  });
+  control.session = session;
+
+  await control.subscribeCatalog(control.sessionGeneration, 60_000);
+
+  assert.deepEqual(errors, []);
+  assert.isNotNull(subscriber.catalog);
+  assert.equal(catalogs.length, 1);
+  assert.deepEqual(calls, ["subscribe"]);
+  assert.isFalse(control.catalogFillInProgress);
+});
+
+/**
+ * fill の失敗通知が SUBSCRIBE_OK より先に届く場合も、購読は止めない。fill 待ちを終えて
+ * その後の live の catalog で解決し、明示 FETCH は送らない。
+ */
+test("subscribeCatalog: SUBSCRIBE_OK より前に届いた fillError でも購読を止めない", async () => {
+  const { subscriber, errors } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, liveObject, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+    beforeSubscribeResolve: (callbacks) => {
+      // SUBSCRIBE_OK より前に fill fetch stream が reset されたことを再現する
+      callbacks.fillError?.(new Error("fill fetch stream reset"));
+    },
+  });
+  control.session = session;
+
+  const pending = control.subscribeCatalog(control.sessionGeneration, 60_000);
+  await flushMicrotasks();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(calls, ["subscribe"]);
+
+  liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
+  await pending;
+  assert.isNotNull(subscriber.catalog);
+});
+
+/**
+ * fill fetch stream の完全な catalog が SUBSCRIBE_OK より先に適用される場合がある。
+ * 受信待ちを作った直後に解決し、タイムアウトを待たずに起動を続ける。
+ */
+test("subscribeCatalog: SUBSCRIBE_OK より前に届いた完全な fill catalog でタイムアウトしない", async () => {
+  const { subscriber, catalogs } = createTestSubscriber({});
+  const control = subscriber as unknown as SubscriberCatalogControl;
+  const { session, calls } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+    beforeSubscribeResolve: (callbacks) => {
+      // SUBSCRIBE_OK より前に fill fetch stream の完全な catalog が届いたことを再現する
+      callbacks.object({
+        ...makeCatalogObject(0n, 0n),
+        payload: encodeCatalog(makeVideoCatalog()),
+        fillDelivered: true,
+      });
+      callbacks.fillEnd?.(0n);
+    },
+  });
+  control.session = session;
+
+  await control.subscribeCatalog(control.sessionGeneration, 100);
+
+  assert.isNotNull(subscriber.catalog);
+  assert.equal(catalogs.length, 1);
+  assert.deepEqual(calls, ["subscribe"]);
 });

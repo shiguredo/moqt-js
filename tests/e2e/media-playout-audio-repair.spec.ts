@@ -58,6 +58,7 @@ async function submitReorderedAudio(page: Page, arrival: "beforeDeadline" | "aft
 
 test("MediaPlayout は期限に間に合った逆順の音を既存の空きへ予約する", async ({ page }) => {
   test.setTimeout(10_000);
+
   const result = await submitReorderedAudio(page, "beforeDeadline");
   assert.equal(result.first.status, "played");
   assert.equal(result.later.status, "played");
@@ -74,6 +75,7 @@ test("MediaPlayout は期限に間に合った逆順の音を既存の空きへ�
 
 test("MediaPlayout は描画期限を過ぎて初めて届いた音を修復に使わない", async ({ page }) => {
   test.setTimeout(10_000);
+
   const result = await submitReorderedAudio(page, "afterDeadline");
   assert.equal(result.first.status, "played");
   assert.equal(result.later.status, "played");

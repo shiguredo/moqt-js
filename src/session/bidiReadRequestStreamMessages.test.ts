@@ -299,8 +299,8 @@ async function readPublishOkWithParameters(
   // 正常な PUBLISH_OK ではセッションは閉じない
   assert.isUndefined(ctx.closedWithError());
   const resolved = ctx.resolved();
-  assert.isDefined(resolved);
-  return { publisher: ctx.publisher, resolved: resolved as PublisherImpl };
+  assert.instanceOf(resolved, PublisherImpl);
+  return { publisher: ctx.publisher, resolved };
 }
 
 /**
@@ -1435,6 +1435,6 @@ test("bidiReadPublishResponse: 接続中の FLE でセッションを閉じて p
   // セッション終了は 1 回だけ、pending は同じ FLE で reject される
   assert.equal(ctx.getClosedWithErrorCount(), 1);
   assert.equal(ctx.getClosedWithError()?.code, SessionErrorCode.FIELD_LENGTH_EXCEEDED);
-  assert.isDefined(rejected);
-  assert.equal((rejected as SessionError).code, SessionErrorCode.FIELD_LENGTH_EXCEEDED);
+  assert.instanceOf(rejected, SessionError);
+  assert.equal(rejected.code, SessionErrorCode.FIELD_LENGTH_EXCEEDED);
 });

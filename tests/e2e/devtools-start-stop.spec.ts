@@ -8,6 +8,7 @@ test("Publish と Subscribe の操作をそろえ、開始に失敗しても再�
 
   const publishButton = page.getByTestId("publisher-publish-button");
   const subscribeButton = page.getByTestId("subscriber-subscribe-button");
+
   await expect(publishButton).toHaveText("Publish");
   await expect(subscribeButton).toHaveText("Subscribe");
   await expect(publishButton.locator("..").getByRole("button")).toHaveCount(3);
@@ -32,9 +33,12 @@ test("Publish と Subscribe の操作をそろえ、開始に失敗しても再�
     // SETUP 単独の失敗でも、配信・購読を始めずに入力と操作を有効へ戻す。
     const setupButton = page.getByTestId(`${panel}-setup-button`);
     await setupButton.click();
+
     await expect(page.getByTestId(`${panel}-status-message`)).toHaveText(/^Failed:/);
     await expect(setupButton).toBeEnabled();
+
     await button.click();
+
     await expect(page.getByTestId(`${panel}-status-message`)).toHaveText(/^Failed:/);
     await expect(button).toHaveText(label);
     await expect(button).toBeEnabled();
@@ -47,6 +51,7 @@ test("PAUSED の値が変わっても配信設定の位置と幅は変わらな�
   await page.goto(DEVTOOLS_URL);
   const optionRow = page.getByTestId("publisher-option-row");
   const pausedState = optionRow.getByTestId("publisher-paused-state");
+
   await expect(pausedState).toHaveText("PAUSED: -");
 
   // PAUSED 欄だけでなく、同じ行に並ぶ namespace 告知と停止方法も動かないことを確かめる。

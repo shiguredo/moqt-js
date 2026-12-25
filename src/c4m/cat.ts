@@ -1158,7 +1158,7 @@ export class CatToken {
     try {
       let firstError: CatError;
       try {
-        return CatToken.decodeCose(input, labels).withRaw(input);
+        return CatToken.decodeCose(input, labels);
       } catch (error) {
         firstError = toCatError(error);
       }
@@ -1166,7 +1166,7 @@ export class CatToken {
       if (text !== undefined) {
         const bytes = tryDecodeBase64OrUrl(text.trim());
         if (bytes !== undefined) {
-          return CatToken.decodeCose(bytes, labels).withRaw(input);
+          return CatToken.decodeCose(bytes, labels, input);
         }
       }
       throw firstError;
@@ -1180,8 +1180,17 @@ export class CatToken {
    *
    * `claimLabels` は `moqt` / `moqt-reval` の claim key であり、`decodeCatClaims`
    * と同じ検証を入口で行う。
+   *
+   * @param bytes - COSE 形式の CBOR バイト列
+   * @param claimLabels - claim key の設定
+   * @param rawToken - `rawToken()` が返す生トークン。Base64 テキストから復号した場合は
+   *   元のテキストを渡し、省略時は `bytes` を使う
    */
-  static decodeCose(bytes: Uint8Array, claimLabels: C4mClaimLabels): CatToken {
+  static decodeCose(
+    bytes: Uint8Array,
+    claimLabels: C4mClaimLabels,
+    rawToken: Uint8Array = bytes,
+  ): CatToken {
     const labels = resolveClaimLabels(claimLabels);
     try {
       const message = decodeCoseMessage(bytes);
@@ -1198,7 +1207,7 @@ export class CatToken {
       if (message.type === "sign1") {
         return new CatToken(
           "coseSign1",
-          bytes,
+          rawToken,
           message.sign1.protected,
           payload,
           message.sign1.signature,
@@ -1210,7 +1219,7 @@ export class CatToken {
       }
       return new CatToken(
         "coseMac0",
-        bytes,
+        rawToken,
         message.mac0.protected,
         payload,
         message.mac0.tag,
@@ -1245,26 +1254,6 @@ export class CatToken {
       throw new CatError("invalidAuthTokenType", tokenType);
     }
     return CatToken.decodeCose(value, labels);
-  }
-
-  /**
-   * 生トークンを差し替えた複製を作る
-   *
-   * `decode` は呼び出し側が渡した表現 (CBOR / Base64 テキスト) を
-   * `rawToken` として保持する。
-   */
-  private withRaw(raw: Uint8Array): CatToken {
-    return new CatToken(
-      this.#tokenFormat,
-      raw,
-      this.#protectedBytes,
-      this.#payloadBytes,
-      this.#signatureBytes,
-      this.#input,
-      this.#tokenHeader,
-      this.#tokenClaims,
-      this.#claimLabels,
-    );
   }
 
   /**

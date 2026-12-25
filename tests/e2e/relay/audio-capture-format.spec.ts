@@ -96,10 +96,12 @@ async function publishAndReadCatalogAudioFormat(
       (id) => window.__moqtE2E.getPublisher(id),
       activePublisherId,
     );
+
     // エンコーダーのエラー (Input audio buffer is incompatible with codec parameters) が
     // 出ていないこと
     expect(publisherStatus.errors).toEqual([]);
     expect(publisherStatus.state).toBe("publishing");
+
     const capture = publisherStatus.trackAudioFormat;
     if (capture === null) {
       throw new Error("publisher が音声のキャプチャ形式を報告しなかった");
@@ -144,7 +146,9 @@ async function publishAndReadCatalogAudioFormat(
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
+
     const catalogAudioFormat = subscriberStatus.catalogAudioFormat;
     if (catalogAudioFormat === null) {
       throw new Error("subscriber が catalog で audio track を受け取らなかった");
@@ -166,6 +170,7 @@ test("音声の形式を省略しても偽のマイクの形式で符号化し�
   page: publisherPage,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -198,6 +203,7 @@ test("指定した形式がマイクの形式と違っても、取り出した�
   page: publisherPage,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;

@@ -351,6 +351,7 @@ async function expectLive(page: Page, label: string): Promise<void> {
     samples.push(liveSampleOf(latest));
   }
   const judgement = judgeLiveAudio(samples);
+
   expect(
     judgement.live,
     `${label}: live と判定できない (${describeLiveAudio(judgement)}) (${summarizeSubscriber(latest)})`,
@@ -449,6 +450,7 @@ function expectToneWaveform(samples: readonly AudioQualitySample[], label: strin
     .sort((left, right) => left - right);
   const medianCrestDb =
     crests.length === 0 ? null : (crests[Math.floor(crests.length / 2)] ?? null);
+
   expect(
     medianCrestDb,
     `${label}: 受信した音声の peak - rms が読めない (${summarizeQuality(samples, label)})`,
@@ -458,11 +460,13 @@ function expectToneWaveform(samples: readonly AudioQualitySample[], label: strin
     `${label}: 受信した音声の波形が崩れている (peak - rms の中央値が ${medianCrestDb?.toFixed(1)} dB。` +
       `サイン波は ${TONE_CREST_DB.toFixed(1)} dB。${summarizeQuality(samples, label)})`,
   ).toBeLessThan(TONE_CREST_TOLERANCE_DB);
+
   // 崩れたフレームが混ざることはある (経路の跳ねと復号器の作り直し)。実装の不具合なら
   // 定常的に崩れるため、8 割は許容の内側にあることを要求する
   const withinTolerance = crests.filter(
     (crest) => Math.abs(crest - TONE_CREST_DB) <= TONE_CREST_TOLERANCE_DB,
   ).length;
+
   expect(
     withinTolerance / crests.length,
     `${label}: 崩れたフレームが多い (許容の内側が ${withinTolerance} / ${crests.length}。` +
@@ -500,9 +504,11 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
     params.set("audioDelivery", audioDelivery);
   }
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
 
   await page.getByTestId("publisher-publish-button").click();
+
   await expect
     .poll(
       async () => {
@@ -546,11 +552,14 @@ async function expectVideoAndSharing(
     `音声の観測開始=${audioAtMs}, 映像の開始期限=${videoDeadlineMs}, ` +
     `映像の各段階=${JSON.stringify(startup)}, ${summarizeSubscriber(initial)}`;
   console.log(`映像の開始: ${progress}`);
+
   expect(startup.firstObjectAtMs, `映像が未着 (${progress})`).not.toBeNull();
   expect(startup.firstOutputAtMs, `映像の復号出力が無い (${progress})`).not.toBeNull();
   expect(startup.caughtUpAtMs, `映像がライブに追いつかない (${progress})`).not.toBeNull();
+
   const displayedAtMs = startup.firstDisplayAtMs;
   if (displayedAtMs === null) throw new Error(`映像が描画されない (${progress})`);
+
   expect(displayedAtMs, `映像の開始が遅い (${progress})`).toBeLessThanOrEqual(videoDeadlineMs);
 
   // 音声と映像が揃ってからの期限に、波形を調べていた時間も含める。過去の一瞬の共有や、
@@ -566,20 +575,27 @@ async function expectVideoAndSharing(
   const firstShared = observed.find(
     (sample) => sample.firstDisplayAtMs !== null && sample.sharingSinceMs !== null,
   );
+
   expect(
     samples.flatMap((sample) => sample.warnings),
     "波形の観測中に警告が出ている",
   ).toEqual([]);
+
   let sharedSince = firstShared?.sharingSinceMs ?? null;
   let latest = initial;
+
   expect(initial.warnings, "波形の観測後に警告が出ている").toEqual([]);
+
   while ((await page.evaluate(() => performance.now())) < deadlineMs) {
     const previous = latest;
     await page.waitForTimeout(SHARING_POLL_MS);
     latest = await readSubscriber(page);
+
     expect(latest.warnings, "共有の観測中に警告が出ている").toEqual([]);
+
     const { sharingSinceMs, sampledAtMs } = latest.playoutTiming.startup;
     sharedSince ??= sharingSinceMs;
+
     expect(sharingSinceMs, `初回表示後に共有が途切れた (${summarizeBaseSharing(latest)})`).toBe(
       sharedSince,
     );
@@ -670,6 +686,7 @@ async function ensureAudioPlaybackEnabled(page: Page): Promise<void> {
 
 test("配信した音声が、レベルと波形を保ったまま購読側で鳴る", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -693,7 +710,9 @@ test("配信した音声が、レベルと波形を保ったまま購読側で�
   // 送る側の入力は 16 kHz モノラルで取れている (要求は 48 kHz ステレオ)。実際の形式は
   // catalog に出る
   const audioTrack = publisher.catalog?.tracks.find((track) => track.name === "audio");
+
   expect(audioTrack, "catalog に音声トラックが無い").toBeDefined();
+
   const publisherCrest = crestDb(publisher.audio.meterPeakDbfs, publisher.audio.meterRmsDbfs);
   console.log(`配信側の波形の尖り (peak - rms): ${publisherCrest?.toFixed(1) ?? "-"} dB`);
 
@@ -738,6 +757,7 @@ test("配信した音声が、レベルと波形を保ったまま購読側で�
   ).toBeLessThan(500);
   // 前提から外れた状態が無い
   expect(subscriber.warnings.length, `警告が出ている (${summarizeSubscriber(subscriber)})`).toBe(0);
+
   await expectVideoAndSharing(page, audioAtMs, subscriber, baselineQuality);
   // 鳴っているのは live の音 (キャッシュや溜まった分ではない)
   await expectLive(page, "定常");
@@ -753,6 +773,7 @@ test("配信の途中から購読しても、cache から配られた分を飛�
   browser,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -775,6 +796,7 @@ test("配信の途中から購読しても、cache から配られた分を飛�
     });
     await publisherPage.goto(`${DEVTOOLS_URL}?${params.toString()}`);
     await publisherPage.getByTestId("publisher-publish-button").click();
+
     await expect
       .poll(
         async () => {
@@ -787,6 +809,7 @@ test("配信の途中から購読しても、cache から配られた分を飛�
         },
       )
       .toBeGreaterThan(0);
+
     // cache に溜まる分だけ待つ (cache から配られた音を飛ばして live へ戻ることを見る)
     await publisherPage.waitForTimeout(6_000);
 
@@ -826,6 +849,7 @@ test("配信の途中から購読しても、cache から配られた分を飛�
           },
         )
         .toBe(true);
+
       await subscriberPage.waitForTimeout(MEASURE_MS);
 
       const subscriber = await readSubscriber(subscriberPage);
@@ -848,8 +872,10 @@ test("配信の途中から購読しても、cache から配られた分を飛�
         subscriber.audio.playoutCatchUp.catchingUp,
         `後から購読した側の追いつきが続いている (${summarizeSubscriber(subscriber)})`,
       ).toBe(false);
+
       // A/V の基準が共有されている。解除の原因が去れば解除されるため、待ってから確かめる
       const shared = await waitForBaseSharing(subscriberPage, "後から購読した側");
+
       expect(
         shared.avSync.delays.sharingBases,
         `後から購読した側で A/V の基準が共有されていない (${summarizeSubscriber(shared)} / ${summarizeBaseSharing(shared)})`,
@@ -859,6 +885,7 @@ test("配信の途中から購読しても、cache から配られた分を飛�
         shared.warnings.length,
         `後から購読した側で警告が出ている (${summarizeSubscriber(shared)})`,
       ).toBe(0);
+
       // 波形は 1 フレームで判断せず、定常判定と同じく複数サンプルの分布で見る
       const subscriberQuality = await monitorAudio(subscriberPage, 6_000);
       console.log(`後から購読した側の音の質: ${summarizeQuality(subscriberQuality, "後から購読")}`);
@@ -875,6 +902,7 @@ test("配信の途中から購読しても、cache から配られた分を飛�
 
 test("購読をやり直しても、cache から配られた分を飛ばして live へ復帰する", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -908,7 +936,9 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
     after.audio.peakDbfs ?? -100,
     `やり直しの後の音声が無音に近い (${summarizeSubscriber(after)})`,
   ).toBeGreaterThan(AUDIBLE_PEAK_DBFS);
+
   const afterCrest = crestDb(after.audio.peakDbfs, after.audio.rmsDbfs);
+
   expect(
     Math.abs((afterCrest ?? 0) - TONE_CREST_DB),
     `やり直しの後の波形が崩れている (peak - rms が ${afterCrest?.toFixed(1)} dB。` +
@@ -924,8 +954,10 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
     after.audio.playoutCatchUp.skippedMs,
     `やり直しの後の追いつきが飛ばした音が多すぎる (${summarizeSubscriber(after)})`,
   ).toBeLessThan(10_000);
+
   // A/V の基準が共有されている。解除の原因が去れば解除されるため、待ってから確かめる
   const restored = await waitForBaseSharing(page, "購読のやり直し後");
+
   expect(
     restored.avSync.delays.sharingBases,
     `やり直しの後に A/V の基準が共有されないまま (${summarizeSubscriber(restored)} / ${summarizeBaseSharing(restored)})`,
@@ -935,6 +967,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
     restored.warnings.length,
     `やり直しの後に警告が出ている (${summarizeSubscriber(restored)})`,
   ).toBe(0);
+
   // やり直した後も live の音を鳴らしている
   await expectLive(page, "購読のやり直し後");
 
@@ -960,6 +993,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
   console.log(`  やり直し後の推移: ${shareSeries.join(", ")}`);
+
   expect(
     shared,
     `購読のやり直しの後に A/V の基準の共有と映像の追いつきが戻らない ` +
@@ -974,6 +1008,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
   );
   console.log(`購読のやり直し後の音の質: ${summarizeQuality(restartQuality, "やり直し後")}`);
   console.log(`  窓ごとの crest/peak: ${samples.join(", ")}`);
+
   expect(
     restartQuality.filter((sample) => (sample.peakDbfs ?? -100) < AUDIBLE_PEAK_DBFS).length,
     `やり直しの後に音が途切れている: ${summarizeQuality(restartQuality, "やり直し後")}`,
@@ -982,6 +1017,7 @@ test("購読をやり直しても、cache から配られた分を飛ばして l
 
 test("購読のやり直しを繰り返しても、毎回 live の音声へ戻る", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -1032,6 +1068,7 @@ test("購読のやり直しを繰り返しても、毎回 live の音声へ戻�
         `sharingBases=${after.avSync.delays.sharingBases}/${after.avSync.delays.unsharedReason}, ` +
         `warnings=${after.warnings.length}`,
     );
+
     expect(
       recovered,
       `回${cycle} で live の音声へ戻らない (${RESTART_RECOVERY_TIMEOUT_MS} ms 待った): ` +
@@ -1052,6 +1089,7 @@ test("購読のやり直しを繰り返しても、毎回 live の音声へ戻�
 
 test("長時間の配信で、送信の遅れと受信の遅れが悪化しない", async ({ page }, testInfo) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -1207,6 +1245,7 @@ test("長時間の配信で、送信の遅れと受信の遅れが悪化しな�
     worstSendLagMs,
     `配信側の送信の遅れが大きい (最大 ${worstSendLagMs.toFixed(0)} ms)`,
   ).toBeLessThan(1_000);
+
   if (disturbed) {
     // 実行環境の乱れで音声が遅れた回は、絶対値の上限ではなく、設計どおりに live へ
     // 戻ったことだけを判定する。実装の退行は、静かな回の絶対値の判定で検出する。
@@ -1218,6 +1257,7 @@ test("長時間の配信で、送信の遅れと受信の遅れが悪化しな�
       finalSubscriber.audio.playoutCatchUp.catchingUp,
       `乱れた後に追いつきが終わっていない (${summarizeSubscriber(finalSubscriber)})`,
     ).toBe(false);
+
     console.log(
       `環境の乱れがあったため、絶対値の判定は行わず、live へ戻ったことだけを判定した` +
         ` (${summarizeSubscriber(finalSubscriber)})`,
@@ -1280,12 +1320,14 @@ test("長時間の配信で、送信の遅れと受信の遅れが悪化しな�
         `受信の遅れの最大 ${worstReceiveDelayMs.toFixed(0)} ms。${summarizeSubscriber(finalSubscriber)})`,
     ).toBeLessThanOrEqual(0);
   }
+
   // 前提から外れた状態が無い
   expect(
     finalSubscriber.warnings.length,
     `購読側に警告が出ている (${summarizeSubscriber(finalSubscriber)})`,
   ).toBe(0);
   expect(finalPublisher.warnings.length, "配信側に警告が出ている").toBe(0);
+
   // 配信側が劣化させた量。棄却は符号化の手前で音を飛ばすため、1 回ごとにクリックとして
   // 聞こえる (1 フレーム 8 ms を 20 ms のパケットの途中で捨てている)。60 秒で 1000 ms 未満を
   // 上限に置き、目標は 0 に近づけることである
@@ -1294,6 +1336,7 @@ test("長時間の配信で、送信の遅れと受信の遅れが悪化しな�
       `catchUpStarts=${finalPublisher.audio.catchUp.catchUpStarts}, ` +
       `catchingUp=${finalPublisher.audio.catchUp.catchingUp}`,
   );
+
   expect(
     finalPublisher.audio.catchUp.droppedMs,
     `配信側が捨てた音が多い (60 秒で ${finalPublisher.audio.catchUp.droppedMs} ms。` +
@@ -1342,6 +1385,7 @@ async function applyMainThreadLoad(page: Page, loadMs: number): Promise<void> {
 
 test("負荷で配信側の棄却が起きても、音声が壊れない (境目のフェード)", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -1378,6 +1422,7 @@ test("負荷で配信側の棄却が起きても、音声が壊れない (境目
   if (publisher.audio.catchUp.droppedMs === 0) {
     test.skip(true, "この runner では負荷で棄却が起きない (前提を作れない)");
   }
+
   // 棄却が起きたこと (フェードの経路が動く前提が作れていること)
   expect(
     publisher.audio.catchUp.droppedMs,
@@ -1410,6 +1455,7 @@ test("負荷で配信側の棄却が起きても、音声が壊れない (境目
 // ボタンに出し、少し経つと元の表示に戻ることを見る
 test("NEW_GROUP_REQUEST は押すと送ったことをボタンに出し、少し経つと元に戻る", async ({ page }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -1420,10 +1466,12 @@ test("NEW_GROUP_REQUEST は押すと送ったことをボタンに出し、少�
 
   // 購読が確立するまで待つ (ボタンは購読中だけ押せる)
   const requestNewGroup = page.getByTestId("subscriber-request-new-group");
+
   await expect(requestNewGroup).toBeEnabled();
   await expect(requestNewGroup).toHaveText("NEW_GROUP_REQUEST");
 
   await requestNewGroup.click();
+
   // 押した直後は、送ったことをボタンで知らせる
   await expect(requestNewGroup).toHaveText("Sent");
   // 一定時間で元の表示に戻る (連打しても押せたことが分かる)

@@ -68,8 +68,10 @@ async function startPublisherAndWaitForFrames(
     (id) => window.__moqtE2E.getPublisher(id),
     publisherId,
   );
+
   // 初期 Group ID は 0 ではない (draft-ietf-moq-msf-02 §6.1 の単調増加の起点)
   expect(status.currentGroupId).toBeGreaterThan(0);
+
   return { publisherId, currentGroupId: status.currentGroupId };
 }
 
@@ -77,6 +79,7 @@ test("実リレーに対して絶対開始の Location Filter 付きで FETCH �
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -116,6 +119,7 @@ test("実リレーに対して絶対開始の Location Filter 付きで FETCH �
       (id) => window.__moqtE2E.getFetch(id),
       activeFetchId,
     );
+
     expect(fetchStatus.errors).toEqual([]);
     expect(fetchStatus.objectCount).toBeGreaterThan(0);
     expect(fetchStatus.groupIds.length).toBeGreaterThan(0);
@@ -125,6 +129,7 @@ test("実リレーに対して絶対開始の Location Filter 付きで FETCH �
     const earlierGroups = fetchStatus.groupIds.filter(
       (groupId) => BigInt(groupId) < BigInt(startGroup),
     );
+
     expect(earlierGroups).toEqual([]);
   } finally {
     if (fetchId !== undefined) {

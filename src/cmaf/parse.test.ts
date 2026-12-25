@@ -24,11 +24,9 @@ import { CmafError, buildCmafHeader, parseCmafHeader } from "./index";
  */
 class TestWriter {
   private readonly parts: Uint8Array[] = [];
-  private totalLength = 0;
 
   private append(bytes: Uint8Array): void {
     this.parts.push(bytes);
-    this.totalLength += bytes.length;
   }
 
   writeUint8(value: number): void {

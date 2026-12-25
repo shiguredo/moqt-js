@@ -27,6 +27,7 @@ test("実リレーで publisher 不在の購読に RENDEZVOUS_TIMEOUT を載せ�
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -61,6 +62,7 @@ test("実リレーで publisher が居る購読は RENDEZVOUS_TIMEOUT を指定�
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -78,6 +80,7 @@ test("実リレーで publisher が居る購読は RENDEZVOUS_TIMEOUT を指定�
       { url: moqtUri, namespace },
     );
     const activePublisherId = publisherId;
+
     // Publisher がフレームを送るまで待ってから購読する
     await expect
       .poll(
@@ -95,6 +98,7 @@ test("実リレーで publisher が居る購読は RENDEZVOUS_TIMEOUT を指定�
       { url: moqtUri, namespace, rendezvousTimeout: 5000 },
     );
     const activeSubscriberId = subscriberId;
+
     await expect
       .poll(
         () =>

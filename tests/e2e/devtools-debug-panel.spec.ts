@@ -59,12 +59,14 @@ async function addLogs(page: Page, logs: InjectedLog[]): Promise<void> {
 /** デバッグパネルを開く */
 async function openDebugPanel(page: Page): Promise<void> {
   await page.getByRole("button", { name: /^Debug/ }).click();
+
   await expect(page.getByRole("heading", { name: "Debug Logs" })).toBeVisible();
 }
 
 test("デバッグパネルがログを新しい順に表示し、展開と折りたたみとクリアが動く", async ({ page }) => {
   await page.goto(DEVTOOLS_URL);
   await openDebugPanel(page);
+
   await expect(page.getByTestId("debug-log-list")).toContainText("No logs yet.");
 
   await addLogs(page, [
@@ -73,6 +75,7 @@ test("デバッグパネルがログを新しい順に表示し、展開と折�
   ]);
 
   const rows = page.getByTestId("debug-log-row");
+
   await expect(rows).toHaveCount(2);
   // 表示は新しい順
   await expect(rows.nth(0)).toContainText("e2e-log-2");
@@ -87,31 +90,43 @@ test("デバッグパネルがログを新しい順に表示し、展開と折�
 
   // 行をクリックすると data を開き、もう一度クリックすると閉じる
   await rows.nth(1).click();
+
   await expect(rows.nth(1).locator("pre")).toContainText("Request ID: 1");
+
   await rows.nth(1).click();
+
   await expect(rows.nth(1).locator("pre")).toHaveCount(0);
 
   // payload を持つ行は Binary タブで hex dump を見られる
   await rows.nth(0).click();
+
   await expect(rows.nth(0).locator("pre")).toContainText("Request ID: 2");
+
   await rows
     .nth(0)
     .getByRole("button", { name: /^Binary/ })
     .click();
+
   await expect(rows.nth(0).locator("pre")).toContainText("0000  01 02 03");
+
   // 開いている行を閉じてから一括の操作を行う ("Collapse All" 表示を "Expand All" へ戻す)
   await rows.nth(0).click();
+
   await expect(rows.nth(0).locator("pre")).toHaveCount(0);
 
   // Expand All は data を持つ行をすべて開き、Collapse All はすべて閉じる
   await page.getByRole("button", { name: "Expand All" }).click();
+
   await expect(page.locator('[data-testid="debug-log-row"] pre')).toHaveCount(2);
+
   await page.getByRole("button", { name: "Collapse All" }).click();
+
   await expect(page.locator('[data-testid="debug-log-row"] pre')).toHaveCount(0);
 
   // Clear で空に戻る。接続設定の ClearKey 欄にも "Clear" を含むボタンがあるため、
   // デバッグパネルの中に絞って押す
   await page.getByTestId("debug-panel").getByRole("button", { name: "Clear" }).click();
+
   await expect(page.getByTestId("debug-log-list")).toContainText("No logs yet.");
   await expect(page.getByTestId("debug-log-count")).toHaveText("Logs: 0");
 });
@@ -180,6 +195,7 @@ test("Copy for LLM の Publisher と Subscriber のボタンは、その接続�
     };
     return host.moqtDevTools.getSubscribers()[0]?.id ?? "";
   });
+
   expect(targetId).toMatch(/^subscriber-[0-9a-f]{8}$/);
 
   await addLogs(page, [
@@ -190,6 +206,7 @@ test("Copy for LLM の Publisher と Subscriber のボタンは、その接続�
   // Publisher のボタンは [publisher] のログだけを出す
   await clickCopyButton(page, "debug-log-copy-publisher");
   const publisherText = await page.evaluate(() => navigator.clipboard.readText());
+
   expect(publisherText).toContain("=== Debug Logs ([publisher]) ===");
   expect(publisherText).toContain("[publisher] [SEND] OBJECT");
   expect(publisherText).not.toContain(`[${targetId}] [RECV] OBJECT`);
@@ -197,6 +214,7 @@ test("Copy for LLM の Publisher と Subscriber のボタンは、その接続�
   // Subscriber のボタンはその id の統計とログを出す
   await clickCopyButton(page, `debug-log-copy-${targetId}`);
   const subscriberText = await page.evaluate(() => navigator.clipboard.readText());
+
   expect(subscriberText).toContain(`=== Subscriber Statistics (${targetId}) ===`);
   expect(subscriberText).toContain(`=== Debug Logs ([${targetId}]) ===`);
   expect(subscriberText).toContain(`[${targetId}] [RECV] OBJECT`);
@@ -219,11 +237,13 @@ test("上限で捨てたログの展開状態を残さない", async ({ page }) 
     // 1001 件目 (最新) は payload も持つ。Binary タブの確認に使う
     { level: "info" as const, message: "keep-1000", data: { index: 1000 }, payload: [0xde, 0xad] },
   ]);
+
   await expect(page.getByTestId("debug-log-count")).toHaveText("Logs: 1000");
   await expect(rows.nth(0)).toContainText("keep-1000");
 
   // 最新の行を展開する。展開の状態を配列の添字で持っていると、この行は開かない
   await rows.nth(0).click();
+
   await expect(rows.nth(0).locator("pre")).toContainText("index: 1000");
   await expect(page.getByRole("button", { name: "Collapse All" })).toBeVisible();
 
@@ -233,6 +253,7 @@ test("上限で捨てたログの展開状態を残さない", async ({ page }) 
     .nth(0)
     .getByRole("button", { name: /^Binary/ })
     .click();
+
   await expect(rows.nth(0).locator("pre")).toContainText("0000  de ad");
 
   // 展開していた行を捨てるまで追加する (1000 件追加すると、残るのは後ろの 1000 件)
@@ -293,6 +314,7 @@ test("Copy for LLM は MOQT URI と fragment の c4m (認可トークン) を伏
   await openDebugPanel(page);
   await clickCopyButton(page, "debug-log-copy-all");
   const fragmentText = await page.evaluate(() => navigator.clipboard.readText());
+
   expect(fragmentText).toContain("fragment: msf:room-123--video&cat=<redacted>");
   expect(fragmentText).not.toContain(c4mBase64);
 });
@@ -311,6 +333,7 @@ test("1000 件表示でも、ログを 1 件追加したときに描画される
       data: { index },
     })),
   );
+
   await expect(page.getByTestId("debug-log-count")).toHaveText("Logs: 1000");
   await expect(page.getByTestId("debug-log-row")).toHaveCount(1000);
 
@@ -347,6 +370,7 @@ test("1000 件表示でも、ログを 1 件追加したときに描画される
 
   // 描画が終わったことを DOM で待ってから数を読む
   await expect(page.getByTestId("debug-log-row").nth(0)).toContainText("measured");
+
   const counts = await page.evaluate(() =>
     Object.fromEntries(
       (window as unknown as { __renderCounts: Map<string, number> }).__renderCounts,
@@ -376,10 +400,13 @@ test("行のコピーで、その行だけがコピー済みの表示になる",
   ]);
 
   const rows = page.getByTestId("debug-log-row");
+
   await expect(rows).toHaveCount(2);
+
   const copiedMark = rows.nth(0).locator("svg.text-green-600");
 
   await rows.nth(0).getByTitle("Copy to clipboard").click();
+
   // コピーした行だけがコピー済みの表示になる
   await expect(copiedMark).toHaveCount(1);
   await expect(rows.nth(1).locator("svg.text-green-600")).toHaveCount(0);
@@ -398,6 +425,7 @@ test("絞り込み: 本文・重要度・接続元で表示するログを絞れ
     };
     return host.moqtDevTools.getSubscribers()[0]?.id ?? "";
   });
+
   expect(subscriberId).toMatch(/^subscriber-[0-9a-f]{8}$/);
 
   await addLogs(page, [
@@ -407,38 +435,45 @@ test("絞り込み: 本文・重要度・接続元で表示するログを絞れ
   ]);
 
   const rows = page.getByTestId("debug-log-row");
+
   await expect(rows).toHaveCount(3);
 
   // 本文だけでなく、data の整形結果 (Request ID: 3) でも検索できる
   await page.getByTestId("debug-log-filter").fill("request id: 3");
+
   await expect(rows).toHaveCount(1);
   await expect(rows.nth(0)).toContainText("failed to decode");
   await expect(page.getByTestId("debug-log-visible-count")).toHaveText("1 of 3 shown");
 
   // 一致しない検索語では空の案内を出す
   await page.getByTestId("debug-log-filter").fill("no-such-log");
+
   await expect(rows).toHaveCount(0);
   await expect(page.getByTestId("debug-log-list")).toContainText("No logs match the filter.");
 
   // 検索欄の Esc は検索語だけを消し、パネルは閉じない
   await page.getByTestId("debug-log-filter").press("Escape");
+
   await expect(page.getByTestId("debug-log-filter")).toHaveValue("");
   await expect(page.getByTestId("debug-panel")).toBeVisible();
 
   // 重要度で絞る
   await page.getByTestId("debug-log-level-info").uncheck();
+
   await expect(rows).toHaveCount(2);
   await expect(page.getByTestId("debug-log-visible-count")).toHaveText("2 of 3 shown");
 
   // 接続元で絞る
   await page.getByTestId("debug-log-level-info").check();
   await page.getByTestId("debug-log-source").selectOption(subscriberId);
+
   await expect(rows).toHaveCount(1);
   await expect(rows.nth(0)).toContainText("failed to decode");
 
   // 絞り込み中は、画面に出ているログだけをコピーできる
   await clickCopyButton(page, "debug-log-copy-visible");
   const visibleText = await page.evaluate(() => navigator.clipboard.readText());
+
   expect(visibleText).toContain("failed to decode");
   expect(visibleText).not.toContain("SUBSCRIBE");
 
@@ -446,11 +481,13 @@ test("絞り込み: 本文・重要度・接続元で表示するログを絞れ
   await page.getByTestId("debug-log-level-warn").uncheck();
   await page.getByTestId("debug-log-level-error").uncheck();
   await page.getByTestId("debug-log-level-debug").uncheck();
+
   await expect(rows).toHaveCount(0);
   await expect(page.getByTestId("debug-log-list")).toContainText("No logs match the filter.");
 
   // 絞り込みを既定へ戻すと件数の表示も消える (Reset は検索語・重要度・接続元をまとめて戻す)
   await page.getByTestId("debug-log-filter-reset").click();
+
   await expect(rows).toHaveCount(3);
   await expect(page.getByTestId("debug-log-visible-count")).toHaveCount(0);
   await expect(page.getByTestId("debug-log-copy-visible")).toHaveCount(0);
@@ -465,16 +502,19 @@ test("一時停止: 停止中もログは溜まり、再開すると最新を表
   ]);
 
   const rows = page.getByTestId("debug-log-row");
+
   await expect(rows).toHaveCount(2);
 
   // 停止すると、その時点の一覧を固定する
   await page.getByTestId("debug-log-pause").click();
+
   await expect(page.getByTestId("debug-log-pause")).toHaveText("Resume");
 
   await addLogs(page, [
     { level: "warn", message: "after-1" },
     { level: "warn", message: "after-2" },
   ]);
+
   // 停止中は表示が増えず、増えた件数だけを出す。総件数は増えている
   await expect(rows).toHaveCount(2);
   await expect(page.getByTestId("debug-log-new-count")).toHaveText("2 new");
@@ -482,6 +522,7 @@ test("一時停止: 停止中もログは溜まり、再開すると最新を表
 
   // 再開すると停止中に増えた分も表示する
   await page.getByTestId("debug-log-pause").click();
+
   await expect(rows).toHaveCount(4);
   await expect(rows.nth(0)).toContainText("after-2");
   await expect(page.getByTestId("debug-log-new-count")).toHaveCount(0);
@@ -492,6 +533,7 @@ test("一時停止中に上限を超えて増えたログも、増加件数と�
   await openDebugPanel(page);
   // ログが無い状態で停止すると、その旨を出す
   await page.getByTestId("debug-log-pause").click();
+
   await expect(page.getByTestId("debug-log-list")).toContainText("Paused with no logs.");
 
   // 上限 (1000 件) を超えて追加する。絞り込みが無いときは、保持側で捨てられた分も
@@ -503,11 +545,13 @@ test("一時停止中に上限を超えて増えたログも、増加件数と�
       message: `overflow-${index}`,
     })),
   );
+
   await expect(page.getByTestId("debug-log-new-count")).toHaveText("1005 new");
   await expect(page.getByTestId("debug-log-count")).toHaveText("Logs: 1000");
 
   // 再開すると保持している 1000 件を表示する
   await page.getByTestId("debug-log-pause").click();
+
   await expect(page.getByTestId("debug-log-row")).toHaveCount(1000);
 });
 
@@ -517,9 +561,12 @@ test("payload だけを持つ行も展開すると hex dump を出す", async ({
   await addLogs(page, [{ level: "info", message: "payload-only", payload: [1, 2, 3] }]);
 
   const rows = page.getByTestId("debug-log-row");
+
   await expect(rows).toHaveCount(1);
+
   // Expand All は payload だけの行も対象にする
   await page.getByRole("button", { name: "Expand All" }).click();
+
   await expect(rows.nth(0).locator("pre")).toContainText("0000  01 02 03");
   // 中身が空になる Data タブは出さず、Binary タブだけを出す
   await expect(rows.nth(0).getByRole("button", { name: /^Data$/ })).toHaveCount(0);
@@ -540,26 +587,35 @@ test("最新へ戻る: 先頭から離れて読んでいる間は新しいログ
 
   const rows = page.getByTestId("debug-log-row");
   const list = page.getByTestId("debug-log-list");
+
   await expect(rows).toHaveCount(100);
+
   // いちばん古いログが見えるところまでスクロールする
   await list.evaluate((element) => {
     element.scrollTop = element.scrollHeight;
   });
+
   await expect(page.getByTestId("debug-log-jump-latest")).toBeVisible();
+
   const scrollTopBefore = await list.evaluate((element) => element.scrollTop);
+
   expect(scrollTopBefore).toBeGreaterThan(0);
 
   // 先頭から離れている間は、新しいログが来ても先頭へ引き戻さない。
   // (ブラウザのスクロールアンカリングにより scrollTop は行の高さ分ずれることがあるため、
   //  0 に戻らないことと、最新へ戻るボタンが残ることを確かめる)
   await addLogs(page, [{ level: "info", message: "while-scrolled" }]);
+
   await expect(rows).toHaveCount(101);
+
   const scrollTopAfter = await list.evaluate((element) => element.scrollTop);
+
   expect(scrollTopAfter).toBeGreaterThan(0);
   await expect(page.getByTestId("debug-log-jump-latest")).toBeVisible();
 
   // Jump to latest で先頭へ戻り、ボタンは消える
   await page.getByTestId("debug-log-jump-latest").click();
+
   expect(await list.evaluate((element) => element.scrollTop)).toBe(0);
   await expect(page.getByTestId("debug-log-jump-latest")).toHaveCount(0);
 });
@@ -573,11 +629,14 @@ test("Debug ボタンはパネルの開閉で位置が変わらず、同じボ�
   }
 
   await debugButton.click();
+
   await expect(page.getByTestId("debug-panel")).toBeVisible();
+
   const afterOpen = await debugButton.boundingBox();
   if (afterOpen === null) {
     throw new Error("debug ボタンが表示されたままであることを期待した");
   }
+
   // 押した場所から動かない
   expect(afterOpen.x).toBe(before.x);
   expect(afterOpen.y).toBe(before.y);
@@ -586,9 +645,12 @@ test("Debug ボタンはパネルの開閉で位置が変わらず、同じボ�
 
   // ログ件数はパネル内だけに表示し、閉じても Debug ボタンに件数は付かない
   await addLogs(page, [{ level: "info", message: "表示確認用のログ" }]);
+
   await expect(page.getByTestId("debug-log-count")).toHaveText("Logs: 1");
+
   // 同じボタンでもう一度閉じられる
   await debugButton.click();
+
   await expect(page.getByTestId("debug-panel")).toHaveCount(0);
   await expect(debugButton).toHaveText("Debug");
 });
@@ -599,11 +661,14 @@ test("狭い画面ではパネルが全幅になり、パネル内で横には�
   await openDebugPanel(page);
 
   const panel = page.getByTestId("debug-panel");
+
   await expect(panel).toBeVisible();
+
   const box = await panel.boundingBox();
   if (box === null) {
     throw new Error("debug パネルが表示されていることを期待した");
   }
+
   // ビューポート幅いっぱいに広がる (640px 固定のままだと画面外へはみ出す)。
   // headed ではスクロールバー分だけ狭くなるため範囲で見る
   expect(box.width).toBeGreaterThanOrEqual(350);
@@ -613,16 +678,21 @@ test("狭い画面ではパネルが全幅になり、パネル内で横には�
 
   // 640〜1023 px でも全幅にする (640 px 固定のままだと本文を覆い、固定ボタンも隠れる)
   await page.setViewportSize({ width: 800, height: 720 });
+
   await expect
     .poll(async () => {
       const midBox = await panel.boundingBox();
       return midBox?.width;
     })
     .toBe(800);
+
   // lg 未満は Debug ボタンがパネルに隠れるため、ヘッダーの閉じるボタンで閉じられる
   const closeButton = page.getByTitle("Close (Esc)");
+
   await expect(closeButton).toBeVisible();
+
   await closeButton.click();
+
   await expect(panel).toHaveCount(0);
 });
 

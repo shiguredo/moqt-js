@@ -1,4 +1,5 @@
 import { computed, signal, untracked, type ReadonlySignal } from "@preact/signals";
+import { trackSignal } from "./trackSignal";
 
 /**
  * 統計の表示を更新する連番 (1 秒ごとに増える)
@@ -31,7 +32,7 @@ export function startStatsTick(): void {
  */
 export function createStatsSignal<T>(build: () => T): ReadonlySignal<T> {
   return computed(() => {
-    void statsTick.value;
+    trackSignal(statsTick);
     return untracked(build);
   });
 }

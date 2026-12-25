@@ -12,9 +12,9 @@ import {
 // moqt-devtools の publisher が配信しているトラックを、ライブラリの購読者が購読できるかを
 // 実リレーで確かめる。
 //
-// ライブラリは catalog を SUBSCRIBE (Next Object) と FETCH の 2 経路で取得し、FETCH の
-// 要求範囲は SUBSCRIBE_OK の LARGEST_OBJECT から決める。この 2 経路を含む catalog の取得は
-// 合成ストリームの単体テストでは実ワイヤの作り (範囲の返し方、応答の届き方) まで再現できない。
+// ライブラリは catalog を SUBSCRIBE の fill fetch (Next Object の購読 + FILL_PARAMETERS) で
+// 取得する。この catalog の取得は合成ストリームの単体テストでは実ワイヤの作り (範囲の返し方、
+// fill fetch stream の届き方) まで再現できない。
 // publisher が別実装 (moqt-devtools) である組み合わせも含めて、catalog が届いて購読が
 // 始まることを実ワイヤで確かめる (どちらの経路で届いたかまでは判定しない)。
 //
@@ -74,11 +74,13 @@ async function startDevtoolsPublisher(
   });
   try {
     await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(page.getByTestId("moqt-uri")).toHaveValue(url);
     await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
 
     const effectiveNamespaceName = await page.getByTestId("namespace").inputValue();
     await page.getByTestId("publisher-publish-button").click();
+
     await expect
       .poll(
         () =>
@@ -97,6 +99,7 @@ async function startDevtoolsPublisher(
         },
       )
       .toBe(true);
+
     return { page, namespace: parseTrackNamespace(effectiveNamespaceName) };
   } catch (error) {
     await closeRelayPage(page);
@@ -108,6 +111,7 @@ test("moqt-devtools の publisher の catalog をライブラリの購読者が�
   browser,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -145,6 +149,7 @@ test("moqt-devtools の publisher の catalog をライブラリの購読者が�
       activeSubscriberId,
     );
     console.log("購読者の状態", JSON.stringify(status));
+
     expect(status.errors).toEqual([]);
     expect(status.hasCatalog).toBe(true);
     expect(status.hasVideoTrack).toBe(true);
@@ -176,6 +181,7 @@ test("moqt-devtools の publisher の catalog をライブラリの購読者が�
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(statusAfterReceiving.errors).toEqual([]);
   } finally {
     if (subscriberId !== undefined) {

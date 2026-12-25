@@ -57,6 +57,7 @@ test("c4m の取り込みで表示が出て Token Type が 1 (CAT) になり、T
   // Token Type を手入力すると c4m の取り込みが解除される (入力した値はそのまま使う)。
   // moqt-js の connect() は URL の c4m を SETUP に載せるため、URL からも c4m が消える
   await page.getByTestId("authorization-token-type").fill("0");
+
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
   await expect(page.getByTestId("moqt-uri")).toHaveValue(
@@ -76,6 +77,7 @@ test("c4m の Clear で取り込みが解除され MOQT URI からも c4m が消
   );
 
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(1);
 
   await page.getByTestId("authorization-token-c4m-clear").click();
@@ -94,10 +96,12 @@ test("Token Value の編集で c4m が解除され Token Type が 0 に戻る", 
   params.set("url", `moqt://example.com/moqt#msf:room-123--catalog&cat=${C4M_BASE64}`);
 
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(1);
 
   // 手入力の UTF-8 トークンは CAT ではないため、c4m 由来の Token Type 1 を残さない
   await page.getByTestId("authorization-token-value").fill("manual-token");
+
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
   await expect(page.getByTestId("authorization-token-value")).toHaveValue("manual-token");
@@ -116,6 +120,7 @@ test("c4m が無い URL では既定の Token Type 0 のままで c4m の表示�
   // c4m を取り込んでいないため、Token Value を編集しても手入力した Token Type は保持される
   await page.getByTestId("authorization-token-type").fill("2");
   await page.getByTestId("authorization-token-value").fill("manual-token");
+
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("2");
 });
 
@@ -136,12 +141,15 @@ test("msf fragment の namespace を固定し、c4m の track name を反映す�
   // MOQT URI は貼り付けた URL のまま (fragment が消えない)。
   // fragment は URI Fragment 欄へ映し、読み取り専用にする
   await expect(page.getByTestId("moqt-uri")).toHaveValue(`moqt://sora-moq.example/#${msfFragment}`);
+
   const fragmentInput = page.getByTestId("uri-fragment");
+
   await expect(fragmentInput).toHaveValue(msfFragment);
   await expect(fragmentInput).toHaveAttribute("readonly", "");
 
   // Namespace は msf fragment の値 (§8.8 の namespace-name 文字列) になり、読み取り専用になる
   const namespaceInput = page.getByTestId("namespace");
+
   await expect(namespaceInput).toHaveValue("15551-spam");
   await expect(namespaceInput).toHaveAttribute("readonly", "");
 
@@ -157,6 +165,7 @@ test("msf fragment の namespace を固定し、c4m の track name を反映す�
   // (URL の videoTrackName / audioTrackName より c4m を優先する)
   const audioTrackNameInput = page.getByTestId("audio-track-name");
   const videoTrackNameInput = page.getByTestId("video-track-name");
+
   await expect(audioTrackNameInput).toHaveValue("audio");
   await expect(videoTrackNameInput).toHaveValue("video");
   await expect(audioTrackNameInput).toHaveAttribute("readonly", "");
@@ -166,8 +175,10 @@ test("msf fragment の namespace を固定し、c4m の track name を反映す�
   await expect(page.getByTestId("authorization-token-c4m-details")).toBeVisible();
   await expect(page.getByTestId("c4m-token-format")).toHaveText("coseMac0 / HmacSha256");
   await expect(page.getByTestId("c4m-token-scope")).toHaveCount(4);
+
   // スコープは Actions / Namespace / Track の 3 列で 1 スコープ 1 行にする
   const firstScope = page.getByTestId("c4m-token-scope").first();
+
   await expect(firstScope.locator("td").nth(0)).toHaveText("SUBSCRIBE, PUBLISH");
   await expect(firstScope.locator("td").nth(1)).toHaveText("15551, spam, end");
   await expect(firstScope.locator("td").nth(2)).toHaveText("catalog");
@@ -201,6 +212,7 @@ test("MOQT URI 欄に貼り付けた c4m 付きの URI を取り込む", async (
 
   // 欄から c4m を消すと、取り込んだトークンも解除する (URL に無い値を送らない)
   await page.getByTestId("moqt-uri").fill("moqt://sora-moq.example/#msf:15551-spam--catalog");
+
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
   await expect(page.getByTestId("uri-fragment")).toHaveValue("msf:15551-spam--catalog");

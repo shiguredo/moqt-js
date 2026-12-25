@@ -47,12 +47,13 @@ function createHarness(options: { closeRejects?: boolean } = {}): {
       records.push(record);
       return new WritableStream<Uint8Array>({
         write() {},
-        close(): Promise<void> | void {
+        close(): Promise<void> {
           record.closeCount += 1;
           if (options.closeRejects === true) {
             // FIN が通らない状況を作る (publishCloseSubgroupStream の RESET 経路)
             return Promise.reject(new Error("close に失敗した"));
           }
+          return Promise.resolve();
         },
         abort(reason) {
           record.abortCount += 1;

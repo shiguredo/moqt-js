@@ -242,6 +242,7 @@ function formatReport(observations: readonly CatchUpObservation[]): string {
 test("実リレー経由で短い負荷により遅れた音声が、フレームを捨てずに遅れを戻す", async ({ page }) => {
   // 配信と購読の確立、定常までの待ち、負荷、追いつきの待ち、後始末を見込む
   test.setTimeout(RELAY_TEST_TIMEOUT_MS + RECOVERY_TIMEOUT_MS + 60_000);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -259,6 +260,7 @@ test("実リレー経由で短い負荷により遅れた音声が、フレー�
   // MOQT URI 欄は候補の表示欄のため、管理モーダルで接続先を候補として登録する
   await setMoqtUri(page, moqtUri);
   await page.getByTestId("publisher-publish-button").click();
+
   await expect
     .poll(
       async () => {
@@ -288,6 +290,7 @@ test("実リレー経由で短い負荷により遅れた音声が、フレー�
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
   const baseline = await sample();
+
   expect(
     baseline.floorMs,
     `負荷の前に、健全時の遅れ (floorMs) を観測している\n${formatReport(observations)}`,
@@ -381,6 +384,7 @@ test("実リレー経由で短い負荷により遅れた音声が、フレー�
     }
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
+
   expect(
     delayed,
     `負荷 (${LOAD_MS} ms の間にメインスレッドを ${LOAD_SPIN_MS} ms 占有) で、音声の遅れが健全時の値 + ${AUDIO_PUBLISH_CATCH_UP_GROWTH_MS} ms を超えるのを待つ (${DELAY_TIMEOUT_MS} ms)
@@ -402,6 +406,7 @@ ${formatReport(observations)}`,
     }
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
+
   expect(
     recovered,
     `負荷の後に音声の遅れが健全時の値 + ${AUDIO_PUBLISH_CATCH_UP_GROWTH_MS} ms へ戻るのを待つ (${RECOVERY_TIMEOUT_MS} ms)
@@ -439,11 +444,13 @@ ${formatReport(observations)}`,
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
   const stalled = rest.find((observation) => observation.objectsSent === 0);
+
   expect(
     stalled,
     `遅れが戻った後に音声の Object を送り続けている
 ${formatReport(observations)}`,
   ).toBeUndefined();
+
   let sentGrowth = (rest[rest.length - 1]?.objectsSent ?? 0) - (recovered?.objectsSent ?? 0);
   if (sentGrowth <= 0) {
     // CI の runner が一時的に止まると、回復後の観測が同じ値のまま並ぶことがある。
@@ -452,6 +459,7 @@ ${formatReport(observations)}`,
     const retried = await sample();
     sentGrowth = (retried.objectsSent ?? 0) - (recovered?.objectsSent ?? 0);
   }
+
   expect(
     sentGrowth,
     `追いついた後に送った音声の Object が増える (増加 ${sentGrowth} 件)\n${formatReport(observations)}`,
@@ -472,6 +480,7 @@ ${formatReport(observations)}`,
     overflowRun = lagMs > overflowLimitMs ? overflowRun + 1 : 0;
     maxOverflowRun = Math.max(maxOverflowRun, overflowRun);
   }
+
   expect(
     maxOverflowRun,
     `遅れが戻った後に、遅れが上限 (健全時の値 + ${AUDIO_PUBLISH_CATCH_UP_GROWTH_MS} ms = ${overflowLimitMs.toFixed(1)} ms) を超えた状態が続かない (最長 ${maxOverflowRun} 回 = ${maxOverflowRun * SAMPLE_INTERVAL_MS} ms、許す上限 4 回 = 2000 ms)

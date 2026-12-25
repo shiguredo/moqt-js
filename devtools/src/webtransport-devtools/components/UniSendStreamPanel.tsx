@@ -6,6 +6,7 @@ import { BcdBadges } from "./BcdBadges";
 import { MessageItem } from "./MessageItem";
 import { OutgoingStreamIcon, ClearIcon, StopIcon, CloseIcon } from "./Icons";
 import { shouldSendOnEnter } from "../../utils/messageInput";
+import { trackSignal } from "../../signals/trackSignal";
 
 /**
  * 送信用単方向ストリームアイテム
@@ -15,7 +16,9 @@ function UniSendStreamItem({ streamId }: { streamId: number }) {
   const stream = store.uniSendStreams.value.find((s) => s.id === streamId);
   // 追加の連番を読んで、このストリームにメッセージを送るたびにこの項目だけを
   // 再描画する。配列は作り直さないため、長さを読むだけでは再描画されない
-  void stream?.messagesVersion.value;
+  if (stream) {
+    trackSignal(stream.messagesVersion);
+  }
   const messagesRef = useAutoScroll([stream?.messages.length]);
 
   if (!stream) return null;

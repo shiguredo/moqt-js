@@ -44,12 +44,16 @@ test("window.moqtDevTools から遅延の区間ごとの統計が読める", asy
     encodeQueueDrops: 0,
     encodedFps: 0,
   });
+
   // subscriber: 描いたフレームの区間ごとの遅延
   const timing = stats.subscriber.playoutTiming;
+
   expect(Object.keys(timing.latencyBreakdown)).toEqual([...SUBSCRIBER_SEGMENTS]);
+
   for (const segment of SUBSCRIBER_SEGMENTS) {
     expect(timing.latencyBreakdown[segment]).toBeNull();
   }
+
   // subscriber: RESET_STREAM の error code ごとの数と、reset と欠落の止まりの一覧
   expect(timing.subgroupStreamResetsByCode).toEqual({});
   expect(timing.recentLossEvents).toEqual([]);
@@ -69,6 +73,7 @@ test("publisher と subscriber の画面に遅延の区間を出す", async ({ p
     await expect(page.getByTestId(`publisher-encode-time-${column}`)).toHaveText("-");
     await expect(page.getByTestId(`publisher-send-time-${column}`)).toHaveText("-");
   }
+
   await expect(page.getByTestId("publisher-encode-queue-drops")).toHaveText("0");
 
   // subscriber: 区間ごとの分布を表の 1 行ずつに出す。記録が無いうちは各列を "-" にする
@@ -79,6 +84,7 @@ test("publisher と subscriber の画面に遅延の区間を出す", async ({ p
       ).toHaveText("-");
     }
   }
+
   // 区間の行は LATENCY_SEGMENTS の並びで出す (表示の遅延を最後の合計の行にする)
   await expect(page.getByTestId("subscriber-latency-breakdown").getByRole("rowheader")).toHaveText([
     ...SUBSCRIBER_SEGMENTS,

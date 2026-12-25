@@ -8,6 +8,7 @@ for (const useWorker of [false, true]) {
     page,
   }) => {
     test.setTimeout(10_000);
+
     await openPlayoutPage(page);
     const result = await evaluatePlayout(
       page,
@@ -130,6 +131,7 @@ for (const useWorker of [false, true]) {
     page,
   }) => {
     test.setTimeout(10_000);
+
     await openPlayoutPage(page);
     const result = await evaluatePlayout(
       page,

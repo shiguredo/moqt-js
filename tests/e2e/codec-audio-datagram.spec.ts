@@ -53,6 +53,7 @@ test("媒体時刻の対応付けは PCM を複製せず、復号器の timestam
       ),
     };
   });
+
   expect(result.mediaTimestamp).toBe(60000);
   // 復号器の timestamp は書き換えず、時刻なしでは同じ値を返す
   expect(result.nativeTimestamp).toBe(20000);
@@ -227,6 +228,7 @@ for (const useWorker of [false, true]) {
         },
         { useWorker, frameDuration },
       );
+
       expect(result.timestamps).toEqual(result.expected);
       // 媒体時刻 0 を入力した位置でも、復号器の連続時計を書き換えていないこと
       // (書き換えていれば native も 0 になり、旧実装との区別が付かない)

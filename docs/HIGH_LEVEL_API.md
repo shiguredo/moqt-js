@@ -795,8 +795,9 @@ LOCMAF の sample の presentation time は track timescale 単位の共通メ�
 名前で探す。別の `role` のトラックは選ばない。トラックを解決できない場合は `onError` で
 通知し、解決できたもう一方のメディアは購読する。
 
-`video.initialFill` を有効にすると、先に Catalog を FETCH し、購読時点までの現行 Group を
-リレーのキャッシュから FILL で補完する。後続のライブ Object は Next Object で受け取る。
+`video.initialFill` を有効にすると、先に Catalog を fill fetch で受信し、続く映像の購読では
+購読時点までの現行 Group をリレーのキャッシュから FILL で補完する。後続のライブ Object は
+Next Object で受け取る。
 FILL_TIMEOUT にはクライアントが fill を待つ 5 秒と同じ値を指定し、購読ノードのキャッシュで
 覆えない範囲をリレーが上流から取得できるようにする。
 履歴のフレームは復号に使い、
@@ -867,7 +868,8 @@ MediaPublisherOptions も `audio` / `video` / `useWorker` / `serverCertificateHa
 `SETUP` に載せたトークンは、draft-ietf-moq-msf-02 §11.5.3 に従い次の制御メッセージへも付与する
 (`SETUP` に載せていても免除されない)。
 
-- `createMediaSubscriber` は catalog の `SUBSCRIBE` と `FETCH` に付与する
+- `createMediaSubscriber` は catalog の `SUBSCRIBE` に付与する (fill fetch stream は
+  購読の認可を継承するため、fill 用の別リクエストは送らない)
 - catalog の `authInfo` (§5.2.42) を持つトラックの `SUBSCRIBE` に付与する。
   `getAuthorizationToken` を指定した場合はそちらが優先される
 - `REQUEST_UPDATE` は `SUBSCRIBE` と同じトークンを `Subscriber` が保持して送る
@@ -1726,21 +1728,36 @@ const latest = subscriber.catalog;
 const published = publisher.getCatalog();
 ```
 
-購読側は、カタログの live 更新を SUBSCRIBE (Next Object) で受けながら、既存の
-カタログを FETCH で取得する。FETCH の要求には必ず Location Filter を載せる
-(`LARGEST_OBJECT` が不明なときも絶対位置 `{0, 0}` を明示する)。Location Filter を
-省略した FETCH は送らない。FETCH の応答が期限内に終わらない場合も、SUBSCRIBE で
-届いた完全なカタログは破棄せず、受信タイムアウトの時点で適用して開始する。
+購読側は、catalog の取得を SUBSCRIBE 1 回で行う。購読の Location Filter は
+Next Object (0x05) で live 更新を受け、fill には `FILL_PARAMETERS` の
+Location Filter Relative Start (0x01) の `StartGroup=1` を載せる。これは
+draft-ietf-moq-transport-23 §3.5 の「現在の Group で join する」パターンであり、
+§9.19.9 のとおり現行 Group の先頭 Object から Largest Object までが fill fetch
+stream で届く。catalog の取得には fill fetch だけを使い、明示 FETCH は送らない。
+MSF-02 §5 は Joining FETCH (offset = 0) を MUST とするが、draft-23 §A.4 で Joining FETCH は
+fill fetch stream に置き換えられて存在しない。この不整合のため、MSF-02 §5 の取得経路を
+fill fetch として解釈する。catalog の fill は `video.initialFill` の有無にかかわらず要求する。
+
+fill fetch stream で届いた Object と購読で届いた Object は別ストリームで到着順を
+保証されないため、購読で届いた Object は fill が完了するまでバッファし、fill の
+Object を適用してから到着順に適用する。fill の失敗 (`fillError`、publisher が stream を
+reset した場合。§3.4.1) と fill の FIN (`fillEnd`) は購読を止めず、バッファを適用して
+継続する。§3.4.1 は reset / cancel を購読に波及させず、明示 FETCH へのフォールバックを
+要求しないため、fill fetch のみを使う。`LARGEST_OBJECT` が無い場合は fill fetch stream が
+開かれないため、購読で届いた catalog を使って解決する。
+
 カタログを受け取れないまま、`SUBSCRIBE_OK` を受けてから 5000 ms を過ぎると `start()` は
 `catalog receive timeout` で失敗する (このタイマーは `SUBSCRIBE_OK` の後に数え始めるため、
 relay が publisher の出現を待って `SUBSCRIBE_OK` を保留している間は進まない)。
+受信タイムアウトの時点でバッファしていた完全なカタログは破棄せず、タイムアウトを
+判定する前に適用する。
 
 カタログの購読がエラーを示す Status Code の PUBLISH_DONE で終わったときは、受信タイムアウトを待たない。
 
 - `SUBSCRIBE_OK` と同じチャンクで PUBLISH_DONE が届いた場合 (購読の確立そのものが終わって
-  いる場合) は、FETCH を送らずに PUBLISH_DONE の Error で `start()` が失敗する
-- カタログの受信を待っている間に届いた場合は、その時点で FETCH の応答を待たずに、待ちの
-  対象になっている live の Object をドレインする。完全なカタログが得られれば `start()`
+  いる場合) は、fill の待ちも作らずに PUBLISH_DONE の Error で `start()` が失敗する
+- カタログの受信を待っている間に届いた場合は、その時点で fill の完了を待たずに、バッファ
+  している live の Object をドレインする。完全なカタログが得られれば `start()`
   は成功し、`onError` を 1 回呼ぶ。得られなければ PUBLISH_DONE の Error で失敗する
 - カタログの受信が終わった後に届いた場合は、`start()` は失敗せず `onError` を 1 回呼ぶ
 

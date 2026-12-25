@@ -19,27 +19,38 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
 
   // 空の relay URL は shaka の有無より先に入力検証で止まる
   await page.getByTestId("load").click();
+
   await expect(page.getByTestId("error")).toContainText("relay URL is empty");
 
   // relay URL だけでは namespace が無いため開始できない
   await page.getByTestId("relay-url").fill("moqt://example.com/");
+
   // おめめボタンは表示だけを切り替え、値は変えない。
   // パスワード input は使わず、scheme と port を残した *** 表示にする
   await expect(page.getByTestId("relay-url")).toHaveValue("moqt://example.com/");
+
   await page.getByTestId("relay-url-visibility").click();
+
   await expect(page.getByTestId("relay-url")).toHaveValue("moqt://***/");
   await expect(page.getByTestId("relay-url")).toHaveAttribute("readonly", "");
+
   await page.getByTestId("relay-url-visibility").click();
+
   await expect(page.getByTestId("relay-url")).toHaveValue("moqt://example.com/");
+
   await page.getByTestId("load").click();
+
   await expect(page.getByTestId("error")).toContainText("Track Namespace is empty");
 
   await page.getByTestId("namespace").fill("shaka-demo/abc123");
   // しきい値の初期値は 8 秒。不正な入力では接続せず、修正できる。
   const evictionGoal = page.getByLabel("Buffer Eviction Goal (seconds)");
+
   await expect(evictionGoal).toHaveValue("8");
+
   await evictionGoal.fill("0");
   await page.getByTestId("load").click();
+
   await expect(page.getByTestId("error")).toContainText("Buffer Eviction Goal");
 
   // 有効なしきい値へ戻したうえで、ClearKey の入力が不正なら relay へ接続せずに
@@ -60,8 +71,11 @@ test("shaka-player の接続フォームを検証する", async ({ page, context
   // Copy URL は token と ClearKey の鍵を載せず、URL、namespace、変更したしきい値を共有する。
   await page.getByTestId("authorization-token").fill("secret-token");
   await page.getByTestId("copy-url").click();
+
   await expect(page.getByTestId("copy-url")).toHaveText("Copied!");
+
   const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+
   expect(clipboard).toContain("url=moqt%3A%2F%2Fexample.com%2F");
   expect(clipboard).toContain("namespace=shaka-demo%2Fabc123");
   expect(clipboard).toContain("evictionGoal=12");
@@ -86,6 +100,7 @@ test("devtools の Shaka Player リンクで shaka アプリへ移動する", as
     page.getByRole("link", { name: "Shaka Player" }).click(),
   ]);
   await shakaPage.waitForLoadState("load");
+
   await expect(shakaPage).toHaveURL(/\/shaka-player\.html(?:\?.*)?$/);
   await expect(shakaPage.getByRole("heading", { name: "Shaka Player" })).toBeVisible();
 });
@@ -95,6 +110,7 @@ test("devtools の Shaka Player リンクで shaka アプリへ移動する", as
 test("devtools の namespace を Shaka のフィールド区切りに変換する", async ({ page }) => {
   await page.goto("/?url=moqt%3A%2F%2Fexample.com%2F&namespace=moqt-devtools-abc");
   const href = await page.getByTestId("shaka-player-link").getAttribute("href");
+
   expect(href).toContain("namespace=moqt%2Fdevtools%2Fabc");
 });
 
@@ -112,6 +128,7 @@ test("候補が複数あるとき Shaka Player のリンクに MOQT URI を載�
     throw new Error("Shaka Player のリンクに href がありません");
   }
   const link = new URL(href, "http://localhost");
+
   expect(link.pathname).toBe("/shaka-player.html");
   expect(link.searchParams.get("url")).toBe(candidates[0]);
   expect(link.searchParams.get("namespace")).toBe("moqt/devtools/abc");

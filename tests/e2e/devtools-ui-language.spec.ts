@@ -51,6 +51,7 @@ function findJapanese(texts: string[]): string[] {
 
 test("MOQT DevTools の画面の文言に日本語を使わない", async ({ page }) => {
   await page.goto(`${DEVTOOLS_ORIGIN}/index.html`);
+
   await expect(page.getByRole("heading", { name: "MOQT DevTools" })).toBeVisible();
 
   // 接続前の画面 (統計の説明のポップオーバーは閉じていても DOM にあるため含まれる)
@@ -60,15 +61,20 @@ test("MOQT DevTools の画面の文言に日本語を使わない", async ({ pag
   for (const name of ["MOQT", "LOC", "MSF", "C4M"]) {
     await page.getByRole("button", { name, exact: true }).click();
     const closeButton = page.getByRole("button", { name: "Close", exact: true });
+
     await expect(closeButton).toBeVisible();
+
     texts.push(...(await collectUiText(page)));
     await closeButton.click();
+
     await expect(closeButton).toBeHidden();
   }
 
   // デバッグログのパネルも開いたときだけ描画する
   await page.getByRole("button", { name: /^Debug/ }).click();
+
   await expect(page.getByRole("heading", { name: "Debug Logs" })).toBeVisible();
+
   texts.push(...(await collectUiText(page)));
 
   expect(findJapanese(texts)).toEqual([]);
@@ -76,10 +82,12 @@ test("MOQT DevTools の画面の文言に日本語を使わない", async ({ pag
 
 test("WebTransport DevTools の画面の文言に日本語を使わない", async ({ page }) => {
   await page.goto(`${DEVTOOLS_ORIGIN}/webtransport-devtools.html`);
+
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
 
   // API の対応状況は開いたときだけ描画するため、開いてから集める (API ごとの説明を含む)
   await page.getByTestId("api-support-toggle").click();
+
   await expect(page.getByText("WebTransport.prototype.ready")).toBeVisible();
 
   expect(findJapanese(await collectUiText(page))).toEqual([]);
@@ -87,6 +95,7 @@ test("WebTransport DevTools の画面の文言に日本語を使わない", asyn
 
 test("WebCodecs DevTools の画面の文言に日本語を使わない", async ({ page }) => {
   await page.goto(`${DEVTOOLS_ORIGIN}/webcodecs-devtools.html`);
+
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
 
   expect(findJapanese(await collectUiText(page))).toEqual([]);

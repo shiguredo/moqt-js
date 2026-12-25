@@ -170,6 +170,7 @@ test("Subgroup と FETCH は Property 列が揃う前でも確定した上限違
     const partial = Uint8Array.of(properties.length + 1, ...properties);
     const subgroup = Uint8Array.of(0, ...partial);
     const fetch = Uint8Array.of(createFirstFetchObjectFlags(true), 0, 0, 0, 128, ...partial);
+
     expect(() =>
       processSubgroupObjects(subgroup, [subscriber], header, -1n, stats, silentDelivery),
     ).toThrow(expect.objectContaining({ code: expected }));
@@ -196,6 +197,7 @@ test("Subgroup と FETCH は Property 列が揃う前でも確定した上限違
     );
     assert.isAbove(subgroupWaiting.minimumBytes, subgroup.length);
     assert.isAbove(fetchWaiting.minimumBytes, fetch.length);
+
     expect(() => subgroupWaiting.pendingProperties?.check(subgroup)).toThrow(
       expect.objectContaining({ code: expected }),
     );

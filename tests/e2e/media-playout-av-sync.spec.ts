@@ -201,6 +201,7 @@ test.describe("実 VideoFrame の表示経路", () => {
   // 壁時計の TIMESTAMP を記録し、かつ時間軸を使うときだけ決まる。
   for (const jitterBuffer of [false, true]) {
     const jitterBufferLabel = jitterBuffer ? "時間軸あり" : "時間軸なし";
+
     test(`${jitterBufferLabel}の入口で実フレームを表示する`, async ({ page }) => {
       await test.step("テストページを開く", () => openPlayoutPage(page));
 
@@ -266,6 +267,7 @@ test.describe("実 VideoFrame の表示経路", () => {
         // 映像だけの入口は A/V 同期の推定を出さない
         expect(result.avSyncIsNull).toBe(true);
         expect(result.queuedFrames).toBe(0);
+
         if (jitterBuffer) {
           // 時間軸を使うときは、記録した壁時計の TIMESTAMP から表示時刻が決まる
           expect(result.trackedPresentation).toBeGreaterThan(0);
@@ -274,6 +276,7 @@ test.describe("実 VideoFrame の表示経路", () => {
           // 時間軸を使わないときは、記録があっても届いた順に表示する (表示時刻は決めない)
           expect(result.trackedPresentation).toBeNull();
         }
+
         // 記録が無いフレームは、時間軸の有無に関わらず表示時刻を決めない
         expect(result.untrackedPresentation).toBeNull();
       });

@@ -10,6 +10,7 @@ import { RELAY_TEST_TIMEOUT_MS, closeRelayPage, openRelayPage, requireRelayUri }
 // 最小のシナリオにする。接続先は環境変数 TEST_MOQT_URI で渡す。
 test("実リレーへ接続し、SETUP の交換が完了してから正常に切断できる", async ({ browser }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;

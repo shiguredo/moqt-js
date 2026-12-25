@@ -53,8 +53,10 @@ test("音声再生の出力時計を直接出力より余分に先行させな�
   await page.goto(DEVTOOLS_URL);
   const toggle = page.getByTestId("subscriber-audio-playback-toggle");
   await toggle.click();
+
   // click の完了と非同期の再生開始は別である。開始の確定前に Context を列挙しない。
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
+
   const session = await page.context().newCDPSession(page);
   try {
     // 実アプリが作った Context をブラウザ本体から列挙する。生成や時計の API は置き換えない。
@@ -144,10 +146,12 @@ test("音声再生の出力時計を直接出力より余分に先行させな�
       application: { count: number; p50: number; p95: number };
       direct: { count: number; p50: number; p95: number };
     };
+
     await test.info().attach("audio-output-clock.json", {
       body: JSON.stringify(result, null, 2),
       contentType: "application/json",
     });
+
     assert.equal(result.runningContexts, 1, "アプリの再生 Context を計測すること");
     assert.ok(result.application.count >= 80 && result.direct.count >= 80);
     const elements = await page.getByTestId("subscriber-audio-element").count();

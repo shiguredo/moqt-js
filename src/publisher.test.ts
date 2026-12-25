@@ -761,9 +761,11 @@ test.each([1.5, 2 ** 64])(
   "getLargestLocation: 不正な Group ID %s は記録しない",
   async (groupId) => {
     const { publisher } = createPublishReadTestContext({});
+
     await expect(
       publisher.sendObject({ groupId, objectId: 0, payload: new Uint8Array() }),
     ).rejects.toThrow(/invalid group id/);
+
     assert.isNull(publisher.getLargestLocation());
     await publisher.done();
   },

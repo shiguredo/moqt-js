@@ -72,19 +72,24 @@ async function startDevtoolsPublisher(
   });
   try {
     await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(page.getByTestId("moqt-uri")).toHaveValue(url);
     // URL の止め方が select に反映されていること
     await expect(page.getByTestId("publisher-stop-mode")).toHaveValue(publishStop);
     await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
+
     // TEST_MOQT_URI の msf fragment が namespace を上書きする場合があるため、欄の実効値を使う
     const effectiveNamespaceName = await page.getByTestId("namespace").inputValue();
 
     const publishButton = page.getByTestId("publisher-publish-button");
+
     await expect(publishButton).toHaveText("Publish");
+
     const initialWidth = await publishButton.evaluate(
       (button) => button.getBoundingClientRect().width,
     );
     await publishButton.click();
+
     await expect
       .poll(
         () =>
@@ -106,14 +111,17 @@ async function startDevtoolsPublisher(
     // エンコーダーが実際にキーフレームを生成すると、Video ヘッダーの累計も増える。
     // 統計の表示は 1 秒ごとのため、更新されるまで待つ。
     await expect(page.getByTestId("publisher-video-keyframes")).toHaveText(/^[1-9]\d*$/);
+
     // 配信後は同じ主操作が Stop になり、文言が変わっても幅は変わらない。
     const stopButton = page.getByTestId("publisher-stop-button");
+
     await expect(stopButton).toHaveText("Stop");
     await expect(page.getByTestId("publisher-setup-button")).toBeDisabled();
     await expect(publishButton).toHaveCount(0);
     expect(await stopButton.evaluate((button) => button.getBoundingClientRect().width)).toBe(
       initialWidth,
     );
+
     return { page, namespace: parseTrackNamespace(effectiveNamespaceName) };
   } catch (error) {
     await closeRelayPage(page);
@@ -145,10 +153,13 @@ async function readPublisherSent(
  */
 async function stopDevtoolsPublisher(page: Page, publishStop: string): Promise<void> {
   const stopButton = page.getByTestId("publisher-stop-button");
+
   await expect(stopButton).toBeEnabled();
+
   await stopButton.click();
   const expectedMessage =
     publishStop === "stop-sending" ? "Stopped sending (session kept)" : "Ready to publish";
+
   await expect
     .poll(
       () =>
@@ -166,6 +177,7 @@ async function stopDevtoolsPublisher(page: Page, publishStop: string): Promise<v
       },
     )
     .toBe(expectedMessage);
+
   // 送信だけを止めた場合は、もう一度 Stop で残ったセッションを閉じられる。
   // セッションも閉じた場合は、同じ場所が次の配信を開始するボタンへ戻る。
   if (publishStop === "stop-sending") {
@@ -203,6 +215,7 @@ function formatObservation(
 
 test("Stop Publish の止め方ごとに、実リレーの購読者へ何が届くかを観測する", async ({ browser }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -239,6 +252,7 @@ test("Stop Publish の止め方ごとに、実リレーの購読者へ何が届�
           { message: "購読者が映像の Object を受信するのを待つ", timeout: RECEIVE_TIMEOUT_MS },
         )
         .toBeGreaterThan(0);
+
       const before = await subscriberPage.evaluate(
         (id) => window.__moqtE2E.getSubscriber(id),
         activeSubscriberId,
@@ -252,6 +266,7 @@ test("Stop Publish の止め方ごとに、実リレーの購読者へ何が届�
       const sentAfterStop = await readPublisherSent(publisherPage);
       await subscriberPage.waitForTimeout(OBSERVE_TIMEOUT_MS);
       const sentLater = await readPublisherSent(publisherPage);
+
       expect(sentLater, "止めた後に送信が伸びない").toEqual(sentAfterStop);
 
       const after = await subscriberPage.evaluate(

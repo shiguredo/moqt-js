@@ -194,18 +194,22 @@ test("MediaStreamTrackGenerator は書き込み tick の次の vsync で表示�
   // 先頭の欠落を吸収するためのオフセットが 0 であること (系統的な 1 フレームずれを
   // 見逃さない)
   expect(measurement.bestOffset).toBe(0);
+
   const sortedErrors = [...measurement.displayErrorMs].sort((left, right) => left - right);
   const p95 = sortedErrors[Math.floor(sortedErrors.length * 0.95)] ?? Number.NaN;
+
   // rAF の tick の時刻と expectedDisplayTime の軸差、および位相の揺れを含む
   expect(p95).toBeLessThanOrEqual(3);
   // 系統的な遅れ (期待値より遅い側への偏り) がない
   expect(Math.abs(measurement.meanSignedErrorMs)).toBeLessThanOrEqual(3);
+
   // 映像の表示時刻の 1 tick 前に書き込んでいる (session の提示遅延の補償)
   const sortedCompensation = [...measurement.compensationErrors].sort(
     (left, right) => left - right,
   );
   const compensationP95 =
     sortedCompensation[Math.floor(sortedCompensation.length * 0.95)] ?? Number.NaN;
+
   expect(compensationP95).toBeLessThanOrEqual(measurement.refreshMs / 2 + 2);
 });
 
@@ -275,12 +279,16 @@ test("canvas は表示時刻に最も近い vsync で描く", async ({ page }) =
   });
 
   expect(measurement.writes).toBeGreaterThan(60);
+
   const sortedErrors = [...measurement.canvasErrorMs].sort((left, right) => left - right);
   const p95 = sortedErrors[Math.floor(sortedErrors.length * 0.95)] ?? Number.NaN;
+
   // 表示周期の半分 (60 Hz で 8.33 ms) と、計測の刻みの余裕
   expect(p95).toBeLessThanOrEqual(10.5);
+
   const sortedIntervals = [...measurement.canvasIntervalsMs].sort((left, right) => left - right);
   const p50Interval = sortedIntervals[Math.floor(sortedIntervals.length * 0.5)] ?? Number.NaN;
+
   expect(p50Interval).toBeGreaterThanOrEqual(31);
   expect(p50Interval).toBeLessThanOrEqual(36);
 });

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { useSignalEffect } from "@preact/signals";
 import { autoScroll } from "../signals/debug";
 import { getLogBuffer, logSequence, type LogEntry } from "../signals/debugLog";
+import { trackSignal } from "../signals/trackSignal";
 import { matchesLogFilter, type LogFilter } from "../utils/logFilter";
 import { pruneMapByLogId, type ViewMode } from "../utils/logRowState";
 import { DebugLogRow } from "./DebugLogRow";
@@ -54,7 +55,7 @@ export function DebugLogList({
   onSelectViewMode,
 }: DebugLogListProps) {
   // ログを追加したときに再描画するため連番を購読する。値自体は使わない
-  void logSequence.value;
+  trackSignal(logSequence);
   // 一時停止中は停止した時点のログ、そうでなければ最新のログを表示する
   const sourceEntries = pausedEntries ?? getLogBuffer();
 

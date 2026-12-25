@@ -123,9 +123,11 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
     bitrate: "1000000",
   });
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
 
   await page.getByTestId("publisher-publish-button").click();
+
   await expect
     .poll(
       async () => {
@@ -148,12 +150,14 @@ async function ensureAudioPlaybackEnabled(page: Page): Promise<void> {
   if ((await toggle.getAttribute("aria-pressed")) !== "true") {
     await toggle.click();
   }
+
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
 }
 
 /** 再生を有効にし、音が鳴り始めるまで待つ */
 async function playAndWaitForAudio(page: Page, message: string): Promise<void> {
   await ensureAudioPlaybackEnabled(page);
+
   await expect
     .poll(
       async () => {
@@ -199,7 +203,9 @@ async function waitForAudioDecoded(page: Page, message: string): Promise<void> {
  */
 async function resubscribe(page: Page): Promise<void> {
   const subscribeButton = page.getByTestId("subscriber-subscribe-button");
+
   await expect(subscribeButton).toHaveText("Subscribe");
+
   const initialWidth = await subscribeButton.evaluate(
     (button) => button.getBoundingClientRect().width,
   );
@@ -207,6 +213,7 @@ async function resubscribe(page: Page): Promise<void> {
   await waitForSubscriberConnected(page);
   // 再購読後は同じ位置と幅で Stop に切り替わり、開始専用のボタンは残らない。
   const stopButton = page.getByTestId("subscriber-stop-button");
+
   await expect(stopButton).toHaveText("Stop");
   await expect(page.getByTestId("subscriber-setup-button")).toBeDisabled();
   await expect(subscribeButton).toHaveCount(0);
@@ -311,6 +318,7 @@ test("購読の停止後に購読をやり直しても、音声の再生を続�
   page,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const consoleErrors = await startRelayPair(page);
   if (consoleErrors === null) {
     return;
@@ -332,6 +340,7 @@ test("購読の停止後に購読をやり直しても、音声の再生を続�
 
   // 再購読が確立し、音声の Object が届いて復号されることを待つ
   await waitForAudioDecoded(page, "再購読の後も音声の Object が復号されるのを待つ");
+
   // 再購読の後に音声が届き、再生が無効のままであることを条件で待つ (反映の周期を
   // 固定の時間で待たない)
   await expect
@@ -346,8 +355,10 @@ test("購読の停止後に購読をやり直しても、音声の再生を続�
       },
     )
     .toBeGreaterThan(0);
+
   const afterSubscribe = await readSubscriber(page);
   console.log(`再購読の直後: ${summarizeSubscriber(afterSubscribe)}`);
+
   // 再購読した時点では再生はまだ有効ではない (Stop で止まっている)
   expect(
     afterSubscribe.audio.playbackEnabled,
@@ -364,6 +375,7 @@ test("購読の停止後に購読をやり直しても、音声の再生を続�
 
   const after = await readSubscriber(page);
   console.log(`再購読の後: ${summarizeSubscriber(after)}`);
+
   // 再生の状態が正常 (有効のまま、音が鳴っている)
   expect(
     after.audio.playbackEnabled,
@@ -373,6 +385,7 @@ test("購読の停止後に購読をやり直しても、音声の再生を続�
     after.audio.playoutTiming.playedFrames,
     `押した後に音が鳴っていない (${summarizeSubscriber(after)})`,
   ).toBeGreaterThan(0);
+
   // 停止と再購読の間、アプリの console error を出さない
   expectNoApplicationConsoleErrors(consoleErrors, "停止と再購読の間");
 });
@@ -381,6 +394,7 @@ test("音声の再生を押した直後に購読を止めても、再生の状�
   page,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const consoleErrors = await startRelayPair(page);
   if (consoleErrors === null) {
     return;
@@ -400,6 +414,7 @@ test("音声の再生を押した直後に購読を止めても、再生の状�
 
   // 停止の後始末が終わるまで待つ (Subscribe は停止中は無効)
   await waitForStopFinished(page);
+
   // 停止の後に、開始の続きが再生を有効にしていない
   await expect
     .poll(
@@ -411,8 +426,10 @@ test("音声の再生を押した直後に購読を止めても、再生の状�
     )
     .toBe(false);
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
+
   const after = await readSubscriber(page);
   console.log(`停止の直後: ${summarizeSubscriber(after)}`);
+
   // 停止した後の状態が「購読していない」になっている
   expect(after.status, `停止の直後に購読の状態が壊れている (${summarizeSubscriber(after)})`).toBe(
     "disconnected",
@@ -423,10 +440,12 @@ test("音声の再生を押した直後に購読を止めても、再生の状�
   await playAndWaitForAudio(page, "停止の後に再生をやり直して音を鳴らし始めるのを待つ");
   const afterRestart = await readSubscriber(page);
   console.log(`再開の後: ${summarizeSubscriber(afterRestart)}`);
+
   expect(
     afterRestart.audio.playoutTiming.playedFrames,
     `停止の後に再生をやり直しても音が鳴らない (${summarizeSubscriber(afterRestart)})`,
   ).toBeGreaterThan(0);
+
   // 押した直後に停止しても、アプリの console error を出さない
   expectNoApplicationConsoleErrors(consoleErrors, "再生の開始と停止の間");
 });

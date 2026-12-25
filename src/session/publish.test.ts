@@ -39,6 +39,7 @@ test("Publisher: 未定義の Object Status はストリーム作成前に拒否
         status: 5 as ObjectStatus,
       }),
     ).rejects.toThrow(/invalid object status/);
+
     assert.isEmpty(subgroupStreams);
     assert.isNull(publisher.getLargestLocation());
   } finally {

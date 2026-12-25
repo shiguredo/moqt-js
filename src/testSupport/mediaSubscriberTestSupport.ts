@@ -12,7 +12,7 @@ import { type SubscriberAudioOutput } from "./mediaSubscriberInternals";
 import { PreDecodeDelayStage } from "../playout/preDecodeDelayStage";
 import type { MediaPlayout } from "../playout/mediaPlayout";
 import type { PublishedTrackHandoff } from "../mediaSubscriber/publishedTrackHandoff";
-import type { FetchOptions, PublishDoneInfo, Session, SubscribeOptions } from "../session";
+import type { PublishDoneInfo, Session, SubscribeOptions } from "../session";
 import type { Subscriber } from "../subscriber";
 import type {
   AudioDelivery,
@@ -24,7 +24,6 @@ import type {
   MediaSubscriberTrack,
   VideoReceiverCounters,
 } from "../codec/types";
-import type { Fetcher } from "../fetcher";
 import { MSF_VERSION, type Catalog, type CatalogTrack } from "../msf";
 import type { VideoFrameMarking } from "../loc";
 import { type MoqtObject } from "../dataStream";
@@ -275,11 +274,10 @@ export interface SubscriberFrameControl {
 /**
  * Catalog 取得用の最小セッション
  *
- * live / FETCH の object コールバックを捕捉し、遅延オブジェクトを注入できる。
- * subscribe / fetch の引数は実シグネチャで拘束し、返値のみ最小形状にする。
+ * live の object コールバックと fill fetch stream の終了を捕捉し、遅延オブジェクトを
+ * 注入できる。subscribe の引数は実シグネチャで拘束し、返値のみ最小形状にする。
  * SUBSCRIBE_OK の LARGEST_OBJECT は `subscribeLargestLocation` で与え、
- * SUBSCRIBE に載った options は `subscribeOptions`、FETCH に載った options は
- * `fetchOptions` で取り出す。
+ * SUBSCRIBE に載った options は `subscribeOptions` で取り出す。
  *
  * `beforeSubscribeResolve` を渡すと、購読の Promise を解決する直前にコールバックを呼ぶ。
  * SUBSCRIBE_OK と同じチャンクで PUBLISH_DONE が届く場面 (end が session.subscribe の
@@ -295,19 +293,19 @@ export function createCatalogTestSession(
   session: Session;
   liveObject: (obj: MoqtObject) => void;
   liveEnd: (publishDone: PublishDoneInfo) => void;
-  fetchObject: (obj: MoqtObject) => void;
-  fetchEnd: () => void;
+  fillObject: (obj: MoqtObject) => void;
+  fillError: (error: Error) => void;
+  fillEnd: (requestId: bigint) => void;
   subscribeOptions: () => SubscribeOptions | undefined;
-  fetchOptions: () => FetchOptions | undefined;
   calls: string[];
 } {
   const calls: string[] = [];
   let liveObject: (obj: MoqtObject) => void = () => {};
   let liveEnd: (publishDone: PublishDoneInfo) => void = () => {};
-  let fetchObject: (obj: MoqtObject) => void = () => {};
-  let fetchEnd: () => void = () => {};
+  let fillObject: (obj: MoqtObject) => void = () => {};
+  let fillError: (error: Error) => void = () => {};
+  let fillEnd: (requestId: bigint) => void = () => {};
   let subscribeOptions: SubscribeOptions | undefined;
-  let fetchOptions: FetchOptions | undefined;
   const session = {
     subscribe: async (...args: Parameters<Session["subscribe"]>): Promise<Subscriber> => {
       calls.push("subscribe");
@@ -319,6 +317,11 @@ export function createCatalogTestSession(
       const callbacks = args[2];
       liveObject = callbacks.object;
       liveEnd = (publishDone) => callbacks.end?.(publishDone);
+      // fill fetch stream の Object は fillDelivered を付けて object コールバックへ届く
+      // (Subscriber.handleFillObject と同じ形)
+      fillObject = (obj) => callbacks.object({ ...obj, fillDelivered: true });
+      fillError = (error) => callbacks.fillError?.(error);
+      fillEnd = (requestId) => callbacks.fillEnd?.(requestId);
       // SUBSCRIBE_OK と同じチャンクの PUBLISH_DONE を再現できるよう、解決の直前に呼ぶ
       hooks.beforeSubscribeResolve?.(callbacks);
       // SUBSCRIBE_OK の LARGEST_OBJECT だけを持つ最小の Subscriber を返す
@@ -326,26 +329,15 @@ export function createCatalogTestSession(
         largestLocation: hooks.subscribeLargestLocation ?? null,
       } as Subscriber;
     },
-    fetch: (...args: Parameters<Session["fetch"]>): Promise<Fetcher> => {
-      calls.push("fetch");
-      fetchOptions = args[2];
-      fetchObject = args[3].object;
-      const end = args[3].end;
-      if (end) {
-        fetchEnd = end;
-      }
-      // 未決着のままにして FETCH 終了競合を起こさない (意図的な放置)
-      return new Promise<never>(() => {});
-    },
   } as unknown as Session;
   return {
     session,
     liveObject: (obj) => liveObject(obj),
     liveEnd: (publishDone) => liveEnd(publishDone),
-    fetchObject: (obj) => fetchObject(obj),
-    fetchEnd: () => fetchEnd(),
+    fillObject: (obj) => fillObject(obj),
+    fillError: (error) => fillError(error),
+    fillEnd: (requestId) => fillEnd(requestId),
     subscribeOptions: () => subscribeOptions,
-    fetchOptions: () => fetchOptions,
     calls,
   };
 }
@@ -511,9 +503,8 @@ export interface SubscriberLifecycleControl {
   videoTrackInfo: MediaSubscriberTrack | null;
   catalogResolve: ((catalog: MediaSubscriberCatalog) => void) | null;
   catalogReject: ((error: Error) => void) | null;
-  catalogFetchInProgress: boolean;
+  catalogFillInProgress: boolean;
   pendingCatalogObjects: MoqtObject[];
-  catalogFetchLastLocation: Location | null;
   catalogTimer: ReturnType<typeof setTimeout> | null;
   catalogReceiveFailed: boolean;
   audioDecoderConfigured: boolean;
@@ -537,14 +528,11 @@ export interface SubscriberLifecycleControl {
 /**
  * catalog の購読を駆動するための制御口
  *
- * `subscribeCatalog` は private であり、テストは制御口として直接呼ぶ。fill fetch の猶予は
- * テストが短縮できるようフィールドになっている (タイマーを差し替えず、短い猶予で実時間で
- * 駆動する)。createMediaSubscriber の 3 つのテストファイルが同じ制御口を使うため、
+ * `subscribeCatalog` は private であり、テストは制御口として直接呼ぶ。
+ * createMediaSubscriber の 3 つのテストファイルが同じ制御口を使うため、
  * 各ファイルで宣言を繰り返さずここに 1 つだけ置く。
  */
 export interface SubscriberCatalogControl extends SubscriberLifecycleControl {
-  /** fill fetch の応答を待つ猶予 (ミリ秒) */
-  catalogFillGraceMs: number;
   /** catalog の購読を駆動する (private メソッドへの制御口) */
   subscribeCatalog(startGeneration: number, timeoutMs?: number): Promise<void>;
 }

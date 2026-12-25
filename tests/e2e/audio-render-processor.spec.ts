@@ -8,6 +8,7 @@ test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"]
 
 test("空き区間に実 PCM を差し込んでも後続音の位置と停止位置は変わらない", async ({ page }) => {
   test.setTimeout(10_000);
+
   await openPlayoutPage(page);
   const result = await evaluatePlayout(page, async ({ moduleUrl, harnessUrl }) => {
     const { AudioOutputRenderer } = await import(
@@ -325,11 +326,13 @@ test("ステレオからモノラルへ変わっても、先行音声を相殺�
 
 test("欠落補間中にステレオを先行予約しても、実出力の予測音を切らない", async ({ page }) => {
   await openPlayoutPage(page);
+
   // Firefox は OfflineAudioContext の途中停止を実装していない。実時計の試験でも検査する。
   test.skip(
     await page.evaluate(() => typeof OfflineAudioContext.prototype.suspend !== "function"),
     "OfflineAudioContext の途中停止が未対応",
   );
+
   const result = await evaluatePlayout(page, async ({ moduleUrl }) => {
     const { AudioOutputRenderer } = await import(
       new URL("./playout/audioOutputRenderer.ts", moduleUrl).href

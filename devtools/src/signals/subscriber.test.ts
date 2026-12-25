@@ -1,5 +1,6 @@
 import { test, assert } from "vite-plus/test";
 import { effect } from "@preact/signals";
+import { trackSignal } from "./trackSignal";
 import {
   addSubscriber,
   removeSubscriber,
@@ -150,7 +151,7 @@ test("getSubscriberInstanceSignal does not notify subscribers when other ids are
   let notifyCount = 0;
   const dispose = effect(() => {
     // signal を参照して effect の依存として登録する (値自体は使わない)
-    void instanceSignal.value;
+    trackSignal(instanceSignal);
     notifyCount += 1;
   });
   try {
@@ -171,7 +172,7 @@ test("getSubscriberInstanceSignal does not notify subscribers when other ids are
   let notifyCount = 0;
   const dispose = effect(() => {
     // signal を参照して effect の依存として登録する (値自体は使わない)
-    void instanceSignal.value;
+    trackSignal(instanceSignal);
     notifyCount += 1;
   });
   try {

@@ -1,4 +1,5 @@
 import { getLogBuffer, logSequence, type LogEntry } from "../signals/debugLog";
+import { trackSignal } from "../signals/trackSignal";
 import {
   countMatchingLogEntries,
   isLogFilterActive,
@@ -14,7 +15,7 @@ import {
  */
 export function DebugLogCount() {
   // 追加・クリアで件数を出し直すため連番を購読する。値自体は使わない
-  void logSequence.value;
+  trackSignal(logSequence);
   return getLogBuffer().length;
 }
 
@@ -33,7 +34,7 @@ export function DebugLogVisibleCount({
   pausedEntries: readonly LogEntry[] | null;
 }) {
   // 追加・クリアで件数を出し直すため連番を購読する。値自体は使わない
-  void logSequence.value;
+  trackSignal(logSequence);
   const sourceEntries = pausedEntries ?? getLogBuffer();
   const visibleCount = countMatchingLogEntries(sourceEntries, filter);
   return (
@@ -60,7 +61,7 @@ export function DebugLogNewCount({
   filter: LogFilter;
 }) {
   // 追加・クリアで件数を出し直すため連番を購読する。値自体は使わない
-  void logSequence.value;
+  trackSignal(logSequence);
   const addedCount = logSequence.value - sinceSequence;
   if (addedCount <= 0) {
     return null;

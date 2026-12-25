@@ -3,6 +3,7 @@ import { useAutoScroll } from "../hooks/useAutoScroll";
 import { ActionButton } from "./ActionButton";
 import { MessageItem } from "./MessageItem";
 import { IncomingStreamIcon, CloseIcon } from "./Icons";
+import { trackSignal } from "../../signals/trackSignal";
 
 /**
  * 受信用単方向ストリームアイテム
@@ -11,7 +12,9 @@ function UniRecvStreamItem({ streamId }: { streamId: number }) {
   const stream = store.uniRecvStreams.value.find((s) => s.id === streamId);
   // 追加の連番を読んで、このストリームにメッセージが届くたびにこの項目だけを
   // 再描画する。配列は作り直さないため、長さを読むだけでは再描画されない
-  void stream?.messagesVersion.value;
+  if (stream) {
+    trackSignal(stream.messagesVersion);
+  }
   const messagesRef = useAutoScroll([stream?.messages.length]);
 
   if (!stream) return null;

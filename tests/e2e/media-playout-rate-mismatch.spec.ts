@@ -194,8 +194,10 @@ test("実 Web Audio で 48 kHz の AudioContext と 48 kHz の復号フレーム
     expect(result.audioContextSampleRate, "AudioContext が 48 kHz で作られること").toBe(
       DECODED_SAMPLE_RATE,
     );
+
     // 鳴らした 3 フレームが計器へ届いていること (0 件の不一致が「空振り」ではないこと) を確かめる
     expectAllFramesPlayed(result);
+
     // レートが一致しているため、不一致のフレームとして数えない
     expect(result.sampleRateMismatchFrames, "一致しているフレームを数えないこと").toBe(0);
     // 直近の 2 つのレートは、一致していても毎回更新される
@@ -228,8 +230,10 @@ test("実 Web Audio で 44.1 kHz の AudioContext と 48 kHz の復号フレー�
     expect(result.audioContextSampleRate, "AudioContext が 44.1 kHz で作られること").toBe(
       FRACTIONAL_CONTEXT_SAMPLE_RATE,
     );
+
     // 鳴らした 3 フレームが計器へ届いていること (3 件の不一致が「空振り」ではないこと) を確かめる
     expectAllFramesPlayed(result);
+
     // 3 フレームすべてを、鳴らす前のレートの食い違いとして数える
     expect(result.sampleRateMismatchFrames, "食い違った 3 フレームを数えること").toBe(
       PUSHED_FRAME_COUNT,

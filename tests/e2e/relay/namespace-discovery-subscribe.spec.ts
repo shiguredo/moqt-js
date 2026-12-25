@@ -44,6 +44,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
   // keyFramesReceived)。各 poll の上限は 30 秒で、合計 150 秒が既定の
   // RELAY_TEST_TIMEOUT_MS を超えるため、全体の timeout だけを延ばす
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 2);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -73,6 +74,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       announceNamespace: true,
     });
     const activePublisherId = publisherId;
+
     await expect
       .poll(
         () =>
@@ -101,6 +103,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       { url: moqtUri, namespacePrefix: subscribedPrefix },
     );
     const activeSubscriptionId = subscriptionId;
+
     await expect
       .poll(
         () =>
@@ -139,6 +142,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       namespace: discovered,
     });
     const activeSubscriberId = subscriberId;
+
     await expect
       .poll(
         () =>
@@ -174,6 +178,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       (id) => window.__moqtE2E.getSubscribeNamespace(id),
       activeSubscriptionId,
     );
+
     expect(
       midSubscriptionStatus.done.some((candidate) => matchesNamespace(candidate, namespace)),
     ).toBe(false);
@@ -183,6 +188,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
     expect(subscriberStatus.state).toBe("active");
     expect(subscriberStatus.hasCatalog).toBe(true);
@@ -194,6 +200,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       (id) => window.__moqtE2E.getPublisher(id),
       activePublisherId,
     );
+
     expect(publisherStatus.errors).toEqual([]);
     expect(publisherStatus.state).toBe("publishing");
 
@@ -202,6 +209,7 @@ test("実リレーで発見した namespace の track を購読して映像を�
       (id) => window.__moqtE2E.getSubscribeNamespace(id),
       activeSubscriptionId,
     );
+
     expect(subscriptionStatus.errors).toEqual([]);
     expect(subscriptionStatus.state).toBe("active");
     expect(

@@ -26,16 +26,19 @@ test("Namespace が §8.8 の表記として読めないときは理由を出し
 
   // "/" は §8.8 の literal 文字でもエスケープでもないため読めない。理由は欄に出す
   await namespaceInput.fill(INVALID_NAMESPACE);
+
   await expect(warning).toHaveText(INVALID_REASON);
 
   // Publish は接続の前に拒否され、解析の失敗理由がステータスに出る
   await page.getByTestId("publisher-publish-button").click();
+
   await expect(page.getByTestId("publisher-status-message")).toHaveText(
     /Failed: character "\/" in track namespace field at index 0/,
   );
 
   // "-" 区切りに直すと警告が消え、入力も編集できる状態に戻る
   await namespaceInput.fill("moqt-devtools-a1B2c3D4e5F6g7H8");
+
   await expect(warning).toHaveCount(0);
 });
 
@@ -45,10 +48,12 @@ test("Namespace が §8.8 の表記として読めないときは Start Subscrib
   await page.goto(`${DEVTOOLS_URL}?mode=subscriber`);
 
   await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
+
   await page.getByTestId("namespace").fill(INVALID_NAMESPACE);
 
   // 購読側も接続の前に拒否し、解析の失敗理由をステータスに出す
   await page.getByTestId("subscriber-subscribe-button").click();
+
   await expect(page.getByTestId("subscriber-status-message")).toHaveText(
     /Failed: character "\/" in track namespace field at index 0/,
   );
@@ -64,16 +69,20 @@ test("送信できない Namespace は理由を出し、接続の前に Publish 
 
   // ".session" は §2.4.3 の予約 namespace で、§8.8 では ".2esession" と書く
   await namespaceInput.fill(".2esession");
+
   await expect(warning).toHaveText(/reserved/);
 
   await page.getByTestId("publisher-publish-button").click();
+
   await expect(page.getByTestId("publisher-status-message")).toHaveText(/Failed: .*reserved/);
 
   // 33 フィールドは §8.7 の上限 (32) を超える
   await namespaceInput.fill(Array.from({ length: 33 }, (_value, index) => `n${index}`).join("-"));
+
   await expect(warning).toHaveText(/track namespace fields exceeds maximum: 33 > 32/);
 
   await page.getByTestId("publisher-publish-button").click();
+
   await expect(page.getByTestId("publisher-status-message")).toHaveText(
     /Failed: track namespace fields exceeds maximum: 33 > 32/,
   );
@@ -86,9 +95,11 @@ test("送信できない Namespace では Start Subscribing も拒否する", as
 
   const namespaceInput = page.getByTestId("namespace");
   await namespaceInput.fill(".2esession");
+
   await expect(page.getByTestId("namespace-warning")).toHaveText(/reserved/);
 
   await page.getByTestId("subscriber-subscribe-button").click();
+
   await expect(page.getByTestId("subscriber-status-message")).toHaveText(
     /Failed: session-level namespace \.session is reserved/,
   );

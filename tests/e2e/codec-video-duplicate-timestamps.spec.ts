@@ -96,10 +96,12 @@ test("同じ timestamp の実 VP9 出力を落とさず、参照フレームを�
     },
     new URL(`/@fs${resolve("src/encodeGeneration.ts")}`, DEVTOOLS_URL).href,
   );
+
   await test.info().attach("duplicate-timestamps.json", {
     body: JSON.stringify(result),
     contentType: "application/json",
   });
+
   assert.equal(result.counts.encoded, 120, "全入力を実際に符号化すること");
   assert.equal(result.counts.control, 120, "送信前処理を通さない対照の復号が成功すること");
   assert.deepEqual(result.errors, [], "送信前処理を通しても復号エラーがないこと");

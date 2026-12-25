@@ -358,6 +358,7 @@ test("音声レベルメーターの値は、値が変わっても位置が動�
     layout.loud.peakLeftUnitX,
     layout.notReported.peakLeftUnitX,
   ].filter((x): x is number => x !== null);
+
   expect(peakLeftUnitXs).toHaveLength(5);
   expect(new Set(peakLeftUnitXs).size).toBe(1);
 
@@ -368,6 +369,7 @@ test("音声レベルメーターの値は、値が変わっても位置が動�
     layout.loud.peakRightUnitX,
     layout.notReported.peakRightUnitX,
   ].filter((x): x is number => x !== null);
+
   expect(peakRightUnitXs).toHaveLength(5);
   expect(new Set(peakRightUnitXs).size).toBe(1);
 
@@ -378,6 +380,7 @@ test("音声レベルメーターの値は、値が変わっても位置が動�
     layout.loud.levelUnitX,
     layout.notMeasured.levelUnitX,
   ].filter((x): x is number => x !== null);
+
   expect(levelUnitXs).toHaveLength(5);
   expect(new Set(levelUnitXs).size).toBe(1);
 

@@ -1782,7 +1782,8 @@ export class PublisherImpl implements Publisher {
     }
 
     if (this.donePromise) {
-      return this.donePromise;
+      await this.donePromise;
+      return;
     }
 
     const publishedAtMs = performance.now();

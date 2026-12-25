@@ -21,6 +21,7 @@ test("Shaka Player preset の LOCMAF / H.265 が packaging / codec / audio を�
 
   // preset の select が Tracks の横幅いっぱいに広がらず、1 行に収まる大きさであること
   const selectBox = await page.getByTestId("shaka-player-preset").boundingBox();
+
   expect(selectBox?.width ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(240);
 });
 
@@ -30,14 +31,17 @@ test("Shaka Player preset は個別設定の変更で Custom に戻り、選び�
   await page.goto(DEVTOOLS_URL);
 
   await page.getByTestId("shaka-player-preset").selectOption("locmaf-av1");
+
   await expect(page.getByTestId("shaka-player-preset")).toHaveValue("locmaf-av1");
 
   // 音声 codec を個別に AAC へ変えると、現在の設定はどの preset とも一致しなくなる
   await page.getByTestId("audio-codec").selectOption("aac");
+
   await expect(page.getByTestId("shaka-player-preset")).toHaveValue("custom");
 
   // もう一度 preset を選ぶと、変更した項目も含めて preset の値へ戻る
   await page.getByTestId("shaka-player-preset").selectOption("locmaf-h265");
+
   await expect(page.getByTestId("shaka-player-preset")).toHaveValue("locmaf-h265");
   await expect(page.getByTestId("audio-codec")).toHaveValue("opus");
 });

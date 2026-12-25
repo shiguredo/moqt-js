@@ -30,6 +30,7 @@ import {
  */
 test("実リレーで namespace の告知を SUBSCRIBE_NAMESPACE で発見できる", async ({ browser }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -56,14 +57,17 @@ test("実リレーで namespace の告知を SUBSCRIBE_NAMESPACE で発見でき
       (id) => window.__moqtE2E.getPublishNamespace(id),
       probeId,
     );
+
     expect(probeStatus.state).toBe("active");
     expect(probeStatus.namespace).toEqual(probeNamespace);
     expect(probeStatus.errors).toEqual([]);
+
     // 撤回は closed になり、namespace は撤回後も読める
     const probeStopStatus = await publisherPage.evaluate(
       (id) => window.__moqtE2E.stopPublishNamespace(id),
       probeId,
     );
+
     expect(probeStopStatus.state).toBe("closed");
     expect(probeStopStatus.namespace).toEqual(probeNamespace);
     // 停止時の close で relay が control stream を RESET_STREAM することがあり、
@@ -76,6 +80,7 @@ test("実リレーで namespace の告知を SUBSCRIBE_NAMESPACE で発見でき
       { url: moqtUri, namespace, announceNamespace: true },
     );
     const activePublisherId = publisherId;
+
     await expect
       .poll(
         () =>
@@ -96,6 +101,7 @@ test("実リレーで namespace の告知を SUBSCRIBE_NAMESPACE で発見でき
     // NAMESPACE_DONE を受けていないこと (告知が stop まで維持されていること) を確かめる。
     // 共有リレーでは同じ prefix の別 namespace も届くため、対象の namespace だけを見る
     const beforeStop = await readNamespaceSubscription(observerPage, activeSubscriptionId);
+
     expect(beforeStop.state).toBe("active");
     expect(
       beforeStop.done.some(
@@ -105,10 +111,12 @@ test("実リレーで namespace の告知を SUBSCRIBE_NAMESPACE で発見でき
       ),
     ).toBe(false);
     expect(beforeStop.errors).toEqual([]);
+
     const publisherBeforeStop = await publisherPage.evaluate(
       (id) => window.__moqtE2E.getPublisher(id),
       activePublisherId,
     );
+
     expect(publisherBeforeStop.errors).toEqual([]);
 
     // 告知を撤回すると NAMESPACE_DONE が届く。ハーネスの stopPublisher は close() を呼ぶため、
@@ -118,13 +126,16 @@ test("実リレーで namespace の告知を SUBSCRIBE_NAMESPACE で発見でき
       activePublisherId,
     );
     publisherId = undefined;
+
     // close の完了だけを見る。close の途中で relay が control stream を RESET_STREAM する
     // ことによるエラー通知は正常な終了手順であり、errors の空は要求しない
     expect(publisherAfterStop.state).toBe("closed");
+
     await waitForNamespaceDone(observerPage, activeSubscriptionId, namespace);
 
     // 撤回の経路でも失敗を握り潰していないこと
     const afterStop = await readNamespaceSubscription(observerPage, activeSubscriptionId);
+
     expect(afterStop.errors).toEqual([]);
   } finally {
     if (publisherId !== undefined) {

@@ -110,6 +110,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも moqt-devtools のダ
   browser,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -143,16 +144,19 @@ test("MediaStreamTrackProcessor が無いブラウザでも moqt-devtools のダ
   let subscriberPage: Page | null = null;
   try {
     await publisherPage.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(publisherPage.getByTestId("moqt-uri")).toHaveValue(moqtUri);
     await expect(publisherPage.getByTestId("namespace-warning")).toHaveCount(0);
     // 音声トラックを catalog に載せる予定であること。ここが No になると購読者に音声が届かない
     await expect(publisherPage.getByTestId("audio-track-advertised")).toHaveText("Yes");
+
     // TEST_MOQT_URI の msf fragment が namespace を上書きする場合があるため、欄の実効値を使う
     const effectiveNamespace = parseTrackNamespace(
       await publisherPage.getByTestId("namespace").inputValue(),
     );
 
     await publisherPage.getByTestId("publisher-publish-button").click();
+
     await expect
       .poll(
         async () => {
@@ -194,6 +198,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも moqt-devtools のダ
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
     expect(subscriberStatus.state).toBe("active");
     expect(subscriberStatus.hasCatalog).toBe(true);
@@ -202,6 +207,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも moqt-devtools のダ
     // 配信側の符号化が失敗していないこと (取り出し経路がサンプルを渡せていないと、ここに
     // エラーが溜まる)
     const publisherStats = await readPublisherStats(publisherPage);
+
     expect(publisherStats.audio.encodeErrors).toBe(0);
     expect(publisherStats.audio.chunksEncoded).toBeGreaterThan(0);
     expect(publisherStats.audio.objectsSent).toBeGreaterThan(0);
@@ -229,6 +235,7 @@ test("moqt-devtools のダミー音声を AAC で符号化して実リレー経�
   // AAC の経路は Opus と符号化の入口が違い (Audio Config を AUDIO_CONFIG として送る)、
   // ビットレートの下限もブラウザの実装で決まる。実際に配信と購読を通して確かめる
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -255,24 +262,31 @@ test("moqt-devtools のダミー音声を AAC で符号化して実リレー経�
   let receivingPage: Page | null = null;
   try {
     await publisherPage.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(publisherPage.getByTestId("moqt-uri")).toHaveValue(moqtUri);
+
     // AAC を符号化できない環境 (CI の Linux など) では、この経路を確かめずに skip する。
     // 配信を始めてからでは、失敗した理由が対象の不具合か環境の制約かを切り分けられない
     const aacEncoding = await probeAacEncoding(publisherPage, 48_000);
     if (!aacEncoding.supported) {
       const reason = aacEncoding.reason === undefined ? "" : `: ${aacEncoding.reason}`;
+
       test.skip(
         true,
         `このブラウザは AAC を符号化できないため、AAC の実リレー配信を確かめない${reason}`,
       );
+
       return;
     }
+
     await expect(publisherPage.getByTestId("audio-track-advertised")).toHaveText("Yes");
+
     const effectiveNamespace = parseTrackNamespace(
       await publisherPage.getByTestId("namespace").inputValue(),
     );
 
     await publisherPage.getByTestId("publisher-publish-button").click();
+
     await expect
       .poll(
         async () => {
@@ -287,6 +301,7 @@ test("moqt-devtools のダミー音声を AAC で符号化して実リレー経�
       .toBeGreaterThan(0);
 
     const publisherStats = await readPublisherStats(publisherPage);
+
     expect(publisherStats.status).toBe("connected");
     expect(publisherStats.audio.encodeErrors).toBe(0);
     expect(publisherStats.audio.chunksEncoded).toBeGreaterThan(0);
@@ -324,6 +339,7 @@ test("moqt-devtools のダミー音声を AAC で符号化して実リレー経�
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
     expect(subscriberStatus.state).toBe("active");
     expect(subscriberStatus.hasCatalog).toBe(true);
@@ -362,6 +378,7 @@ test("moqt-devtools は AAC で符号化できない形式のとき、配信開�
   // 事前判定が通ってしまうため、この試験の前提が成り立たない。前提が成り立たない
   // 環境では、対象の不具合か環境の制約かを切り分けられないので skip する。
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -388,10 +405,12 @@ test("moqt-devtools は AAC で符号化できない形式のとき、配信開�
     const aacEncoding = await probeAacEncoding(publisherPage, 16_000);
     if (aacEncoding.supported) {
       const reason = aacEncoding.reason === undefined ? "" : `: ${aacEncoding.reason}`;
+
       test.skip(
         true,
         `このブラウザは AAC を 16000 Hz で符号化できるため、符号化できない設定での失敗を確かめない${reason}`,
       );
+
       return;
     }
     await publisherPage.getByTestId("publisher-publish-button").click();
@@ -410,6 +429,7 @@ test("moqt-devtools は AAC で符号化できない形式のとき、配信開�
       .toBe("error");
 
     const stats = await readPublisherStats(publisherPage);
+
     // どの設定が符号化できなかったかと、ブラウザが返した理由が読めること
     expect(stats.statusMessage).toContain(
       "Failed: audio encoder cannot encode the selected settings",

@@ -14,9 +14,12 @@ test("SUBSCRIBE_TRACKS の切り替えを購読オプション行に置き、既
   await page.goto(DEVTOOLS_URL);
 
   const optionRow = page.getByTestId("subscriber-option-row");
+
   // SUBSCRIBE_TRACKS の見出し (メッセージ名) と切り替えを出す
   await expect(optionRow.getByText("SUBSCRIBE_TRACKS", { exact: true })).toBeVisible();
+
   const subscribeTracks = optionRow.getByTestId("subscriber-subscribe-tracks");
+
   await expect(optionRow.getByText("Accept PUBLISH", { exact: true })).toBeVisible();
   await expect(subscribeTracks).toBeVisible();
   // 既定で送る
@@ -26,8 +29,11 @@ test("SUBSCRIBE_TRACKS の切り替えを購読オプション行に置き、既
 
   // チェックを外せる
   await subscribeTracks.uncheck();
+
   await expect(subscribeTracks).not.toBeChecked();
+
   // 元に戻す
   await subscribeTracks.check();
+
   await expect(subscribeTracks).toBeChecked();
 });

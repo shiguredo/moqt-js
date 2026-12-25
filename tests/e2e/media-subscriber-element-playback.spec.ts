@@ -576,11 +576,13 @@ const CASES = [
 for (const { minDelayMs, mainThreadStallMs } of CASES) {
   const stallPhrase =
     mainThreadStallMs > 0 ? `、メインスレッドが ${mainThreadStallMs} ms 止まっても` : "";
+
   test(`音声と映像を video 要素で継続再生し${stallPhrase}、再開と解像度変更を処理する ${minDelayMs} ms`, async ({
     page,
   }, testInfo) => {
     // 既定の timeout は 1 回の測定を前提にしているため、測定の回数の上限の分だけ延ばす
     test.setTimeout(testInfo.timeout * MAX_ATTEMPTS);
+
     const attempts: Attempt[] = [];
     try {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {

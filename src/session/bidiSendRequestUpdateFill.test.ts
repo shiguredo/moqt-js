@@ -109,7 +109,9 @@ test.each(["limit", "zero", "duplicate"] as const)(
     for (const pending of session.pendingRequestUpdate.values()) pending.resolve();
     const reason =
       condition === "duplicate" ? /duplicate range filter combination/ : /MAX_FILTER_RANGES/;
+
     await expect(sending).rejects.toThrow(reason);
+
     assert.isEmpty(written);
     assert.isEmpty(session.pendingRequestUpdate);
   },
@@ -131,7 +133,9 @@ test("REQUEST_UPDATE: 型付き FILL の入力を変更しても未応答の送�
     rangeFilters: [{ type: "subgroup", setId: 0, ranges: [{ start: 10n }] }],
   });
   for (const pending of session.pendingRequestUpdate.values()) pending.resolve();
+
   await expect(next).rejects.toThrow(/exceeds peer MAX_FILTER_RANGES 2/);
+
   await first;
   assert.lengthOf(written, 1);
 });

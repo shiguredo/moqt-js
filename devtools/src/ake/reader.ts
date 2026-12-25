@@ -150,7 +150,7 @@ async function readSessionTableRows<Row>(
   }
   const rows: Row[] = [];
   for await (const row of store.readStream(tableName)) {
-    if (row["session_id"] === sessionId && isRow(row)) {
+    if (readString(row, "session_id") === sessionId && isRow(row)) {
       rows.push(row as unknown as Row);
     }
   }

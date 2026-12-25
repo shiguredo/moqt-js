@@ -142,7 +142,7 @@ CODEC_STRING Property の送信契約は [`PublishOptions.locCodecString`](LOW_L
 
 [draft-ietf-moq-msf-02](https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02) の機能実装状況である。draft-01 の catalog は受理しない (互換性は維持しない)。
 
-MSF-02 §5 は catalog の取得に Joining FETCH を MUST としているが、Joining FETCH は MOQT transport draft-20 で削除され draft-23 には存在しない。moqt-js は draft-23 を前提とするため、この要件は draft-23 §3.4 の fill fetch stream (`FILL_PARAMETERS`) として解釈する。catalog の購読は FILL_PARAMETERS を載せた SUBSCRIBE で行い、fill fetch が開かれない relay では FETCH にフォールバックする。
+MSF-02 §5 は catalog の取得に Joining FETCH を MUST としているが、Joining FETCH は draft-ietf-moq-transport-23 §A.4 で fill fetch stream に置き換えられ、Joining variant が削除された (Since draft-ietf-moq-transport-19 の変更)。MSF-02 §5 の Joining FETCH は draft-23 に存在しないという不整合があるため、moqt-js は draft-23 を前提としてこの要件を draft-23 §3.4 の fill fetch stream (`FILL_PARAMETERS`) として解釈する。catalog の購読は FILL_PARAMETERS の Location Filter Relative Start (0x01) の `StartGroup=1` を載せた SUBSCRIBE で行い (§3.5 / §9.19.9)、明示 FETCH は送らない。catalog の fill は `video.initialFill` の有無にかかわらず要求する。購読で届いた catalog の Object は fill fetch stream との到着順を保証されないため fill が完了するまでバッファし、fill の Object を適用してから到着順に適用する。fill の失敗 (`fillError`、§3.4.1) と FIN (`fillEnd`) は購読を止めない。§3.4.1 は reset / cancel を購読に波及させず、明示 FETCH へのフォールバックを要求しないため、fill fetch のみを使う。
 
 ### Catalog
 
@@ -203,7 +203,7 @@ MSF-02 §9.2 / §10.2 は旧版を参照しており、payload の §9.1 / §10.
 ### URI / 認可
 
 - MSF URI Fragment の `cat` を `SETUP` の Authorization Token として送出する
-- `SETUP` に載せたトークンを catalog の `SUBSCRIBE` / `FETCH` と `authInfo` を持つトラックの購読に付与する
+- `SETUP` に載せたトークンを catalog の `SUBSCRIBE` と `authInfo` を持つトラックの購読に付与する
 - `SETUP` に載せたトークンを `PUBLISH` / `PUBLISH_NAMESPACE` に付与する
 
 Fragment の解析と認可の契約は [MOQT Streaming Format](MSF.md)、

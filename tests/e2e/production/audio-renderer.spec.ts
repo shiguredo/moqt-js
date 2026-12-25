@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { openProductionPage } from "./support";
 
 test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] } });
+
 for (const sampleRate of [44100, 48000]) {
   test(`production の AudioWorklet が実音を再生する ${sampleRate} Hz`, async ({ page }) => {
     await openProductionPage(page);

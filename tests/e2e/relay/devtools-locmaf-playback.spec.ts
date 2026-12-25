@@ -138,6 +138,7 @@ test("devtools Subscriber は LOCMAF の VP9 映像と Opus 音声を購読し�
   });
 
   const debugLogProblems = stats.decodeErrors === 0 ? [] : await readDebugLogProblems(page);
+
   expect(
     stats.decodeErrors,
     `decodeErrors が 0 でない (stats=${JSON.stringify({ ...stats, catalog: undefined })}, ` +
@@ -259,6 +260,7 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
   });
 
   const debugLogProblems = stats.decodeErrors === 0 ? [] : await readDebugLogProblems(page);
+
   expect(
     stats.decodeErrors,
     `decodeErrors が 0 でない (stats=${JSON.stringify({ ...stats, catalog: undefined })}, ` +
@@ -266,6 +268,7 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
   ).toBe(0);
   expect(stats.framesDecoded).toBeGreaterThan(10);
   expect(stats.audioChunksDecoded).toBeGreaterThan(0);
+
   // 購読した catalog の contentProtection が、Publisher で選んだ KID と cenc を指すことを
   // オブジェクトとして確かめる。JSON 文字列の部分一致では KID の一致を確認できない
   const catalog = JSON.parse(stats.catalog) as {
@@ -277,14 +280,18 @@ test("devtools Subscriber は ClearKey で保護された LOCMAF の VP9 映像�
     }[];
     tracks?: { packaging?: string; contentProtectionRefIDs?: string[] }[];
   };
+
   expect(catalog.contentProtections?.[0]?.refID).toBe("clearkey");
   expect(catalog.contentProtections?.[0]?.defaultKID).toEqual([keyId]);
   expect(catalog.contentProtections?.[0]?.scheme).toBe("cenc");
   expect(catalog.contentProtections?.[0]?.drmSystem?.systemID).toBe(
     "e2719d58-a985-b3c9-781a-b030af78d30e",
   );
+
   const protectedTracks = catalog.tracks?.filter((track) => track.packaging === "locmaf") ?? [];
+
   expect(protectedTracks.length).toBeGreaterThan(0);
+
   for (const track of protectedTracks) {
     expect(track.contentProtectionRefIDs).toEqual(["clearkey"]);
   }
