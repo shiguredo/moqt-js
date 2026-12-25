@@ -28,7 +28,7 @@ export const STATS_TABLE = "moqt_stats";
 /** デバッグログ */
 export const DEBUG_LOGS_TABLE = "moqt_debug_logs";
 
-/** セッションの開始・heartbeat・終了 */
+/** セッションの開始 (再開を含む)・heartbeat・終了 */
 export const SESSIONS_TABLE = "moqt_sessions";
 
 /** 統計スナップショットの JSON テーブル定義 */

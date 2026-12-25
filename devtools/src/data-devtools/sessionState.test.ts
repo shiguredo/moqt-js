@@ -33,14 +33,14 @@ test("sessionStateOf: 開いていて接続中なら Live、接続が無けれ�
 });
 
 test("sessionStateOf: 閉じたセッションと終了イベントの無いセッションを区別する", () => {
-  // close イベントがあれば Saved、close が無いまま heartbeat が途絶えたら No close event
+  // close イベントがあれば Closed、close が無いままページが消えたら Interrupted
   assert.equal(sessionStateOf(makeSession({ open: false, endedAt: 2_000 })), "closed");
-  assert.equal(sessionStateOf(makeSession({ open: false, endedAt: null })), "inactive");
+  assert.equal(sessionStateOf(makeSession({ open: false, endedAt: null })), "interrupted");
 });
 
 test("sessionStateLabel: 状態ごとの表示名を返す", () => {
   assert.equal(sessionStateLabel("live"), "Live");
   assert.equal(sessionStateLabel("idle"), "Idle");
-  assert.equal(sessionStateLabel("closed"), "Saved");
-  assert.equal(sessionStateLabel("inactive"), "No close event");
+  assert.equal(sessionStateLabel("closed"), "Closed");
+  assert.equal(sessionStateLabel("interrupted"), "Interrupted");
 });

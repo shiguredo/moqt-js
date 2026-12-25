@@ -1,12 +1,13 @@
-import { akeRecorderState, type AkeRecorderStatus } from "../ake/recorder";
+import { akeRecorderState, type AkeRecorderState } from "../ake/recorder";
 
 /** 保存状態の表示名 */
-function statusLabel(status: AkeRecorderStatus): string {
-  switch (status) {
+function statusLabel(state: AkeRecorderState): string {
+  switch (state.status) {
     case "opening":
       return "Opening...";
     case "ready":
-      return "Saving";
+      // ストアは開いていても、接続が無い状態が続いてセッションを閉じた場合は保存していない
+      return state.sessionOpen ? "Saving" : "Idle";
     case "error":
       return "Unavailable";
     default:
@@ -35,7 +36,7 @@ export function AkeStorageStatus() {
       }`}
     >
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span class="font-medium">Ake: {statusLabel(state.status)}</span>
+        <span class="font-medium">Ake: {statusLabel(state)}</span>
         <span class="tabular-nums">Stats: {state.statsRows}</span>
         <span class="tabular-nums">Logs: {state.logRows}</span>
         <span class="tabular-nums">Sessions: {state.sessionRows}</span>

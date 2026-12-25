@@ -6,6 +6,7 @@ import type {
   StoredStatsRow,
 } from "./serialization";
 import { AKE_STORE_DIRECTORY, DEBUG_LOGS_TABLE, SESSIONS_TABLE, STATS_TABLE } from "./schema";
+import { isSessionOpen, readSessionLiveness } from "./sessionLiveness";
 import {
   hasAkeStore,
   openAkeStore,
@@ -36,7 +37,7 @@ export interface SessionSummary {
   /** 接続中の Subscriber の数 */
   readonly connectedSubscriberCount: number;
   readonly event: StoredSessionEvent;
-  /** heartbeat が続いていて、セッションが開いているか */
+  /** close イベントが無く、記録中のページが生きていてセッションが開いているか */
   readonly open: boolean;
   /** Publisher または Subscriber が接続中か */
   readonly active: boolean;
@@ -223,7 +224,13 @@ async function withStore<Result>(
   });
 }
 
-/** セッションの一覧を読む。最新の heartbeat の行をセッションの代表とする */
+/**
+ * セッションの一覧を読む
+ *
+ * 各セッションの最新の行を代表として、開いているかどうかを判定する。Web Locks で
+ * 記録中のページが生きていると分かれば、背景タブで heartbeat が間引かれていても
+ * 開いているとみなす。ロックが無いセッションは最後の heartbeat からの時間で判定する。
+ */
 export async function readSessions(): Promise<readonly SessionSummary[]> {
   const rows = await withStore(async (store) => {
     const tables = await openExistingAkeTables(store);
@@ -232,6 +239,7 @@ export async function readSessions(): Promise<readonly SessionSummary[]> {
   if (rows === null) {
     return [];
   }
+  const liveness = await readSessionLiveness();
   const latestBySession = new Map<string, StoredSessionRow>();
   for (const row of rows) {
     if (!isSessionRow(row)) {
@@ -246,7 +254,7 @@ export async function readSessions(): Promise<readonly SessionSummary[]> {
   const now = Date.now();
   return [...latestBySession.values()]
     .map((row): SessionSummary => {
-      const open = row.event !== "close" && now - row.recorded_at < 15_000;
+      const open = isSessionOpen(row.session_id, row.event, row.recorded_at, liveness, now);
       return {
         sessionId: row.session_id,
         startedAt: row.started_at,

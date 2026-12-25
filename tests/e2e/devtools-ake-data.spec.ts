@@ -95,6 +95,87 @@ test("開始の入力が不正なだけでは Ake のストアを作らない", 
   await expectNoAkeStore(page);
 });
 
+test("記録中のページが Web Lock を保持しているセッションは heartbeat が古くても Idle と表示する", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+
+  await page.goto(DEVTOOLS_URL);
+
+  const sessionId = "9c1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+  const lockName = `moqt-devtools-session:${sessionId}`;
+
+  // 背景タブで heartbeat が間引かれ、最後の heartbeat が 15 秒より古くなったセッションを
+  // 書き込む。記録中のページを模して Web Lock を保持し、ページが生きていることを表す
+  await page.evaluate(
+    async ({ targetSessionId, targetLockName }) => {
+      const storeModuleUrl = "/src/ake/store.ts";
+      const storeModule = (await import(storeModuleUrl)) as {
+        openAkeStore: () => Promise<{
+          commit(): Promise<void>;
+          close(): Promise<void>;
+        }>;
+        openAkeTables: (store: unknown) => Promise<{
+          sessions: { appendJson(text: string): void };
+        }>;
+      };
+      const store = await storeModule.openAkeStore();
+      try {
+        const tables = await storeModule.openAkeTables(store);
+        const recordedAt = Date.now() - 60_000;
+        tables.sessions.appendJson(
+          JSON.stringify({
+            recorded_at: recordedAt,
+            session_id: targetSessionId,
+            sequence: 0,
+            app: "moqt-devtools",
+            event: "heartbeat",
+            stats_rows: 0,
+            log_rows: 0,
+            subscriber_count: 0,
+            active: false,
+            connected_subscriber_count: 0,
+            started_at: recordedAt,
+          }),
+        );
+        await store.commit();
+      } finally {
+        await store.close();
+      }
+      // callback の promise を解決せず、ページが閉じるまでロックを保持する
+      void navigator.locks.request(targetLockName, () => new Promise<void>(() => {}));
+    },
+    { targetSessionId: sessionId, targetLockName: lockName },
+  );
+
+  // ロックを取得してから閲覧ページを開く
+  await expect
+    .poll(async () =>
+      page.evaluate(async (name) => {
+        const snapshot = await navigator.locks.query();
+        return (snapshot.held ?? []).some((lock) => lock.name === name);
+      }, lockName),
+    )
+    .toBe(true);
+
+  const dataPage = await page.context().newPage();
+
+  try {
+    await dataPage.goto(DATA_DEVTOOLS_URL);
+
+    const item = dataPage.locator(`[data-session-id="${sessionId}"]`);
+
+    await expect(item).toHaveCount(1, { timeout: 15_000 });
+
+    // heartbeat は 15 秒より古いが、記録中のページがロックを保持しているので
+    // Interrupted にせず、接続が無い Idle のままにする
+    await expect(item).toContainText("Idle");
+    await expect(item).not.toContainText("Interrupted");
+  } finally {
+    await dataPage.close();
+  }
+});
+
 /** 書き出した Iceberg の metadata.json の必要な部分 */
 interface IcebergMetadata {
   readonly "format-version": number;
