@@ -91,7 +91,7 @@ const config: UserConfig = {
         "webcodecs-devtools": resolve(__dirname, "webcodecs-devtools.html"),
         "c4m-devtools": resolve(__dirname, "c4m-devtools.html"),
         "shaka-player": resolve(__dirname, "shaka-player.html"),
-        "data-devtools": resolve(__dirname, "data-devtools.html"),
+        "session-history": resolve(__dirname, "session-history.html"),
       },
     },
   },

@@ -3,7 +3,7 @@ import type { JsonSchema } from "@shiguredo/ake";
 /**
  * Ake の保存先とテーブル定義
  *
- * 記録側 (MOQT DevTools) と閲覧側 (data-devtools) が同じ定義を使う。
+ * 記録側 (MOQT DevTools) と閲覧側 (session-history) が同じ定義を使う。
  * 定義が食い違うと、同じストアを開いたときに Ake がスキーマ不一致で拒否する。
  */
 

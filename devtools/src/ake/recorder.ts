@@ -21,7 +21,7 @@ import { openAkeStore, openAkeTables, type AkeStore, type AkeTables } from "./st
 /**
  * Ake への記録
  *
- * MOQT DevTools のページでだけ動かす。閲覧ページ (data-devtools) はこのモジュールを
+ * MOQT DevTools のページでだけ動かす。閲覧ページ (session-history) はこのモジュールを
  * 使わず、reader.ts から同じストアを読む。
  */
 

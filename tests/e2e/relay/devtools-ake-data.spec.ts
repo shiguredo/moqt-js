@@ -1,7 +1,7 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import { expectAkeStore, expectNoAkeStore } from "../akeStorage";
-import { DATA_DEVTOOLS_URL, DEVTOOLS_URL } from "../urls";
+import { DEVTOOLS_URL, SESSION_HISTORY_URL } from "../urls";
 import { readDownloadBytes, readTarEntries } from "../tarArchive";
 import { RELAY_TEST_TIMEOUT_MS, createTestNamespace, requireRelayUri } from "./support";
 
@@ -91,7 +91,7 @@ async function waitForPublisherSending(page: Page): Promise<void> {
 /** 閲覧ページを開き、セッションが一覧に出るまで Refresh を押す */
 async function openDataPageWithSession(page: Page): Promise<Page> {
   const dataPage = await page.context().newPage();
-  await dataPage.goto(DATA_DEVTOOLS_URL);
+  await dataPage.goto(SESSION_HISTORY_URL);
 
   // Ake の自動コミットは約 5 秒ごとに行われる。閲覧ページは自動更新しないため、
   // コミットされるまで Refresh を押して一覧に出ることを確かめる
@@ -269,7 +269,9 @@ test("保存したセッションと全データを削除できる", async ({ br
     await dataPage.getByTestId("confirm-delete").click();
 
     await expect(dataPage.getByTestId("session-item")).toHaveCount(0, { timeout: 10_000 });
-    await expect(dataPage.getByTestId("data-page")).toContainText("No saved sessions yet");
+    await expect(dataPage.getByTestId("session-history-page")).toContainText(
+      "No saved sessions yet",
+    );
 
     // 削除した後に新しいセッションを作り、全削除も確かめる
     await page.reload();
@@ -301,7 +303,9 @@ test("保存したセッションと全データを削除できる", async ({ br
     await dataPage.getByTestId("confirm-delete").click();
 
     await expect(dataPage.getByTestId("session-item")).toHaveCount(0, { timeout: 10_000 });
-    await expect(dataPage.getByTestId("data-page")).toContainText("No saved sessions yet");
+    await expect(dataPage.getByTestId("session-history-page")).toContainText(
+      "No saved sessions yet",
+    );
   } finally {
     await context.close();
   }

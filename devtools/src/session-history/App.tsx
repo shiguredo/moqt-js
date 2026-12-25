@@ -194,7 +194,7 @@ export function App() {
   const logRows = sessions?.reduce((count, session) => count + session.logRows, 0) ?? 0;
 
   return (
-    <div class="min-h-screen bg-slate-100 text-slate-800" data-testid="data-page">
+    <div class="min-h-screen bg-slate-100 text-slate-800" data-testid="session-history-page">
       <header class="border-b border-slate-200 bg-white">
         <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-4">
           <div>
@@ -216,7 +216,7 @@ export function App() {
         <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-slate-600">
-              <span data-testid="data-storage-status" class="font-medium">
+              <span data-testid="session-history-storage-status" class="font-medium">
                 {storage === null
                   ? "Loading storage..."
                   : storage.persisted

@@ -126,7 +126,7 @@ export function App() {
                 WebTransport DevTools
               </a>
               <a
-                href="/data-devtools.html"
+                href="/session-history.html"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="text-blue-500 hover:text-blue-600 underline"

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { expectNoAkeStore } from "./akeStorage";
-import { DATA_DEVTOOLS_URL, DEVTOOLS_URL } from "./urls";
+import { DEVTOOLS_URL, SESSION_HISTORY_URL } from "./urls";
 import { readDownloadBytes, readTarEntries } from "./tarArchive";
 
 // Ake への保存を始める条件を確かめる。
@@ -58,16 +58,16 @@ test("MOQT DevTools を開いただけでは Ake のストアを作らない", a
 });
 
 test("Session History を開いただけでは Ake のストアを作らない", async ({ page }) => {
-  await page.goto(DATA_DEVTOOLS_URL);
+  await page.goto(SESSION_HISTORY_URL);
 
-  await expect(page.getByTestId("data-page")).toContainText("No saved sessions yet");
+  await expect(page.getByTestId("session-history-page")).toContainText("No saved sessions yet");
 
   await expectNoAkeStore(page);
 
   // 一覧を読み直しても、存在しないストアを作らない
   await page.getByTestId("refresh-session-history").click();
 
-  await expect(page.getByTestId("data-page")).toContainText("No saved sessions yet");
+  await expect(page.getByTestId("session-history-page")).toContainText("No saved sessions yet");
 
   await expectNoAkeStore(page);
 });
@@ -161,7 +161,7 @@ test("記録中のページが Web Lock を保持しているセッションは 
   const dataPage = await page.context().newPage();
 
   try {
-    await dataPage.goto(DATA_DEVTOOLS_URL);
+    await dataPage.goto(SESSION_HISTORY_URL);
 
     const item = dataPage.locator(`[data-session-id="${sessionId}"]`);
 
@@ -342,7 +342,7 @@ test("選択したセッションを無圧縮 tar の Iceberg テーブルとし
   const dataPage = await page.context().newPage();
 
   try {
-    await dataPage.goto(DATA_DEVTOOLS_URL);
+    await dataPage.goto(SESSION_HISTORY_URL);
 
     await expect(dataPage.getByTestId("session-item")).toHaveCount(2, { timeout: 15_000 });
 

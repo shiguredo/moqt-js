@@ -256,7 +256,7 @@ vp run build:devtools
 publisher の namespace 告知 (PUBLISH_NAMESPACE) は既定で有効です。Publisher パネルの Announce namespace で無効にできます。relay が NAMESPACE / NAMESPACE_DONE を返さない場合、告知は購読者へ伝わりません。
 
 - <https://moqt-devtools.shiguredo.app/>: moqt-devtools
-- <https://moqt-devtools.shiguredo.app/data-devtools.html>: Session History
+- <https://moqt-devtools.shiguredo.app/session-history.html>: Session History
 - <https://moqt-devtools.shiguredo.app/shaka-player.html>: Shaka Player
 - <https://moqt-devtools.shiguredo.app/c4m-devtools.html>: c4m-devtools
 - <https://moqt-devtools.shiguredo.app/webcodecs-devtools.html>: webcodecs-devtools
