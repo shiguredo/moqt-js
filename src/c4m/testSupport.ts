@@ -95,6 +95,24 @@ export async function captureRejectedError(run: () => Promise<unknown>): Promise
 }
 
 /**
+ * 実行環境の Web Crypto API が ML-DSA に対応しているかどうかを返す
+ *
+ * Node 22 の Web Crypto API は ML-DSA を実装しておらず、`SubtleCrypto.supports`
+ * も持たない。Node 24.7 以降と Chrome / Edge 155+ では `supports` を使って
+ * 判定できる。TypeScript 7.0 の lib.dom は `SubtleCrypto.supports` を宣言して
+ * いないため、この関数の中でだけ型を補う。
+ */
+export function mlDsaSupported(): boolean {
+  const subtleCryptoConstructor = (globalThis.SubtleCrypto ??
+    globalThis.crypto.subtle.constructor) as
+    | (typeof SubtleCrypto & {
+        readonly supports?: (operation: string, algorithm: string) => boolean;
+      })
+    | undefined;
+  return subtleCryptoConstructor?.supports?.("sign", "ML-DSA-65") === true;
+}
+
+/**
  * CborError を期待してコードと付随値を検証する
  */
 export function assertCborError(

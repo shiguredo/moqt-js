@@ -52,7 +52,13 @@ import {
 } from "./cbor";
 import { resolveClaimLabels } from "./claimLabels";
 import { IANA_CWT_CLAIM_KEYS, MOQT_CLAIM_LABEL_KEYS } from "./cwtClaimKeys";
-import { type Algorithm, type CoseKeyId, coseMessageSigningInput, decodeCoseMessage } from "./cose";
+import {
+  type Algorithm,
+  type CoseKeyId,
+  algorithmIdentifier,
+  coseMessageSigningInput,
+  decodeCoseMessage,
+} from "./cose";
 import {
   type CoseKey,
   CryptoError,
@@ -60,6 +66,8 @@ import {
   ec2KeyWithPrivateKey,
   ed25519Key,
   ed25519KeyWithPrivateKey,
+  mlDsaKey,
+  mlDsaKeyWithPrivateKey,
   okpCurveIdentifier,
   symmetricKey,
 } from "./crypto";
@@ -84,6 +92,7 @@ import {
   decodeHex,
   encodeBase64Standard,
   encodeHex,
+  mlDsaSupported,
 } from "./testSupport";
 import {
   CLAIM_VECTORS,
@@ -98,6 +107,7 @@ import {
   VALIDATION_VECTORS,
   type ClaimVector,
 } from "./testVectors";
+import { RFC9964_JOSE_VECTORS } from "./rfc9964TestVectors";
 
 const TEXT_ENCODER = new TextEncoder();
 /** テストで明示する claim label 設定 (C4M 02 付録 A の検証用 preset) */
@@ -1514,6 +1524,50 @@ test("すべてのアルゴリズムで署名と検証を往復できる", async
     const token = CatToken.decode(tokenBytes, CLAIM_LABELS);
     assert.equal(token.header().algorithm, algorithm);
     await token.verify(cryptoImpl, publicKey);
+  }
+});
+
+test("ML-DSA の AKP 鍵で CAT を発行して検証できる", async () => {
+  // RFC 9964 付録 A.1 の公開鍵と全ゼロの seed を AKP 鍵として使い、CAT の発行と
+  // 検証を往復する。alg は鍵から決まり、COSE の alg 識別子も RFC 9964 と一致する
+  for (const vector of RFC9964_JOSE_VECTORS) {
+    const publicKey = mlDsaKey(vector.algorithm, decodeHex(vector.publicKeyHex));
+    const privateKey = mlDsaKeyWithPrivateKey(
+      vector.algorithm,
+      decodeHex(vector.publicKeyHex),
+      new Uint8Array(32),
+    );
+    if (!mlDsaSupported()) {
+      // Node 22 の Web Crypto API は ML-DSA を実装していない。CAT の発行は
+      // CryptoError("unsupportedAlgorithm") を cause に持つ CatError("crypto") になる
+      const unsupportedError = await captureRejectedError(() =>
+        new CatTokenBuilder({ claimLabels: CLAIM_LABELS }).buildCose(cryptoImpl, privateKey),
+      );
+      assert.ok(unsupportedError instanceof CatError, "CatError を期待した");
+      assert.equal(unsupportedError.code, "crypto");
+      assert.ok(unsupportedError.cause instanceof CryptoError, "cause に CryptoError を期待した");
+      assert.equal(unsupportedError.cause.code, "unsupportedAlgorithm");
+      continue;
+    }
+    const tokenBytes = await new CatTokenBuilder({ claimLabels: CLAIM_LABELS })
+      .issuer("https://auth.example.com")
+      .buildCose(cryptoImpl, privateKey);
+    const token = CatToken.decode(tokenBytes, CLAIM_LABELS);
+    assert.equal(token.format(), "coseSign1");
+    assert.equal(token.header().algorithm, vector.algorithm);
+    assert.equal(token.header().algorithmIdentifier, algorithmIdentifier(vector.algorithm));
+    await token.verify(cryptoImpl, publicKey);
+    await token.verify(cryptoImpl, publicKey, { expectedAlgorithm: vector.algorithm });
+    // トークンの alg と期待する alg が異なる場合は algorithmMismatch で拒否する
+    const otherAlgorithm = vector.algorithm === "MlDsa44" ? "MlDsa65" : "MlDsa44";
+    const mismatch = await captureRejectedError(() =>
+      token.verify(cryptoImpl, publicKey, { expectedAlgorithm: otherAlgorithm }),
+    );
+    assert.ok(
+      mismatch instanceof CatError,
+      `CatError を期待したが ${String(mismatch)} が送出された`,
+    );
+    assert.equal(mismatch.code, "algorithmMismatch");
   }
 });
 

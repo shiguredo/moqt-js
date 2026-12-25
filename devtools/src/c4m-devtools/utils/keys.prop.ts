@@ -283,20 +283,55 @@ const okpJwkArbitrary: fc.Arbitrary<C4M.Jwk> = fc
     ),
   );
 
+/**
+ * AKP (ML-DSA) の JWK
+ *
+ * アルゴリズムは実装が扱う 3 種類すべて、秘密鍵のメンバー (`priv`) の有無は任意に
+ * する。公開鍵の長さをアルゴリズムに合わせないのは、公開鍵化がメンバーの有無だけで
+ * 決まることを確かめるため (長さの検証は署名 / 検証の領分)。
+ */
+const akpJwkArbitrary: fc.Arbitrary<C4M.Jwk> = fc
+  .record({
+    algorithm: fc.constantFrom<C4M.MlDsaAlgorithm>("MlDsa44", "MlDsa65", "MlDsa87"),
+    publicKey: fc.uint8Array({ minLength: 1, maxLength: 64, size: "max" }),
+    privateKey: fc.option(fc.uint8Array({ minLength: 1, maxLength: 32, size: "max" }), {
+      nil: undefined,
+    }),
+  })
+  .map(({ algorithm, publicKey, privateKey }) =>
+    jwkFromCoseKey(
+      privateKey === undefined
+        ? C4M.mlDsaKey(algorithm, publicKey)
+        : C4M.mlDsaKeyWithPrivateKey(algorithm, publicKey, privateKey),
+    ),
+  );
+
 /** oct (共通鍵) の JWK */
 const octJwkArbitrary: fc.Arbitrary<C4M.Jwk> = fc
   .uint8Array({ minLength: 1, maxLength: 48, size: "max" })
   .map((secret) => jwkFromCoseKey(C4M.symmetricKey(secret)));
 
-// 公開鍵の JWK は元の JWK から秘密鍵のメンバー (`d`) だけを除いたものである。
-// EC / OKP では残るメンバーが同じで、署名に使える秘密鍵が無くなる。
-test("publicJwkOf: EC と OKP の JWK から秘密鍵のメンバーだけを除く", () => {
+// 公開鍵の JWK は元の JWK から秘密鍵のメンバーだけを除いたものである。
+// EC / OKP の秘密鍵のメンバーは `d`、AKP は `priv` であり、いずれも残るメンバーが
+// 同じで、署名に使える秘密鍵が無くなる。
+test("publicJwkOf: EC / OKP / AKP の JWK から秘密鍵のメンバーだけを除く", () => {
   fc.assert(
-    fc.property(fc.oneof(ecJwkArbitrary, okpJwkArbitrary), (jwk) => {
+    fc.property(fc.oneof(ecJwkArbitrary, okpJwkArbitrary, akpJwkArbitrary), (jwk) => {
       if (jwk.kty === "oct") {
         return;
       }
       const publicJwk = publicJwkOf(jwk);
+      if (jwk.kty === "AKP") {
+        // AKP の秘密鍵のメンバーは priv であり、d ではない
+        assert.deepEqual(publicJwk, { ...jwk, priv: undefined });
+        // hasPrivateKey は priv の有無と一致し、公開鍵化した後は false になる
+        assert.equal(hasPrivateKey(jwk), jwk.priv !== undefined);
+        assert.isFalse(hasPrivateKey(publicJwk));
+        // describeJwk の private / public の表示も priv の有無と一致し、alg を含む
+        assert.equal(describeJwk(jwk).includes("private key"), jwk.priv !== undefined);
+        assert.include(describeJwk(jwk), jwk.alg);
+        return;
+      }
 
       // 秘密鍵のメンバーを除いた JWK と等しい (他のメンバーは残る)
       assert.deepEqual(publicJwk, { ...jwk, d: undefined });

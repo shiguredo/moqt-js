@@ -276,6 +276,7 @@ API の契約は [低レベル API](LOW_LEVEL_API.md) の C4M の節を参照。
 
 - `C4M` 名前空間の CBOR (RFC 8949) / COSE (RFC 9052) / CAT / JWK (RFC 7517) のコーデック
 - CAT のデコード (`CatToken.decode` / `decodeCose`) と検証 (`CatToken.verify`)、発行 (`CatTokenBuilder`)
+- ML-DSA-44 / ML-DSA-65 / ML-DSA-87 の COSE / JOSE アルゴリズムと AKP 鍵 (RFC 9964) の署名 / 検証
 - `moqt` / `moqt-reval` / `catdpop` クレームの解釈と、action / namespace / track の認可 (`authorizeCatClaims`)
 - `cnf` の ckt (key 5) / jkt (key 323) の保持と取り出し
 - JWK のデコード / エンコードと、サムプリント (RFC 7638) の算出
@@ -290,4 +291,5 @@ API の契約は [低レベル API](LOW_LEVEL_API.md) の C4M の節を参照。
 ### 制約
 
 - `moqt` / `moqt-reval` の claim key は IANA 未割当のため、`C4mClaimLabels` で peer と事前に合意した値を明示する ([claim label](LOW_LEVEL_API.md#c4m-の-claim-label))
+- ML-DSA の署名 / 検証は Web Crypto API の ML-DSA 実装に依存する。2026-12 時点では Chrome / Edge 155+ と Node 24.7 以降で動作し、Firefox と Safari では利用できない。c4m-devtools の ML-DSA の鍵生成も同じ制限を受ける
 - C4M 01 の API (`CLAIM_MOQT` / `CLAIM_MOQT_REVAL` / `Confirmation.c4mDraftJwkThumbprint` など) は C4M 02 対応で削除または改名しており、後方互換の alias は無い

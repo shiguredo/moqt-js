@@ -8,7 +8,15 @@
 import { C4M } from "moqt-js";
 
 /** 生成できる鍵のアルゴリズム */
-export type KeyGenerationAlgorithm = "Es256" | "Es384" | "Es512" | "EdDsa" | "HmacSha256";
+export type KeyGenerationAlgorithm =
+  | "Es256"
+  | "Es384"
+  | "Es512"
+  | "EdDsa"
+  | "MlDsa44"
+  | "MlDsa65"
+  | "MlDsa87"
+  | "HmacSha256";
 
 /** 生成した非対称鍵 */
 export interface GeneratedAsymmetricKey {
@@ -46,18 +54,27 @@ export interface ParsedSecret {
 const TEXT_ENCODER = new TextEncoder();
 
 /**
- * アルゴリズムに対応する Web Crypto API の楕円曲線名を返す
+ * アルゴリズムに対応する Web Crypto API の `generateKey` に渡すアルゴリズムを返す
+ *
+ * ML-DSA は Web Crypto API の Modern Algorithms でも JOSE と同じ
+ * `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` の名前を使う。`HmacSha256` は
+ * 鍵ペアを作らないため `undefined` を返す。
  */
-function namedCurveForAlgorithm(algorithm: KeyGenerationAlgorithm): string | undefined {
+function webCryptoKeyAlgorithmFor(
+  algorithm: KeyGenerationAlgorithm,
+): AlgorithmIdentifier | EcKeyGenParams | undefined {
+  if (C4M.isMlDsaAlgorithm(algorithm)) {
+    return C4M.algorithmJoseName(algorithm);
+  }
   switch (algorithm) {
     case "Es256":
-      return "P-256";
+      return { name: "ECDSA", namedCurve: "P-256" };
     case "Es384":
-      return "P-384";
+      return { name: "ECDSA", namedCurve: "P-384" };
     case "Es512":
-      return "P-521";
+      return { name: "ECDSA", namedCurve: "P-521" };
     case "EdDsa":
-      return "Ed25519";
+      return { name: "Ed25519" };
     case "HmacSha256":
       return undefined;
     default:
@@ -84,15 +101,24 @@ export async function generateKey(algorithm: KeyGenerationAlgorithm): Promise<Ge
     crypto.getRandomValues(secret);
     return { kind: "symmetric", algorithm, secret };
   }
-  const namedCurve = namedCurveForAlgorithm(algorithm);
-  if (namedCurve === undefined) {
+  const webCryptoAlgorithm = webCryptoKeyAlgorithmFor(algorithm);
+  if (webCryptoAlgorithm === undefined) {
     throw new Error(`unsupported algorithm: ${algorithm}`);
   }
-  const keyPair =
-    algorithm === "EdDsa"
-      ? await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
-      : await crypto.subtle.generateKey({ name: "ECDSA", namedCurve }, true, ["sign", "verify"]);
-  // TypeScript 5.7 の lib.dom では generateKey の戻り値が
+  let keyPair: CryptoKey | CryptoKeyPair;
+  try {
+    keyPair = await crypto.subtle.generateKey(webCryptoAlgorithm, true, ["sign", "verify"]);
+  } catch (error) {
+    if (C4M.isMlDsaAlgorithm(algorithm)) {
+      // ML-DSA の鍵生成に対応していないブラウザ (Firefox / Safari や古い Chrome) では
+      // generateKey が失敗する。画面の keyError に表示できるよう、原因が分かる
+      // メッセージにする
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`ML-DSA key generation failed: ${reason}`, { cause: error });
+    }
+    throw error;
+  }
+  // TypeScript 7.0 の lib.dom でも generateKey の戻り値が
   // CryptoKey | CryptoKeyPair になるため、鍵ペアであることを実行時に確認する
   if (!("publicKey" in keyPair)) {
     throw new Error("key generation did not return a key pair");
@@ -221,6 +247,9 @@ export function hasPrivateKey(jwk: C4M.Jwk): boolean {
     case "EC":
     case "OKP":
       return jwk.d !== undefined;
+    case "AKP":
+      // AKP の秘密鍵のメンバーは priv (RFC 9964 Section 3)
+      return jwk.priv !== undefined;
     case "oct":
       return true;
     default:
@@ -237,6 +266,8 @@ export function describeJwk(jwk: C4M.Jwk): string {
       return `EC ${jwk.crv} (${jwk.d !== undefined ? "private key" : "public key"})`;
     case "OKP":
       return `OKP ${jwk.crv} (${jwk.d !== undefined ? "private key" : "public key"})`;
+    case "AKP":
+      return `AKP ${jwk.alg} (${jwk.priv !== undefined ? "private key" : "public key"})`;
     case "oct":
       return "oct (symmetric secret)";
     default:
@@ -284,6 +315,8 @@ export function publicJwkOf(jwk: C4M.Jwk): C4M.Jwk {
       return { kty: "EC", crv: jwk.crv, x: jwk.x, y: jwk.y, d: undefined };
     case "OKP":
       return { kty: "OKP", crv: jwk.crv, x: jwk.x, d: undefined };
+    case "AKP":
+      return { kty: "AKP", alg: jwk.alg, pub: jwk.pub, priv: undefined };
     case "oct":
       return jwk;
     default:

@@ -8,16 +8,20 @@
  * `cnf` の `ckt` (COSE Key Thumbprint, RFC 9679) は別の計算であり、この
  * helper を `ckt` の算出に流用してはならない。
  *
- * - EC (`kty` = "EC") / OKP (`kty` = "OKP") / oct (`kty` = "oct") を扱う
+ * - EC (`kty` = "EC") / OKP (`kty` = "OKP") / AKP (`kty` = "AKP") / oct
+ *   (`kty` = "oct") を扱う
+ * - AKP は RFC 9964 Section 3 の鍵種別であり、`alg` / `pub` / `priv` を持つ。
+ *   `priv` は RFC 9964 Section 4 の 32 バイトの seed である
  * - RSA は `CoseKey` に表現が無いため扱わない
- * - 秘密鍵のメンバー (`d` / `k`) は保持する。DPoP proof のように公開鍵だけを
- *   受け取る用途では、呼び出し側が `d` の有無を確認する
+ * - 秘密鍵のメンバー (`d` / `k` / `priv`) は保持する。DPoP proof のように公開鍵
+ *   だけを受け取る用途では、呼び出し側が秘密鍵のメンバーの有無を確認する
  * - メンバー名が重複した JSON は `JSON.parse` が字句的に最後のメンバーを返す。
  *   RFC 7517 Section 4 は重複したメンバー名を拒否するか、最後の重複だけを使う
  *   ことを求めているため、`JSON.parse` の挙動をそのまま使う
  */
 
 import { Base64DecodeError, decodeBase64Url, encodeBase64Url } from "./base64url";
+import { algorithmFromJoseName, algorithmJoseName, isMlDsaAlgorithm } from "./cose";
 import {
   type CoseCrypto,
   type CoseKey,
@@ -26,6 +30,8 @@ import {
   ec2KeyWithPrivateKey,
   ed25519Key,
   ed25519KeyWithPrivateKey,
+  mlDsaKey,
+  mlDsaKeyWithPrivateKey,
   symmetricKey,
 } from "./crypto";
 import { unreachableValue } from "./unreachable";
@@ -54,6 +60,15 @@ export type Jwk =
       readonly d: string | undefined;
     }
   | {
+      readonly kty: "AKP";
+      /** アルゴリズム名 (`alg`)。"ML-DSA-44" / "ML-DSA-65" / "ML-DSA-87" */
+      readonly alg: string;
+      /** 公開鍵 (`pub`) */
+      readonly pub: string;
+      /** 秘密鍵の seed (`priv`)。公開鍵だけの場合は undefined */
+      readonly priv: string | undefined;
+    }
+  | {
       readonly kty: "oct";
       /** 対称鍵の値 */
       readonly k: string;
@@ -66,6 +81,7 @@ export type JwkErrorCode =
   | "invalidJson"
   | "unexpectedType"
   | "unsupportedKeyType"
+  | "unsupportedAlgorithm"
   | "unsupportedCurve"
   | "invalidBase64";
 
@@ -92,6 +108,8 @@ function buildJwkErrorMessage(code: JwkErrorCode, detail: string | undefined): s
       return `expected ${String(detail)}`;
     case "unsupportedKeyType":
       return `unsupported JWK key type: ${String(detail)}`;
+    case "unsupportedAlgorithm":
+      return `unsupported JWK algorithm: ${String(detail)}`;
     case "unsupportedCurve":
       return `unsupported JWK curve: ${String(detail)}`;
     case "invalidBase64":
@@ -166,6 +184,14 @@ export function decodeJwk(text: string): Jwk {
       d: optionalString(parsed, "d"),
     };
   }
+  if (kty === "AKP") {
+    return {
+      kty: "AKP",
+      alg: requiredString(parsed, "alg"),
+      pub: requiredString(parsed, "pub"),
+      priv: optionalString(parsed, "priv"),
+    };
+  }
   if (kty === "oct") {
     return { kty: "oct", k: requiredString(parsed, "k") };
   }
@@ -191,6 +217,13 @@ export function encodeJwk(jwk: Jwk): string {
       const members: Record<string, string> = { kty: "OKP", crv: jwk.crv, x: jwk.x };
       if (jwk.d !== undefined) {
         members["d"] = jwk.d;
+      }
+      return JSON.stringify(members);
+    }
+    case "AKP": {
+      const members: Record<string, string> = { kty: "AKP", alg: jwk.alg, pub: jwk.pub };
+      if (jwk.priv !== undefined) {
+        members["priv"] = jwk.priv;
       }
       return JSON.stringify(members);
     }
@@ -238,6 +271,16 @@ export function canonicalJwkJson(jwk: Jwk): string {
         crv: jwk.crv,
         kty: "OKP",
         x: normalizeBase64Url(jwk.x),
+      };
+      return JSON.stringify(members);
+    }
+    case "AKP": {
+      // RFC 9964 Section 6 が必須メンバーを alg / kty / pub、辞書順を
+      // alg → kty → pub と定めている。秘密鍵の priv は含めない
+      const members: Record<string, string> = {
+        alg: jwk.alg,
+        kty: "AKP",
+        pub: normalizeBase64Url(jwk.pub),
       };
       return JSON.stringify(members);
     }
@@ -333,6 +376,17 @@ export function jwkToCoseKey(jwk: Jwk): CoseKey {
       }
       return ed25519KeyWithPrivateKey(publicKey, decodeField("d", jwk.d));
     }
+    case "AKP": {
+      const algorithm = algorithmFromJoseName(jwk.alg);
+      if (algorithm === undefined || !isMlDsaAlgorithm(algorithm)) {
+        throw new JwkError("unsupportedAlgorithm", jwk.alg);
+      }
+      const publicKey = decodeField("pub", jwk.pub);
+      if (jwk.priv === undefined) {
+        return mlDsaKey(algorithm, publicKey);
+      }
+      return mlDsaKeyWithPrivateKey(algorithm, publicKey, decodeField("priv", jwk.priv));
+    }
     case "oct":
       return symmetricKey(decodeField("k", jwk.k));
     default:
@@ -363,6 +417,13 @@ export function coseKeyToJwk(key: CoseKey): Jwk {
         crv: "Ed25519",
         x: encodeBase64Url(key.publicKey),
         d: key.privateKey !== undefined ? encodeBase64Url(key.privateKey) : undefined,
+      };
+    case "akp":
+      return {
+        kty: "AKP",
+        alg: algorithmJoseName(key.algorithm),
+        pub: encodeBase64Url(key.publicKey),
+        priv: key.privateKey !== undefined ? encodeBase64Url(key.privateKey) : undefined,
       };
     default:
       return unreachableValue(key);

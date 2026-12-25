@@ -21,6 +21,7 @@ import {
   algorithmIsMac,
   algorithmJoseName,
   algorithmFromJoseName,
+  isMlDsaAlgorithm,
   coseKeyIdAsBytes,
   coseMessageHeader,
   coseMessagePayload,
@@ -420,8 +421,17 @@ test("アルゴリズムの定義を確認する", () => {
   assert.equal(algorithmIdentifier("HmacSha256"), 5);
   assert.equal(algorithmIdentifier("HmacSha384"), 6);
   assert.equal(algorithmIdentifier("HmacSha512"), 7);
+  // RFC 9964 Section 8.1.1 の ML-DSA-44 / ML-DSA-65 / ML-DSA-87
+  assert.equal(algorithmIdentifier("MlDsa44"), -48);
+  assert.equal(algorithmIdentifier("MlDsa65"), -49);
+  assert.equal(algorithmIdentifier("MlDsa87"), -50);
+  // 識別子からアルゴリズムへ戻す対応も双方向で一致する
+  assert.equal(algorithmFromIdentifier(-48), "MlDsa44");
+  assert.equal(algorithmFromIdentifier(-49), "MlDsa65");
+  assert.equal(algorithmFromIdentifier(-50), "MlDsa87");
   assert.equal(algorithmIsMac("HmacSha384"), true);
   assert.equal(algorithmIsMac("Es256"), false);
+  assert.equal(algorithmIsMac("MlDsa65"), false);
   assert.equal(algorithmClass("HmacSha256"), "mac");
   assert.equal(algorithmClass("EdDsa"), "signature");
   assert.equal(algorithmClassContext("mac"), "MAC0");
@@ -431,8 +441,19 @@ test("アルゴリズムの定義を確認する", () => {
   assert.equal(algorithmFromJoseName("ES256"), "Es256");
   assert.equal(algorithmFromJoseName("EdDSA"), "EdDsa");
   assert.equal(algorithmFromJoseName("HS256"), "HmacSha256");
+  // RFC 9964 Section 5 の JOSE アルゴリズム名
+  assert.equal(algorithmFromJoseName("ML-DSA-44"), "MlDsa44");
+  assert.equal(algorithmFromJoseName("ML-DSA-65"), "MlDsa65");
+  assert.equal(algorithmFromJoseName("ML-DSA-87"), "MlDsa87");
   assert.equal(algorithmFromJoseName("PS256"), undefined);
   assert.equal(algorithmJoseName("Es256"), "ES256");
+  assert.equal(algorithmJoseName("MlDsa44"), "ML-DSA-44");
+  assert.equal(algorithmJoseName("MlDsa65"), "ML-DSA-65");
+  assert.equal(algorithmJoseName("MlDsa87"), "ML-DSA-87");
+  assert.equal(isMlDsaAlgorithm("MlDsa44"), true);
+  assert.equal(isMlDsaAlgorithm("MlDsa65"), true);
+  assert.equal(isMlDsaAlgorithm("MlDsa87"), true);
+  assert.equal(isMlDsaAlgorithm("Es256"), false);
 });
 
 test("要素数が 4 でない COSE 配列を拒否する", () => {

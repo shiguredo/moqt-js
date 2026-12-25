@@ -13,12 +13,15 @@
 import { test, assert } from "vite-plus/test";
 import * as fc from "fast-check";
 import { encodeBase64Url } from "./base64url";
+import type { MlDsaAlgorithm } from "./cose";
 import {
   type CoseKey,
   ec2Key,
   ec2KeyWithPrivateKey,
   ed25519Key,
   ed25519KeyWithPrivateKey,
+  mlDsaKey,
+  mlDsaKeyWithPrivateKey,
   symmetricKey,
 } from "./crypto";
 import {
@@ -46,10 +49,14 @@ const optionalBytesArbitrary = fc.option(bytesArbitrary, { nil: undefined });
 /** COSE の楕円曲線 (RFC 9053 Section 7) */
 const EC_CURVES = ["P256", "P384", "P521"] as const;
 
+/** ML-DSA のアルゴリズム (RFC 9964 Section 5) */
+const ML_DSA_ALGORITHMS: readonly MlDsaAlgorithm[] = ["MlDsa44", "MlDsa65", "MlDsa87"];
+
 /**
  * 任意の `CoseKey`
  *
- * 鍵の型 (symmetric / ec2 / okp)、曲線、各バイト列の長さ、秘密鍵の有無を網羅する。
+ * 鍵の型 (symmetric / ec2 / okp / akp)、曲線、各バイト列の長さ、秘密鍵の有無を
+ * 網羅する。
  */
 const coseKeyArbitrary: fc.Arbitrary<CoseKey> = fc.oneof(
   bytesArbitrary.map((key) => symmetricKey(key)),
@@ -66,6 +73,13 @@ const coseKeyArbitrary: fc.Arbitrary<CoseKey> = fc.oneof(
       privateKey === undefined
         ? ed25519Key(publicKey)
         : ed25519KeyWithPrivateKey(publicKey, privateKey),
+    ),
+  fc
+    .tuple(fc.constantFrom(...ML_DSA_ALGORITHMS), bytesArbitrary, optionalBytesArbitrary)
+    .map(([algorithm, publicKey, privateKey]) =>
+      privateKey === undefined
+        ? mlDsaKey(algorithm, publicKey)
+        : mlDsaKeyWithPrivateKey(algorithm, publicKey, privateKey),
     ),
 );
 
@@ -101,6 +115,13 @@ function mapBase64UrlFields(jwk: Jwk, transform: (value: string) => string): Jwk
         x: transform(jwk.x),
         d: jwk.d === undefined ? undefined : transform(jwk.d),
       };
+    case "AKP":
+      return {
+        kty: "AKP",
+        alg: jwk.alg,
+        pub: transform(jwk.pub),
+        priv: jwk.priv === undefined ? undefined : transform(jwk.priv),
+      };
     case "oct":
       return { kty: "oct", k: transform(jwk.k) };
     default:
@@ -119,6 +140,8 @@ function withoutPrivateKey(jwk: Jwk): Jwk {
       return { kty: "EC", crv: jwk.crv, x: jwk.x, y: jwk.y, d: undefined };
     case "OKP":
       return { kty: "OKP", crv: jwk.crv, x: jwk.x, d: undefined };
+    case "AKP":
+      return { kty: "AKP", alg: jwk.alg, pub: jwk.pub, priv: undefined };
     case "oct":
       return jwk;
     default:
@@ -137,6 +160,8 @@ function withPrivateKey(jwk: Jwk, value: string): Jwk {
       return { kty: "EC", crv: jwk.crv, x: jwk.x, y: jwk.y, d: value };
     case "OKP":
       return { kty: "OKP", crv: jwk.crv, x: jwk.x, d: value };
+    case "AKP":
+      return { kty: "AKP", alg: jwk.alg, pub: jwk.pub, priv: value };
     case "oct":
       return jwk;
     default:
@@ -145,7 +170,7 @@ function withPrivateKey(jwk: Jwk, value: string): Jwk {
 }
 
 /** JWK の JSON に現れるメンバー名 (並び順の生成に使う) */
-const JWK_MEMBER_NAMES = ["crv", "kty", "x", "y", "d", "k"] as const;
+const JWK_MEMBER_NAMES = ["crv", "kty", "x", "y", "d", "k", "alg", "pub", "priv"] as const;
 
 /**
  * JSON のメンバーの並び順を表す任意のリスト
@@ -175,6 +200,7 @@ function reorderJwkJson(text: string, order: readonly string[]): string {
 const REQUIRED_MEMBERS: Record<Jwk["kty"], readonly string[]> = {
   EC: ["crv", "kty", "x", "y"],
   OKP: ["crv", "kty", "x"],
+  AKP: ["alg", "kty", "pub"],
   oct: ["k", "kty"],
 };
 
@@ -335,6 +361,12 @@ const arbitraryJwkArbitrary: fc.Arbitrary<Jwk> = fc.oneof(
     x: textArbitrary,
     d: fc.option(textArbitrary, { nil: undefined }),
   }),
+  fc.record({
+    kty: fc.constant("AKP" as const),
+    alg: textArbitrary,
+    pub: textArbitrary,
+    priv: fc.option(textArbitrary, { nil: undefined }),
+  }),
   fc.record({ kty: fc.constant("oct" as const), k: textArbitrary }),
 );
 
@@ -346,11 +378,18 @@ test("encodeJwk と decodeJwk は任意の JWK で往復する", () => {
       // 検証は jwkToCoseKey が行う
       assert.deepEqual(decodeJwk(encoded), jwk, `JWK の往復に失敗した: ${encoded}`);
 
-      if (jwk.kty === "oct" || jwk.d === undefined) {
-        // 秘密鍵が無いときは d のメンバーを出力しない。文字列の検索では値を
-        // 誤検出するため、パースしたオブジェクトのメンバーで確認する
+      const privateMember = jwk.kty === "AKP" ? "priv" : "d";
+      const hasPrivateKey =
+        jwk.kty === "AKP" ? jwk.priv !== undefined : jwk.kty === "oct" ? true : jwk.d !== undefined;
+      if (!hasPrivateKey) {
+        // 秘密鍵が無いときは秘密鍵のメンバー (d / priv) を出力しない。文字列の
+        // 検索では値を誤検出するため、パースしたオブジェクトのメンバーで確認する
         const members = JSON.parse(encoded) as Record<string, unknown>;
-        assert.equal("d" in members, false, `秘密鍵が無いのに d を出力した: ${encoded}`);
+        assert.equal(
+          privateMember in members,
+          false,
+          `秘密鍵が無いのに ${privateMember} を出力した: ${encoded}`,
+        );
       }
     }),
   );
@@ -397,6 +436,29 @@ test("非対応の曲線を持つ JWK を拒否する", () => {
       fc.option(textArbitrary, { nil: undefined }),
       (crv, x, d) => {
         assertJwkError(() => jwkToCoseKey({ kty: "OKP", crv, x, d }), "unsupportedCurve");
+      },
+    ),
+  );
+});
+
+/** 非対応の AKP のアルゴリズム名 (RFC 9964 の ML-DSA 以外) */
+const unsupportedAkpAlgorithmArbitrary = fc
+  .oneof(
+    fc.constantFrom("ES256", "EdDSA", "ML-DSA-88", "ml-dsa-65", "ML-DSA-44 "),
+    fc.string({ unit: "grapheme", maxLength: 12, size: "max" }),
+  )
+  .filter((alg) => !["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"].includes(alg));
+
+test("非対応のアルゴリズムを持つ AKP JWK を拒否する", () => {
+  fc.assert(
+    fc.property(
+      unsupportedAkpAlgorithmArbitrary,
+      textArbitrary,
+      fc.option(textArbitrary, { nil: undefined }),
+      (alg, pub, priv) => {
+        // アルゴリズムの判定は base64url の検証より先に行うため、pub / priv が
+        // 不正でも unsupportedAlgorithm になる
+        assertJwkError(() => jwkToCoseKey({ kty: "AKP", alg, pub, priv }), "unsupportedAlgorithm");
       },
     ),
   );
