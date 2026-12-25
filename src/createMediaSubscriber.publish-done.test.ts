@@ -185,7 +185,7 @@ test("subscribeMediaTracks: エラー status の PUBLISH_DONE で音声だけの
  * 待たずに失敗として通知する。
  *
  * catalog は購読の確立そのものなので、失敗の理由を待ち時間ではなく PUBLISH_DONE から
- * 受け取れる必要がある。FETCH を失敗させて live のカタログ待ちに入れ、その購読の終了を
+ * 受け取れる必要がある。catalog の購読が確立して受信待ちに入った後に、その購読の終了を
  * エラー status で終わらせる。通知は start() の失敗経路が 1 回だけ行う契約であるため、
  * end では onError を呼ばず、購読の待ちを PUBLISH_DONE の Error で reject する。
  */
@@ -201,10 +201,6 @@ test("subscribeCatalog: エラー status の PUBLISH_DONE で catalog の購読�
         largestLocation: null,
         unsubscribe: async () => {},
       } as unknown as Subscriber;
-    },
-    // FETCH を失敗させ、FETCH フェーズを終わらせる (live のカタログ待ちに入る)
-    fetch: async () => {
-      throw new Error("fetch に失敗した");
     },
     close: async () => {},
   } as unknown as Session;
@@ -231,18 +227,18 @@ test("subscribeCatalog: エラー status の PUBLISH_DONE で catalog の購読�
   // 受信タイマーを待たないこと (60 秒のタイマーが残っていればテストが終わらない)
   assert.isNull(control.catalogResolve);
   assert.isTrue(control.catalogReceiveFailed);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
 });
 
 /**
  * 完了条件: (a) SUBSCRIBE_OK と同じチャンクで届いたエラー status の PUBLISH_DONE では、
- * 受信待ちも FETCH も作らずに PUBLISH_DONE の Error で失敗する。
+ * 受信待ちも fill の待ちも作らずに PUBLISH_DONE の Error で失敗する。
  *
  * SUBSCRIBE_OK の処理と同じ同期区間で end が走るため、await session.subscribe の継続より
  * 先に PUBLISH_DONE が処理される。この時点では受信待ちが存在しないため、待ちを作ったあとの
- * 経路と取り違えると onError が 0 回になったり、FETCH を送ってしまう。
+ * 経路と取り違えると onError が 0 回になったり、fill の待ちを作ってしまう。
  */
-test("subscribeCatalog: SUBSCRIBE_OK と同じチャンクの PUBLISH_DONE で待ちも FETCH も作らない", async () => {
+test("subscribeCatalog: SUBSCRIBE_OK と同じチャンクの PUBLISH_DONE で待ちも fill も作らない", async () => {
   // SUBSCRIBE_OK の解決直前に end を呼び、同じチャンクの処理を再現する
   const { session, calls } = createCatalogTestSession({
     beforeSubscribeResolve: (callbacks) => {
@@ -257,13 +253,11 @@ test("subscribeCatalog: SUBSCRIBE_OK と同じチャンクの PUBLISH_DONE で�
   const control = subscriber as unknown as SubscriberCatalogControl;
   control.session = session;
   control.currentState = "subscribing";
-  // FETCH の猶予を 0 にして、猶予タイマーが先に走っても FETCH を送らないことを見る
-  control.catalogFillGraceMs = 0;
 
   const thrown = await captureThrown(control.subscribeCatalog(control.sessionGeneration, 60_000));
   assert.instanceOf(thrown, Error);
   assert.equal((thrown as Error).message, "PUBLISH_DONE with status 0x1: no token");
-  // 購読より後に何も送っていないこと (FETCH を送らない)
+  // 購読より後に何も送っていないこと (明示 FETCH を送らない)
   assert.deepEqual(calls, ["subscribe"]);
   // 待ちもタイマーも作っていないこと
   assert.isNull(control.catalogResolve);
@@ -311,10 +305,10 @@ test("subscribeCatalog: 待ちの間の PUBLISH_DONE でフル catalog が無け
 });
 
 /**
- * FETCH フェーズ中の live バッファに、フル catalog の Object を 1 件積む
+ * fill の完了を待つ間の live バッファに、フル catalog の Object を 1 件積む
  *
- * fill fetch の猶予 (5 ms) を過ぎるまで待って FETCH フェーズへ入らせ、そこへ live の
- * フル catalog を届ける。タイマーを差し替えず、短い猶予で実時間で駆動する。
+ * LARGEST_OBJECT がある購読では fill fetch stream の完了まで live をバッファするため、
+ * 購読の確立後に live のフル catalog を届ける。
  *
  * 返り値をオブジェクトにするのは、TypeScript が `Promise<Promise<void>>` を
  * `Promise<void>` へ平坦化して `await` の結果が `void` になるためである。
@@ -329,12 +323,8 @@ async function startWithBufferedCatalog(
   liveObject: (obj: MoqtObject) => void,
   timeoutMs: number,
 ): Promise<{ pending: Promise<void> }> {
-  // 猶予を 5 ms に短縮し、FETCH フェーズへ確実に入る
-  control.catalogFillGraceMs = 5;
   const pending = control.subscribeCatalog(control.sessionGeneration, timeoutMs);
   await sleep(0);
-  // 猶予を過ぎるまで待ち、FETCH フェーズへ入って live をバッファさせる
-  await sleep(30);
   liveObject({
     ...makeCatalogObject(0n, 0n),
     payload: encodeCatalog(makeVideoCatalog()),
@@ -364,7 +354,9 @@ test("subscribeCatalog: ドレイン中の onCatalog の例外で待ちを決着
     },
   );
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, liveEnd } = createCatalogTestSession({});
+  const { session, liveObject, liveEnd } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
   control.session = session;
   control.currentState = "subscribing";
 
@@ -388,9 +380,9 @@ test("subscribeCatalog: ドレイン中の onCatalog の例外で待ちを決着
   assert.equal((thrown as Error).message, "PUBLISH_DONE with status 0x12: bad track");
   assert.equal(errors.length, 1);
   assert.strictEqual(errors[0], catalogError);
-  // 失敗後の遅延オブジェクトを捨てるラッチと、フェーズ状態の解除
+  // 失敗後の遅延オブジェクトを捨てるラッチと、fill の待ち受け状態の解除
   assert.isTrue(control.catalogReceiveFailed);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.isNull(control.catalogResolve);
 });
 
@@ -398,14 +390,16 @@ test("subscribeCatalog: ドレイン中の onCatalog の例外で待ちを決着
  * 完了条件: (b-3) 待ちの間にエラー status の PUBLISH_DONE が届いても、その時点でフル catalog
  * があるときはドレインで resolve して起動を続け、onError を 1 回だけ呼ぶ。
  *
- * FETCH フェーズ中に live のフル catalog がバッファされていれば、FETCH の応答を待たずに
- * ドレインして resolve できる。ここで reject すると、受信済みの完全な catalog を捨てて
- * 開始を失敗させることになる。
+ * fill の完了を待つ間に live のフル catalog がバッファされていれば、fill の FIN を
+ * 待たずにドレインして resolve できる。ここで reject すると、受信済みの完全な catalog を
+ * 捨てて開始を失敗させることになる。
  */
 test("subscribeCatalog: 待ちの間の PUBLISH_DONE でもフル catalog があれば成功して 1 回通知する", async () => {
   const { subscriber, errors, catalogs } = createTestSubscriber({ video: {} });
   const control = subscriber as unknown as SubscriberCatalogControl;
-  const { session, liveObject, liveEnd } = createCatalogTestSession({});
+  const { session, liveObject, liveEnd } = createCatalogTestSession({
+    subscribeLargestLocation: { group: 0n, object: 0n },
+  });
   control.session = session;
   control.currentState = "subscribing";
 
@@ -417,6 +411,9 @@ test("subscribeCatalog: 待ちの間の PUBLISH_DONE でもフル catalog があ
     reasonPhrase: "bad track",
   });
   await pending;
+  // 待ちの resolve はドレインの適用中に起きるため、end の事後処理 (PUBLISH_DONE の
+  // 通知) が続く microtask を 1 回進めてから観測する
+  await sleep(0);
 
   // バッファ済みのフル catalog をドレインして起動を続けること
   assert.isNotNull(subscriber.catalog);
@@ -426,7 +423,7 @@ test("subscribeCatalog: 待ちの間の PUBLISH_DONE でもフル catalog があ
   assert.equal(errors[0]?.message, "PUBLISH_DONE with status 0x12: bad track");
   // タイマーが残らないこと
   assert.isNull(control.catalogResolve);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.isFalse(control.catalogReceiveFailed);
 });
 
@@ -450,10 +447,6 @@ test("subscribeCatalog: 決着後の PUBLISH_DONE は通知だけを行い待ち
         largestLocation: null,
         unsubscribe: async () => {},
       } as unknown as Subscriber;
-    },
-    // FETCH を失敗させ、FETCH フェーズを終わらせる
-    fetch: async () => {
-      throw new Error("fetch に失敗した");
     },
     close: async () => {},
   } as unknown as Session;

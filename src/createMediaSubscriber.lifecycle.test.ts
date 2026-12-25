@@ -120,9 +120,8 @@ function fillStopRuntimeState(control: SubscriberLifecycleControl): void {
   control.videoTrackInfo = { name: "video", packaging: "loc", isLive: true };
   control.catalogResolve = () => {};
   control.catalogReject = () => {};
-  control.catalogFetchInProgress = true;
+  control.catalogFillInProgress = true;
   control.pendingCatalogObjects = [makeIdentifiedObject(0n, 0x01)];
-  control.catalogFetchLastLocation = { group: 1n, object: 0n };
   // 解放で clearTimeout されるタイマー (取り残しを検出できるようにする)
   control.catalogTimer = setTimeout(() => {}, 1000);
   control.catalogReceiveFailed = true;
@@ -273,9 +272,8 @@ test("stop: 全参照を解放し unsubscribe と close を 1 回ずつ呼ぶ", 
   assert.isNull(control.videoTrackInfo);
   assert.isNull(control.catalogResolve);
   assert.isNull(control.catalogReject);
-  assert.isFalse(control.catalogFetchInProgress);
+  assert.isFalse(control.catalogFillInProgress);
   assert.equal(control.pendingCatalogObjects.length, 0);
-  assert.isNull(control.catalogFetchLastLocation);
   assert.isNull(control.catalogTimer);
   assert.isFalse(control.catalogReceiveFailed);
   assert.isFalse(control.audioDecoderConfigured);
@@ -2383,7 +2381,7 @@ test("start: subscribing 中にピア起点の close が届いたら closed を�
  * 完了条件: 接続の await 中に close() が先行した場合、接続で受け取った session を
  * その場で閉じて this.session に代入しない。代入すると state は既に "closed" で
  * close() も早期 return するため、閉じる経路が残らない。
- * あわせて、購読 (SUBSCRIBE / FETCH) もカタログ通知 (onCatalog) もリソース作成
+ * あわせて、購読 (SUBSCRIBE) もカタログ通知 (onCatalog) もリソース作成
  * (出力 MediaStream / AudioContext / デコーダ) も行わない。
  *
  * WebTransport は node に無いため、接続の境界 (openSession) だけを置き換えて完了を
@@ -2453,12 +2451,13 @@ test("start: 接続の await 中に close したら受け取った session を�
 });
 
 /**
- * 完了条件: カタログの SUBSCRIBE の await 中に解放が先行した場合、FETCH を発行せず
- * カタログの受信待ちもしない。確立した購読は start の失敗時の巻き戻しが解除する。
+ * 完了条件: カタログの SUBSCRIBE の await 中に解放が先行した場合、カタログの受信待ちも
+ * fill の待ちも作らず、明示 FETCH を発行しない。確立した購読は start の失敗時の巻き戻しが
+ * 解除する。
  *
  * 接続の境界 (openSession) を置き換え、購読要求の解決をテストが決める。
  */
-test("start: カタログの購読確立中に close したら FETCH も受信待ちもしない", async () => {
+test("start: カタログの購読確立中に close したら受信待ちも fill の待ちもしない", async () => {
   const { subscriber, errors, catalogs, closeCount } = createTestSubscriber({ video: {} });
   const control = subscriber as unknown as SubscriberLifecycleControl & SubscriberConnectControl;
   const sessionCalls: string[] = [];
@@ -2469,10 +2468,6 @@ test("start: カタログの購読確立中に close したら FETCH も受信�
         new Promise<Subscriber>((resolve) => {
           completeSubscribe = resolve;
         }),
-      fetch: async () => {
-        sessionCalls.push("fetch");
-        throw new Error("fetch を呼んではいけない");
-      },
       close: async () => {
         sessionCalls.push("session.close()");
       },
@@ -2492,7 +2487,7 @@ test("start: カタログの購読確立中に close したら FETCH も受信�
   await subscriber.close();
   assert.equal(subscriber.state, "closed");
 
-  // 購読が確立したら、解放の検査で中止し FETCH も受信待ちも行わないこと
+  // 購読が確立したら、解放の検査で中止し受信待ちも fill の待ちも行わないこと
   let unsubscribes = 0;
   completeSubscribe(
     createRecordingSubscriber(() => {
@@ -2722,59 +2717,50 @@ test("start: 購読の REQUEST_ERROR は RequestError として届く", async ()
 });
 
 /**
- * 完了条件: close は stop と同じ解放を行う。解放中に保留中の FETCH が終了しても、
+ * 完了条件: close は stop と同じ解放を行う。解放中に fill fetch stream が終了しても、
  * バッファした live オブジェクトのドレインで onCatalog が発火したり catalog 待ちが
  * resolve したりしない。
  *
- * FETCH フェーズ中に届いた full catalog は pendingCatalogObjects にバッファされる。
- * 解放の session close は保留中の FETCH を reject し、その終了処理
- * (finishCatalogFetchPhase) がバッファをドレインするため、解放がフェーズ状態を
- * 先に落としていないと、解放中の onCatalog 発火と catalog 待ちの resolve が起きる。
+ * fill の完了を待つ間に届いた full catalog は pendingCatalogObjects にバッファされる。
+ * 解放の session close は保留中の fill fetch stream を終了させ、fillEnd がバッファを
+ * ドレインするため、解放が fill の待ち受け状態を先に落としていないと、解放中の
+ * onCatalog 発火と catalog 待ちの resolve が起きる。
  */
-test("close: 解放中に FETCH が終了してもバッファした live オブジェクトを適用しない", async () => {
+test("close: 解放中に fill が終了してもバッファした live オブジェクトを適用しない", async () => {
   const { subscriber, catalogs } = createTestSubscriber({ video: {} });
   const control = subscriber as unknown as SubscriberCatalogControl;
-  let rejectFetch: ((error: Error) => void) | null = null;
   // 捕捉したコールバックを null 許容の let で持つと型の絞り込みで呼べなくなるため、
   // 呼び出し可能な初期値 (何もしない) を持たせる
   let liveObject: (obj: MoqtObject) => void = () => {};
-  let notifyFetchStarted: () => void = () => {};
-  const fetchStarted = new Promise<void>((resolve) => {
-    notifyFetchStarted = resolve;
-  });
+  let notifyFillEnd: () => void = () => {};
   control.session = {
     subscribe: async (...args: Parameters<Session["subscribe"]>) => {
       liveObject = args[2].object;
+      notifyFillEnd = () => args[2].fillEnd?.(0n);
       // SUBSCRIBE_OK の LARGEST_OBJECT だけを持つ最小の Subscriber
       return { largestLocation: { group: 1n, object: 0n } } as Subscriber;
     },
-    fetch: () => {
-      // 解放まで終わらない FETCH (実セッションと同じく close で reject される)
-      notifyFetchStarted();
-      return new Promise<never>((_resolve, reject) => {
-        rejectFetch = reject;
-      });
-    },
-    // 実セッションでは close が保留中の FETCH を reject する
+    // 実セッションでは close が保留中の fill fetch stream を終了させる
     close: async () => {
-      rejectFetch?.(new Error("session closed"));
+      notifyFillEnd();
     },
   } as unknown as Session;
   control.currentState = "subscribing";
 
   const catalogPromise = control.subscribeCatalog(control.sessionGeneration, 60_000);
-  // FETCH が呼ばれるまで待つ (fetch の登録は subscribe の解決後に行われる)
-  await fetchStarted;
-  // FETCH フェーズ中に届いた live の full catalog はバッファされる
+  // 購読の確立と fill の待ち受け状態の準備を待つ
+  await sleep(0);
+  // fill の完了待ちの間に届いた live の full catalog はバッファされる
   liveObject({ ...makeCatalogObject(0n, 0n), payload: encodeCatalog(makeVideoCatalog()) });
   assert.equal(control.pendingCatalogObjects.length, 1);
 
   await subscriber.close();
 
-  // 解放中に FETCH が reject しても、バッファした live オブジェクトを適用しないこと
+  // 解放中に fill が終了しても、バッファした live オブジェクトを適用しないこと
   assert.equal(catalogs.length, 0);
   assert.isNull(control.catalogResolve);
   assert.equal(control.pendingCatalogObjects.length, 0);
+  assert.isFalse(control.catalogFillInProgress);
   assert.equal(subscriber.state, "closed");
   // catalog 待ちは resolve せず、解放による打ち切りで終わること
   const thrown = await captureThrown(catalogPromise);
@@ -3558,7 +3544,7 @@ test("subscribeMediaTracks: 映像の初期 configure 適用中に解放が先�
  *
  * カタログ待ちは解放で reject されるため、解放が先行したことを受信の await の直後で
  * 判定できるのは「待ちが解決済みで、await の再開前に解放が入った」場合だけである。
- * FETCH を失敗させて live のフルカタログで待ちを解決し、その直後に close() を呼ぶ。
+ * 購読で届いたフルカタログで待ちを解決し、その直後に close() を呼ぶ。
  */
 test("subscribeCatalog: カタログの受信 await の解決直後に解放が先行したら中止する", async () => {
   const { subscriber, catalogs } = createTestSubscriber({ video: {} });
@@ -3575,10 +3561,6 @@ test("subscribeCatalog: カタログの受信 await の解決直後に解放が�
           unsubscribeCount++;
         },
       }) as unknown as Subscriber,
-    // FETCH を失敗させ、FETCH フェーズを終わらせる (live のバッファをドレインさせる)
-    fetch: async () => {
-      throw new Error("fetch に失敗した");
-    },
     close: async () => {},
   } as unknown as Session;
   control.currentState = "subscribing";

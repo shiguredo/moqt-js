@@ -13,17 +13,9 @@ moqt-js からの入口のみを示す。
 
 ## draft-23 前提
 
-MSF-02 §5 は catalog の取得に SUBSCRIBE + Joining FETCH (offset = 0) を MUST としているが、Joining FETCH は MOQT transport draft-20 で削除され、draft-23 には存在しない (draft-ietf-moq-transport-23 §A.4)。moqt-js は draft-23 を前提とするため、この要件は draft-23 §3.4 の fill fetch stream (`FILL_PARAMETERS` §9.19.15) として解釈する。catalog の取得は 1 つの SUBSCRIBE で行い、`FILL_PARAMETERS` (Location Filter None) による fill fetch を要求する。購読の Location Filter は Next Object (0x05) であり、Largest Object までの Object が fill fetch stream で、それ以降が live で届く。
+MSF-02 §5 は catalog の取得に SUBSCRIBE + Joining FETCH (offset = 0) を MUST としているが、Joining FETCH は draft-ietf-moq-transport-23 §A.4 で fill fetch stream に置き換えられ、Joining variant が削除された (Since draft-ietf-moq-transport-19 の変更)。MSF-02 §5 の Joining FETCH は draft-23 に存在しないという不整合があるため、moqt-js は draft-23 §3.4 の fill fetch stream (`FILL_PARAMETERS` §9.19.15) として解釈する。catalog の取得は 1 つの SUBSCRIBE で行い、`FILL_PARAMETERS` の Location Filter には Relative Start (0x01) の `StartGroup=1` を載せる。これは §3.5 の「現在の Group で join する」パターンであり、§9.19.9 のとおり fill の開始位置が現行 Group の先頭 Object になる。購読の Location Filter は Next Object (0x05) であり、現行 Group の先頭から Largest Object までが fill fetch stream で、それ以降が live で届く (重複しない)。catalog の fill は `video.initialFill` の有無にかかわらず要求する。
 
-`FILL_PARAMETERS` を解釈しない relay では fill fetch stream が開かれないため、猶予 (`CATALOG_FILL_GRACE_MS`、既定 3 秒) の間に catalog が届かなければ、従来の FETCH (絶対開始の Location Filter、`catalogFetchFilter`) にフォールバックする。
-
-### catalog 取得の現行方式
-
-transport は `FILL_PARAMETERS` (§3.4 / §9.19.15) を購読に載せられる。一方、moqt-js の catalog 取得は
-SUBSCRIBE (Next Object) + FETCH (絶対開始) の 2 リクエストで実装されており、fill fetch に置き換えて
-いない。理由は、catalog の購読開始と履歴取得を別々の応答として扱う方が状態管理が単純であり、
-2 リクエストでも Joining FETCH の「catalog 全体を取得してから live を購読する」意味論を満たせるためで
-ある。fill fetch への移行は未着手であり、必要になった時点で別 issue とする。
+catalog の取得には fill fetch だけを使い、明示 FETCH は送らない。fill fetch stream で届いた Object と購読で届いた Object は別ストリームで到着順を保証されないため、購読で届いた Object は fill が完了するまでバッファし、fill の Object を適用してから到着順に適用する。fill の完了は FIN (`fillEnd`) か reset (`fillError`) で通知され、どちらも購読を止めない (§3.4.1)。§3.4.1 は reset / cancel を購読に波及させず、明示 FETCH へのフォールバックを要求しないため、fill の失敗・終了後も fill fetch のみを使い、バッファした live をドレインする。LARGEST_OBJECT が無い場合は fill fetch stream が開かれないため、購読で届いた catalog で解決する。受信タイムアウトまでに完全な catalog が届かなければ `start()` は失敗する。
 
 ## log / metrics の payload 契約
 
@@ -40,7 +32,7 @@ MSF 本文 §9.1 / §10.1 は log / metrics の payload 形式を companion draf
 - 高レベル: [`createMediaPublisher`](HIGH_LEVEL_API.md) / [`createMediaSubscriber`](HIGH_LEVEL_API.md)
 - URI fragment の `cat`（Base64 でエンコードされた C4M トークン）を `SETUP` の `AUTHORIZATION TOKEN` として送る: [`connect()`](LOW_LEVEL_API.md)（`src/msf/c4mAuthorization.ts`）
 - msf fragment の track-identifier（MSF namespace-name）を解析して Track Namespace、Track Name、parameter を取り出す（draft-ietf-moq-msf-02 §11.1）: `parseMsfFragmentValue` / `MsfFragmentValue`（`src/msf/fragment.ts`）
-- `SETUP` に載せたトークンを、catalog の `SUBSCRIBE` / `FETCH` と `authInfo` を持つトラックの `SUBSCRIBE` / `REQUEST_UPDATE` へ付与する（draft-ietf-moq-msf-02 §11.5.3）: [`createMediaSubscriber`](HIGH_LEVEL_API.md)
+- `SETUP` に載せたトークンを、catalog の `SUBSCRIBE` と `authInfo` を持つトラックの `SUBSCRIBE` / `REQUEST_UPDATE` へ付与する（draft-ietf-moq-msf-02 §11.5.3）: [`createMediaSubscriber`](HIGH_LEVEL_API.md)（catalog の fill fetch stream は購読の認可を継承する）
 - `SETUP` に載せたトークンを `PUBLISH` / `PUBLISH_NAMESPACE` へ付与する（draft-ietf-moq-msf-02 §11.5.3）: [`createMediaPublisher`](HIGH_LEVEL_API.md) / [`connect()`](LOW_LEVEL_API.md)
 - Catalog（主要エントリポイント）: `encodeCatalog` / `encodeCatalogDelta` / `decodeCatalogMessage` / `applyCatalogDelta` / `createCatalog` / `createCompleteCatalog` / `MSF_VERSION` / `CATALOG_TRACK_NAME`（`src/msf/`）
 - Authorization Info（§5.2.42）: `catalogAuthInfoForSetupToken` が、SETUP の Authorization Token が C4M のトークン (CAT) のときに track に載せる `authInfo` (`{"cat": "%cat%"}`) を返す（`src/msf/authInfo.ts`）

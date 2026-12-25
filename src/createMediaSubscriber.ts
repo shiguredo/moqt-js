@@ -17,7 +17,6 @@ import {
   type CmsfCatalogTrack,
 } from "./cmsf";
 import {
-  CATALOG_FILL_GRACE_MS,
   CatalogSubscription,
   type CatalogSubscriptionState,
 } from "./mediaSubscriber/catalogSubscription";
@@ -308,35 +307,11 @@ type ProcessCatalogPayloadResult =
   | { kind: "error"; catalog: MediaSubscriberCatalog | null; error: Error };
 
 /**
- * FETCH フェーズ終了時に live バッファから適用すべきオブジェクトを抽出する
+ * 明示 FETCH で既存 catalog を取得するときの開始位置を決める
  *
- * SUBSCRIBE (Next Object (Location Filter Type 0x05)) と FETCH (常に載せる絶対開始の
- * Location Filter) は独立して評価されるため、
- * 両リクエストの処理時刻の間に publish された Catalog オブジェクトは live と
- * FETCH の両方で届く (draft-ietf-moq-transport-23 §3.3.1。Fetch は Largest Object の
- * Group の先頭から Largest Object まで、Next Object 購読は Largest の次から始まるため、
- * 処理時刻のずれだけ範囲が重なる)。FETCH で配信済みの最大 Location 以下の
- * オブジェクトは適用済みのため除去する (delta の再適用は非冪等であり、add の
- * 二重適用はトラックの重複追加になり catalog が破損し得る)。
- *
- * @param pending live SUBSCRIBE でバッファされたオブジェクト
- * @param lastFetchedLocation FETCH で配信された最大 Location
- * @returns 適用対象となるオブジェクト
- */
-export function filterPendingCatalogObjects(
-  pending: MoqtObject[],
-  lastFetchedLocation: Location,
-): MoqtObject[] {
-  // Location 順序は §8.2 の定義に従う (compareLocations)。
-  // FETCH で配信済み (lastFetchedLocation 以下) のものだけを除外する。
-  return pending.filter(
-    (obj) =>
-      compareLocations({ group: obj.groupId, object: obj.objectId }, lastFetchedLocation) > 0,
-  );
-}
-
-/**
- * 既存 catalog を FETCH するときの開始位置を決める
+ * 高レベル API (`createMediaSubscriber`) の catalog 取得は SUBSCRIBE の fill fetch を
+ * 使うため、この関数は使わない。明示 FETCH で catalog を取得する経路 (devtools) と、
+ * 低レベル API の利用者が FETCH の開始位置を合わせるとき向けの helper である。
  *
  * catalog track は Group の先頭 Object (Object ID 0) が独立した catalog を持つ
  * (draft-ietf-moq-msf-02 §5)。したがって最新 Group の先頭から要求すれば完全な
@@ -762,17 +737,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   // Catalog 受信待ちを await しているか。解放で打ち切るのは await が付いた
   // 待ちだけであり (await が付く前の reject には受け手が無い)、その判定に使う
   private catalogWaiting = false;
-  // Catalog FETCH フェーズ中フラグと live SUBSCRIBE バッファ
-  private catalogFetchInProgress = false;
+  // fill の完了を待って購読の catalog オブジェクトをバッファしているかとそのバッファ
+  private catalogFillInProgress = false;
   private pendingCatalogObjects: MoqtObject[] = [];
-  // Catalog FETCH で配信された最大 Location (live バッファドレイン時の重複除去用)
-  private catalogFetchLastLocation: Location | null = null;
   // Catalog 受信タイムアウトのタイマー (解除用に保持する)
   private catalogTimer: ReturnType<typeof setTimeout> | null = null;
-  // fill fetch の応答を待つ猶予タイマー (解除用に保持する)
-  private catalogFillGraceTimer: ReturnType<typeof setTimeout> | null = null;
-  // fill fetch の猶予 (ミリ秒)。テストが短縮できるようフィールドにする
-  private catalogFillGraceMs = CATALOG_FILL_GRACE_MS;
   // Catalog 受信失敗済みか。失敗後の遅延オブジェクトを無害化するためのガード
   private catalogReceiveFailed = false;
 
@@ -1005,10 +974,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
           this.catalogWaiting = value;
         },
       },
-      catalogFetchInProgress: {
-        get: () => this.catalogFetchInProgress,
+      catalogFillInProgress: {
+        get: () => this.catalogFillInProgress,
         set: (value) => {
-          this.catalogFetchInProgress = value;
+          this.catalogFillInProgress = value;
         },
       },
       pendingCatalogObjects: {
@@ -1017,22 +986,10 @@ export class MediaSubscriberImpl implements MediaSubscriber {
           this.pendingCatalogObjects = value;
         },
       },
-      catalogFetchLastLocation: {
-        get: () => this.catalogFetchLastLocation,
-        set: (value) => {
-          this.catalogFetchLastLocation = value;
-        },
-      },
       catalogTimer: {
         get: () => this.catalogTimer,
         set: (value) => {
           this.catalogTimer = value;
-        },
-      },
-      catalogFillGraceTimer: {
-        get: () => this.catalogFillGraceTimer,
-        set: (value) => {
-          this.catalogFillGraceTimer = value;
         },
       },
       catalogReceiveFailed: {
@@ -1097,7 +1054,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       state: catalogState,
       options: this.options,
       rendezvousTimeout: this.rendezvousTimeout,
-      fillGraceMs: () => this.catalogFillGraceMs,
       session: () => this.session,
       reportError: (error) => this.callbacks.onError?.(error),
       reportGoaway: (newSessionUri) => this.notifyGoaway(newSessionUri),
@@ -1105,12 +1061,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       resolvePublishDoneError: (publishDone) => resolvePublishDoneError(publishDone),
       assertStartNotDisposed: (startGeneration) => this.assertStartNotDisposed(startGeneration),
       applyTargetLatencyMs: (latencyMs) => this.playout.setTargetLatencyMs(latencyMs),
-      applyObject: (obj) => {
-        // 圧縮 payload の展開は非同期のため、Promise を捨てずに保持する
-        void this.handleCatalogObject(obj);
-      },
-      filterPendingObjects: filterPendingCatalogObjects,
-      fetchFilter: catalogFetchFilter,
+      // 圧縮 payload の展開は非同期のため、完了を待てるよう Promise を返す
+      applyObject: (obj) => this.handleCatalogObject(obj),
     });
   }
 
@@ -1754,9 +1706,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * あっても切り離し済みの段階はやり直されない (切り離し済みの参照に対する破棄は
    * 行わない)。呼び直しが進めるのは、失敗した段階より後の段階と終端遷移である。
    * 初期値に戻す実行時状態は receivedCatalog / audioTrackInfo / videoTrackInfo /
-   * catalogResolve / catalogReject / catalogWaiting / catalogFetchInProgress /
-   * pendingCatalogObjects / catalogFetchLastLocation / catalogTimer /
-   * catalogReceiveFailed / audioDecoderConfigured / videoDecoderConfigured /
+   * catalogResolve / catalogReject / catalogWaiting / catalogFillInProgress /
+   * pendingCatalogObjects / catalogTimer / catalogReceiveFailed /
+   * audioDecoderConfigured / videoDecoderConfigured /
    * lastAppliedVideoConfig / lastAppliedAudioConfig / audioInitialConfigPending /
    * videoInitialConfigPending / videoGroupGateTimer / videoDecodeOrder /
    * audioWallClockSeen / videoWallClockSeen /
@@ -1806,15 +1758,15 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     const session = this.session;
     this.session = null;
 
-    // Catalog の受信経路を await より前に止める。session の close は保留中の FETCH を
-    // reject し、その終了処理 (finishCatalogFetchPhase) がバッファ済みの live
-    // オブジェクトをドレインする。フルカタログが揃っていれば解放中に onCatalog が
-    // 発火し、catalog 待ちも resolve してしまう。ドレインは catalogFetchInProgress で
-    // 止まり (フェーズ終了の早期 return)、遅れて届く live / FETCH のオブジェクトは
-    // catalogReceiveFailed で捨てられる。受信タイムアウトも解除し、解放の途中で
-    // タイムアウトの reject が先に届かないようにする。catalogReceiveFailed だけは
-    // 解放中の遅延オブジェクトを捨てるラッチとして true にし、後段の初期化節で戻す
-    this.catalogSubscription.resetCatalogFetchPhase();
+    // Catalog の受信経路を await より前に止める。session の close は保留中の fill fetch
+    // stream を終了させ、fillEnd / fillError がバッファ済みの live オブジェクトを
+    // ドレインする。フルカタログが揃っていれば解放中に onCatalog が発火し、catalog 待ちも
+    // resolve してしまう。fill の待ち受け状態を落としてバッファを捨て、遅れて届く
+    // live / fill のオブジェクトは catalogReceiveFailed で捨てる。受信タイムアウトも
+    // 解除し、解放の途中でタイムアウトの reject が先に届かないようにする。
+    // catalogReceiveFailed だけは解放中の遅延オブジェクトを捨てるラッチとして true にし、
+    // 後段の初期化節で戻す
+    this.catalogSubscription.resetCatalogFillPhase();
     this.catalogSubscription.clearCatalogTimer();
     this.catalogReceiveFailed = true;
 
@@ -2805,7 +2757,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         priorObjectIdGap: priorObjectIdGapOf(object.properties),
       };
       if (object.fillDelivered) {
-        // 補完の順序は FETCH 側で確定済み。履歴の実在する連続位置だけをライブへ引き継ぐ。
+        // 補完の順序は fill 側で確定済み。履歴の実在する連続位置だけをライブへ引き継ぐ。
         orderer.observeFill(received, metadata);
         this.handleVideoObject(object);
       } else {
@@ -3211,9 +3163,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * Catalog オブジェクトを処理する
    *
    * 受信失敗後の遅延オブジェクトは無害化のため破棄する
-   * (FETCH / live のコールバック登録に解除手段がないため。
-   * FETCH 側の明示ガードは Location 記録の抑止を担い、
-   * こちらは catalog 更新と onCatalog 発火の抑止を担う)。
+   * (fill / live のコールバック登録に解除手段がないため。
+   * こちらが catalog 更新と onCatalog 発火の抑止を担う)。
    */
   private handleCatalogObject(obj: MoqtObject): Promise<void> {
     // §12.1: GZIP の展開は非同期である。catalog の Object は順序に意味があるため、
@@ -3282,7 +3233,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       return;
     }
     // §5: すべての catalog object は Subgroup 0 に載せる MUST。Subgroup を解決できない
-    // (FETCH 由来など) 場合は判定しない
+    // (fill 由来など) 場合は判定しない
     if (obj.subgroupId !== undefined && obj.subgroupId !== 0n) {
       this.callbacks.onError?.(
         new Error(

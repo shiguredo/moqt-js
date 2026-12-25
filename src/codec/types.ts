@@ -356,6 +356,7 @@ export interface VideoSubscribeOptions {
   /**
    * relay にある現行 Group の先頭から映像を補完し、購読開始後の映像から表示する。
    * 既定は false。キャッシュが足りないときはライブのキーフレームを待つ。
+   * catalog の取得はこの設定にかかわらず SUBSCRIBE の fill fetch で行う。
    */
   initialFill?: boolean;
   trackName?: string;
@@ -544,7 +545,8 @@ export interface MediaSubscriberOptions {
   // SETUP では Alias Type DELETE (0x0) / USE_ALIAS (0x2) は仕様上禁止 (Section 9.1.4)
   // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは SUBSCRIBE / FETCH へも
   // MUST 付与する。省略した場合、MOQT URI の msf fragment の c4m を SETUP に載せ、
-  // catalog の SUBSCRIBE / FETCH と authInfo を持つ track の SUBSCRIBE にも付与する。
+  // catalog の SUBSCRIBE と authInfo を持つ track の SUBSCRIBE にも付与する
+  // (catalog の fill fetch stream は購読の認可を継承する)。
   // getAuthorizationToken を指定した場合はそちらが優先される。
   authorizationToken?: import("../message").AuthorizationToken;
   // draft-ietf-moq-msf-02 §11.5.2: トークン取得は仕様の対象外のためコールバックで注入する。

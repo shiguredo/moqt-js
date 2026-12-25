@@ -105,8 +105,9 @@ draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラ
 `AUTHORIZATION TOKEN` パラメータを受け付けるすべての制御メッセージへ MUST 付与する
 (`SETUP` に載せていても免除されない)。高レベル API はこれを使って次を送る。
 
-- `createMediaSubscriber` は catalog の `SUBSCRIBE` と `FETCH` にこのトークンを付与する
-  (catalog 自身の `authInfo` は catalog を受信するまで分からないため、常に付与する)
+- `createMediaSubscriber` は catalog の `SUBSCRIBE` にこのトークンを付与する
+  (catalog 自身の `authInfo` は catalog を受信するまで分からないため、常に付与する。
+  fill fetch stream は購読の認可を継承するため、fill 用の別リクエストは送らない)
 - `createMediaSubscriber` は catalog が `authInfo` を持つと示したトラックの `SUBSCRIBE` に
   このトークンを付与する。`MediaSubscriberOptions.getAuthorizationToken` を指定した場合は
   そちらが優先される
@@ -649,7 +650,7 @@ Safari 系の `WebTransport` では `writer.close()` が resolve しない場合
 `REQUEST_ERROR` (`DOES_NOT_EXIST`) を返す MUST。0 より大きい場合は relay は期限まで
 publisher を待つ SHOULD であり、期限切れでは `TIMEOUT` を返す SHOULD (relay は要求より
 短い時間で `TIMEOUT` を返し得る MAY)。0 を指定した場合も 0 のパラメータを載せる。この値は
-`SUBSCRIBE` のみに意味を持ち、catalog 取得の `FETCH` には載せない。`REQUEST_ERROR` は
+`SUBSCRIBE` のみに意味を持つ。`REQUEST_ERROR` は
 `RequestError` で reject され、`code` と Retry Interval (§9.4.1) の生値である
 `retryInterval` (「ミリ秒 + 1」、0 は「そのままでは再試行しない」) を読める。
 
@@ -683,7 +684,7 @@ paused を解除する `REQUEST_UPDATE` に `FILL_PARAMETERS` を載せる。
 
 ### `fetch()` の流れ
 
-`Session.fetch()` は `FETCH` を新しい双方向ストリームで送り、成功応答 (`REQUEST_OK`) を待つ。取得範囲は `FetchOptions.filter` の Location Filter として `LOCATION_FILTER` パラメータで送る。省略時はフィルタなし ({0, 0} から Largest Object まで) を要求する。省略は仕様上は有効だが、実リレーでは応答が返らないことがあるため、catalog の取得では `catalogFetchFilter` が返す絶対開始の Location Filter を常に載せる。
+`Session.fetch()` は `FETCH` を新しい双方向ストリームで送り、成功応答 (`REQUEST_OK`) を待つ。取得範囲は `FetchOptions.filter` の Location Filter として `LOCATION_FILTER` パラメータで送る。省略時はフィルタなし ({0, 0} から Largest Object まで) を要求する。省略は仕様上は有効だが、実リレーでは応答が返らないことがあるため、catalog を明示 FETCH で取得する場合 (devtools など) は `catalogFetchFilter` が返す絶対開始の Location Filter を常に載せる。
 
 相対指定 (Type 0x01) は §3.2 が FETCH での相対 Location Filter を `INVALID_RANGE` と定める。Next Object (Type 0x05) も Largest Object + 1 を指して既存 Object の範囲にならない。どちらも送信前に `InvalidFilterError` で拒否する。同一 Group で End Object が Start Object より小さい空範囲も拒否する。この制約は SUBSCRIBE や fill の Location Filter には適用しない。
 
@@ -698,7 +699,7 @@ paused を解除する `REQUEST_UPDATE` に `FILL_PARAMETERS` を載せる。
 
 成功時は `FetcherImpl` に `endLocation` と `trackProperties` を保存する。`endOfTrack` は FETCH 応答では変更せず `false` のままとする。FETCH データストリームの End of Track indicator (0x81) を受信したときだけ `true` になり、単なる FIN では変わらない。`Fetcher.cancel()` も subscription と同様に双方向ストリームを close して終了する。
 
-Joining FETCH は draft-20 で削除された (draft-ietf-moq-transport-23 §A.4)。draft-23 では `FILL_PARAMETERS` (§9.19.15) を持つ SUBSCRIBE が fill fetch stream (§3.4) を開かせる形が正式な置換であり、MSF の catalog 取得 (draft-ietf-moq-msf-02 §5 の Joining FETCH (offset = 0)) も draft-23 前提ではこの fill fetch として解釈する。高レベル API の catalog 取得 (`createMediaSubscriber`) は、Next Object (Location Filter Type 0x05) の購読に FILL_PARAMETERS (Location Filter None) を載せ、1 つの SUBSCRIBE で fill と live の両方を受ける。FILL_PARAMETERS を解釈しない relay では fill fetch stream が開かれず catalog が届かないため、猶予 (`CATALOG_FILL_GRACE_MS`) の後に従来の FETCH (`catalogFetchFilter` が返す絶対開始の Location Filter) へフォールバックする。
+Joining FETCH は draft-ietf-moq-transport-23 §A.4 で fill fetch stream に置き換えられ、Joining variant が削除された (Since draft-ietf-moq-transport-19 の変更)。MSF-02 §5 は Joining FETCH (offset = 0) を MUST とするが draft-23 に Joining FETCH は存在しないという不整合があるため、draft-23 では `FILL_PARAMETERS` (§9.19.15) を持つ SUBSCRIBE が fill fetch stream (§3.4) を開かせる形を正式な置換とし、catalog 取得も draft-23 前提ではこの fill fetch として解釈する。高レベル API の catalog 取得 (`createMediaSubscriber`) は、Next Object (Location Filter Type 0x05) の購読に FILL_PARAMETERS の Location Filter Relative Start (0x01) の `StartGroup=1` を載せ、1 つの SUBSCRIBE で現行 Group の先頭から Largest Object までの fill と live の両方を受ける (§3.5 / §9.19.9)。catalog の取得には fill fetch だけを使い、明示 FETCH は送らない。catalog の fill は `video.initialFill` の有無にかかわらず要求する。fill fetch stream で届いた Object と購読で届いた Object は別ストリームで到着順を保証されないため、購読で届いた Object は fill が完了するまでバッファし、fill の Object を適用してから到着順に適用する。fill の失敗 (`fillError`、§3.4.1) と FIN (`fillEnd`) は購読を止めず、バッファした live の適用へ進める。§3.4.1 は reset / cancel を購読に波及させず、明示 FETCH へのフォールバックを要求しないため、fill fetch のみを使う。LARGEST_OBJECT が無い場合は fill fetch stream が開かれないため、購読で届いた catalog で解決する。受信タイムアウトまでに完全な catalog が届かなければ失敗する。
 
 成功応答 (`REQUEST_OK`。`FETCH_OK` は別名) が返る前にデータストリームが先着する可能性があるため、受信側は `waitForFetcher()` で待機する。
 

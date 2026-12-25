@@ -12,9 +12,9 @@ import {
 // moqt-devtools の publisher が配信しているトラックを、ライブラリの購読者が購読できるかを
 // 実リレーで確かめる。
 //
-// ライブラリは catalog を SUBSCRIBE (Next Object) と FETCH の 2 経路で取得し、FETCH の
-// 要求範囲は SUBSCRIBE_OK の LARGEST_OBJECT から決める。この 2 経路を含む catalog の取得は
-// 合成ストリームの単体テストでは実ワイヤの作り (範囲の返し方、応答の届き方) まで再現できない。
+// ライブラリは catalog を SUBSCRIBE の fill fetch (Next Object の購読 + FILL_PARAMETERS) で
+// 取得する。この catalog の取得は合成ストリームの単体テストでは実ワイヤの作り (範囲の返し方、
+// fill fetch stream の届き方) まで再現できない。
 // publisher が別実装 (moqt-devtools) である組み合わせも含めて、catalog が届いて購読が
 // 始まることを実ワイヤで確かめる (どちらの経路で届いたかまでは判定しない)。
 //

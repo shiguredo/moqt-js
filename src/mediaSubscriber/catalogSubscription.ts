@@ -1,7 +1,7 @@
 /**
  * Catalog 購読フェーズ
  *
- * `MediaSubscriberImpl` から切り出した、catalog トラックの SUBSCRIBE / FETCH と、
+ * `MediaSubscriberImpl` から切り出した、catalog トラックの SUBSCRIBE (fill fetch) と、
  * 受信した catalog からのトラック解決を受け持つ。受信タイムアウトの起点は
  * SUBSCRIBE_OK の後であり、エラー通知と解決の順序は `MediaSubscriberImpl` に置いていた
  * ときと同じである。
@@ -24,10 +24,9 @@ import type {
   MediaSubscriberTrack,
 } from "../codec/types";
 import type { MoqtObject } from "../dataStream";
-import type { AuthorizationToken, Location, LocationFilter } from "../message";
+import type { AuthorizationToken } from "../message";
 import { CATALOG_TRACK_NAME, getAudioTracks, getVideoTracks } from "../msf";
 import { effectiveTargetLatencyMs, resolveSharedTargetLatencyMs } from "../msf/tracks";
-import { compareLocations } from "../session/params";
 import type { PublishDoneInfo, Session } from "../session";
 import type { Subscriber } from "../subscriber";
 
@@ -38,14 +37,6 @@ import type { Subscriber } from "../subscriber";
  * SUBSCRIBE_OK を保留する間は進めない)。
  */
 const CATALOG_RECEIVE_TIMEOUT = 5000;
-
-/**
- * fill fetch の応答を待つ猶予 (ミリ秒)
- *
- * FILL_PARAMETERS を解釈しない relay では fill fetch stream が開かれず、catalog が届かない。
- * 猶予の間にフル catalog が届かなければ、従来の FETCH にフォールバックする。
- */
-export const CATALOG_FILL_GRACE_MS = 3000;
 
 /**
  * 値が Error ならそのまま throw する
@@ -79,16 +70,12 @@ export interface CatalogSubscriptionState {
   catalogReject: ((error: Error) => void) | null;
   /** Catalog 受信待ちを await しているか */
   catalogWaiting: boolean;
-  /** Catalog FETCH フェーズ中フラグ */
-  catalogFetchInProgress: boolean;
-  /** FETCH フェーズ中にバッファした live SUBSCRIBE のオブジェクト */
+  /** fill の完了を待って、購読で届いた catalog オブジェクトをバッファしているか */
+  catalogFillInProgress: boolean;
+  /** fill の完了を待つ間にバッファした、購読で届いた catalog オブジェクト */
   pendingCatalogObjects: MoqtObject[];
-  /** FETCH で配信された最大 Location (live バッファドレイン時の重複除去用) */
-  catalogFetchLastLocation: Location | null;
   /** Catalog 受信タイムアウトのタイマー (解除用に保持する) */
   catalogTimer: ReturnType<typeof setTimeout> | null;
-  /** fill fetch の猶予タイマー (解除用に保持する) */
-  catalogFillGraceTimer: ReturnType<typeof setTimeout> | null;
   /** Catalog 受信失敗済みか (失敗後の遅延オブジェクトを無害化するガード) */
   catalogReceiveFailed: boolean;
   /** Catalog から取得した音声トラック情報 */
@@ -110,8 +97,6 @@ interface CatalogSubscriptionDependencies {
   readonly options: Pick<MediaSubscriberOptions, "namespace" | "audio" | "video">;
   /** SUBSCRIBE に載せる RENDEZVOUS_TIMEOUT (ミリ秒、未指定は undefined) */
   readonly rendezvousTimeout: bigint | undefined;
-  /** fill fetch の応答を待つ猶予 (ミリ秒)。テストが差し替えられるよう関数で受ける */
-  readonly fillGraceMs: () => number;
   /** 接続済みの Session (未接続なら null) */
   readonly session: () => Session | null;
   /** 利用者の onError への通知。通知の例外は呼び出し元の経路へそのまま伝わる */
@@ -135,34 +120,56 @@ interface CatalogSubscriptionDependencies {
   readonly assertStartNotDisposed: (startGeneration: number) => void;
   /** 解決した targetLatency (エンコーダーからの総遅延の目標) を再生の入口へ渡す */
   readonly applyTargetLatencyMs: (latencyMs: number | null) => void;
-  /** 受信した catalog オブジェクトの適用 (MediaSubscriberImpl.handleCatalogObject) */
-  readonly applyObject: (obj: MoqtObject) => void;
-  /** live バッファから適用対象を選ぶ純関数 (`filterPendingCatalogObjects`) */
-  readonly filterPendingObjects: (
-    pending: MoqtObject[],
-    lastFetchedLocation: Location,
-  ) => MoqtObject[];
-  /** FETCH の開始位置を決める純関数 (`catalogFetchFilter`) */
-  readonly fetchFilter: (largestLocation: Location | null) => LocationFilter;
+  /**
+   * 受信した catalog オブジェクトの適用 (MediaSubscriberImpl.handleCatalogObject)
+   *
+   * 圧縮 payload の展開は非同期のため Promise を返す。呼び出し時点で無圧縮なら
+   * 同期に適用される。
+   */
+  readonly applyObject: (obj: MoqtObject) => Promise<void>;
 }
 
 /**
  * Catalog 購読フェーズの処理
  *
- * catalog トラックの購読 (live 更新) と FETCH (既存 catalog) を開始し、FETCH フェーズ
- * 中に届いた live オブジェクトをバッファして FETCH 終了後に到着順で適用する。フル
- * カタログが揃った時点で受信待ちを解決し、`extractTrackInfo` で要求メディアのトラックを
- * 解決する。
+ * catalog トラックの購読 (live 更新) を 1 回の SUBSCRIBE で開始し、fill fetch stream
+ * による既存 catalog の取得も同じ SUBSCRIBE で要求する。明示 FETCH は使わない。
+ * fill fetch stream で届いたオブジェクトと購読で届いたオブジェクトは別ストリームで
+ * あり到着順を保証されないため、購読で届いたオブジェクトは fill が完了するまで
+ * バッファし、fill のオブジェクトを適用してから到着順に適用する。フルカタログが
+ * 揃った時点で受信待ちを解決し、`extractTrackInfo` で要求メディアのトラックを解決する。
  *
  * 失敗時の契約: 受信タイムアウト後は `catalogReceiveFailed` を立てて以降のオブジェクトを
- * 破棄し、購読の失敗は `reportError` へ流す。FETCH の終了 (end / error / reject) と
- * 受信タイムアウトは同じ `finishCatalogFetchPhase` に集約し、バッファを捨てずにドレイン
- * してから判定する。解放が先行した場合は `resetCatalogFetchPhase` と `clearCatalogTimer`
- * で受信経路を止め、`MediaSubscriberImpl.disposeAllResources` が受信待ちを打ち切る。
+ * 破棄し、購読の失敗は `reportError` へ流す。受信タイムアウトとエラー status の
+ * PUBLISH_DONE は、バッファを捨てずにドレインしてから判定する。解放が先行した場合は
+ * `resetCatalogFillPhase` と `clearCatalogTimer` で受信経路を止め、
+ * `MediaSubscriberImpl.disposeAllResources` が受信待ちを打ち切る。
  */
 export class CatalogSubscription {
   private readonly deps: CatalogSubscriptionDependencies;
   private readonly state: CatalogSubscriptionState;
+  /**
+   * catalog オブジェクトの展開と適用の完了を追う Promise チェーン
+   *
+   * catalog オブジェクトは MSF_COMPRESSION の展開が非同期になることがあるため、
+   * fill の完了後にバッファした購読のオブジェクトを適用する前に、fill のオブジェクトの
+   * 適用完了を待つ。無圧縮の適用は `applyObject` が同期に行うため、呼び出し順のまま記録する。
+   */
+  private catalogApplicationChain: Promise<void> = Promise.resolve();
+  /**
+   * 購読の開始ごとに進める世代番号
+   *
+   * fill の完了を待って予約したドレインや、受信タイムアウト・エラー status の
+   * PUBLISH_DONE の決着が、次の購読の状態を操作しないようにするための判定である。
+   */
+  private subscriptionGeneration = 0;
+  /**
+   * fill の完了を受けて開始したドレインの Promise
+   *
+   * fillError / fillEnd / 受信タイムアウト / PUBLISH_DONE のどの契機から呼ばれても
+   * ドレインは 1 回だけ行う。呼び出し元はこの Promise を待って決着させる。
+   */
+  private catalogFillDrainPromise: Promise<void> | null = null;
 
   /**
    * @param deps - 購読と catalog の適用に必要な依存 (状態は getter / setter で受け取る)
@@ -189,13 +196,34 @@ export class CatalogSubscription {
   }
 
   /**
-   * catalog トラックの制御メッセージ (SUBSCRIBE / FETCH) に付与する Authorization Token
+   * catalog オブジェクトを適用し、その完了をチェーンへ記録する
+   *
+   * `applyObject` は無圧縮なら同期に適用し、圧縮 payload は展開を Promise で返す。
+   * 呼び出し時点で同期的に適用される経路を変えないため、ここでは呼び出しを待たずに
+   * 開始し、完了だけを `catalogApplicationChain` へ積む。同期の例外は呼び出し元へ
+   * そのまま伝わる。展開の失敗は `handleCatalogObject` が onError へ通知して解決する
+   * ため、チェーンは失敗で止めない。
+   *
+   * @param obj - 適用する catalog オブジェクト
+   */
+  private applyCatalogObject(obj: MoqtObject): void {
+    const applied = this.deps.applyObject(obj);
+    this.catalogApplicationChain = this.catalogApplicationChain
+      .then(() => applied)
+      .catch(() => {
+        // 展開の失敗は handleCatalogObject が通知済みであり、後続の適用は止めない
+      });
+  }
+
+  /**
+   * catalog トラックの SUBSCRIBE に付与する Authorization Token
    *
    * draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラックに関係する
    * AUTHORIZATION TOKEN パラメータを受け付けるすべての制御メッセージへ MUST 付与する。
    * catalog の authInfo (§5.2.42) は catalog を受信するまで分からないため、SETUP に載せた
    * トークン (MOQT URI の msf fragment の c4m、または `authorizationToken` オプション) を
-   * catalog の SUBSCRIBE / FETCH にも付与する。
+   * catalog の SUBSCRIBE に付与する。fill fetch stream は購読のパラメータを継承するため
+   * (§3.4)、fill 用の別リクエストでトークンを送る必要はない。
    *
    * @returns SETUP に載せたトークン (無ければ undefined)
    */
@@ -206,43 +234,57 @@ export class CatalogSubscription {
   /**
    * Catalog を subscribe して受信を待つ
    *
-   * 既存の catalog と live の catalog 更新をまとめて受信する。Joining FETCH は
-   * draft-20 で削除された (draft-ietf-moq-transport-23 §A.4「Replace Joining FETCH
-   * with fill fetch streams」)。MSF-02 §5 は Joining FETCH を MUST とするが、
-   * draft-23 前提では §3.4 の FILL_PARAMETERS による fill fetch として解釈する。
-   * 本実装では以下の 2 リクエストで代替しており、fill fetch 化は未実装である:
-   * 1. SUBSCRIBE (Next Object (Location Filter Type 0x05) の Location Filter) で
-   *    live の catalog 更新を受信する
-   * 2. 独立した FETCH で既存の catalog を取得する。要求範囲は SUBSCRIBE_OK の
-   *    LARGEST_OBJECT が示す Group の先頭 Object から Largest Object までとする
-   *    (catalogFetchFilter を参照。LARGEST_OBJECT が不明なときも絶対位置 {0, 0} の
-   *    Location Filter を載せ、フィルタ無しの FETCH は送らない)
-   * FETCH フェーズ中の live オブジェクトはバッファし、FETCH の終了 (end / error)
-   * で順に適用する (delta が full より先に適用される順序逆転を防ぐ)。
-   * FETCH と live で二重に届いたオブジェクトは filterPendingCatalogObjects で除去する。
+   * 既存の catalog と live の catalog 更新を 1 回の SUBSCRIBE で受信する。
+   * Joining FETCH は draft-ietf-moq-transport-23 §A.4「Replace Joining FETCH with
+   * fill fetch streams」で fill fetch stream に置き換えられ、Joining variant が削除された
+   * (Since draft-ietf-moq-transport-19 の変更)。MSF-02 §5 は SUBSCRIBE with Joining FETCH
+   * (offset = 0) を MUST とするが、draft-23 に Joining FETCH は存在しない。この不整合の
+   * ため、MSF-02 §5 の取得経路は §3.4 の FILL_PARAMETERS による fill fetch として解釈する。
+   * SUBSCRIBE には次の 2 つを載せる:
+   * 1. Next Object (Location Filter Type 0x05) の Location Filter で live の catalog
+   *    更新を受信する
+   * 2. FILL_PARAMETERS の Location Filter Relative Start (Type 0x01) に StartGroup=1 を
+   *    指定する。§9.19.9 のとおり開始位置は {Largest Object.Group + 1 - 1, 0} になり、
+   *    現行 Group の先頭 Object から Largest Object までが fill fetch stream で届く
+   *    (§3.5「Joining an Ongoing Track」のパターン)
+   * 購読の範囲 (Next Object 以降) と fill の範囲は重複しない (§3.4 の exactly-once)。
+   * 明示 FETCH は使わない (MSF-02 §5 の取得経路を fill fetch に揃える)。
+   * catalog の fill は `video.initialFill` の有無にかかわらず要求する。`video.initialFill` は
+   * 映像トラックの購読の fill を切り替えるだけで、catalog の取得経路を変えない。
    *
-   * SUBSCRIBE_OK 受信後に FETCH を送ることが重要: Next Object の Largest (L1) が
-   * FETCH 処理時の Largest (L2) 以下になることを保証し、どちらのリクエストにも
-   * 届かない (L2, L1] の取りこぼしを防ぐ。リレーが FETCH を先に処理すると
-   * L2 < L1 になり得るため、順序を入れ替えてはならない。
+   * fill fetch stream で届いたオブジェクトと購読で届いたオブジェクトは別ストリームで
+   * あり、到着順を保証されない。購読で届いたオブジェクトは fill が完了するまで
+   * `pendingCatalogObjects` にバッファし、fill のオブジェクトを適用してから到着順に
+   * 適用する (delta が full より先に適用される順序逆転を防ぐ)。fill の完了は FIN
+   * (`fillEnd`) または reset (`fillError`) で通知される (§3.4.1)。§3.4.1 は reset / cancel が
+   * 購読に波及しないと定め、明示 FETCH へのフォールバックを要求しない。そのためどちらも
+   * 購読を止めず、受信待ちを失敗させずにバッファをドレインする。LARGEST_OBJECT が
+   * 無い場合は何も publish されていないため fill fetch stream は開かれない (§3.4)。
+   * この場合は SUBSCRIBE_OK の時点で fill 待ちを終え、購読で届いた完全な catalog で
+   * 解決する。
+   *
+   * fill のオブジェクトと終了通知は SUBSCRIBE_OK より先に届くことがある
+   * (fill fetch stream は SUBSCRIBE_OK と同じタイミングで開かれ得る)。SUBSCRIBE_OK の前に
+   * 完全な catalog が適用されていれば、待ちを作った直後に tryResolveCatalog で解決する。
+   * 前に fill が終わっていれば、待ちを作った後にバッファをドレインする。
    *
    * 異常系契約: 受信タイムアウトで失敗した後は catalogReceiveFailed で以降の
    * オブジェクトを破棄する (ドレインでフル catalog を resolve した場合は破棄せず、
    * 以降の live 更新も適用する)。session.subscribe の失敗時点では受信タイマーも
    * catalogResolve / catalogReject もまだ作られていないため、解除は不要である
-   * (FETCH フェーズの状態だけを戻して throw する)。成功時はタイマーを解除する。
-   * FETCH の応答が期限までに終わらない場合も、live で届いていたフル catalog は
-   * 破棄せずドレインして resolve する (FETCH が end も error も通知しないリレーでも
-   * 受信済みの catalog を使い切る)。この場合 FETCH は FETCH_OK を受ける前に
-   * 保留のまま残る (Fetcher を取得できないため取り消す経路が無い)。
+   * (fill の待ち受け状態だけを戻して throw する)。成功時はタイマーを解除する。
+   * fill の失敗 (`fillError`) は購読の失敗ではない (§3.4.1) ため、購読を止めずに
+   * バッファをドレインする。受信タイムアウトの時点で fill が完了していなくても、
+   * バッファした live のフル catalog は破棄せずドレインしてから判定する。fill の
+   * オブジェクトの展開を待っている場合は、その完了を待ってから判定する。
    *
    * PUBLISH_DONE の契約 (draft-ietf-moq-transport-23 §9.9): 購読の終了の理由は
    * Status Code が表す (§12.4)。待ちの状態によって次の 3 通りに分け、1 つの終了で
    * PUBLISH_DONE の通知は 1 回だけにする。
    * 1. 受信待ちを作る前の終了 (SUBSCRIBE_OK と同じチャンクで届く場合): 購読の確立
-   *    そのものが終わっているため、待ちも FETCH も作らずに PUBLISH_DONE の Error で
+   *    そのものが終わっているため、受信待ちも fill の待ちも作らずに PUBLISH_DONE の Error で
    *    throw する。onError は start() の失敗経路が 1 回だけ呼ぶ
-   * 2. 待ちの間の終了: FETCH の応答を待たずにドレインする。ドレインでフル catalog を
+   * 2. 待ちの間の終了: fill の完了を待たずにバッファをドレインする。ドレインでフル catalog を
    *    resolve できたら起動を続け、handlePublishDone で 1 回通知する。できなければ
    *    PUBLISH_DONE の Error で待ちを reject する (onError は start() の失敗経路が 1 回)
    * 3. 待ちの決着後の終了: handlePublishDone で 1 回通知するだけ (起動は失敗させない)。
@@ -268,6 +310,7 @@ export class CatalogSubscription {
 
     const namespace = this.deps.options.namespace;
     const catalogAuthorizationToken = this.catalogAuthorizationToken();
+    const subscriptionGeneration = ++this.subscriptionGeneration;
 
     // Catalog 受信を待つ Promise は SUBSCRIBE_OK の後で作る。SUBSCRIBE_OK より前に
     // タイマーを張ると、relay が publisher の出現を待って SUBSCRIBE_OK を保留する間
@@ -285,33 +328,64 @@ export class CatalogSubscription {
     // 受信待ちを作る前に届いた、エラー status の PUBLISH_DONE の終了情報
     // (待ちが無いため通知も失敗もできず、記録だけして subscribe() が throw する)
     let publishDoneBeforeWait: Error | null = null;
+    // SUBSCRIBE_OK より前に fill が終わったか (fillError または fillEnd)。
+    // 受信待ちを作る前はドレインもできないため、記録して待ち作成後に判定する
+    let fillFinishedBeforeWait = false;
 
-    // fill fetch の応答を待つ間は live をバッファしない (fill が届けばそのまま適用する)。
-    // 猶予を過ぎても catalog が届かない場合に FETCH フェーズへ入る
-    this.state.catalogFetchInProgress = false;
+    // fill が完了するまで、購読で届いた catalog オブジェクトはバッファする。
+    // LARGEST_OBJECT が無い場合は fill fetch stream が開かれないため、SUBSCRIBE_OK の
+    // 時点で待ちを終える (§3.4)
+    this.state.catalogFillInProgress = true;
     this.state.pendingCatalogObjects = [];
-    this.state.catalogFetchLastLocation = null;
     this.state.catalogReceiveFailed = false;
+    this.catalogFillDrainPromise = null;
+    // 前の購読の catalog 適用の完了を引き継がない (この購読のオブジェクトだけで
+    // 適用完了を追う)
+    this.catalogApplicationChain = Promise.resolve();
 
     // Catalog サブスクライバー (live 更新用)
-    let catalogSubscriber: Subscriber;
+    let catalogSubscriber: Subscriber | null = null;
+    /**
+     * fill fetch stream の終了 (reset または FIN) を処理する
+     *
+     * draft-ietf-moq-transport-23 §3.4.1: reset は fill の失敗、FIN は fill の完了を
+     * 表し、どちらも購読を止めない。fill fetch stream は SUBSCRIBE_OK と同じタイミングで
+     * 開かれ得るため、終了通知が SUBSCRIBE_OK より先に届くことがある。受信待ちを
+     * 作る前は記録だけをして、待ちを作った後に判定する。§3.4.1 は reset / cancel を
+     * 購読に波及させず、明示 FETCH へのフォールバックを要求しないため、ここでは
+     * 購読を継続し、バッファした live をドレインするだけにする。
+     */
+    const handleFillFinished = (): void => {
+      if (!catalogReceiveWaitCreated) {
+        fillFinishedBeforeWait = true;
+        return;
+      }
+      void this.finishCatalogFill();
+    };
     try {
       catalogSubscriber = await session.subscribe(
         namespace,
         CATALOG_TRACK_NAME,
         {
           object: (obj) => {
-            // FETCH フェーズ中の live SUBSCRIBE オブジェクトはバッファする
-            if (this.state.catalogFetchInProgress) {
+            // 購読 (Next Object) で届いた Object は fill fetch stream との到着順を
+            // 保証されない。fill が完了するまでバッファし、fill の Object を適用して
+            // から到着順に適用する (delta が full より先に適用されるのを防ぐ)
+            if (obj.fillDelivered !== true && this.state.catalogFillInProgress) {
               this.state.pendingCatalogObjects.push(obj);
               return;
             }
-            this.deps.applyObject(obj);
+            // fill の完了後に届いた fill-delivered の Object は適用しない。FIN または
+            // reset の後に同じ fill stream から Object は届かない (§3.4.1)
+            if (obj.fillDelivered === true && !this.state.catalogFillInProgress) {
+              return;
+            }
+            this.applyCatalogObject(obj);
           },
           end: (publishDone) => {
             // 受信待ちを作る前の終了 (SUBSCRIBE_OK と同じチャンクで PUBLISH_DONE が届き、
             // await session.subscribe の継続より先に end が走る場合) は、購読の確立そのものが
-            // 終わっている。待ちも FETCH も無いため通知も失敗もできず、記録だけして
+            // 終わっている。受信待ちも fill の待ちも無いため通知も失敗もできず、記録だけして
             // subscribe() が throw する。正常終了 (TRACK_ENDED 等) は記録しない
             if (!catalogReceiveWaitCreated) {
               // エラー status のときだけ記録する (正常終了は購読の確立前なので通知もしない)
@@ -325,38 +399,49 @@ export class CatalogSubscription {
               this.deps.handlePublishDone(publishDone);
               return;
             }
-            // 待ちの間のエラー status の PUBLISH_DONE は、FETCH の応答を待たずに
-            // ドレインして判定する (購読の確立そのものがエラーで終わっているため、
-            // FETCH の応答が返らない場合に 5 秒待たない)。ドレインは利用者コールバック
-            // (onCatalog) を呼ぶため、その例外は onError へ流し、受信ループへは出さない
-            try {
-              this.finishCatalogFetchPhase();
-            } catch (error) {
-              this.reportCallbackError(error);
-            }
-            // ドレインでフル catalog を resolve できた場合は起動を続け、終了を 1 回だけ通知する
-            if (catalogReceiveSettled) {
-              this.deps.handlePublishDone(publishDone);
-              return;
-            }
-            // 決着できなかった場合は PUBLISH_DONE の Error で待ちを reject する。
-            // end からは通知せず、start() の失敗経路が 1 回だけ通知する
-            // (ドレイン中の onCatalog の例外は上で通知済みであり、この 2 件は別の原因である)
-            this.rejectCatalogReceive(publishDoneError);
+            // 待ちの間のエラー status の PUBLISH_DONE は、fill の完了を待たずに
+            // バッファをドレインして判定する (購読の確立そのものがエラーで終わっている
+            // ため、fill の FIN を待って 5 秒待たない)。ドレインは利用者コールバック
+            // (onCatalog) を呼ぶが、例外は finishCatalogFill が onError へ流す
+            void this.finishCatalogFill().then(() => {
+              if (subscriptionGeneration !== this.subscriptionGeneration) {
+                return;
+              }
+              // ドレインでフル catalog を resolve できた場合は起動を続け、終了を 1 回だけ通知する
+              if (catalogReceiveSettled) {
+                try {
+                  this.deps.handlePublishDone(publishDone);
+                } catch {
+                  // end の呼び出し元 (受信ループ) と同じく、通知の例外は握る
+                }
+                return;
+              }
+              // 決着できなかった場合は PUBLISH_DONE の Error で待ちを reject する。
+              // end からは通知せず、start() の失敗経路が 1 回だけ通知する
+              // (ドレイン中の onCatalog の例外は onError へ通知済みであり、この 2 件は
+              // 別の原因である)
+              this.rejectCatalogReceive(publishDoneError);
+            });
           },
           error: (error) => this.deps.reportError(error),
           goaway: (newSessionUri) => this.deps.reportGoaway(newSessionUri),
+          // draft-ietf-moq-transport-23 §3.4.1: fill fetch stream の reset は fill 失敗。
+          // 購読は継続するため購読の失敗として通知せず、バッファした live の適用へ進める
+          fillError: handleFillFinished,
+          // FIN は fill 完了。バッファした live の適用へ進める
+          fillEnd: handleFillFinished,
         },
         {
           // Next Object (Location Filter Type 0x05): live は現在の最新 catalog の次から受信する
           filter: { nextObject: true },
           // draft-ietf-moq-transport-23 §3.4: FILL_PARAMETERS を SUBSCRIBE に載せると、
           // publisher は同じ Request ID の fill fetch stream で Largest Object までの
-          // Object を送る。Location Filter None (0x00) はトラック全体を表す。
-          // FILL_PARAMETERS を解釈しない relay では stream が開かれないため、猶予後に
-          // FETCH へフォールバックする
-          // 映像の初回 FILL を使うときは Catalog を先に確定させるため、履歴を直接 FETCH する。
-          ...(this.deps.options.video?.initialFill ? {} : { fill: { filter: { reset: true } } }),
+          // Object を送る。Location Filter Relative Start (Type 0x01) に StartGroup=1 を
+          // 指定すると、§9.19.9 のとおり開始位置が {Largest Object.Group + 1 - 1, 0}、
+          // つまり現行 Group の先頭 Object になる (§3.5 の現在の Group で join するパターン)。
+          // 明示 FETCH は送らず、この fill fetch stream を catalog 取得の唯一の経路にする
+          // (catalog の fill は video.initialFill の有無にかかわらず要求する)
+          fill: { filter: { startGroup: 1n } },
           // draft-02 §5: A subscriber to a catalog track SHOULD use a higher subscriber priority
           // for the catalog subscription than for any other concurrent subscriptions.
           // 0 が最高優先であり、メディア track の購読 (既定 128) より先に届く
@@ -374,30 +459,31 @@ export class CatalogSubscription {
       );
     } catch (error) {
       // 受信タイマーと受信待ちは SUBSCRIBE_OK の後に作るため、この時点では存在しない。
-      // 購読も未登録なので unsubscribe も不要である。FETCH フェーズの状態だけを戻す
-      this.resetCatalogFetchPhase();
+      // 購読も未登録なので unsubscribe も不要である。fill の待ち受け状態だけを戻す
+      this.resetCatalogFillPhase();
       throw error;
     }
     this.state.catalogSubscriber = catalogSubscriber;
 
-    // 購読の await 中に解放が先行していれば、FETCH の発行も受信待ちもしない
+    // 購読の await 中に解放が先行していれば、受信待ちもしない
     // (確保した購読は start の巻き戻しが解放する)
     this.deps.assertStartNotDisposed(startGeneration);
 
     // 受信待ちを作る前にエラー status の PUBLISH_DONE が届いていた場合 (SUBSCRIBE_OK と
-    // 同じチャンクで購読が終わった場合)、待ちもタイマーも FETCH も作らずに失敗する。
+    // 同じチャンクで購読が終わった場合)、待ちもタイマーも作らずに失敗する。
     // 購読は catalogSubscriber に代入済みであり、start の巻き戻しが解除する。
     // 終了の理由は Status Code が表す (§9.9 / §12.4) ため、受信タイムアウトではなく
     // PUBLISH_DONE の Error をそのまま渡す
     if (publishDoneBeforeWait !== null) {
-      this.resetCatalogFetchPhase();
+      this.resetCatalogFillPhase();
       throwIfError(publishDoneBeforeWait);
     }
 
     // SUBSCRIBE_OK を受けたので、ここから catalog Object の受信タイムアウトを数える。
-    // タイマーは「未 resolve」で reject する。FETCH フェーズ中にフルが来ても
-    // その場では resolve しない契約のため、`!receivedCatalog` だけではフェーズ未完了時に
-    // ハングする。フェーズが終わらないまま期限に達したときは、ドレインしてから判定する
+    // タイマーは「未 resolve」で reject する。fill の完了を待って live をバッファして
+    // いる間に live のフルが来ても、その場では resolve しないため、`!receivedCatalog`
+    // だけでは待ちが未完了時にハングする。期限に達したときは、バッファをドレインして
+    // から判定する
     catalogPromise = new Promise<MediaSubscriberCatalog>((resolve, reject) => {
       // 決着は resolve / reject が呼ばれた時点で同期に記録する。await の継続や finally で
       // 立てると、その間に end が走ったとき決着後を決着前と誤判定する
@@ -412,60 +498,34 @@ export class CatalogSubscription {
 
       this.state.catalogTimer = setTimeout(() => {
         this.state.catalogTimer = null;
-        // 受信待ちが期限に達したら fill の猶予は不要である (FETCH のフォールバックも行わない)
-        if (this.state.catalogFillGraceTimer !== null) {
-          clearTimeout(this.state.catalogFillGraceTimer);
-          this.state.catalogFillGraceTimer = null;
-        }
         if (this.state.catalogResolve === null) {
           return;
         }
-        try {
-          // FETCH の応答が end も error も通知されないまま期限に達しても、live の
-          // SUBSCRIBE で届いていた catalog は破棄しない。まずバッファをドレインし、
-          // フル catalog があれば resolve する (FETCH に応答しない、または応答が
-          // 終わらないリレーでは、受信済みの catalog が使われないまま期限に達していた)
-          this.finishCatalogFetchPhase();
-        } catch (error) {
-          // ドレインは利用者コールバック (onCatalog) を呼ぶ。live 配送経路と同じく
-          // 例外は onError へ流し、タイマーコールバックの外へは出さない
-          // (呼び出し元がライブラリ内に無く、未処理例外になるため)
-          this.reportCallbackError(error);
-        }
-        // ドレインで resolve 済みなら何もしない
-        this.rejectCatalogReceive(new Error("catalog receive timeout"));
+        // fill の完了を待っている間に期限に達した場合も、購読で届いていた catalog は
+        // 破棄しない。まずバッファをドレインし、フル catalog があれば resolve する
+        void this.finishCatalogFill().then(() => {
+          if (subscriptionGeneration !== this.subscriptionGeneration) {
+            return;
+          }
+          // ドレインで resolve 済みなら何もしない
+          this.rejectCatalogReceive(new Error("catalog receive timeout"));
+        });
       }, timeoutMs);
     });
 
-    // fill fetch の応答を待つ猶予を開始する。猶予内にフル catalog が届かなければ、
-    // FILL_PARAMETERS を解釈しない relay とみなして FETCH にフォールバックする
-    this.state.catalogFillGraceTimer = setTimeout(
-      () => {
-        this.state.catalogFillGraceTimer = null;
-        // 受信待ちが解放で打ち切られていたら何もしない (タイマー作成後に dispose が走る競合)
-        if (this.state.catalogResolve === null) {
-          return;
-        }
-        if (this.state.receivedCatalog !== null || this.state.catalogReceiveFailed) {
-          return;
-        }
-        try {
-          this.startCatalogFetchFallback(
-            session,
-            namespace,
-            catalogAuthorizationToken,
-            catalogSubscriber,
-          );
-        } catch (error) {
-          // タイマーコールバックの外へ例外を出さない (利用者の onError へ流す)
-          this.reportCallbackError(error);
-        }
-      },
-      this.deps.options.video?.initialFill ? 0 : this.deps.fillGraceMs(),
-    );
     // ここから先の end は「待ちの間の終了」として扱う。待ちの Promise とタイマーは
     // 揃ったので、end は必ずこの待ちを決着させられる
     catalogReceiveWaitCreated = true;
+    // SUBSCRIBE_OK より前に完全な catalog が適用されていた場合は、待ちを作った直後に
+    // 解決する (fill fetch stream は SUBSCRIBE_OK と同じタイミングで開かれ得るため、
+    // fill の Object が SUBSCRIBE_OK の処理より先に適用されることがある)
+    this.tryResolveCatalog();
+    // LARGEST_OBJECT が無ければ fill fetch stream は開かれない (§3.4)。SUBSCRIBE_OK より
+    // 前に fill が終わっていた場合も、ここで fill 待ちを終えてバッファした live を
+    // 適用する
+    if (catalogSubscriber.largestLocation === null || fillFinishedBeforeWait) {
+      void this.finishCatalogFill();
+    }
 
     // Catalog を受信するまで待つ
     try {
@@ -482,71 +542,59 @@ export class CatalogSubscription {
   }
 
   /**
-   * fill fetch の猶予後に FETCH へフォールバックする
+   * fill の完了を受けて、バッファした live の catalog オブジェクトを適用する
    *
-   * FILL_PARAMETERS を解釈しない relay では fill fetch stream が開かれない。猶予の間に
-   * フル catalog が届かなかった場合に、従来の SUBSCRIBE + FETCH の経路へ入る。
-   * FETCH の応答が end も error も通知されないまま期限に達しても、live の SUBSCRIBE で
-   * 届いていた catalog は破棄せずドレインして resolve する。
+   * 購読で届いた Object は fill fetch stream との到着順を保証されない。fill が
+   * 完了するまで `pendingCatalogObjects` にバッファし、fill の Object を適用して
+   * から到着順に適用する。fill の Object に MSF_COMPRESSION が付いている場合は
+   * 展開が非同期になるため、直前の適用 (`catalogApplicationChain`) の完了を待って
+   * からドレインする。
    *
-   * @param session - 接続済みの Session
-   * @param namespace - catalog の Track Namespace
-   * @param catalogAuthorizationToken - catalog に紐づくトークン
-   * @param catalogSubscriber - 確立済みの catalog 購読 (LARGEST_OBJECT を使う)
+   * 同じ購読で複数回呼ばれてもドレインは 1 回だけ行う。返す Promise はドレインと、
+   * ドレインした Object の適用完了を待つ (受信タイムアウトや PUBLISH_DONE の決着を
+   * ドレインの後に回す呼び出し元が使う)。
+   *
+   * @returns バッファした live の適用が終わったら解決する Promise
    */
-  private startCatalogFetchFallback(
-    session: Session,
-    namespace: string[],
-    catalogAuthorizationToken: AuthorizationToken | undefined,
-    catalogSubscriber: Subscriber,
-  ): void {
-    // FETCH フェーズに入る。ここから live のオブジェクトはバッファする
-    this.state.catalogFetchInProgress = true;
-    this.state.pendingCatalogObjects = [];
-    this.state.catalogFetchLastLocation = null;
-
-    const fetchFilter = this.deps.fetchFilter(catalogSubscriber.largestLocation ?? null);
-    void session
-      .fetch(
-        namespace,
-        CATALOG_TRACK_NAME,
-        {
-          filter: fetchFilter,
-          // draft-ietf-moq-msf-02 §11.5.3: catalog に紐づくトークンは FETCH にも MUST 付与
-          ...(catalogAuthorizationToken === undefined
-            ? {}
-            : { authorizationToken: catalogAuthorizationToken }),
-        },
-        {
-          // FETCH 経由は即時適用。live は object コールバックでバッファする
-          object: (obj: MoqtObject) => {
-            // フェーズ終了後に届いた FETCH は破棄する。適用すると catalog が古い内容へ
-            // 巻き戻り、delta の再適用はトラックの重複追加になり得る
-            if (!this.state.catalogFetchInProgress) {
-              return;
-            }
-            // FETCH で配信された最大 Location を記録する (ドレイン時の重複除去用)
-            const location: Location = { group: obj.groupId, object: obj.objectId };
-            const current = this.state.catalogFetchLastLocation;
-            if (current === null || compareLocations(location, current) > 0) {
-              this.state.catalogFetchLastLocation = location;
-            }
-            this.deps.applyObject(obj);
-          },
-          end: () => {
-            this.finishCatalogFetchPhase();
-          },
-          error: (_error: Error) => {
-            // FETCH 失敗時もバッファを破棄せずドレインする (Catalog は初回待ちのため)
-            this.finishCatalogFetchPhase();
-          },
-          goaway: (newSessionUri) => this.deps.reportGoaway(newSessionUri),
-        },
-      )
-      .catch(() => {
-        // fetch() 自体の reject も終了トリガとして扱う
-        this.finishCatalogFetchPhase();
-      });
+  private finishCatalogFill(): Promise<void> {
+    if (this.catalogFillDrainPromise !== null) {
+      return this.catalogFillDrainPromise;
+    }
+    if (!this.state.catalogFillInProgress) {
+      return Promise.resolve();
+    }
+    const generation = this.subscriptionGeneration;
+    // この時点の適用チェーン (fill の展開待ち) の完了を待ってからドレインする
+    const drain = this.catalogApplicationChain.then(async () => {
+      if (generation !== this.subscriptionGeneration) {
+        return;
+      }
+      if (!this.state.catalogFillInProgress) {
+        return;
+      }
+      const pending = this.state.pendingCatalogObjects;
+      this.state.pendingCatalogObjects = [];
+      this.state.catalogFillInProgress = false;
+      try {
+        for (const pendingObj of pending) {
+          this.applyCatalogObject(pendingObj);
+        }
+      } catch (error) {
+        // ドレインは利用者コールバック (onCatalog / onError) を呼ぶため、例外は
+        // onError へ流し、待ちの決着 (タイムアウト / PUBLISH_DONE) は進める
+        this.reportCallbackError(error);
+      }
+      // ドレインで適用を開始した Object (圧縮の展開待ち) の完了を待つ
+      await this.catalogApplicationChain;
+    });
+    this.catalogFillDrainPromise = drain.then(
+      () => {},
+      (error: unknown) => {
+        // 適用チェーンの想定外の reject でも後続の決着を止めない
+        this.reportCallbackError(error);
+      },
+    );
+    return this.catalogFillDrainPromise;
   }
 
   /**
@@ -594,10 +642,6 @@ export class CatalogSubscription {
       clearTimeout(this.state.catalogTimer);
       this.state.catalogTimer = null;
     }
-    if (this.state.catalogFillGraceTimer !== null) {
-      clearTimeout(this.state.catalogFillGraceTimer);
-      this.state.catalogFillGraceTimer = null;
-    }
   }
 
   /**
@@ -605,8 +649,8 @@ export class CatalogSubscription {
    *
    * 解放の後に await が残ると `start()` が永久に解決しないため、受信待ちを reject する。
    * 戻すのは受信待ちの 3 状態 (`catalogWaiting` / `catalogResolve` / `catalogReject`)
-   * だけであり、FETCH フェーズの状態とタイマーは呼び出し側が先に落とす
-   * (`resetCatalogFetchPhase` / `clearCatalogTimer`)。
+   * だけであり、fill の待ち受け状態とタイマーは呼び出し側が先に落とす
+   * (`resetCatalogFillPhase` / `clearCatalogTimer`)。
    *
    * @param error - 待っている呼び出し元へ渡すエラー
    */
@@ -622,37 +666,31 @@ export class CatalogSubscription {
   }
 
   /**
-   * Catalog FETCH フェーズの状態を解除する
+   * fill の待ち受け状態を解除する
    *
-   * バッファと Location の記録を捨て、フェーズが終わったことを示す。以降に届く
-   * live のオブジェクトは catalogReceiveFailed が false なら適用され続け、
-   * FETCH のオブジェクトはフェーズが終わったこと自体で捨てられる
-   * (FETCH が運ぶのは適用済みの live より古いか重複した Location だけである)。
+   * バッファと fill の完了待ちを捨てる。予約済みのドレインと、受信タイムアウト・
+   * PUBLISH_DONE の決着は世代番号を進めて無効にする。以降に届く購読のオブジェクトは
+   * catalogReceiveFailed が false なら適用され続ける (fill の完了後に届く
+   * fill-delivered のオブジェクトは object コールバックが捨てる)。
    */
-  resetCatalogFetchPhase(): void {
-    this.state.catalogFetchInProgress = false;
+  resetCatalogFillPhase(): void {
+    // 予約済みのドレイン (世代番号で判定) と決着を無効にする
+    this.subscriptionGeneration++;
+    this.state.catalogFillInProgress = false;
     this.state.pendingCatalogObjects = [];
-    this.state.catalogFetchLastLocation = null;
+    this.catalogFillDrainPromise = null;
   }
 
   /**
    * catalogResolve 契約に従い、未解決ならフルカタログで resolve する
    *
-   * FETCH フェーズ中は resolve しない。フェーズ終了後に receivedCatalog が
-   * あれば resolve。終了時点で null なら、後続の初回フル適用時に呼ばれる。
-   * フェーズは FETCH の end / error のほか、受信タイムアウト時にも
-   * finishCatalogFetchPhase で終了する (バッファ済みのフル catalog を resolve するため)。
+   * 受信済みのフルカタログがあれば resolve する。fill の完了待ちの間でも、fill で
+   * フルカタログを適用した時点で解決して起動を続ける (fill の残りの delta は
+   * 引き続き適用する)。未受信の間に呼ばれた場合は、後続のフル適用時に呼ばれる。
    */
   tryResolveCatalog(): void {
-    if (this.state.catalogFetchInProgress) {
-      return;
-    }
     if (this.state.catalogResolve === null || this.state.receivedCatalog === null) {
       return;
-    }
-    if (this.state.catalogFillGraceTimer !== null) {
-      clearTimeout(this.state.catalogFillGraceTimer);
-      this.state.catalogFillGraceTimer = null;
     }
     this.state.catalogResolve(this.state.receivedCatalog);
     this.state.catalogResolve = null;
@@ -662,9 +700,10 @@ export class CatalogSubscription {
   /**
    * 受信の失敗として catalog の待ちを決着させる
    *
-   * 決着済みなら何もしない。未解決ならフェーズ状態を解除して reject する。ドレインが
-   * 利用者コールバック (onCatalog) の例外で中断した場合も、フェーズ状態を解除して
-   * 決着させる (解除しないと以降の live オブジェクトが永久にバッファされる)。
+   * 決着済みなら何もしない。未解決なら fill の待ち受け状態を解除して reject する。
+   * ドレインが利用者コールバック (onCatalog / onError) の例外で中断した場合も、
+   * 待ち受け状態を解除して決着させる (解除しないと以降の live オブジェクトが
+   * 永久にバッファされる)。
    *
    * 契機 (受信タイムアウト / エラー status の PUBLISH_DONE) は呼び出し側が決め、
    * 失敗の理由を Error として渡す。
@@ -678,40 +717,11 @@ export class CatalogSubscription {
     }
     this.state.catalogResolve = null;
     this.state.catalogReject = null;
-    // 失敗後に live object が永久バッファされないようフェーズ状態を解除する
-    this.resetCatalogFetchPhase();
+    // 失敗後に live object が永久バッファされないよう待ち受け状態を解除する
+    this.resetCatalogFillPhase();
     // 失敗後の遅延オブジェクトを無害化するため失敗を記録する
     this.state.catalogReceiveFailed = true;
     reject(error);
-  }
-
-  /**
-   * Catalog FETCH フェーズを終了する
-   *
-   * live バッファを順適用（ドレイン）してからフラグを下ろし、
-   * その時点でフルカタログがあれば catalogResolve する。
-   * FETCH と live で二重に届いたオブジェクトは
-   * filterPendingCatalogObjects で除去してから適用する。
-   *
-   * catalog トラックは 1 Subgroup の in-order 送出 (draft-ietf-moq-msf-02 §5)
-   * を前提とし、live バッファは到着順のまま適用する。
-   */
-  private finishCatalogFetchPhase(): void {
-    if (!this.state.catalogFetchInProgress) {
-      return;
-    }
-
-    let pending = this.state.pendingCatalogObjects;
-    this.state.pendingCatalogObjects = [];
-    if (this.state.catalogFetchLastLocation !== null) {
-      pending = this.deps.filterPendingObjects(pending, this.state.catalogFetchLastLocation);
-    }
-    for (const pendingObj of pending) {
-      this.deps.applyObject(pendingObj);
-    }
-
-    this.state.catalogFetchInProgress = false;
-    this.tryResolveCatalog();
   }
 
   /**
