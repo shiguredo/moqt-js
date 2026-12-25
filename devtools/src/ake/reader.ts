@@ -61,6 +61,18 @@ export interface AkeStorageSummary {
   readonly persisted: boolean;
   readonly usageBytes: number | undefined;
   readonly quotaBytes: number | undefined;
+  /** Ake のストアが存在するか */
+  readonly hasStore: boolean;
+}
+
+/** 古いデータを削除した結果 */
+export interface AkePurgeResult {
+  /** 削除した旧いセッションの数 */
+  readonly removedSessions: number;
+  /** 削除した行の数。ストアごと削除したときは数えない */
+  readonly removedRows: number;
+  /** ストアごと削除したか */
+  readonly destroyedStore: boolean;
 }
 
 /** レコードから文字列を読む */
@@ -339,12 +351,106 @@ export async function deleteAllAkeData(): Promise<void> {
   });
 }
 
+/** 古いデータを削除できなかったときの結果 */
+const EMPTY_PURGE_RESULT: AkePurgeResult = {
+  removedSessions: 0,
+  removedRows: 0,
+  destroyedStore: false,
+};
+
+/**
+ * Session History に表示できない古いデータを削除する
+ *
+ * 旧い形式のセッションの行と、そのセッションに紐づく統計・ログを削除する。表示できる
+ * セッションは残す。有効なセッションが 1 つも無く、記録中のページも無いときは、容量を
+ * 空けるためにストアごと削除する。記録中のページがあるかは Web Lock で確かめ、
+ * 生きているページがあればストアは残して行だけを削除する。
+ */
+export async function purgeOldAkeData(): Promise<AkePurgeResult> {
+  return serializeStoreOperation(async () => {
+    if (!(await hasAkeStore())) {
+      return EMPTY_PURGE_RESULT;
+    }
+    const store = await openAkeStore();
+    let closed = false;
+    try {
+      const tables = await openExistingAkeTables(store);
+      const rows = tables.sessions === null ? [] : await store.read(SESSIONS_TABLE);
+      const validSessionIds = new Set<string>();
+      const sessionIds = new Set<string>();
+      for (const row of rows) {
+        const sessionId = readString(row, "session_id");
+        if (sessionId === undefined) {
+          continue;
+        }
+        sessionIds.add(sessionId);
+        if (isSessionRow(row)) {
+          validSessionIds.add(sessionId);
+        }
+      }
+      const invalidSessionIds = new Set<string>();
+      for (const sessionId of sessionIds) {
+        if (!validSessionIds.has(sessionId)) {
+          invalidSessionIds.add(sessionId);
+        }
+      }
+
+      if (validSessionIds.size === 0 && invalidSessionIds.size > 0) {
+        const liveness = await readSessionLiveness();
+        // 記録中のページが生きていれば、まだ確定していないセッションを消さないよう
+        // ストアは残す。Web Locks が使えない環境でも、ストアは残して行だけを削除する
+        if (liveness.lockSupported && liveness.liveSessionIds.size === 0) {
+          await store.close();
+          closed = true;
+          await Store.destroy(AKE_STORE_DIRECTORY);
+          return {
+            removedSessions: invalidSessionIds.size,
+            removedRows: 0,
+            destroyedStore: true,
+          };
+        }
+      }
+
+      const matchesOldSession = (row: Readonly<Record<string, unknown>>): boolean => {
+        const sessionId = row["session_id"];
+        return typeof sessionId === "string" && invalidSessionIds.has(sessionId);
+      };
+      const statsRows =
+        tables.stats === null ? 0 : await store.deleteWhere(STATS_TABLE, matchesOldSession);
+      const logRows =
+        tables.logs === null ? 0 : await store.deleteWhere(DEBUG_LOGS_TABLE, matchesOldSession);
+      const sessionRows =
+        tables.sessions === null ? 0 : await store.deleteWhere(SESSIONS_TABLE, matchesOldSession);
+      const removedRows = statsRows + logRows + sessionRows;
+      if (removedRows > 0) {
+        await store.commit();
+        try {
+          // 削除ベクターだけでは容量が空かないことがあるため、まとめ直しも試す
+          await store.compact();
+        } catch (error) {
+          console.warn("failed to compact after purge", error);
+        }
+      }
+      return {
+        removedSessions: invalidSessionIds.size,
+        removedRows,
+        destroyedStore: false,
+      };
+    } finally {
+      if (!closed) {
+        await store.close();
+      }
+    }
+  });
+}
+
 /** ストレージの利用状況を読む */
 export async function readStorageSummary(): Promise<AkeStorageSummary> {
-  const status = await Store.storageStatus();
+  const [status, presence] = await Promise.all([Store.storageStatus(), readAkeStoragePresence()]);
   return {
     persisted: status.persisted,
     usageBytes: status.usageBytes,
     quotaBytes: status.quotaBytes,
+    hasStore: presence.directory && presence.database,
   };
 }

@@ -364,6 +364,8 @@ moqt-devtools が Ake に保存した統計とデバッグログを、セッシ�
 - 選択したセッションの行を Iceberg テーブル (`moqt_stats`、`moqt_debug_logs`、`moqt_sessions`) としてまとめた無圧縮 tar をダウンロードする。tar の `tables/<テーブル名>/` 以下にある `metadata/` と `data/` が各 Iceberg テーブルを構成し、行が無いテーブルは含まない。Parquet は再圧縮せずにそのまま入れる
 - 展開した tar は DuckDB の `iceberg_scan('tables/moqt_stats', allow_moved_paths = true)` のように `allow_moved_paths = true` を指定して読める
 - セッション単位または全データを削除する
+- 一覧に表示できない旧形式のセッションと、それに紐づく統計・ログを Purge で削除する。表示中のセッションが無い場合はストアごと削除する
+- Storage used はブラウザのこのオリジンの使用量で、Ake 以外のデータも含む
 - 保存データは Ake の既定の 30 日で期限切れになり、自動で削除される
 
 ### c4m-devtools

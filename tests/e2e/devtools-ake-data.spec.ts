@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { expectNoAkeStore } from "./akeStorage";
+import { expectAkeStore, expectNoAkeStore } from "./akeStorage";
 import { DEVTOOLS_URL, SESSION_HISTORY_URL } from "./urls";
 import { readDownloadBytes, readTarEntries } from "./tarArchive";
 
@@ -173,6 +173,218 @@ test("記録中のページが Web Lock を保持しているセッションは 
     await expect(item).not.toContainText("Interrupted");
   } finally {
     await dataPage.close();
+  }
+});
+
+test("一覧に表示できない古いセッションを Purge で削除できる", async ({ page }) => {
+  test.setTimeout(60_000);
+
+  await page.goto(SESSION_HISTORY_URL);
+
+  const sessionId = "7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d";
+
+  // active を持たない旧形式のセッションの行を書き込む。一覧には表示されないが、
+  // ストレージには残るため Purge で削除できる
+  await page.evaluate(async (targetSessionId) => {
+    const storeModuleUrl = "/src/ake/store.ts";
+    const storeModule = (await import(storeModuleUrl)) as {
+      openAkeStore: () => Promise<{
+        commit(): Promise<void>;
+        close(): Promise<void>;
+      }>;
+      openAkeTables: (store: unknown) => Promise<{
+        sessions: { appendJson(text: string): void };
+      }>;
+    };
+    const store = await storeModule.openAkeStore();
+    try {
+      const tables = await storeModule.openAkeTables(store);
+      const recordedAt = Date.now() - 60_000;
+      tables.sessions.appendJson(
+        JSON.stringify({
+          recorded_at: recordedAt,
+          session_id: targetSessionId,
+          sequence: 0,
+          app: "moqt-devtools",
+          event: "start",
+          stats_rows: 1,
+          log_rows: 1,
+          subscriber_count: 0,
+          started_at: recordedAt,
+        }),
+      );
+      await store.commit();
+    } finally {
+      await store.close();
+    }
+  }, sessionId);
+
+  await page.getByTestId("refresh-session-history").click();
+
+  await expect(page.getByTestId("session-history-page")).toContainText("No saved sessions yet");
+  await expect(page.getByTestId("purge-old-data")).toBeEnabled();
+
+  await page.getByTestId("purge-old-data").click();
+  await expect(page.getByTestId("confirm-dialog")).toBeVisible();
+  await page.getByTestId("confirm-delete").click();
+
+  await expect(page.getByTestId("session-history-notice")).toContainText("Purged");
+  await expect(page.getByTestId("session-history-page")).toContainText("No saved sessions yet");
+  // 表示中のセッションが無いので、ストアごと削除されて容量が空く
+  await expectNoAkeStore(page);
+});
+
+test("一覧に表示できるセッションを残して古いセッションだけを Purge で削除できる", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+
+  await page.goto(SESSION_HISTORY_URL);
+
+  const validSessionId = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+  const oldSessionId = "8f9a0b1c-2d3e-4f5a-8b6c-7d8e9f0a1b2c";
+
+  // 表示できるセッションと、active を持たない旧形式のセッションを 1 つずつ書き込む
+  await page.evaluate(
+    async ({ validId, oldId }) => {
+      const storeModuleUrl = "/src/ake/store.ts";
+      const storeModule = (await import(storeModuleUrl)) as {
+        openAkeStore: () => Promise<{
+          commit(): Promise<void>;
+          close(): Promise<void>;
+        }>;
+        openAkeTables: (store: unknown) => Promise<{
+          stats: { appendJson(text: string): void };
+          logs: { appendJson(text: string): void };
+          sessions: { appendJson(text: string): void };
+        }>;
+      };
+      const store = await storeModule.openAkeStore();
+      try {
+        const tables = await storeModule.openAkeTables(store);
+        const recordedAt = Date.now() - 1_000;
+        const connection = {
+          url: "moqt://example.com",
+          mode: "publisher",
+          codec: "vp8",
+          resolution: "640x360",
+          audioCodec: "none",
+          packaging: "loc",
+        };
+        const statsRow = (sessionId: string): string =>
+          JSON.stringify({
+            recorded_at: recordedAt,
+            session_id: sessionId,
+            sequence: 0,
+            app: "moqt-devtools",
+            subscriber_count: 0,
+            warning_count: 0,
+            connection,
+            publisher: null,
+            subscribers: [],
+          });
+        const logRow = (sessionId: string, message: string): string =>
+          JSON.stringify({
+            recorded_at: recordedAt,
+            session_id: sessionId,
+            sequence: 0,
+            app: "moqt-devtools",
+            level: "info",
+            message,
+          });
+
+        tables.sessions.appendJson(
+          JSON.stringify({
+            recorded_at: recordedAt,
+            session_id: validId,
+            sequence: 0,
+            app: "moqt-devtools",
+            event: "start",
+            stats_rows: 1,
+            log_rows: 1,
+            subscriber_count: 0,
+            active: false,
+            connected_subscriber_count: 0,
+            started_at: recordedAt,
+          }),
+        );
+        tables.stats.appendJson(statsRow(validId));
+        tables.logs.appendJson(logRow(validId, "valid"));
+
+        tables.sessions.appendJson(
+          JSON.stringify({
+            recorded_at: recordedAt,
+            session_id: oldId,
+            sequence: 0,
+            app: "moqt-devtools",
+            event: "start",
+            stats_rows: 1,
+            log_rows: 1,
+            subscriber_count: 0,
+            started_at: recordedAt,
+          }),
+        );
+        tables.stats.appendJson(statsRow(oldId));
+        tables.logs.appendJson(logRow(oldId, "old"));
+        await store.commit();
+      } finally {
+        await store.close();
+      }
+    },
+    { validId: validSessionId, oldId: oldSessionId },
+  );
+
+  await page.getByTestId("refresh-session-history").click();
+
+  await expect(page.getByTestId("session-item")).toHaveCount(1);
+  await expect(page.locator(`[data-session-id="${validSessionId}"]`)).toHaveCount(1);
+
+  await page.getByTestId("purge-old-data").click();
+  await expect(page.getByTestId("confirm-dialog")).toBeVisible();
+  await page.getByTestId("confirm-delete").click();
+
+  await expect(page.getByTestId("session-history-notice")).toContainText("Purged");
+  await expect(page.getByTestId("session-item")).toHaveCount(1);
+  await expect(page.locator(`[data-session-id="${validSessionId}"]`)).toHaveCount(1);
+  await expectAkeStore(page);
+
+  // 別のタブでストアを開き、古いセッションの行だけが消えて表示中のセッションが残ることを確かめる。
+  // 閲覧ページ自身は読み込みでストアを開くため、ストアを開かない MOQT DevTools を使う
+  const inspectPage = await page.context().newPage();
+  try {
+    await inspectPage.goto(DEVTOOLS_URL);
+    const remainingSessionIds = await inspectPage.evaluate(async () => {
+      const storeModuleUrl = "/src/ake/store.ts";
+      const storeModule = (await import(storeModuleUrl)) as {
+        openAkeStore: () => Promise<{
+          read(tableName: string): Promise<readonly Record<string, unknown>[]>;
+          close(): Promise<void>;
+        }>;
+        openAkeTables: (store: unknown) => Promise<unknown>;
+      };
+      const store = await storeModule.openAkeStore();
+      try {
+        await storeModule.openAkeTables(store);
+        const readSessionIds = async (tableName: string): Promise<string[]> => {
+          const rows = await store.read(tableName);
+          return [...new Set(rows.map((row) => String(row.session_id)))].sort();
+        };
+        return {
+          stats: await readSessionIds("moqt_stats"),
+          logs: await readSessionIds("moqt_debug_logs"),
+          sessions: await readSessionIds("moqt_sessions"),
+        };
+      } finally {
+        await store.close();
+      }
+    });
+    expect(remainingSessionIds).toEqual({
+      stats: [validSessionId],
+      logs: [validSessionId],
+      sessions: [validSessionId],
+    });
+  } finally {
+    await inspectPage.close();
   }
 });
 

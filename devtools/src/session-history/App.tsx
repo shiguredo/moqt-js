@@ -3,9 +3,11 @@ import { createSessionIcebergArchive } from "../ake/archive";
 import {
   deleteAllAkeData,
   deleteSession,
+  purgeOldAkeData,
   readSession,
   readSessions,
   readStorageSummary,
+  type AkePurgeResult,
   type AkeStorageSummary,
   type SessionData,
   type SessionSummary,
@@ -23,11 +25,62 @@ import { sessionStateLabel, sessionStateOf } from "./sessionState";
 
 type TabId = "overview" | "statistics" | "logs";
 
+type DeleteTarget = "session" | "all" | "purge";
+
 const TABS: readonly { readonly id: TabId; readonly label: string }[] = [
   { id: "overview", label: "Overview" },
   { id: "statistics", label: "Statistics" },
   { id: "logs", label: "Debug Logs" },
 ];
+
+/** 確認ダイアログの文面 */
+const DELETE_DIALOGS: Readonly<
+  Record<
+    DeleteTarget,
+    {
+      readonly title: string;
+      readonly message: string;
+      readonly confirmLabel: string;
+    }
+  >
+> = {
+  session: {
+    title: "Delete this session?",
+    message:
+      "This removes the selected session's statistics, debug logs, and metadata from this browser. This cannot be undone.",
+    confirmLabel: "Delete session",
+  },
+  all: {
+    title: "Delete all saved data?",
+    message:
+      "This removes all saved MOQT DevTools data from this browser. This cannot be undone. Close other MOQT DevTools tabs first if the deletion fails.",
+    confirmLabel: "Delete all",
+  },
+  purge: {
+    title: "Purge old data?",
+    message:
+      "This removes old sessions and rows that Session History cannot display from this browser. Sessions in the list are kept. If no sessions are shown, all stored session data is removed. This cannot be undone. Close other MOQT DevTools tabs first if the purge fails.",
+    confirmLabel: "Purge",
+  },
+};
+
+/** Purge の結果を画面に出す文にする */
+function describePurgeResult(result: AkePurgeResult): string {
+  const sessionsLabel = result.removedSessions === 1 ? "session" : "sessions";
+  if (result.destroyedStore) {
+    return result.removedSessions > 0
+      ? `Purged ${formatCount(result.removedSessions)} old ${sessionsLabel}.`
+      : "Purged old data.";
+  }
+  if (result.removedRows === 0) {
+    return "No old data to purge.";
+  }
+  if (result.removedSessions === 0) {
+    return `Purged ${formatCount(result.removedRows)} old ${result.removedRows === 1 ? "row" : "rows"}.`;
+  }
+  const rowsLabel = result.removedRows === 1 ? "row" : "rows";
+  return `Purged ${formatCount(result.removedRows)} ${rowsLabel} from ${formatCount(result.removedSessions)} old ${sessionsLabel}.`;
+}
 
 /** Session History ページ */
 export function App() {
@@ -35,6 +88,7 @@ export function App() {
   const [storage, setStorage] = useState<AkeStorageSummary | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionData, setSessionData] = useState<{
     readonly sessionId: string;
@@ -46,7 +100,7 @@ export function App() {
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
-  const [deleteTarget, setDeleteTarget] = useState<"session" | "all" | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
@@ -54,6 +108,7 @@ export function App() {
     setRefreshing(true);
     setListError(null);
     setActionError(null);
+    setActionNotice(null);
     try {
       const [nextSessions, nextStorage] = await Promise.all([readSessions(), readStorageSummary()]);
       setSessions(nextSessions);
@@ -171,7 +226,15 @@ export function App() {
     }
     setDeleting(true);
     setActionError(null);
+    setActionNotice(null);
     try {
+      if (deleteTarget === "purge") {
+        const result = await purgeOldAkeData();
+        setDeleteTarget(null);
+        await refresh();
+        setActionNotice(describePurgeResult(result));
+        return;
+      }
       if (deleteTarget === "session" && selectedSessionId !== null) {
         await deleteSession(selectedSessionId);
       } else if (deleteTarget === "all") {
@@ -192,6 +255,7 @@ export function App() {
   const sessionCount = sessions?.length ?? 0;
   const statsRows = sessions?.reduce((count, session) => count + session.statsRows, 0) ?? 0;
   const logRows = sessions?.reduce((count, session) => count + session.logRows, 0) ?? 0;
+  const hasStore = storage?.hasStore ?? false;
 
   return (
     <div class="min-h-screen bg-slate-100 text-slate-800" data-testid="session-history-page">
@@ -250,8 +314,17 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setDeleteTarget("purge")}
+                disabled={!hasStore || refreshing}
+                data-testid="purge-old-data"
+                class="rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+              >
+                Purge
+              </button>
+              <button
+                type="button"
                 onClick={() => setDeleteTarget("all")}
-                disabled={sessionCount === 0 || refreshing}
+                disabled={!hasStore || refreshing}
                 data-testid="delete-all-data"
                 class="rounded-lg border border-red-200 bg-white px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
               >
@@ -294,6 +367,16 @@ export function App() {
             class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
           >
             {actionError}
+          </div>
+        )}
+
+        {actionNotice !== null && (
+          <div
+            role="status"
+            data-testid="session-history-notice"
+            class="mt-4 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-800"
+          >
+            {actionNotice}
           </div>
         )}
 
@@ -438,13 +521,9 @@ export function App() {
 
       {deleteTarget !== null && (
         <ConfirmDialog
-          title={deleteTarget === "session" ? "Delete this session?" : "Delete all saved data?"}
-          message={
-            deleteTarget === "session"
-              ? "This removes the selected session's statistics, debug logs, and metadata from this browser. This cannot be undone."
-              : "This removes all saved MOQT DevTools data from this browser. This cannot be undone. Close other MOQT DevTools tabs first if the deletion fails."
-          }
-          confirmLabel={deleteTarget === "session" ? "Delete session" : "Delete all"}
+          title={DELETE_DIALOGS[deleteTarget].title}
+          message={DELETE_DIALOGS[deleteTarget].message}
+          confirmLabel={DELETE_DIALOGS[deleteTarget].confirmLabel}
           busy={deleting}
           onCancel={() => setDeleteTarget(null)}
           onConfirm={() => void confirmDelete()}
