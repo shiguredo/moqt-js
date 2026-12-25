@@ -1,7 +1,7 @@
-import { akeRecorderState } from "../ake/recorder";
+import { akeRecorderState, type AkeRecorderStatus } from "../ake/recorder";
 
 /** 保存状態の表示名 */
-function statusLabel(status: string): string {
+function statusLabel(status: AkeRecorderStatus): string {
   switch (status) {
     case "opening":
       return "Opening...";

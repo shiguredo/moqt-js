@@ -10,19 +10,15 @@ import {
   type SessionData,
   type SessionSummary,
 } from "../ake/reader";
+import { describeError } from "../utils/describeError";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { LogsTab } from "./components/LogsTab";
 import { OverviewTab } from "./components/OverviewTab";
 import { SessionList } from "./components/SessionList";
 import { StatsTab } from "./components/StatsTab";
 import { SummaryCards } from "./components/SummaryCards";
-import {
-  describeError,
-  formatByteCount,
-  formatCount,
-  formatDateTime,
-  formatDuration,
-} from "./format";
+import { formatByteCount, formatCount, formatDateTime, formatDuration } from "./format";
+import { sessionStateLabel, sessionStateOf } from "./sessionState";
 
 type TabId = "overview" | "statistics" | "logs";
 
@@ -32,7 +28,7 @@ const TABS: readonly { readonly id: TabId; readonly label: string }[] = [
   { id: "logs", label: "Debug Logs" },
 ];
 
-/** 保存データの閲覧ページ */
+/** Session History ページ */
 export function App() {
   const [sessions, setSessions] = useState<readonly SessionSummary[] | null>(null);
   const [storage, setStorage] = useState<AkeStorageSummary | null>(null);
@@ -235,7 +231,7 @@ export function App() {
                 type="button"
                 onClick={() => void refresh()}
                 disabled={refreshing}
-                data-testid="refresh-saved-data"
+                data-testid="refresh-session-history"
                 class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 {refreshing ? "Refreshing..." : "Refresh"}
@@ -265,7 +261,7 @@ export function App() {
         {listError !== null && (
           <div
             role="alert"
-            data-testid="saved-data-error"
+            data-testid="session-history-error"
             class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
           >
             <span>Could not load saved data: {listError}</span>
@@ -282,7 +278,7 @@ export function App() {
         {actionError !== null && (
           <div
             role="alert"
-            data-testid="saved-data-action-error"
+            data-testid="session-history-action-error"
             class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
           >
             {actionError}
@@ -346,11 +342,7 @@ export function App() {
                             selectedSession.endedAt ?? selectedSession.lastRecordedAt,
                           )}
                           {" · "}
-                          {selectedSession.live
-                            ? "Live"
-                            : selectedSession.endedAt !== null
-                              ? "Saved"
-                              : "No close event"}
+                          {sessionStateLabel(sessionStateOf(selectedSession))}
                         </p>
                         <p class="mt-1 break-all font-mono text-xs text-slate-500">
                           {selectedSession.sessionId}

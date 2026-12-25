@@ -96,7 +96,7 @@ async function openDataPageWithSession(page: Page): Promise<Page> {
   // Ake の自動コミットは約 5 秒ごとに行われる。閲覧ページは自動更新しないため、
   // コミットされるまで Refresh を押して一覧に出ることを確かめる
   await expect(async () => {
-    await dataPage.getByTestId("refresh-saved-data").click();
+    await dataPage.getByTestId("refresh-session-history").click();
 
     await expect(dataPage.getByTestId("session-item")).toHaveCount(1, { timeout: 1000 });
   }).toPass({ timeout: 30_000 });
@@ -285,7 +285,7 @@ test("保存したセッションと全データを削除できる", async ({ br
     });
 
     await expect(async () => {
-      await dataPage.getByTestId("refresh-saved-data").click();
+      await dataPage.getByTestId("refresh-session-history").click();
 
       await expect(dataPage.getByTestId("session-item")).toHaveCount(1, { timeout: 1000 });
     }).toPass({ timeout: 30_000 });

@@ -2,7 +2,6 @@ import { test, assert, beforeEach } from "vite-plus/test";
 import { effect } from "@preact/signals";
 import {
   MAX_LOGS,
-  MAX_SEARCH_TEXT_LENGTH,
   __resetLogStateForTest,
   addLog,
   clearLog,
@@ -10,6 +9,7 @@ import {
   logSequence,
   subscribeLog,
 } from "./debugLog";
+import { MAX_SEARCH_TEXT_LENGTH } from "../utils/logFilter";
 import { autoScroll } from "./debug";
 import { formatElapsedTime } from "../utils/logFormatters";
 import { trackSignal } from "./trackSignal";

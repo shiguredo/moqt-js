@@ -1,5 +1,5 @@
 /**
- * 保存データの閲覧ページで使う表示用の整形
+ * Session History ページで使う表示用の整形
  *
  * 単位と桁を揃え、値が変わっても表示の位置が動かないようにする。
  */
@@ -69,12 +69,4 @@ export function formatByteCount(bytes: number | undefined): string {
 /** 件数を桁区切りで表示する */
 export function formatCount(value: number): string {
   return NUMBER_FORMATTER.format(value);
-}
-
-/** 例外を画面に出せる短い文字列にする */
-export function describeError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message === "" ? error.name : error.message;
-  }
-  return String(error);
 }

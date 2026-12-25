@@ -7,6 +7,7 @@ import {
   isPublisherUsed,
 } from "../signals/statsSnapshot";
 import { subscriberInstances } from "../signals/subscriber";
+import { describeError } from "../utils/describeError";
 import {
   buildLogRow,
   buildSessionRow,
@@ -44,14 +45,6 @@ export const akeRecorderState = signal<AkeRecorderState>({
   sessionRows: 0,
   droppedRows: 0,
 });
-
-/** エラーを画面に出せる短い文字列にする */
-function describeError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message === "" ? error.name : error.message;
-  }
-  return String(error);
-}
 
 /** 状態の一部を更新する */
 function updateState(patch: Partial<AkeRecorderState>): void {
@@ -261,16 +254,4 @@ function appendSessionRow(event: StoredSessionEvent): void {
     updateState({ error: `failed to save session: ${describeError(error)}` });
     console.warn("failed to save session", error);
   }
-}
-
-/** テスト用に保存状態を初期化する (実際の保存処理は止めない) */
-export function __resetAkeRecorderStateForTest(): void {
-  updateState({
-    status: "idle",
-    error: null,
-    statsRows: 0,
-    logRows: 0,
-    sessionRows: 0,
-    droppedRows: 0,
-  });
 }

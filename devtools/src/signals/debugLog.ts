@@ -1,10 +1,6 @@
 import { signal } from "@preact/signals";
-import {
-  formatAbsoluteTime,
-  formatDeltaTime,
-  formatElapsedTime,
-  formatMessageData,
-} from "../utils/logFormatters";
+import { formatAbsoluteTime, formatDeltaTime, formatElapsedTime } from "../utils/logFormatters";
+import { buildLogSearchText } from "../utils/logFilter";
 
 /**
  * デバッグログの蓄積
@@ -113,36 +109,6 @@ export function __resetLogStateForTest(): void {
  */
 export function extractLogSource(message: string): string | null {
   return /^\[([a-z][a-z0-9-]*)\]/.exec(message)?.[1] ?? null;
-}
-
-/**
- * 検索用の文字列の上限 (文字数)
- *
- * Catalog のように data が大きいログを 1,000 件保持しても、検索用の文字列で
- * メモリを圧迫しないようにする。上限を超えた分は検索対象にしない (本文の行頭は残る)。
- */
-export const MAX_SEARCH_TEXT_LENGTH = 4096;
-
-/**
- * 検索欄で使う文字列を作る
- *
- * 表示している本文 (メッセージと data の整形結果) を小文字化して連結する。
- * `formatMessageData` は bigint を含む Catalog でも例外にならないが、トップレベルに
- * 循環参照があると再帰が止まらない。整形に失敗してもログ自体を失わないよう、
- * そのときはメッセージ本文だけを検索対象にする。
- */
-export function buildLogSearchText(message: string, data: unknown): string {
-  if (data === undefined) {
-    return message.slice(0, MAX_SEARCH_TEXT_LENGTH).toLowerCase();
-  }
-  let formattedData: string;
-  try {
-    formattedData = formatMessageData(data);
-  } catch {
-    // 循環参照など整形できない data でも、追加するログを落とさない
-    formattedData = "";
-  }
-  return `${message}\n${formattedData}`.slice(0, MAX_SEARCH_TEXT_LENGTH).toLowerCase();
 }
 
 /**

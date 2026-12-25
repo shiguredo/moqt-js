@@ -12,6 +12,7 @@ import {
   openExistingAkeTables,
   readAkeStoragePresence,
   type AkeStore,
+  type ExistingAkeTables,
 } from "./store";
 
 /**
@@ -158,6 +159,36 @@ async function readSessionTableRows<Row>(
 }
 
 /**
+ * 1 つのセッションの統計とログを読む
+ *
+ * 画面表示と Iceberg の書き出しで同じ読み方を共有する。どちらも sequence の
+ * 昇順に並べる。テーブルが無い場合は空を返す。
+ */
+async function readSessionStatsAndLogs(
+  store: AkeStore,
+  tables: ExistingAkeTables,
+  sessionId: string,
+): Promise<SessionData> {
+  const stats = await readSessionTableRows<StoredStatsRow>(
+    store,
+    tables.stats,
+    STATS_TABLE,
+    sessionId,
+    isStatsRow,
+  );
+  const logs = await readSessionTableRows<StoredLogRow>(
+    store,
+    tables.logs,
+    DEBUG_LOGS_TABLE,
+    sessionId,
+    isLogRow,
+  );
+  stats.sort((left, right) => left.sequence - right.sequence);
+  logs.sort((left, right) => left.sequence - right.sequence);
+  return { stats, logs };
+}
+
+/**
  * 既存のストアを開き、処理が終わったら必ず閉じる
  *
  * ストアが無ければ開かずに null を返す。Store.open() はストアが無いときに
@@ -220,23 +251,7 @@ export async function readSessions(): Promise<readonly SessionSummary[]> {
 export async function readSession(sessionId: string): Promise<SessionData> {
   const result = await withStore(async (store) => {
     const tables = await openExistingAkeTables(store);
-    const stats = await readSessionTableRows<StoredStatsRow>(
-      store,
-      tables.stats,
-      STATS_TABLE,
-      sessionId,
-      isStatsRow,
-    );
-    const logs = await readSessionTableRows<StoredLogRow>(
-      store,
-      tables.logs,
-      DEBUG_LOGS_TABLE,
-      sessionId,
-      isLogRow,
-    );
-    stats.sort((left, right) => left.sequence - right.sequence);
-    logs.sort((left, right) => left.sequence - right.sequence);
-    return { stats, logs };
+    return readSessionStatsAndLogs(store, tables, sessionId);
   });
   return result ?? { stats: [], logs: [] };
 }
@@ -250,20 +265,7 @@ export async function readSession(sessionId: string): Promise<SessionData> {
 export async function readSessionArchiveData(sessionId: string): Promise<SessionArchiveData> {
   const result = await withStore(async (store) => {
     const tables = await openExistingAkeTables(store);
-    const stats = await readSessionTableRows<StoredStatsRow>(
-      store,
-      tables.stats,
-      STATS_TABLE,
-      sessionId,
-      isStatsRow,
-    );
-    const logs = await readSessionTableRows<StoredLogRow>(
-      store,
-      tables.logs,
-      DEBUG_LOGS_TABLE,
-      sessionId,
-      isLogRow,
-    );
+    const { stats, logs } = await readSessionStatsAndLogs(store, tables, sessionId);
     const sessions = await readSessionTableRows<StoredSessionRow>(
       store,
       tables.sessions,
@@ -271,8 +273,6 @@ export async function readSessionArchiveData(sessionId: string): Promise<Session
       sessionId,
       isSessionRow,
     );
-    stats.sort((left, right) => left.sequence - right.sequence);
-    logs.sort((left, right) => left.sequence - right.sequence);
     sessions.sort((left, right) => left.sequence - right.sequence);
     return { stats, logs, sessions };
   });

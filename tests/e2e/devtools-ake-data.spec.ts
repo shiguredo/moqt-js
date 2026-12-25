@@ -65,7 +65,7 @@ test("Session History を開いただけでは Ake のストアを作らない",
   await expectNoAkeStore(page);
 
   // 一覧を読み直しても、存在しないストアを作らない
-  await page.getByTestId("refresh-saved-data").click();
+  await page.getByTestId("refresh-session-history").click();
 
   await expect(page.getByTestId("data-page")).toContainText("No saved sessions yet");
 

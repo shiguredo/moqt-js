@@ -1,10 +1,11 @@
 import type { LogEntry, LogLevel } from "../signals/debugLog";
+import { formatMessageData } from "./logFormatters";
 
 /**
- * デバッグパネルの絞り込み
+ * デバッグパネルと Session History のログ絞り込み
  *
  * 検索欄・重要度・接続元から条件を組み立て、表示に使うログだけを残す。
- * 保持しているログ (`signals/debugLog.ts`) は変えない。
+ * 保持しているログ (`signals/debugLog.ts`) や保存したログは変えない。
  */
 
 /** 重要度の選択肢。表示順を固定する */
@@ -30,6 +31,36 @@ export function normalizeLogQuery(query: string): string {
   return query.trim().toLowerCase();
 }
 
+/**
+ * 検索用の文字列の上限 (文字数)
+ *
+ * Catalog のように data が大きいログを 1,000 件保持しても、検索用の文字列で
+ * メモリを圧迫しないようにする。上限を超えた分は検索対象にしない (本文の行頭は残る)。
+ */
+export const MAX_SEARCH_TEXT_LENGTH = 4096;
+
+/**
+ * 検索欄で使う文字列を作る
+ *
+ * 表示している本文 (メッセージと data の整形結果) を小文字化して連結する。
+ * `formatMessageData` は bigint を含む Catalog でも例外にならないが、トップレベルに
+ * 循環参照があると再帰が止まらない。整形に失敗してもログ自体を失わないよう、
+ * そのときはメッセージ本文だけを検索対象にする。
+ */
+export function buildLogSearchText(message: string, data: unknown): string {
+  if (data === undefined) {
+    return message.slice(0, MAX_SEARCH_TEXT_LENGTH).toLowerCase();
+  }
+  let formattedData: string;
+  try {
+    formattedData = formatMessageData(data);
+  } catch {
+    // 循環参照など整形できない data でも、追加するログを落とさない
+    formattedData = "";
+  }
+  return `${message}\n${formattedData}`.slice(0, MAX_SEARCH_TEXT_LENGTH).toLowerCase();
+}
+
 /** 絞り込み条件を組み立てる。検索語はここで正規化する */
 export function createLogFilter(
   query: string,
@@ -43,8 +74,23 @@ export function createLogFilter(
   };
 }
 
+/**
+ * 絞り込みの判定に使う値
+ *
+ * ライブの `LogEntry` と保存した `StoredLogRow` は形が違うため、判定に必要な
+ * 重要度・接続元・検索用の文字列だけを受け取る。
+ */
+export interface LogFilterTarget {
+  /** 重要度 */
+  readonly level: LogLevel;
+  /** 接続元。無ければ null */
+  readonly source: string | null;
+  /** 検索用の文字列。小文字化済み */
+  readonly searchText: string;
+}
+
 /** ログ 1 件が条件に一致するか */
-export function matchesLogFilter(entry: LogEntry, filter: LogFilter): boolean {
+export function matchesLogFilter(entry: LogFilterTarget, filter: LogFilter): boolean {
   if (!filter.levels.has(entry.level)) {
     return false;
   }

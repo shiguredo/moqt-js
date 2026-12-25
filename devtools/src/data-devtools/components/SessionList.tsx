@@ -1,16 +1,6 @@
 import type { SessionSummary } from "../../ake/reader";
 import { formatCount, formatDateTime, formatDuration } from "../format";
-
-/** セッションの状態を文字で表す */
-function sessionState(session: SessionSummary): string {
-  if (session.live) {
-    return "Live";
-  }
-  if (session.endedAt !== null) {
-    return "Saved";
-  }
-  return "No close";
-}
+import { sessionStateLabel, sessionStateOf } from "../sessionState";
 
 /** セッション一覧 */
 export function SessionList(props: {
@@ -41,6 +31,7 @@ export function SessionList(props: {
       {props.sessions.map((session) => {
         const selected = session.sessionId === props.selectedSessionId;
         const end = session.endedAt ?? session.lastRecordedAt;
+        const state = sessionStateOf(session);
         const publisherLabel =
           session.publisherStatus === null
             ? "No publisher"
@@ -65,14 +56,14 @@ export function SessionList(props: {
               </span>
               <span
                 class={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${
-                  session.live
+                  state === "live"
                     ? "bg-emerald-100 text-emerald-800"
-                    : session.endedAt !== null
+                    : state === "closed"
                       ? "bg-slate-100 text-slate-600"
                       : "bg-amber-100 text-amber-800"
                 }`}
               >
-                {sessionState(session)}
+                {sessionStateLabel(state)}
               </span>
             </div>
             <p class="mt-1 text-xs text-slate-500">

@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import type { StoredLogRow } from "../../ake/serialization";
 import type { LogLevel } from "../../signals/debugLog";
-import { LOG_LEVEL_OPTIONS, createDefaultLogLevels } from "../../utils/logFilter";
+import {
+  LOG_LEVEL_OPTIONS,
+  buildLogSearchText,
+  createDefaultLogLevels,
+  createLogFilter,
+  isLogFilterActive,
+  matchesLogFilter,
+} from "../../utils/logFilter";
 import { formatDateTime, formatTime } from "../format";
 
 const PAGE_SIZE = 100;
@@ -23,17 +30,9 @@ const LEVEL_CLASSES: Readonly<Record<LogLevel, string>> = {
 
 /** 検索対象の文字列を作る */
 function searchTextOf(row: StoredLogRow): string {
-  let dataText = "";
-  if (row.data !== undefined) {
-    try {
-      dataText = JSON.stringify(row.data) ?? "";
-    } catch {
-      dataText = "";
-    }
-  } else if (row.data_text !== undefined) {
-    dataText = row.data_text;
-  }
-  return `${row.message}\n${row.source ?? ""}\n${dataText}`.toLowerCase();
+  // ライブのデバッグパネルと同じ関数を使い、検索対象を message と data の整形結果に揃える。
+  // data を保存できないログは data_text に退避しているため、そちらを検索する
+  return buildLogSearchText(row.message, row.data ?? row.data_text);
 }
 
 /** デバッグログタブ */
@@ -51,26 +50,37 @@ export function LogsTab(props: { readonly logs: readonly StoredLogRow[] }) {
     return [...sources];
   }, [props.logs]);
 
+  // 検索用の文字列は行ごとに作る。data が大きいログを検索のたびに整形し直すと、
+  // 入力のたびに全行の整形が走るため、ログの一覧が変わったときだけ作る
+  const searchTexts = useMemo(
+    () => new Map(props.logs.map((row) => [row, searchTextOf(row)])),
+    [props.logs],
+  );
+
+  const filter = useMemo(
+    () => createLogFilter(search, levels, sourceFilter === NO_SOURCE ? null : sourceFilter),
+    [search, levels, sourceFilter],
+  );
+
   const filteredLogs = useMemo(() => {
-    const query = search.trim().toLowerCase();
     return props.logs
       .filter((row) => {
-        if (!levels.has(row.level)) {
+        // 「接続元なし」は共通の条件では null (絞り込みなし) と区別できないため、
+        // ここで接続元の有無だけ先に確かめる
+        if (sourceFilter === NO_SOURCE && row.source !== undefined) {
           return false;
         }
-        if (sourceFilter !== null) {
-          if (sourceFilter === NO_SOURCE) {
-            if (row.source !== undefined) {
-              return false;
-            }
-          } else if (row.source !== sourceFilter) {
-            return false;
-          }
-        }
-        return query === "" || searchTextOf(row).includes(query);
+        return matchesLogFilter(
+          {
+            level: row.level,
+            source: row.source ?? null,
+            searchText: searchTexts.get(row) ?? "",
+          },
+          filter,
+        );
       })
       .reverse();
-  }, [props.logs, search, levels, sourceFilter]);
+  }, [props.logs, filter, sourceFilter, searchTexts]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -94,8 +104,7 @@ export function LogsTab(props: { readonly logs: readonly StoredLogRow[] }) {
     setSourceFilter(null);
   };
 
-  const isFilterActive =
-    search.trim() !== "" || sourceFilter !== null || levels.size !== LOG_LEVEL_OPTIONS.length;
+  const isFilterActive = isLogFilterActive(filter) || sourceFilter === NO_SOURCE;
 
   if (props.logs.length === 0) {
     return (
@@ -119,7 +128,7 @@ export function LogsTab(props: { readonly logs: readonly StoredLogRow[] }) {
           onInput={(event) => setSearch(event.currentTarget.value)}
           placeholder="Filter logs..."
           aria-label="Filter saved logs"
-          data-testid="saved-log-filter"
+          data-testid="session-log-filter"
           class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
         />
         <select
@@ -129,7 +138,7 @@ export function LogsTab(props: { readonly logs: readonly StoredLogRow[] }) {
             setSourceFilter(value === "" ? null : value);
           }}
           aria-label="Filter by source"
-          data-testid="saved-log-source"
+          data-testid="session-log-source"
           class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
         >
           <option value="">All sources</option>
