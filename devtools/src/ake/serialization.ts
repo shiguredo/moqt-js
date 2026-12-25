@@ -56,6 +56,15 @@ export interface StoredSessionRow {
   readonly log_rows: number;
   readonly publisher_status?: string;
   readonly subscriber_count: number;
+  /**
+   * 記録時に Publisher または Subscriber が接続中だったか
+   *
+   * SESSIONS_SCHEMA の型付きカラムには含めず payload にだけ入れる。既存のストアの
+   * テーブル定義を変えずに Live / Idle を判定するため
+   */
+  readonly active: boolean;
+  /** 記録時に接続していた Subscriber の数 */
+  readonly connected_subscriber_count: number;
   readonly started_at: number;
 }
 
@@ -248,6 +257,8 @@ export function buildSessionRow(input: {
   readonly logRows: number;
   readonly publisherStatus: string | null;
   readonly subscriberCount: number;
+  readonly active: boolean;
+  readonly connectedSubscriberCount: number;
 }): StoredSessionRow {
   return {
     recorded_at: input.recordedAt,
@@ -259,6 +270,8 @@ export function buildSessionRow(input: {
     log_rows: input.logRows,
     ...(input.publisherStatus === null ? {} : { publisher_status: input.publisherStatus }),
     subscriber_count: input.subscriberCount,
+    active: input.active,
+    connected_subscriber_count: input.connectedSubscriberCount,
     started_at: input.startedAt,
   };
 }

@@ -14,6 +14,7 @@ import {
   buildStatsRow,
   type StoredSessionEvent,
 } from "./serialization";
+import { countConnectedSubscribers, isSessionActive } from "./sessionActivity";
 import { openAkeStore, openAkeTables, type AkeStore, type AkeTables } from "./store";
 
 /**
@@ -235,6 +236,10 @@ function appendSessionRow(event: StoredSessionEvent): void {
     const subscribers = Array.from(subscriberInstances.value.values()).map((subscriber) =>
       buildSubscriberStats(subscriber),
     );
+    // Live / Idle の判定に使う。Publisher または Subscriber が connected のときだけ
+    // 稼働中とみなし、エラーや切断は Idle として記録する
+    const active = isSessionActive(publisherStats.status, subscribers);
+    const connectedSubscriberCount = countConnectedSubscribers(subscribers);
     const row = buildSessionRow({
       recordedAt: Date.now(),
       sessionId,
@@ -245,6 +250,8 @@ function appendSessionRow(event: StoredSessionEvent): void {
       logRows: storedLogRows,
       publisherStatus: isPublisherUsed(publisherStats) ? publisherStats.status : null,
       subscriberCount: subscribers.length,
+      active,
+      connectedSubscriberCount,
     });
     tables.sessions.appendJson(JSON.stringify(row));
     storedSessionSequence += 1;

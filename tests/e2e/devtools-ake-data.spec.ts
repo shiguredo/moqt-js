@@ -214,6 +214,8 @@ test("選択したセッションを無圧縮 tar の Iceberg テーブルとし
             log_rows: 2,
             publisher_status: "connected",
             subscriber_count: 0,
+            active: true,
+            connected_subscriber_count: 0,
             started_at: baseTime,
           }),
         );
@@ -228,6 +230,8 @@ test("選択したセッションを無圧縮 tar の Iceberg テーブルとし
             log_rows: 2,
             publisher_status: "connected",
             subscriber_count: 0,
+            active: true,
+            connected_subscriber_count: 0,
             started_at: baseTime,
           }),
         );
@@ -241,6 +245,8 @@ test("選択したセッションを無圧縮 tar の Iceberg テーブルとし
             stats_rows: 0,
             log_rows: 0,
             subscriber_count: 0,
+            active: false,
+            connected_subscriber_count: 0,
             started_at: baseTime + 10_000,
           }),
         );

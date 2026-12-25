@@ -149,7 +149,7 @@ test("buildStatsRow: Publisher が無いときは publisher_status を省く", (
   assert.equal(row.warning_count, 0);
 });
 
-test("buildSessionRow: 開始時刻と累積の行数を保存する", () => {
+test("buildSessionRow: 開始時刻・累積の行数・接続状態を保存する", () => {
   const row = buildSessionRow({
     recordedAt: 2000,
     sessionId: "session-1",
@@ -160,6 +160,8 @@ test("buildSessionRow: 開始時刻と累積の行数を保存する", () => {
     logRows: 20,
     publisherStatus: "connected",
     subscriberCount: 2,
+    active: true,
+    connectedSubscriberCount: 1,
   });
 
   assert.deepEqual(row, {
@@ -172,6 +174,8 @@ test("buildSessionRow: 開始時刻と累積の行数を保存する", () => {
     log_rows: 20,
     publisher_status: "connected",
     subscriber_count: 2,
+    active: true,
+    connected_subscriber_count: 1,
     started_at: 1000,
   });
 });

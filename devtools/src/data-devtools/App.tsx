@@ -10,6 +10,7 @@ import {
   type SessionData,
   type SessionSummary,
 } from "../ake/reader";
+import { countConnectedSubscribers, isSessionActive } from "../ake/sessionActivity";
 import { describeError } from "../utils/describeError";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { LogsTab } from "./components/LogsTab";
@@ -97,6 +98,14 @@ export function App() {
         // セッションの heartbeat は 5 秒ごとなので、選択したセッションの実際の行数と
         // 最新の統計に合わせて一覧とサマリーの表示を更新する
         const latestStats = data.stats.at(-1);
+        const latestActive =
+          latestStats === undefined
+            ? undefined
+            : isSessionActive(latestStats.publisher?.status, latestStats.subscribers);
+        const latestConnectedSubscriberCount =
+          latestStats === undefined
+            ? undefined
+            : countConnectedSubscribers(latestStats.subscribers);
         setSessions((previous) =>
           previous === null
             ? previous
@@ -108,6 +117,9 @@ export function App() {
                       logRows: data.logs.length,
                       publisherStatus: latestStats?.publisher?.status ?? session.publisherStatus,
                       subscriberCount: latestStats?.subscribers.length ?? session.subscriberCount,
+                      connectedSubscriberCount:
+                        latestConnectedSubscriberCount ?? session.connectedSubscriberCount,
+                      active: latestActive ?? session.active,
                     }
                   : session,
               ),

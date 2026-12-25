@@ -33,8 +33,13 @@ export interface SessionSummary {
   readonly logRows: number;
   readonly publisherStatus: string | null;
   readonly subscriberCount: number;
+  /** 接続中の Subscriber の数 */
+  readonly connectedSubscriberCount: number;
   readonly event: StoredSessionEvent;
-  readonly live: boolean;
+  /** heartbeat が続いていて、セッションが開いているか */
+  readonly open: boolean;
+  /** Publisher または Subscriber が接続中か */
+  readonly active: boolean;
 }
 
 /** 選択したセッションの統計とログ */
@@ -89,7 +94,13 @@ function serializeStoreOperation<Result>(operation: () => Promise<Result>): Prom
   return result;
 }
 
-/** セッションの行かどうか */
+/**
+ * セッションの行かどうか
+ *
+ * active と connected_subscriber_count は Live / Idle の判定に必須であり、これらを
+ * 持たない旧い行は読み飛ばす。旧い行の統計とログはセッションの一覧に現れず、
+ * Ake の保持期間で消える。
+ */
 function isSessionRow(row: Readonly<Record<string, unknown>>): boolean {
   const event = readString(row, "event");
   return (
@@ -101,6 +112,8 @@ function isSessionRow(row: Readonly<Record<string, unknown>>): boolean {
     readNumber(row, "stats_rows") !== undefined &&
     readNumber(row, "log_rows") !== undefined &&
     readNumber(row, "subscriber_count") !== undefined &&
+    typeof row["active"] === "boolean" &&
+    typeof row["connected_subscriber_count"] === "number" &&
     readNumber(row, "started_at") !== undefined
   );
 }
@@ -232,18 +245,23 @@ export async function readSessions(): Promise<readonly SessionSummary[]> {
   }
   const now = Date.now();
   return [...latestBySession.values()]
-    .map((row): SessionSummary => ({
-      sessionId: row.session_id,
-      startedAt: row.started_at,
-      lastRecordedAt: row.recorded_at,
-      endedAt: row.event === "close" ? row.recorded_at : null,
-      statsRows: row.stats_rows,
-      logRows: row.log_rows,
-      publisherStatus: row.publisher_status ?? null,
-      subscriberCount: row.subscriber_count,
-      event: row.event,
-      live: row.event !== "close" && now - row.recorded_at < 15_000,
-    }))
+    .map((row): SessionSummary => {
+      const open = row.event !== "close" && now - row.recorded_at < 15_000;
+      return {
+        sessionId: row.session_id,
+        startedAt: row.started_at,
+        lastRecordedAt: row.recorded_at,
+        endedAt: row.event === "close" ? row.recorded_at : null,
+        statsRows: row.stats_rows,
+        logRows: row.log_rows,
+        publisherStatus: row.publisher_status ?? null,
+        subscriberCount: row.subscriber_count,
+        connectedSubscriberCount: row.connected_subscriber_count,
+        event: row.event,
+        open,
+        active: row.active,
+      };
+    })
     .sort((left, right) => right.lastRecordedAt - left.lastRecordedAt);
 }
 

@@ -354,7 +354,8 @@ moqt-js を利用した MOQT の動作確認ツールです。
 moqt-devtools が Ake に保存した統計とデバッグログを、セッションの履歴として閲覧するページです。MOQT DevTools のヘッダーの Session History から新しいタブで開きます。
 
 - このブラウザの OPFS と IndexedDB に保存したデータだけを読む。保存したデータが無いときは Ake のストアを作らない
-- セッションごとに開始時刻、継続時間、Live / Saved / No close event (終了イベントの無いセッション) の状態、統計とログの行数を一覧表示する
+- セッションごとに開始時刻、継続時間、Live / Idle / Saved / No close event の状態、統計とログの行数を一覧表示する
+  - Live は Publisher または Subscriber が接続中、Idle はセッションは開いているが接続が無い状態、Saved は終了イベントあり、No close event は終了イベントの無いセッション
 - Overview で最新の Publisher / Subscriber の状態、警告、接続設定を表示する
 - Statistics で 1 秒ごとのスナップショットを並べ、行を開くと JSON を表示する
 - Debug Logs を検索語、重要度、接続元で絞り込み、data と payload を開いて読む
