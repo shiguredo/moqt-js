@@ -3,7 +3,7 @@
  *
  * RFC 9052 の COSE_Sign1 (タグ 18) / COSE_Mac0 (タグ 17) と、RFC 8392 の CWT
  * (タグ 61) を扱う。アルゴリズムの識別子は RFC 9053 の COSE Algorithms レジストリ
- * に従う。
+ * に従い、ML-DSA は RFC 9964 の COSE Algorithms レジストリに従う。
  *
  * 署名 / 検証の実行は `./crypto.ts` のインターフェースに分離しており、このモジュール
  * は構造のエンコード / デコードと署名対象バイト列の組み立てだけを行う。
@@ -54,7 +54,15 @@ export const HEADER_KEY_ID = 4n;
 export const HEADER_TYPE = 16n;
 
 /**
- * COSE のアルゴリズム (RFC 9053 Section 2 / Section 3 のレジストリ値)
+ * ML-DSA のパラメータセット (RFC 9964 Section 5)
+ *
+ * RFC 9964 は ML-DSA-44 / ML-DSA-65 / ML-DSA-87 を COSE と JOSE の両方に
+ * 登録している。名前は FIPS 204 の Table 1 のパラメータ名に対応する。
+ */
+export type MlDsaAlgorithm = "MlDsa44" | "MlDsa65" | "MlDsa87";
+
+/**
+ * COSE のアルゴリズム (RFC 9053 Section 2 / Section 3 と RFC 9964 Section 5)
  */
 export type Algorithm =
   | "HmacSha256"
@@ -63,7 +71,8 @@ export type Algorithm =
   | "Es256"
   | "Es384"
   | "Es512"
-  | "EdDsa";
+  | "EdDsa"
+  | MlDsaAlgorithm;
 
 /**
  * COSE のアルゴリズム識別子を返す
@@ -84,6 +93,15 @@ export function algorithmIdentifier(algorithm: Algorithm): number {
       return -36;
     case "EdDsa":
       return -8;
+    case "MlDsa44":
+      // RFC 9964 Section 8.1.1.1: ML-DSA-44
+      return -48;
+    case "MlDsa65":
+      // RFC 9964 Section 8.1.1.2: ML-DSA-65
+      return -49;
+    case "MlDsa87":
+      // RFC 9964 Section 8.1.1.3: ML-DSA-87
+      return -50;
     default:
       return unreachableValue(algorithm);
   }
@@ -92,8 +110,8 @@ export function algorithmIdentifier(algorithm: Algorithm): number {
 /**
  * 識別子からアルゴリズムを返す
  *
- * RFC 9053 の COSE Algorithms レジストリの値だけを解釈する。`-4` は A192KW で
- * あり、HMAC-SHA256 (5) として扱わない。
+ * RFC 9053 と RFC 9964 の COSE Algorithms レジストリの値だけを解釈する。`-4` は
+ * A192KW であり、HMAC-SHA256 (5) として扱わない。
  */
 export function algorithmFromIdentifier(identifier: bigint | number): Algorithm | undefined {
   const value = Number(identifier);
@@ -112,6 +130,12 @@ export function algorithmFromIdentifier(identifier: bigint | number): Algorithm 
       return "Es512";
     case -8:
       return "EdDsa";
+    case -48:
+      return "MlDsa44";
+    case -49:
+      return "MlDsa65";
+    case -50:
+      return "MlDsa87";
     default:
       return undefined;
   }
@@ -139,7 +163,8 @@ export function algorithmIsMac(algorithm: Algorithm): boolean {
 }
 
 /**
- * JOSE の `alg` 名 (RFC 7518 Section 3.1 / RFC 8037 Section 3.1) からアルゴリズムを返す
+ * JOSE の `alg` 名 (RFC 7518 Section 3.1 / RFC 8037 Section 3.1 / RFC 9964
+ * Section 5) からアルゴリズムを返す
  *
  * COSE と JOSE は同じ識別子体系を使うため、JWT の `alg` はこの対応で COSE の
  * アルゴリズムへ変換できる。
@@ -154,6 +179,12 @@ export function algorithmFromJoseName(name: string): Algorithm | undefined {
       return "Es512";
     case "EdDSA":
       return "EdDsa";
+    case "ML-DSA-44":
+      return "MlDsa44";
+    case "ML-DSA-65":
+      return "MlDsa65";
+    case "ML-DSA-87":
+      return "MlDsa87";
     case "HS256":
       return "HmacSha256";
     case "HS384":
@@ -178,6 +209,12 @@ export function algorithmJoseName(algorithm: Algorithm): string {
       return "ES512";
     case "EdDsa":
       return "EdDSA";
+    case "MlDsa44":
+      return "ML-DSA-44";
+    case "MlDsa65":
+      return "ML-DSA-65";
+    case "MlDsa87":
+      return "ML-DSA-87";
     case "HmacSha256":
       return "HS256";
     case "HmacSha384":
@@ -186,6 +223,20 @@ export function algorithmJoseName(algorithm: Algorithm): string {
       return "HS512";
     default:
       return unreachableValue(algorithm);
+  }
+}
+
+/**
+ * ML-DSA のアルゴリズムかどうかを返す
+ */
+export function isMlDsaAlgorithm(algorithm: Algorithm): algorithm is MlDsaAlgorithm {
+  switch (algorithm) {
+    case "MlDsa44":
+    case "MlDsa65":
+    case "MlDsa87":
+      return true;
+    default:
+      return false;
   }
 }
 

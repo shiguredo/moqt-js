@@ -9,7 +9,7 @@
  * 乱数は実装側 (Web Crypto API) が内部で取得する。
  */
 
-import type { Algorithm } from "./cose";
+import type { Algorithm, MlDsaAlgorithm } from "./cose";
 import { unreachableValue } from "./unreachable";
 
 /**
@@ -51,6 +51,42 @@ export function okpCurveIdentifier(curve: OkpCurve): number {
 }
 
 /**
+ * ML-DSA の公開鍵のバイト長を返す
+ *
+ * RFC 9964 Section 5 Table 1 の Public Key のサイズである。
+ */
+export function mlDsaPublicKeyLength(algorithm: MlDsaAlgorithm): number {
+  switch (algorithm) {
+    case "MlDsa44":
+      return 1312;
+    case "MlDsa65":
+      return 1952;
+    case "MlDsa87":
+      return 2592;
+    default:
+      return unreachableValue(algorithm);
+  }
+}
+
+/**
+ * ML-DSA の署名のバイト長を返す
+ *
+ * RFC 9964 Section 5 Table 1 の Signature Size である。
+ */
+export function mlDsaSignatureLength(algorithm: MlDsaAlgorithm): number {
+  switch (algorithm) {
+    case "MlDsa44":
+      return 2420;
+    case "MlDsa65":
+      return 3309;
+    case "MlDsa87":
+      return 4627;
+    default:
+      return unreachableValue(algorithm);
+  }
+}
+
+/**
  * COSE Key (RFC 9052 Section 7) を表す鍵
  *
  * 秘密鍵は署名にだけ使い、検証では公開鍵の部分だけを参照する。
@@ -68,6 +104,17 @@ export type CoseKey =
       readonly type: "okp";
       readonly curve: OkpCurve;
       readonly publicKey: Uint8Array;
+      readonly privateKey: Uint8Array | undefined;
+    }
+  | {
+      readonly type: "akp";
+      /** 鍵が使えるアルゴリズム (RFC 9964 Section 3 の `alg` パラメータ) */
+      readonly algorithm: MlDsaAlgorithm;
+      readonly publicKey: Uint8Array;
+      /**
+       * 秘密鍵 (種)。RFC 9964 Section 4 が定める 32 バイトの seed であり、
+       * 展開済みの秘密鍵ではない
+       */
       readonly privateKey: Uint8Array | undefined;
     };
 
@@ -114,6 +161,30 @@ export function ed25519KeyWithPrivateKey(publicKey: Uint8Array, privateKey: Uint
 }
 
 /**
+ * 公開鍵だけの ML-DSA の AKP 鍵を作る
+ *
+ * RFC 9964 Section 3 は AKP 鍵の `alg` と `pub` を必須とするため、アルゴリズムと
+ * 公開鍵を同時に受け取る。
+ */
+export function mlDsaKey(algorithm: MlDsaAlgorithm, publicKey: Uint8Array): CoseKey {
+  return { type: "akp", algorithm, publicKey, privateKey: undefined };
+}
+
+/**
+ * 秘密鍵付きの ML-DSA の AKP 鍵を作る
+ *
+ * `privateKey` は RFC 9964 Section 4 の seed (32 バイト) を表す。展開済みの
+ * 秘密鍵は受理しない。
+ */
+export function mlDsaKeyWithPrivateKey(
+  algorithm: MlDsaAlgorithm,
+  publicKey: Uint8Array,
+  privateKey: Uint8Array,
+): CoseKey {
+  return { type: "akp", algorithm, publicKey, privateKey };
+}
+
+/**
  * ハッシュアルゴリズム
  *
  * 署名以外でハッシュが必要な処理 (JWK サムプリントなど) に使う。
@@ -130,8 +201,8 @@ export interface CoseCrypto {
   /**
    * メッセージに署名する
    *
-   * 対称鍵の場合は MAC を返す。EC2 / OKP の場合は固定長形式 (COSE の署名形式)
-   * の署名を返す。
+   * 対称鍵の場合は MAC を返す。EC2 / OKP / AKP の場合は固定長形式 (COSE の
+   * 署名形式) の署名を返す。
    */
   sign(algorithm: Algorithm, key: CoseKey, message: Uint8Array): Promise<Uint8Array>;
 
@@ -157,7 +228,7 @@ export interface CoseCrypto {
  * 鍵の種別から既定の署名アルゴリズムを返す
  *
  * 対称鍵は HMAC-SHA256、EC2 は曲線に対応する ES256 / ES384 / ES512、OKP は
- * EdDSA を返す。
+ * EdDSA、AKP は鍵が持つアルゴリズム (ML-DSA-44 / ML-DSA-65 / ML-DSA-87) を返す。
  */
 export function defaultSigningAlgorithm(key: CoseKey): Algorithm {
   switch (key.type) {
@@ -178,6 +249,8 @@ export function defaultSigningAlgorithm(key: CoseKey): Algorithm {
     }
     case "okp":
       return "EdDsa";
+    case "akp":
+      return key.algorithm;
     default:
       return unreachableValue(key);
   }
@@ -192,7 +265,8 @@ export type CryptoErrorCode =
   | "invalidKey"
   | "signatureVerificationFailed"
   | "signingFailed"
-  | "invalidSignatureLength";
+  | "invalidSignatureLength"
+  | "unsupportedAlgorithm";
 
 export class CryptoError extends Error {
   readonly code: CryptoErrorCode;
@@ -222,6 +296,8 @@ function buildCryptoErrorMessage(code: CryptoErrorCode, cause: unknown): string 
       return `signing failed${detail}`;
     case "invalidSignatureLength":
       return "invalid signature length";
+    case "unsupportedAlgorithm":
+      return `algorithm is not supported${detail}`;
     default:
       return unreachableValue(code);
   }

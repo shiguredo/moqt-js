@@ -61,14 +61,24 @@ import {
   prefixMatch,
   suffixMatch,
 } from "./moqt";
-import { type CoseKey, ec2Key, ec2KeyWithPrivateKey, symmetricKey } from "./crypto";
+import {
+  type CoseKey,
+  CryptoError,
+  ec2Key,
+  ec2KeyWithPrivateKey,
+  mlDsaKey,
+  mlDsaKeyWithPrivateKey,
+  symmetricKey,
+} from "./crypto";
 import { WebCrypto } from "./webcrypto";
 import {
   assertClaimValidationError,
   captureThrownError,
+  captureRejectedError,
   cborValueArbitrary,
   decodeHex,
   encodeBase64Standard,
+  mlDsaSupported,
 } from "./testSupport";
 import {
   ES256_PRIVATE_KEY_HEX,
@@ -76,6 +86,7 @@ import {
   ES256_PUBLIC_KEY_Y_HEX,
   HMAC_KEY_HEX,
 } from "./testVectors";
+import { RFC9964_JOSE_VECTORS } from "./rfc9964TestVectors";
 
 const cryptoImpl = new WebCrypto();
 const TEXT_ENCODER = new TextEncoder();
@@ -588,6 +599,47 @@ test("ES256 で発行したトークンは公開鍵で検証でき、claims が�
       assert.equal(cose.format(), "coseSign1");
       assert.equal(cose.header().algorithm, "Es256");
       await cose.verify(cryptoImpl, publicKey, { expectedAlgorithm: "Es256", expectedType: "CAT" });
+      assert.deepEqual(cose.claims(), claims);
+    }),
+    { numRuns: 50 },
+  );
+});
+
+test("ML-DSA で発行したトークンは公開鍵で検証でき、claims が保たれる", async () => {
+  // RFC 9964 付録 A.1 の ML-DSA-44 鍵 (全ゼロ seed) を使う
+  const vector = RFC9964_JOSE_VECTORS.find((entry) => entry.algorithm === "MlDsa44");
+  assert.ok(vector !== undefined);
+  const publicKey = mlDsaKey(vector.algorithm, decodeHex(vector.publicKeyHex));
+  const privateKey = mlDsaKeyWithPrivateKey(
+    vector.algorithm,
+    decodeHex(vector.publicKeyHex),
+    new Uint8Array(32),
+  );
+  if (!mlDsaSupported()) {
+    // Node 22 の Web Crypto API は ML-DSA を実装していない。CAT の発行は
+    // CryptoError("unsupportedAlgorithm") を cause に持つ CatError("crypto") になる
+    const error = await captureRejectedError(() =>
+      new CatTokenBuilder({ claimLabels: CLAIM_LABELS }).buildCose(cryptoImpl, privateKey),
+    );
+    assert.ok(error instanceof CatError, "CatError を期待した");
+    assert.equal(error.code, "crypto");
+    assert.ok(error.cause instanceof CryptoError, "cause に CryptoError を期待した");
+    assert.equal(error.cause.code, "unsupportedAlgorithm");
+    return;
+  }
+  await fc.assert(
+    fc.asyncProperty(claimsArbitrary, async (claims) => {
+      const coseBytes = await new CatTokenBuilder({ claims, claimLabels: CLAIM_LABELS }).buildCose(
+        cryptoImpl,
+        privateKey,
+      );
+      const cose = CatToken.decode(coseBytes, CLAIM_LABELS);
+      assert.equal(cose.format(), "coseSign1");
+      assert.equal(cose.header().algorithm, "MlDsa44");
+      await cose.verify(cryptoImpl, publicKey, {
+        expectedAlgorithm: "MlDsa44",
+        expectedType: "CAT",
+      });
       assert.deepEqual(cose.claims(), claims);
     }),
     { numRuns: 50 },

@@ -3,14 +3,15 @@
  *
  * ブラウザ標準の `crypto.subtle` (Web Crypto API) だけを使い、外部の暗号
  * ライブラリには依存しない。COSE の署名形式 (ECDSA は r || s の固定長、Ed25519 は
- * 64 バイト) は Web Crypto API の形式と一致するため変換は不要である。
+ * 64 バイト、ML-DSA は FIPS 204 Section 7.2 の署名バイト列) は Web Crypto API の
+ * 形式と一致するため変換は不要である。
  *
  * 署名鍵は JWK / raw のどちらかで import する。鍵の形式・長さの検証は
  * Web Crypto API の import に加えて、この実装でも行う。
  */
 
 import { encodeBase64Url } from "./base64url";
-import type { Algorithm } from "./cose";
+import type { Algorithm, MlDsaAlgorithm } from "./cose";
 import { unreachableValue } from "./unreachable";
 import {
   type CoseCrypto,
@@ -19,6 +20,8 @@ import {
   type DigestAlgorithm,
   type EcCurve,
   ecCurveCoordinateLength,
+  mlDsaPublicKeyLength,
+  mlDsaSignatureLength,
 } from "./crypto";
 
 /**
@@ -42,6 +45,10 @@ export class WebCrypto implements CoseCrypto {
         return ecdsaSign(algorithm, key, message);
       case "EdDsa":
         return ed25519Sign(key, message);
+      case "MlDsa44":
+      case "MlDsa65":
+      case "MlDsa87":
+        return mlDsaSign(algorithm, key, message);
       default:
         return unreachableValue(algorithm);
     }
@@ -69,6 +76,10 @@ export class WebCrypto implements CoseCrypto {
         return ecdsaVerify(algorithm, key, message, signature);
       case "EdDsa":
         return ed25519Verify(key, message, signature);
+      case "MlDsa44":
+      case "MlDsa65":
+      case "MlDsa87":
+        return mlDsaVerify(algorithm, key, message, signature);
       default:
         return unreachableValue(algorithm);
     }
@@ -143,7 +154,10 @@ function hashNameForAlgorithm(algorithm: Algorithm): string {
     case "Es512":
       return "SHA-512";
     case "EdDsa":
-      // EdDSA は署名アルゴリズム内部でハッシュするため、この関数は使わない
+    case "MlDsa44":
+    case "MlDsa65":
+    case "MlDsa87":
+      // EdDSA と ML-DSA は署名アルゴリズム内部でハッシュするため、この関数は使わない
       throw new CryptoError("unsupportedKey");
     default:
       return unreachableValue(algorithm);
@@ -458,6 +472,177 @@ async function ed25519Verify(
   try {
     verified = await getSubtle().verify(
       { name: "Ed25519" },
+      cryptoKey,
+      toWebCryptoBytes(signature),
+      toWebCryptoBytes(message),
+    );
+  } catch (error) {
+    throw new CryptoError("signatureVerificationFailed", { cause: error });
+  }
+  if (!verified) {
+    throw new CryptoError("signatureVerificationFailed");
+  }
+}
+
+/** ML-DSA の秘密鍵 (seed) のバイト長 (RFC 9964 Section 4) */
+const ML_DSA_SEED_LENGTH = 32;
+
+/**
+ * ML-DSA の Web Crypto API のアルゴリズム名を返す
+ *
+ * Web Crypto API の Modern Algorithms は JOSE と同じ `ML-DSA-44` /
+ * `ML-DSA-65` / `ML-DSA-87` を使う。古いブラウザはこのアルゴリズム名を
+ * 認識しないため、`importKey` が `NotSupportedError` で失敗する。
+ */
+function mlDsaWebCryptoName(algorithm: MlDsaAlgorithm): string {
+  switch (algorithm) {
+    case "MlDsa44":
+      return "ML-DSA-44";
+    case "MlDsa65":
+      return "ML-DSA-65";
+    case "MlDsa87":
+      return "ML-DSA-87";
+    default:
+      return unreachableValue(algorithm);
+  }
+}
+
+/**
+ * ML-DSA の鍵 (公開鍵と seed) を検証して取り出す
+ *
+ * AKP 鍵の `alg` と署名 / 検証に使うアルゴリズムが一致しない場合は
+ * `unsupportedKey`、鍵長が RFC 9964 Section 5 Table 1 と一致しない場合は
+ * `invalidKey` にする。
+ */
+function mlDsaKeyValues(
+  algorithm: MlDsaAlgorithm,
+  key: CoseKey,
+): { publicKey: Uint8Array; privateKey: Uint8Array | undefined } {
+  if (key.type !== "akp" || key.algorithm !== algorithm) {
+    throw new CryptoError("unsupportedKey");
+  }
+  if (key.publicKey.length !== mlDsaPublicKeyLength(algorithm)) {
+    throw new CryptoError("invalidKey");
+  }
+  if (key.privateKey !== undefined && key.privateKey.length !== ML_DSA_SEED_LENGTH) {
+    throw new CryptoError("invalidKey");
+  }
+  return { publicKey: key.publicKey, privateKey: key.privateKey };
+}
+
+/**
+ * TypeScript 7.0 の lib.dom の `JsonWebKey` が持たない AKP のメンバーを補う型
+ */
+interface AkpJsonWebKey extends JsonWebKey {
+  readonly pub: string;
+  readonly priv?: string;
+}
+
+/**
+ * ML-DSA の AKP JWK (RFC 9964 Section 3) を組み立てる
+ *
+ * TypeScript 7.0 の lib.dom の `JsonWebKey` は AKP の `pub` / `priv` を持たない
+ * ため、このモジュールで `AkpJsonWebKey` として組み立てる。
+ */
+function mlDsaJwk(
+  algorithm: MlDsaAlgorithm,
+  publicKey: Uint8Array,
+  privateKey: Uint8Array | undefined,
+): JsonWebKey {
+  const jwk: AkpJsonWebKey = {
+    kty: "AKP",
+    alg: mlDsaWebCryptoName(algorithm),
+    pub: encodeBase64Url(publicKey),
+    ...(privateKey !== undefined ? { priv: encodeBase64Url(privateKey) } : {}),
+  };
+  return jwk;
+}
+
+/**
+ * `name` が `NotSupportedError` の例外かどうかを返す
+ *
+ * ブラウザの `DOMException` は `Error` を継承しない実装があるため、
+ * `instanceof Error` ではなく `name` を読む。
+ */
+function isNotSupportedError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    Reflect.get(error, "name") === "NotSupportedError"
+  );
+}
+
+/**
+ * ML-DSA の鍵を JWK として import する
+ *
+ * RFC 9964 Section 4 は秘密鍵を 32 バイトの seed と定めるため、Web Crypto API の
+ * AKP JWK も `priv` に seed を渡す。
+ */
+async function importMlDsaKey(
+  algorithm: MlDsaAlgorithm,
+  publicKey: Uint8Array,
+  privateKey: Uint8Array | undefined,
+  usages: KeyUsage[],
+): Promise<CryptoKey> {
+  const name = mlDsaWebCryptoName(algorithm);
+  try {
+    return await getSubtle().importKey(
+      "jwk",
+      mlDsaJwk(algorithm, publicKey, privateKey),
+      { name },
+      false,
+      usages,
+    );
+  } catch (error) {
+    if (isNotSupportedError(error)) {
+      // ブラウザが ML-DSA を実装していない場合、鍵の内容に関係なくここで失敗する
+      throw new CryptoError("unsupportedAlgorithm", { cause: error });
+    }
+    throw new CryptoError("invalidKey", { cause: error });
+  }
+}
+
+/**
+ * ML-DSA で署名する
+ */
+async function mlDsaSign(
+  algorithm: MlDsaAlgorithm,
+  key: CoseKey,
+  message: Uint8Array,
+): Promise<Uint8Array> {
+  const { publicKey, privateKey } = mlDsaKeyValues(algorithm, key);
+  if (privateKey === undefined) {
+    throw new CryptoError("missingPrivateKey");
+  }
+  const name = mlDsaWebCryptoName(algorithm);
+  const cryptoKey = await importMlDsaKey(algorithm, publicKey, privateKey, ["sign"]);
+  try {
+    const signature = await getSubtle().sign({ name }, cryptoKey, toWebCryptoBytes(message));
+    return new Uint8Array(signature);
+  } catch (error) {
+    throw new CryptoError("signingFailed", { cause: error });
+  }
+}
+
+/**
+ * ML-DSA の署名を検証する
+ */
+async function mlDsaVerify(
+  algorithm: MlDsaAlgorithm,
+  key: CoseKey,
+  message: Uint8Array,
+  signature: Uint8Array,
+): Promise<void> {
+  const { publicKey } = mlDsaKeyValues(algorithm, key);
+  if (signature.length !== mlDsaSignatureLength(algorithm)) {
+    throw new CryptoError("invalidSignatureLength");
+  }
+  const name = mlDsaWebCryptoName(algorithm);
+  const cryptoKey = await importMlDsaKey(algorithm, publicKey, undefined, ["verify"]);
+  let verified: boolean;
+  try {
+    verified = await getSubtle().verify(
+      { name },
       cryptoKey,
       toWebCryptoBytes(signature),
       toWebCryptoBytes(message),

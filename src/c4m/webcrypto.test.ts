@@ -4,7 +4,7 @@
  * 成功系の大半は cat.test.ts のベクタ検証で覆う。ここでは仕様の既知ベクタ
  * (FIPS 180-4 のダイジェスト、RFC 8032 Section 7.1 の Ed25519) と、
  * 鍵の種別・長さのエラーパスを固定する。
- * 全 7 アルゴリズムの round-trip・改ざんの拒否・署名長の検査は
+ * 対応する全アルゴリズムの round-trip・改ざんの拒否・署名長の検査は
  * webcrypto.prop.ts の PBT が任意入力で検証する。
  */
 
@@ -15,10 +15,15 @@ import {
   ec2KeyWithPrivateKey,
   ed25519Key,
   ed25519KeyWithPrivateKey,
+  mlDsaKey,
+  mlDsaKeyWithPrivateKey,
+  mlDsaSignatureLength,
   symmetricKey,
 } from "./crypto";
+import { coseMessageSignature, coseMessageSigningInput, decodeCoseMessage } from "./cose";
 import { WebCrypto } from "./webcrypto";
-import { captureRejectedError, decodeHex, encodeHex } from "./testSupport";
+import { captureRejectedError, decodeHex, encodeHex, mlDsaSupported } from "./testSupport";
+import { RFC9964_COSE_VECTORS, RFC9964_JOSE_VECTORS } from "./rfc9964TestVectors";
 
 const cryptoImpl = new WebCrypto();
 
@@ -101,6 +106,11 @@ test("秘密鍵の無い署名を拒否する", async () => {
     cryptoImpl.sign("EdDsa", ed25519Public, message),
   );
   assert.equal(missingEd25519PrivateKey.code, "missingPrivateKey");
+  const mlDsaPublic = mlDsaKey("MlDsa65", new Uint8Array(1952));
+  const missingMlDsaPrivateKey = await captureCryptoError(() =>
+    cryptoImpl.sign("MlDsa65", mlDsaPublic, message),
+  );
+  assert.equal(missingMlDsaPrivateKey.code, "missingPrivateKey");
 });
 
 test("不正な鍵の長さを拒否する", async () => {
@@ -124,4 +134,115 @@ test("不正な鍵の長さを拒否する", async () => {
     ),
   );
   assert.equal(shortEd25519Key.code, "invalidKey");
+  // 公開鍵が 1952 バイトでない ML-DSA-65 の AKP 鍵
+  const shortMlDsaKey = await captureCryptoError(() =>
+    cryptoImpl.sign(
+      "MlDsa65",
+      mlDsaKeyWithPrivateKey("MlDsa65", new Uint8Array(1951), new Uint8Array(32)),
+      message,
+    ),
+  );
+  assert.equal(shortMlDsaKey.code, "invalidKey");
+  // seed が 32 バイトでない ML-DSA-65 の AKP 鍵
+  const expandedMlDsaKey = await captureCryptoError(() =>
+    cryptoImpl.sign(
+      "MlDsa65",
+      mlDsaKeyWithPrivateKey("MlDsa65", new Uint8Array(1952), new Uint8Array(4032)),
+      message,
+    ),
+  );
+  assert.equal(expandedMlDsaKey.code, "invalidKey");
+  // 鍵の alg と署名アルゴリズムの不一致
+  const mlDsaAlgorithmMismatch = await captureCryptoError(() =>
+    cryptoImpl.sign(
+      "MlDsa44",
+      mlDsaKeyWithPrivateKey("MlDsa65", new Uint8Array(1952), new Uint8Array(32)),
+      message,
+    ),
+  );
+  assert.equal(mlDsaAlgorithmMismatch.code, "unsupportedKey");
+});
+
+test("ML-DSA は Web Crypto API が対応する環境では RFC 9964 の署名ベクタを検証し、鍵で往復できる", async () => {
+  const seed = new Uint8Array(32);
+  if (!mlDsaSupported()) {
+    // Node 22 の Web Crypto API は ML-DSA を実装していない。鍵の形が正しくても
+    // 署名 / 検証は unsupportedAlgorithm で失敗することを確認する
+    const vector = RFC9964_JOSE_VECTORS[0];
+    assert.ok(vector !== undefined);
+    const publicKey = decodeHex(vector.publicKeyHex);
+    const message = decodeHex(vector.rawToBeSignedHex);
+    const signError = await captureCryptoError(() =>
+      cryptoImpl.sign(
+        vector.algorithm,
+        mlDsaKeyWithPrivateKey(vector.algorithm, publicKey, seed),
+        message,
+      ),
+    );
+    assert.equal(signError.code, "unsupportedAlgorithm");
+    const verifyError = await captureCryptoError(() =>
+      cryptoImpl.verify(
+        vector.algorithm,
+        mlDsaKey(vector.algorithm, publicKey),
+        message,
+        decodeHex(vector.rawSignatureHex),
+      ),
+    );
+    assert.equal(verifyError.code, "unsupportedAlgorithm");
+    return;
+  }
+
+  // 付録 A.1 の署名対象バイト列と署名を、付録 A.1 の公開鍵で検証する
+  for (const vector of RFC9964_JOSE_VECTORS) {
+    const key = mlDsaKey(vector.algorithm, decodeHex(vector.publicKeyHex));
+    await cryptoImpl.verify(
+      vector.algorithm,
+      key,
+      decodeHex(vector.rawToBeSignedHex),
+      decodeHex(vector.rawSignatureHex),
+    );
+  }
+  // 付録 A.2 の COSE_Sign1 をデコードし、Sig_structure を組み立てて検証する
+  for (const vector of RFC9964_COSE_VECTORS) {
+    const message = decodeCoseMessage(decodeHex(vector.sign1Hex));
+    const key = mlDsaKey(vector.algorithm, decodeHex(vector.publicKeyHex));
+    await cryptoImpl.verify(
+      vector.algorithm,
+      key,
+      coseMessageSigningInput(message),
+      coseMessageSignature(message),
+    );
+  }
+  // RFC 9964 の付録 A は全ゼロの seed から作った鍵で署名している。Web Crypto API は
+  // 乱数を使う署名 (hedged) を返す実装があるため署名バイト列はベクタと比較せず、
+  // 検証できることと署名長だけを確認する
+  const message = new TextEncoder().encode("ML-DSA round trip");
+  for (const vector of RFC9964_JOSE_VECTORS) {
+    const publicKey = decodeHex(vector.publicKeyHex);
+    const privateKey = mlDsaKeyWithPrivateKey(vector.algorithm, publicKey, seed);
+    const publicCoseKey = mlDsaKey(vector.algorithm, publicKey);
+    const signature = await cryptoImpl.sign(vector.algorithm, privateKey, message);
+    assert.equal(signature.length, mlDsaSignatureLength(vector.algorithm));
+    await cryptoImpl.verify(vector.algorithm, publicCoseKey, message, signature);
+  }
+});
+
+test("ML-DSA の署名長が一致しない署名を拒否する", async () => {
+  const vector = RFC9964_JOSE_VECTORS[0];
+  assert.ok(vector !== undefined);
+  const key = mlDsaKey(vector.algorithm, decodeHex(vector.publicKeyHex));
+  const message = decodeHex(vector.rawToBeSignedHex);
+  const signature = decodeHex(vector.rawSignatureHex);
+  // 長さが 1 バイト短い署名
+  const shortSignature = await captureCryptoError(() =>
+    cryptoImpl.verify(vector.algorithm, key, message, signature.slice(1)),
+  );
+  assert.equal(shortSignature.code, "invalidSignatureLength");
+  // 長さが 1 バイト長い署名
+  const longSignature = new Uint8Array(signature.length + 1);
+  longSignature.set(signature);
+  const longSignatureError = await captureCryptoError(() =>
+    cryptoImpl.verify(vector.algorithm, key, message, longSignature),
+  );
+  assert.equal(longSignatureError.code, "invalidSignatureLength");
 });

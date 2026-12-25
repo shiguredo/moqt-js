@@ -557,17 +557,20 @@ function TokenPanel() {
                   <option value="any">any</option>
                   {(
                     [
-                      "HmacSha256",
-                      "HmacSha384",
-                      "HmacSha512",
-                      "Es256",
-                      "Es384",
-                      "Es512",
-                      "EdDsa",
+                      ["HmacSha256", "HmacSha256"],
+                      ["HmacSha384", "HmacSha384"],
+                      ["HmacSha512", "HmacSha512"],
+                      ["Es256", "Es256"],
+                      ["Es384", "Es384"],
+                      ["Es512", "Es512"],
+                      ["EdDsa", "EdDsa"],
+                      ["MlDsa44", "ML-DSA-44"],
+                      ["MlDsa65", "ML-DSA-65"],
+                      ["MlDsa87", "ML-DSA-87"],
                     ] as const
-                  ).map((algorithm) => (
-                    <option key={algorithm} value={algorithm}>
-                      {algorithm}
+                  ).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
                     </option>
                   ))}
                 </select>
@@ -689,6 +692,9 @@ function KeyPanel() {
             <option value="Es384">ES384 (P-384)</option>
             <option value="Es512">ES512 (P-521)</option>
             <option value="EdDsa">EdDSA (Ed25519)</option>
+            <option value="MlDsa44">ML-DSA-44</option>
+            <option value="MlDsa65">ML-DSA-65</option>
+            <option value="MlDsa87">ML-DSA-87</option>
             <option value="HmacSha256">HMAC-SHA256 (secret)</option>
           </select>
         </div>

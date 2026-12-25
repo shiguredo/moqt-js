@@ -54,6 +54,7 @@ Please read <https://github.com/shiguredo/oss/blob/master/README.en.md> before u
   - `draft-02` 対応
   - MOQT の認可に使う CAT (Common Access Token) 形式のトークンのデコード / 検証 / 発行
   - CBOR / COSE のコーデック (署名 / 検証は Web Crypto API を使う)
+  - ML-DSA-44 / ML-DSA-65 / ML-DSA-87 の署名 / 検証 (RFC 9964、Web Crypto API の ML-DSA 実装が必要。2026-12 時点では Chrome / Edge 155+ と Node 24.7 以降)
   - MSF URI Fragment の `c4m` を `SETUP` の Authorization Token として送出
 - 外部依存なし
 
@@ -373,7 +374,8 @@ moqt-js を利用した C4M (CAT-4-MOQT) の CAT (Common Access Token) のデコ
 - 署名の検証 (JWK または HMAC の対称鍵。期待する alg と typ を指定できる)
 - 認可の判定 (アクション、namespace、track を指定して Allowed / Denied を表示する)
 - `cnf` 付きのトークンは DPoP proof を検証しないため、認可の判定は常に Denied になる
-- 鍵の生成 (ES256 / ES384 / ES512 / EdDSA の鍵ペアと HMAC-SHA256 の対称鍵) と JWK / secret のコピー
+- 鍵の生成 (ES256 / ES384 / ES512 / EdDSA / ML-DSA-44 / ML-DSA-65 / ML-DSA-87 の鍵ペアと HMAC-SHA256 の対称鍵) と JWK / secret のコピー
+  - ML-DSA の鍵生成と署名 / 検証は Web Crypto API の ML-DSA 実装でだけ動作する (2026-12 時点では Chrome / Edge 155+)
 - トークンの発行 (クレームと `moqt` スコープを指定し、COSE 形式で出力する)
   - 発行したトークンはそのままデコーダへ読み込める
   - `cnf` の `jkt` は署名鍵の JWK サムプリント (RFC 7638) から設定できる。`ckt` は COSE Key Thumbprint (RFC 9679) であり、このツールでは算出しない

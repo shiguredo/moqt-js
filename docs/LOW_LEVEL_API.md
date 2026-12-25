@@ -276,8 +276,10 @@ C4M 02 の Token Type 1 (CAT) のワイヤ形式は COSE (COSE_Mac0 / COSE_Sign1
 - `moqt` claim の namespace / track のマッチ値 (`bin-match`) は draft-ietf-moq-c4m-02 §2.1 の
   CDDL (`bstr` / `[match-type, match-value]`) と付録 A.5 のベクタに従う。§2.1.2 には
   `{ /exact/ 0: ... }` の map 形式で書いた例があるが、CDDL と付録 A に反するため採用しない
-- JWK のデコード / エンコードと、サムプリント (RFC 7638) の算出を公開する
-- 署名 / 検証は Web Crypto API だけで行い、外部依存を持たない
+- JWK のデコード / エンコード (EC / OKP / AKP / oct) と、サムプリント (RFC 7638) の算出を公開する。AKP のサムプリントは RFC 9964 §6 に従い `alg` / `kty` / `pub` を辞書順に並べる
+- 署名 / 検証は Web Crypto API だけで行い、外部依存を持たない。対応アルゴリズムは HMAC-SHA256 / 384 / 512、ES256 / 384 / 512、EdDSA、ML-DSA-44 / 65 / 87 である
+- ML-DSA は RFC 9964 の COSE / JOSE アルゴリズムと AKP 鍵種別 (`kty` = 7) を使う。`C4M.mlDsaKey` / `C4M.mlDsaKeyWithPrivateKey` で鍵を作り、JWK は `kty` = `"AKP"` に `alg` / `pub` / `priv` を持つ。`priv` は RFC 9964 §4 の 32 バイトの seed であり、展開済みの秘密鍵は受理しない
+- ML-DSA は Web Crypto API の ML-DSA 実装に依存する。2026-12 時点では Chrome / Edge 155+ と Node 24.7 以降で動作し、未対応のブラウザでは署名 / 検証が `CryptoError` (`unsupportedAlgorithm`) で失敗する。c4m-devtools の鍵生成と署名 / 検証も同じ制限を受ける
 
 ## C4M の claim label
 

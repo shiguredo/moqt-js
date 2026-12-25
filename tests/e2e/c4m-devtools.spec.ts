@@ -9,6 +9,18 @@ const C4M_DEVTOOLS_URL = "/c4m-devtools.html";
 const TEXT_ENCODER = new TextEncoder();
 
 /**
+ * ML-DSA のアルゴリズムと画面の表示ラベル
+ *
+ * ML-DSA の鍵生成と署名 / 検証は Web Crypto API の ML-DSA 実装 (Chrome / Edge 155+)
+ * を使う。この spec は Chromium だけで実行するため、対応ブラウザで動くことを確かめる。
+ */
+const ML_DSA_ALGORITHMS = [
+  { algorithm: "MlDsa44", joseName: "ML-DSA-44" },
+  { algorithm: "MlDsa65", joseName: "ML-DSA-65" },
+  { algorithm: "MlDsa87", joseName: "ML-DSA-87" },
+] as const;
+
+/**
  * 付録 A と異なる `moqt` claim key で CAT を発行する
  *
  * C4M 02 の `moqt` claim key は IANA 未割当で、peer ごとに異なる値を合意する。
@@ -94,6 +106,77 @@ test("生成した Ed25519 の鍵で COSE 形式のトークンを発行して�
 
   await expect(page.getByTestId("c4m-authorize-result")).toHaveText("Denied");
 });
+
+for (const { algorithm, joseName } of ML_DSA_ALGORITHMS) {
+  test(`生成した ${joseName} の鍵で COSE 形式のトークンを発行して検証できる`, async ({ page }) => {
+    await page.goto(C4M_DEVTOOLS_URL);
+
+    await expect(page.getByTestId("c4m-title")).toHaveText("C4M DevTools");
+
+    // 鍵生成の Algorithm は ML-DSA の表示ラベルを持つ
+    const keyAlgorithm = page.getByTestId("c4m-key-algorithm");
+    await expect(keyAlgorithm.locator(`option[value="${algorithm}"]`)).toHaveText(joseName);
+    await keyAlgorithm.selectOption(algorithm);
+    await page.getByTestId("c4m-generate-key-button").click();
+
+    // 生成した鍵は AKP の JWK として表示され、公開鍵には priv が無く秘密鍵には priv がある
+    const publicJwk = page.getByTestId("c4m-key-public");
+    const privateJwk = page.getByTestId("c4m-key-private");
+    await expect(publicJwk).not.toHaveValue("");
+    await expect(privateJwk).not.toHaveValue("");
+    const publicJwkText = await publicJwk.inputValue();
+    const privateJwkText = await privateJwk.inputValue();
+    expect(publicJwkText).toContain('"kty":"AKP"');
+    expect(publicJwkText).toContain(`"alg":"${joseName}"`);
+    expect(publicJwkText).not.toContain('"priv"');
+    expect(privateJwkText).toContain('"kty":"AKP"');
+    expect(privateJwkText).toContain(`"alg":"${joseName}"`);
+    expect(privateJwkText).toContain('"priv"');
+
+    // 生成した鍵を署名と検証に使う
+    await page.getByTestId("c4m-use-for-sign").click();
+    await page.getByTestId("c4m-use-for-verify").click();
+
+    // 署名鍵の解釈結果は AKP の private key として表示される
+    await expect(page.getByTestId("c4m-signing-key-status")).toHaveText(
+      `JWK: AKP ${joseName} (private key)`,
+    );
+
+    // クレームを設定して発行する。cnf jkt は AKP の JWK サムプリントとして算出する
+    await page.getByTestId("c4m-issuer").fill("https://auth.example.com");
+    await page.getByTestId("c4m-expiration").fill("1700086400");
+    await page.getByTestId("c4m-include-jkt").check();
+    await page.getByTestId("c4m-build-button").click();
+
+    await expect(page.getByTestId("c4m-build-error")).toHaveCount(0);
+    await expect(page.getByTestId("c4m-output")).toHaveValue(/.+/);
+
+    // 出力は base64url で包んだ COSE であり、ピリオドを含まない
+    expect(await page.getByTestId("c4m-output").inputValue()).not.toContain(".");
+
+    // 発行したトークンをデコードして検証する
+    await page.getByTestId("c4m-output-load").click();
+
+    await expect(page.getByTestId("c4m-decode-error")).toHaveCount(0);
+    await expect(page.getByTestId("c4m-format")).toHaveText("coseSign1");
+    await expect(page.getByTestId("c4m-alg")).toContainText(algorithm);
+    await expect(page.getByTestId("c4m-claim-iss")).toHaveText("https://auth.example.com");
+    // cnf jkt は SHA-256 のサムプリントを 16 進で表示する
+    await expect(page.getByTestId("c4m-claim-cnf.jkt")).toHaveText(/^[0-9a-f]{64}$/);
+    // 検証鍵の解釈結果は AKP の public key として表示される
+    await expect(page.getByTestId("c4m-verify-key-status")).toHaveText(
+      `JWK: AKP ${joseName} (public key)`,
+    );
+    // Expected alg は生成した鍵のアルゴリズムになり、ML-DSA の表示ラベルを持つ
+    const expectedAlg = page.getByTestId("c4m-verify-algorithm");
+    await expect(expectedAlg).toHaveValue(algorithm);
+    await expect(expectedAlg.locator(`option[value="${algorithm}"]`)).toHaveText(joseName);
+
+    await page.getByTestId("c4m-verify-button").click();
+
+    await expect(page.getByTestId("c4m-verify-result")).toHaveText("Signature verified");
+  });
+}
 
 test("moqt-reval を持つトークンは再検証が必要である旨を表示する", async ({ page }) => {
   await page.goto(C4M_DEVTOOLS_URL);

@@ -7,13 +7,14 @@
  *
  * 鍵はテストファイルの読み込み時に `crypto.subtle.generateKey` で 1 度だけ生成し、
  * `exportKey("jwk")` の結果を `jwkToCoseKey` で `CoseKey` にして使い回す。鍵生成と
- * P-521 の署名は重いため、テストごとに生成しない。モックやスタブは使わず、Web
- * Crypto API の実物だけを使う。
+ * P-521 の署名は重いため、テストごとに生成しない。ML-DSA は Web Crypto API が
+ * 対応している環境でだけ鍵を生成する。モックやスタブは使わず、Web Crypto API の
+ * 実物だけを使う。
  */
 
 import { test, assert } from "vite-plus/test";
 import * as fc from "fast-check";
-import type { Algorithm } from "./cose";
+import type { Algorithm, MlDsaAlgorithm } from "./cose";
 import {
   type CoseKey,
   CryptoError,
@@ -24,9 +25,15 @@ import {
   ecCurveCoordinateLength,
   ed25519Key,
   ed25519KeyWithPrivateKey,
+  mlDsaKey,
+  mlDsaKeyWithPrivateKey,
+  mlDsaPublicKeyLength,
+  mlDsaSignatureLength,
   symmetricKey,
 } from "./crypto";
 import { decodeJwk, jwkToCoseKey } from "./jwk";
+import { RFC9964_JOSE_VECTORS } from "./rfc9964TestVectors";
+import { decodeHex, mlDsaSupported } from "./testSupport";
 import { unreachableValue } from "./unreachable";
 import { WebCrypto } from "./webcrypto";
 
@@ -193,17 +200,103 @@ const ED25519_SIGNING_CASE: SigningCase = {
   signatureLength: 64,
 };
 
-/** 全 7 アルゴリズムの署名と検証の組 */
+/** ML-DSA のアルゴリズム (RFC 9964 Section 5) */
+const ML_DSA_ALGORITHMS: readonly MlDsaAlgorithm[] = ["MlDsa44", "MlDsa65", "MlDsa87"];
+
+/** Web Crypto API の ML-DSA のアルゴリズム名を返す */
+function mlDsaWebCryptoName(algorithm: MlDsaAlgorithm): string {
+  switch (algorithm) {
+    case "MlDsa44":
+      return "ML-DSA-44";
+    case "MlDsa65":
+      return "ML-DSA-65";
+    case "MlDsa87":
+      return "ML-DSA-87";
+    default:
+      return unreachableValue(algorithm);
+  }
+}
+
+/** Web Crypto API で ML-DSA の鍵を生成して `CoseKey` にする */
+async function generateMlDsaKey(
+  algorithm: MlDsaAlgorithm,
+  includePrivateKey: boolean,
+): Promise<CoseKey> {
+  const pair = await globalThis.crypto.subtle.generateKey(
+    { name: mlDsaWebCryptoName(algorithm) },
+    true,
+    ["sign", "verify"],
+  );
+  // TypeScript の lib.dom では generateKey の戻り値が CryptoKey | CryptoKeyPair になる
+  if (!("publicKey" in pair)) {
+    throw new Error("ML-DSA key generation did not return a key pair");
+  }
+  const exported = await globalThis.crypto.subtle.exportKey(
+    "jwk",
+    includePrivateKey ? pair.privateKey : pair.publicKey,
+  );
+  return jwkToCoseKey(decodeJwk(JSON.stringify(exported)));
+}
+
+/** ML-DSA の署名と検証の組を作る (鍵は 1 度だけ生成する) */
+async function generateMlDsaSigningCase(algorithm: MlDsaAlgorithm): Promise<SigningCase> {
+  return {
+    algorithm,
+    key: await generateMlDsaKey(algorithm, true),
+    otherKey: await generateMlDsaKey(algorithm, false),
+    signatureLength: mlDsaSignatureLength(algorithm),
+  };
+}
+
+/**
+ * ML-DSA の署名と検証の組
+ *
+ * Node 22 の Web Crypto API は ML-DSA を実装していないため、対応している環境で
+ * だけ鍵を生成する。未対応環境の挙動は RFC 9964 の公開鍵を使うテストで確認する。
+ */
+const ML_DSA_SIGNING_CASES: readonly SigningCase[] = mlDsaSupported()
+  ? await Promise.all(ML_DSA_ALGORITHMS.map((algorithm) => generateMlDsaSigningCase(algorithm)))
+  : [];
+
+/** 対応する全アルゴリズムの署名と検証の組 */
 const SIGNING_CASES: readonly SigningCase[] = [
   ...HMAC_SIGNING_CASES,
   EC_SIGNING_CASES.P256,
   EC_SIGNING_CASES.P384,
   EC_SIGNING_CASES.P521,
   ED25519_SIGNING_CASE,
+  ...ML_DSA_SIGNING_CASES,
 ];
 
-/** 全 7 アルゴリズム (RFC 9053 Section 2 / Section 3) */
-const ALGORITHMS: readonly Algorithm[] = SIGNING_CASES.map((testCase) => testCase.algorithm);
+/**
+ * 全 10 アルゴリズム (RFC 9053 Section 2 / Section 3 と RFC 9964 Section 5)
+ *
+ * 未対応環境でも ML-DSA を任意の壊れた鍵と組み合わせて、鍵や署名の検証が
+ * CryptoError だけになることを確かめるため、固定の一覧にする。
+ */
+const ALGORITHMS: readonly Algorithm[] = [
+  "HmacSha256",
+  "HmacSha384",
+  "HmacSha512",
+  "Es256",
+  "Es384",
+  "Es512",
+  "EdDsa",
+  ...ML_DSA_ALGORITHMS,
+];
+
+/**
+ * RFC 9964 付録 A.1 の公開鍵から作った ML-DSA の検証鍵
+ *
+ * 署名のテストではなく署名長のテストに使うため、鍵生成の対応に依存しない。
+ */
+const ML_DSA_PUBLIC_KEY_CASES: readonly {
+  readonly algorithm: MlDsaAlgorithm;
+  readonly key: CoseKey;
+}[] = RFC9964_JOSE_VECTORS.map((vector) => ({
+  algorithm: vector.algorithm,
+  key: mlDsaKey(vector.algorithm, decodeHex(vector.publicKeyHex)),
+}));
 
 /**
  * 曲線長や公開鍵長に合わせない任意のバイト列
@@ -259,6 +352,18 @@ const malformedKeyArbitrary: fc.Arbitrary<CoseKey> = fc.oneof(
         ? ed25519Key(publicKey)
         : ed25519KeyWithPrivateKey(publicKey, privateKey),
     ),
+  // 公開鍵長と seed 長に合わせない AKP 鍵
+  fc
+    .tuple(
+      fc.constantFrom(...ML_DSA_ALGORITHMS),
+      coordinateBytesArbitrary,
+      optionalCoordinateBytesArbitrary,
+    )
+    .map(([algorithm, publicKey, privateKey]) =>
+      privateKey === undefined
+        ? mlDsaKey(algorithm, publicKey)
+        : mlDsaKeyWithPrivateKey(algorithm, publicKey, privateKey),
+    ),
 );
 
 /** 署名 / 検証に渡すアルゴリズムと鍵の組 */
@@ -288,9 +393,10 @@ const algorithmAndKeyArbitrary: fc.Arbitrary<AlgorithmAndKey> = fc.oneof(
   { weight: 1, arbitrary: publicOnlyKeyArbitrary },
 );
 
-/** 署名長の境界 (HMAC / ECDSA / Ed25519 が取り得る長さとその前後) */
+/** 署名長の境界 (HMAC / ECDSA / Ed25519 / ML-DSA が取り得る長さとその前後) */
 const SIGNATURE_LENGTH_BOUNDARIES = [
-  0, 1, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 131, 132, 133,
+  0, 1, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 131, 132, 133, 2419, 2420, 2421, 3308, 3309,
+  3310, 4626, 4627, 4628,
 ];
 
 /** 境界の長さを持つ任意の署名 */
@@ -317,7 +423,7 @@ function signatureWithLengthOtherThan(expectedLength: number): fc.Arbitrary<Uint
   });
 }
 
-test("全 7 アルゴリズムで署名と検証を往復でき、署名長が一致する", async () => {
+test("対応する全アルゴリズムで署名と検証を往復でき、署名長が一致する", async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.constantFrom(...SIGNING_CASES),
@@ -495,6 +601,125 @@ test("64 バイトでない長さの Ed25519 署名を拒否する", async () =>
           "invalidSignatureLength",
           `EdDsa が長さ ${signature.length} の署名を拒否しなかった`,
         );
+      },
+    ),
+  );
+});
+
+test("ML-DSA の署名長が一致しない署名を拒否する", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom(...ML_DSA_PUBLIC_KEY_CASES).chain((testCase) =>
+        signatureWithLengthOtherThan(mlDsaSignatureLength(testCase.algorithm)).map((signature) => ({
+          testCase,
+          signature,
+        })),
+      ),
+      fc.uint8Array({ maxLength: 64, size: "max" }),
+      async ({ testCase, signature }, message) => {
+        const error = await captureCryptoError(() =>
+          cryptoImpl.verify(testCase.algorithm, testCase.key, message, signature),
+        );
+        assert.equal(
+          error.code,
+          "invalidSignatureLength",
+          `${testCase.algorithm} が長さ ${signature.length} の署名を拒否しなかった`,
+        );
+      },
+    ),
+  );
+});
+
+test("ML-DSA の鍵の alg と署名アルゴリズムが一致するときだけ署名と検証に成功する", async () => {
+  const message = new TextEncoder().encode("ML-DSA algorithm cross product");
+  const seed = new Uint8Array(32);
+  for (const vector of RFC9964_JOSE_VECTORS) {
+    const publicKey = decodeHex(vector.publicKeyHex);
+    const privateKey = mlDsaKeyWithPrivateKey(vector.algorithm, publicKey, seed);
+    const publicCoseKey = mlDsaKey(vector.algorithm, publicKey);
+    if (!mlDsaSupported()) {
+      // Node 22 の Web Crypto API は ML-DSA を実装していない。鍵の形が正しくても
+      // 署名は unsupportedAlgorithm で失敗する
+      const unsupportedError = await captureCryptoError(() =>
+        cryptoImpl.sign(vector.algorithm, privateKey, message),
+      );
+      assert.equal(
+        unsupportedError.code,
+        "unsupportedAlgorithm",
+        `${vector.algorithm} の未対応エラーのコード`,
+      );
+      continue;
+    }
+    for (const algorithm of ML_DSA_ALGORITHMS) {
+      if (vector.algorithm === algorithm) {
+        // 一致する組は署名と検証に成功する
+        const signature = await cryptoImpl.sign(algorithm, privateKey, message);
+        assert.equal(signature.length, mlDsaSignatureLength(algorithm));
+        await cryptoImpl.verify(algorithm, publicCoseKey, message, signature);
+        continue;
+      }
+      // 一致しない組は、鍵が正しい形でも署名と検証のどちらも拒否する
+      const signError = await captureCryptoError(() =>
+        cryptoImpl.sign(algorithm, privateKey, message),
+      );
+      assert.equal(
+        signError.code,
+        "unsupportedKey",
+        `${vector.algorithm} の鍵を ${algorithm} で署名できてしまった`,
+      );
+      const verifyError = await captureCryptoError(() =>
+        cryptoImpl.verify(
+          algorithm,
+          publicCoseKey,
+          message,
+          new Uint8Array(mlDsaSignatureLength(algorithm)),
+        ),
+      );
+      assert.equal(
+        verifyError.code,
+        "unsupportedKey",
+        `${vector.algorithm} の鍵を ${algorithm} で検証できてしまった`,
+      );
+    }
+  }
+});
+
+test("ML-DSA の鍵長が一致しない AKP 鍵を拒否する", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom(...ML_DSA_ALGORITHMS).chain((algorithm) => {
+        const publicKeyLength = mlDsaPublicKeyLength(algorithm);
+        return fc
+          .tuple(fc.constantFrom(publicKeyLength - 1, publicKeyLength + 1), fc.constantFrom(31, 33))
+          .map(([wrongPublicKeyLength, wrongSeedLength]) => ({
+            algorithm,
+            publicKey: new Uint8Array(wrongPublicKeyLength),
+            seed: new Uint8Array(wrongSeedLength),
+          }));
+      }),
+      async ({ algorithm, publicKey, seed }) => {
+        // 公開鍵の長さが違うと署名も検証も invalidKey になる
+        const invalidPublicKey = mlDsaKeyWithPrivateKey(algorithm, publicKey, seed);
+        const signError = await captureCryptoError(() =>
+          cryptoImpl.sign(algorithm, invalidPublicKey, new Uint8Array(0)),
+        );
+        assert.equal(signError.code, "invalidKey");
+        const verifyError = await captureCryptoError(() =>
+          cryptoImpl.verify(
+            algorithm,
+            invalidPublicKey,
+            new Uint8Array(0),
+            new Uint8Array(mlDsaSignatureLength(algorithm)),
+          ),
+        );
+        assert.equal(verifyError.code, "invalidKey");
+        // 公開鍵の長さが正しく seed の長さが違うと署名は invalidKey になる
+        const validPublicKey = new Uint8Array(mlDsaPublicKeyLength(algorithm));
+        const invalidSeed = mlDsaKeyWithPrivateKey(algorithm, validPublicKey, seed);
+        const seedError = await captureCryptoError(() =>
+          cryptoImpl.sign(algorithm, invalidSeed, new Uint8Array(0)),
+        );
+        assert.equal(seedError.code, "invalidKey");
       },
     ),
   );
