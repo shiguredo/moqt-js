@@ -21,6 +21,7 @@ test("実リレーで TRACK_STATUS が既存 track の REQUEST_OK と未知 trac
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -39,6 +40,7 @@ test("実リレーで TRACK_STATUS が既存 track の REQUEST_OK と未知 trac
       { url: moqtUri, namespace },
     );
     const activePublisherId = publisherId;
+
     await expect
       .poll(
         () =>
@@ -63,10 +65,12 @@ test("実リレーで TRACK_STATUS が既存 track の REQUEST_OK と未知 trac
         includeProperties: true,
       },
     );
+
     expect(existing.state, `TRACK_STATUS の結果: ${JSON.stringify(existing)}`).toBe("ok");
     expect(existing.isRequestError).toBe(false);
     expect(existing.error).toBeNull();
     expect(existing.elapsedMs).toBeGreaterThan(0);
+
     // 実際に観測したパラメータと Track Properties を失敗時の診断に使えるよう残す。
     // 値の内訳は relay の実装に依存するため、このテストでは個数を固定しない
     console.log(
@@ -82,9 +86,11 @@ test("実リレーで TRACK_STATUS が既存 track の REQUEST_OK と未知 trac
         trackName: `missing-${crypto.randomUUID()}`,
       },
     );
+
     expect(missing.state, `TRACK_STATUS の結果: ${JSON.stringify(missing)}`).toBe("error");
     expect(missing.isRequestError).toBe(true);
     expect(missing.code).not.toBeNull();
+
     console.log(
       `TRACK_STATUS (未知 track): code=${missing.code?.toString() ?? "-"} error=${missing.error ?? "-"}`,
     );

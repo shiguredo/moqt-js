@@ -112,11 +112,14 @@ function expectDeliveryInvariants(
 ): void {
   const publisherAudio = after.publisher.audio;
   const subscriberAudio = after.subscriber.audio;
+
   // 失敗がしきい値の内側に紛れないよう、両側のエラーを先に見る
   expect(after.publisher.errors, `配信側のエラーが無い (${delivery})`).toEqual([]);
   expect(after.subscriber.errors, `購読側のエラーが無い (${delivery})`).toEqual([]);
+
   const beforePublisherAudio = before.publisher.audio;
   const beforeSubscriberAudio = before.subscriber.audio;
+
   // 送信側が実際にどちらの経路を使ったかは受信側の経路別の受信数で判定する (配信側の統計は
   // 送り方を公開していないため、指定した値をそのまま突き合わせても意味が無い)
   expect(subscriberAudio, `音声の統計が読める (${delivery})`).not.toBeNull();
@@ -124,6 +127,7 @@ function expectDeliveryInvariants(
   const sentGrowth = (publisherAudio?.framesSent ?? 0) - (beforePublisherAudio?.framesSent ?? 0);
   const receivedGrowth =
     (subscriberAudio?.framesReceived ?? 0) - (beforeSubscriberAudio?.framesReceived ?? 0);
+
   expect(sentGrowth, `観測の間に音声 Object が送られている (${delivery})`).toBeGreaterThan(0);
   expect(receivedGrowth, `観測の間に音声 Object を受信している (${delivery})`).toBeGreaterThan(0);
   expect(
@@ -150,7 +154,9 @@ function expectDeliveryInvariants(
       subscriberAudio?.subgroupFramesReceived ?? 0,
       `Datagram の往復では Subgroup で受信しない (${delivery})`,
     ).toBe(0);
+
     const lossRatio = 1 - receivedGrowth / sentGrowth;
+
     expect(
       lossRatio,
       `Datagram の欠落率がしきい値未満 (送信 ${sentGrowth} 件 / 受信 ${receivedGrowth} 件 / 欠落率 ${lossRatio.toFixed(3)})`,
@@ -163,6 +169,7 @@ function expectDeliveryInvariants(
     (subscriberAudio?.concealedMs ?? 0) - (beforeSubscriberAudio?.concealedMs ?? 0);
   const droppedGrowthMs =
     (subscriberAudio?.droppedMs ?? 0) - (beforeSubscriberAudio?.droppedMs ?? 0);
+
   expect(playedGrowthMs, `鳴らすと決めた音の長さが増える (${delivery})`).toBeGreaterThan(0);
   expect(
     concealedGrowthMs / playedGrowthMs,
@@ -285,6 +292,7 @@ test("実リレー経由で音声を Subgroup / Datagram / 既定の 3 通りで
   // 明示した 2 経路と、delivery を省略した既定 (datagram) で、配信と購読の確立・
   // 観測 (10 秒)・後始末を繰り返す
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 4);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;

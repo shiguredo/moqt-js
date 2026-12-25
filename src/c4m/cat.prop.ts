@@ -17,7 +17,7 @@ import {
   type CatErrorCode,
   CatToken,
   CatTokenBuilder,
-  type ClaimValidationError,
+  ClaimValidationError,
   authorizeCatClaims,
   createCatClaims,
   decodeCatClaims,
@@ -701,11 +701,10 @@ test("有効期間の検証は区間 [nbf - ずれ, exp + ずれ) と一致す�
           });
           assert.equal(expected, true, "拒否されるはずのクレームが受理された");
         } catch (error) {
-          assert.ok(error instanceof Error);
-          const failure = error as ClaimValidationError;
-          assert.equal(expected, false, `受理されるはずのクレームが拒否された: ${failure.code}`);
+          assert.instanceOf(error, ClaimValidationError);
+          assert.equal(expected, false, `受理されるはずのクレームが拒否された: ${error.code}`);
           // 期限切れを先に判定する
-          assert.equal(failure.code, expired ? "expired" : "notYetValid");
+          assert.equal(error.code, expired ? "expired" : "notYetValid");
         }
       },
     ),

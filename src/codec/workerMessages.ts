@@ -176,9 +176,7 @@ export type AudioDecoderWorkerData = Exclude<AudioDecoderWorkerResponse, WorkerI
  * Worker 側の `switch` の `default` から呼び、union の全メンバーを `case` で
  * 処理しているかを型レベルで検査する。
  */
-export function ignoreUnknownWorkerRequest(message: never): void {
-  void message;
-}
+export function ignoreUnknownWorkerRequest(_message: never): void {}
 
 /**
  * 契約外の応答を無視する
@@ -188,6 +186,4 @@ export function ignoreUnknownWorkerRequest(message: never): void {
  * `tsc --noEmit` で検出される)。実行時に到達した場合は契約外の応答であり、
  * 初期化・データ経路のどちらにも影響させない。
  */
-export function ignoreUnknownWorkerResponse(message: never): void {
-  void message;
-}
+export function ignoreUnknownWorkerResponse(_message: never): void {}

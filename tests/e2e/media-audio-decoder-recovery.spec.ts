@@ -15,6 +15,7 @@ import { evaluatePlayout, openPlayoutPage } from "./playoutTestPage";
 for (const useWorker of [false, true]) {
   test(`復号エラー後に実 Opus の復号を再開する: worker=${useWorker}`, async ({ page }) => {
     test.setTimeout(10_000);
+
     await openPlayoutPage(page);
     const result = await evaluatePlayout(
       page,

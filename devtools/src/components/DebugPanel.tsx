@@ -16,6 +16,7 @@ import {
   buildSubscriberExportText,
 } from "../signals/debugExport";
 import { subscriberIds } from "../signals/subscriber";
+import { trackSignal } from "../signals/trackSignal";
 import { maskC4mValue } from "../utils/c4m";
 import { formatLogEntryText } from "../utils/debugExportText";
 import {
@@ -120,7 +121,7 @@ export function DebugPanel() {
   // ログを追加してもパネル本体は再描画されない。一時停止中は表示しているスナップショット
   // を基準にする (保持側から捨てられても表示中の行の状態を消さない)
   useSignalEffect(() => {
-    void logSequence.value;
+    trackSignal(logSequence);
     const entries = pausedEntries ?? getLogBuffer();
     const oldestLogId = entries[0]?.id ?? null;
     setExpandedRows((previous) => pruneLogIds(previous, oldestLogId));

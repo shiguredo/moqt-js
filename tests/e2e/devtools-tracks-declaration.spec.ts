@@ -104,6 +104,7 @@ test("Catalog カードの Target Latency と Render Group が音声と映像の
   // Unset に戻すと宣言から消える (§5.2.9 の MAY の経路が残る)
   await page.getByTestId("target-latency").selectOption("");
   await page.getByTestId("render-group").selectOption("");
+
   await expect(page.getByTestId("audio-track-targetLatency")).toHaveCount(0);
   await expect(page.getByTestId("video-track-renderGroup")).toHaveCount(0);
 });
@@ -126,11 +127,13 @@ test("広告しないトラックの宣言を出さず、event timeline の depe
 
   // 映像の入力を None にすると映像の宣言が消え、depends には音声だけが残る
   await page.getByTestId("video-source").selectOption("none");
+
   await expect(page.getByTestId("video-track-declaration")).toHaveCount(0);
   await expect(page.getByTestId("event-track-depends")).toHaveText('["audio"]');
 
   // 音声も None にすると event timeline の宣言だけが残り、depends は空になる
   await page.getByTestId("audio-source").selectOption("none");
+
   await expect(page.getByTestId("audio-track-declaration")).toHaveCount(0);
   await expect(page.getByTestId("event-track-declaration")).toBeVisible();
   await expect(page.getByTestId("event-track-depends")).toHaveText("[]");
@@ -141,6 +144,7 @@ test("広告しないトラックの宣言を出さず、event timeline の depe
 test("LOCMAF の track 宣言で packagingMetadata のキーが値と重ならない", async ({ page }) => {
   await page.goto(DEVTOOLS_URL);
   await page.getByTestId("shaka-player-preset").selectOption("locmaf");
+
   await expect(page.getByTestId("video-track-packaging")).toHaveText("locmaf");
 
   for (const prefix of ["audio", "video"] as const) {
@@ -154,6 +158,7 @@ test("LOCMAF の track 宣言で packagingMetadata のキーが値と重なら�
         ? key.scrollWidth <= key.getBoundingClientRect().width
         : null;
     });
+
     expect(fits, `${prefix} の packagingMetadata がキー列からはみ出している`).toBe(true);
   }
 });

@@ -22,6 +22,7 @@ test("実リレー経由で Canvas の映像を publish し、同じ namespace �
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -97,6 +98,7 @@ test("実リレー経由で Canvas の映像を publish し、同じ namespace �
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
     expect(subscriberStatus.state).toBe("active");
     expect(subscriberStatus.hasCatalog).toBe(true);
@@ -107,6 +109,7 @@ test("実リレー経由で Canvas の映像を publish し、同じ namespace �
       (id) => window.__moqtE2E.getPublisher(id),
       activePublisherId,
     );
+
     expect(publisherStatus.errors).toEqual([]);
     expect(publisherStatus.state).toBe("publishing");
     expect(publisherStatus.keyFramesSent).toBeGreaterThan(0);

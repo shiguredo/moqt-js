@@ -10,6 +10,7 @@ test("接続設定を変えても App と子パネルは再描画されず、副
   page,
 }) => {
   await page.goto(DEVTOOLS_URL);
+
   await expect(page.getByTestId("moqt-draft-link")).toBeVisible();
 
   // Preact の描画フック (options.__r) を包み、コンポーネントごとの描画回数を数える。
@@ -69,7 +70,9 @@ test("接続設定を変えても App と子パネルは再描画されず、副
   // MOQT URI 欄は候補の表示欄で手入力できないため、接続設定の文字列入力
   // (Certificate Hash) を変えて再描画を数える
   const certificateHashInput = page.locator("#certificateHash");
+
   await expect(certificateHashInput).toBeVisible();
+
   // 入力欄へ焦点を移してから数え始める (焦点を移すだけでは設定の signal は変わらない)
   await certificateHashInput.click();
   await page.evaluate(() => {

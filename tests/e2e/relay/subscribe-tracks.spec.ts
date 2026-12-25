@@ -63,6 +63,7 @@ async function expectTracksObjectsReceived(
   trackName: string,
 ): Promise<number> {
   let count = 0;
+
   await expect
     .poll(
       async () => {
@@ -82,6 +83,7 @@ async function expectTracksObjectsReceived(
       },
     )
     .toBeGreaterThan(0);
+
   return count;
 }
 
@@ -110,6 +112,7 @@ test("実リレーで SUBSCRIBE_TRACKS が publisher に転送され、PUBLISH �
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -164,6 +167,7 @@ test("実リレーで SUBSCRIBE_TRACKS が publisher に転送され、PUBLISH �
 
     // 1. Subscriber が PUBLISH を受け取っている
     expect(videoPublication).toBeDefined();
+
     // PUBLISH の namespace は要求した prefix と PUBLISH の suffix を連結した値であり、
     // prefix が namespace 全体なので namespace と一致する
     for (const publication of tracksStatus.publications) {
@@ -231,6 +235,7 @@ test("2 台のリレーをまたぐ SUBSCRIBE_TRACKS で PUBLISH が上流の pu
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const uris = requireRelayUris(2);
   if (uris === null) {
     return;
@@ -287,6 +292,7 @@ test("2 台のリレーをまたぐ SUBSCRIBE_TRACKS で PUBLISH が上流の pu
 
     // 1. Subscriber が PUBLISH を受け取っている
     expect(videoPublication).toBeDefined();
+
     for (const publication of tracksStatus.publications) {
       expect(publication.namespace).toEqual(namespace);
     }
@@ -316,6 +322,7 @@ test("2 台のリレーをまたぐ SUBSCRIBE_TRACKS で PUBLISH が上流の pu
     // 届いていること。prefix は relay が広げる場合があるため、namespace の先頭との
     // 一致だけを確かめる
     expect(publisherStatus.subscribeTracks.received).toBeGreaterThan(0);
+
     for (const request of publisherStatus.subscribeTracks.requests) {
       expect(matchesNamespacePrefix(request.trackNamespacePrefix, namespace)).toBe(true);
       expect(request.accepted).toBe(true);

@@ -2057,8 +2057,8 @@ test("publish: paused true で開始後に PAUSED=1 の PUBLISH_OK でセッシ�
     rejected = error instanceof Error ? error : new Error(String(error));
   }
   assert.isDefined(rejected);
-  assert.isTrue(rejected instanceof SessionError);
-  assert.equal((rejected as SessionError).code, SessionErrorCode.INVALID_PARAMETER);
+  assert.instanceOf(rejected, SessionError);
+  assert.equal(rejected.code, SessionErrorCode.INVALID_PARAMETER);
   assert.equal((session as unknown as { sessionState: string }).sessionState, "closed");
   assert.deepEqual(pausedChanges, [true]);
 
@@ -3746,8 +3746,8 @@ test("受信 PUBLISH ストリームで PUBLISH_DONE が不正なときは応答
   );
   await waitForResponderTermination(responder);
 
-  assert.isDefined(closedError);
-  assert.equal((closedError as SessionError).code, SessionErrorCode.MALFORMED_MESSAGE);
+  assert.instanceOf(closedError, SessionError);
+  assert.equal(closedError.code, SessionErrorCode.MALFORMED_MESSAGE);
   assert.equal(responder.closeCount(), 0);
   assert.equal(internal.sessionState, "closed");
 });
@@ -4578,8 +4578,8 @@ test("区切り文字が衝突する別 Track への同一 alias PUBLISH で DUP
   );
 
   // 旧実装で同じキーになっていた別 Track のため、alias 重複としてセッションを閉じる
-  assert.isDefined(closedError);
-  assert.equal((closedError as SessionError).code, SessionErrorCode.DUPLICATE_TRACK_ALIAS);
+  assert.instanceOf(closedError, SessionError);
+  assert.equal(closedError.code, SessionErrorCode.DUPLICATE_TRACK_ALIAS);
   assert.equal(internal.sessionState, "closed");
 });
 
@@ -6897,11 +6897,9 @@ test("startControlMessageLoop: 制御ストリームの RESET_STREAM で CLOSED_
   ctx.errorControl(Object.assign(new Error("reset by peer"), { source: "stream" }));
   await waitForMacrotask();
 
-  assert.isDefined(ctx.sessionError.current);
-  assert.equal(
-    (ctx.sessionError.current as SessionError).code,
-    SessionErrorCode.CLOSED_CONTROL_STREAM,
-  );
+  const currentSessionError = ctx.sessionError.current;
+  assert.instanceOf(currentSessionError, SessionError);
+  assert.equal(currentSessionError.code, SessionErrorCode.CLOSED_CONTROL_STREAM);
   // 通知だけでなくセッション終了まで到達していること
   assert.equal(ctx.session.state, "closed");
   assert.equal(ctx.closeCalls.length, 1);
@@ -6986,9 +6984,10 @@ test("startControlMessageLoop: アプリコールバックの throw ではセッ
   await yieldToMacrotask();
 
   // セッションは INTERNAL_ERROR に昇格しない (callbacks.error にはアプリ例外が渡る)
-  assert.isDefined(sessionError.current);
-  assert.equal(sessionError.current.message, "goaway コールバックが失敗した");
-  assert.notEqual((sessionError.current as SessionError).code, SessionErrorCode.PROTOCOL_VIOLATION);
+  const currentSessionError = sessionError.current;
+  assert.instanceOf(currentSessionError, Error);
+  assert.notInstanceOf(currentSessionError, SessionError);
+  assert.equal(currentSessionError.message, "goaway コールバックが失敗した");
 });
 
 /**
@@ -15353,7 +15352,9 @@ test("initialize: 受信 SETUP の AUTHORITY で INVALID_AUTHORITY で閉じる"
   assert.equal(ctx.closeCalls[0].closeCode, SessionErrorCode.INVALID_AUTHORITY);
   // アプリの error 通知も 1 回だけ
   assert.equal(ctx.notified.length, 1);
-  assert.equal((ctx.notified[0] as SessionError).code, SessionErrorCode.INVALID_AUTHORITY);
+  const notifiedError = ctx.notified[0];
+  assert.instanceOf(notifiedError, SessionError);
+  assert.equal(notifiedError.code, SessionErrorCode.INVALID_AUTHORITY);
 });
 
 /**
@@ -15376,7 +15377,9 @@ test("initialize: 受信 SETUP の PATH で INVALID_PATH で閉じる", async ()
   assert.equal(ctx.closeCalls.length, 1);
   assert.equal(ctx.closeCalls[0].closeCode, SessionErrorCode.INVALID_PATH);
   assert.equal(ctx.notified.length, 1);
-  assert.equal((ctx.notified[0] as SessionError).code, SessionErrorCode.INVALID_PATH);
+  const notifiedError = ctx.notified[0];
+  assert.instanceOf(notifiedError, SessionError);
+  assert.equal(notifiedError.code, SessionErrorCode.INVALID_PATH);
 });
 
 /**
@@ -15430,7 +15433,9 @@ test("initialize: 同一 Alias 再 REGISTER でトランスポートも 1 回だ
   assert.equal(ctx.closeCalls.length, 1);
   assert.equal(ctx.closeCalls[0].closeCode, SessionErrorCode.DUPLICATE_AUTH_TOKEN_ALIAS);
   assert.equal(ctx.notified.length, 1);
-  assert.equal((ctx.notified[0] as SessionError).code, SessionErrorCode.DUPLICATE_AUTH_TOKEN_ALIAS);
+  const notifiedError = ctx.notified[0];
+  assert.instanceOf(notifiedError, SessionError);
+  assert.equal(notifiedError.code, SessionErrorCode.DUPLICATE_AUTH_TOKEN_ALIAS);
 });
 
 /**

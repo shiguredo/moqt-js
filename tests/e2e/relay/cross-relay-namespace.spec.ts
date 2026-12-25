@@ -26,6 +26,7 @@ import {
 // 環境では skip として記録する。
 test("2 台のリレーをまたいで namespace の告知と撤回が伝わる", async ({ browser }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const uris = requireRelayUris(2);
   if (uris === null) {
     return;
@@ -58,6 +59,7 @@ test("2 台のリレーをまたいで namespace の告知と撤回が伝わる"
       (id) => window.__moqtE2E.getPublishNamespace(id),
       activePublicationId,
     );
+
     expect(publicationStatus.state).toBe("active");
     expect(publicationStatus.namespace).toEqual(namespace);
     expect(publicationStatus.errors).toEqual([]);
@@ -68,6 +70,7 @@ test("2 台のリレーをまたいで namespace の告知と撤回が伝わる"
     await waitForNamespaceDiscovered(observerPage, activeSubscriptionId, namespace);
 
     const beforeStop = await readNamespaceSubscription(observerPage, activeSubscriptionId);
+
     expect(beforeStop.state).toBe("active");
     expect(beforeStop.errors).toEqual([]);
     // 撤回の前に対象の namespace の NAMESPACE_DONE が届いていないこと
@@ -85,10 +88,13 @@ test("2 台のリレーをまたいで namespace の告知と撤回が伝わる"
       activePublicationId,
     );
     publicationId = undefined;
+
     expect(stoppedPublication.state).toBe("closed");
+
     await waitForNamespaceDone(observerPage, activeSubscriptionId, namespace);
 
     const afterStop = await readNamespaceSubscription(observerPage, activeSubscriptionId);
+
     expect(afterStop.errors).toEqual([]);
 
     // 実際に観測した namespace を失敗時の診断に使えるようログへ残す。接続先は含まれない

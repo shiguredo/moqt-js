@@ -41,6 +41,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも音声を配信可能
       none: module.resolveAudioPublishable("none"),
     };
   });
+
   expect(publishable).toEqual({ dummy: true, none: false });
 
   // Tracks カードの予定も「広告する」になる。以前は browser-unsupported として No を出し、
@@ -55,6 +56,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも送信側の音声メ
   await page.goto(`${DEVTOOLS_URL}?videoSource=none&audioSource=dummy`);
 
   await page.getByTestId("publisher-preview-button").click();
+
   await expect(page.getByTestId("publisher-audio-peak-left")).not.toHaveText("-", {
     timeout: 15_000,
   });
@@ -62,5 +64,6 @@ test("MediaStreamTrackProcessor が無いブラウザでも送信側の音声メ
 
   // 後始末する (Preview を止めると値は「-」に戻る)
   await page.getByTestId("publisher-preview-button").click();
+
   await expect(page.getByTestId("publisher-audio-peak-left")).toHaveText("-");
 });

@@ -105,6 +105,7 @@ test("window.moqtDevTools から同期の推定と遅延の内訳が読め、未
     audioClockFallback: false,
     delays: EMPTY_DELAYS,
   };
+
   expect(avSync.list).toEqual(defaults);
   expect(avSync.single).toEqual(defaults);
   // 前提から外れた状態の警告は、購読していなければ空である
@@ -154,6 +155,7 @@ test("subscriber の Warnings の説明が、外れる条件と見直す判断�
 
   await page.getByTestId("subscriber-warnings-help-button").click();
   const popover = page.getByTestId("subscriber-warnings-help");
+
   await expect(popover).toBeVisible();
   await expect(popover.getByRole("term")).toHaveText([
     "syncExtraDelayPinnedAtLimit",
@@ -182,6 +184,7 @@ test("Target Latency と Render Group の選択が UI から URL へ反映され
 
   // 生成された URL を開き直すと設定が復元される (UI → signal → URL → signal の往復)
   await page.goto(page.url());
+
   await expect(page.getByTestId("target-latency")).toHaveValue("100");
   await expect(page.getByTestId("render-group")).toHaveValue("1");
 
@@ -194,6 +197,7 @@ test("Target Latency と Render Group の選択が UI から URL へ反映され
   await expect(page).toHaveURL(/renderGroup=0/);
 
   await page.goto(page.url());
+
   await expect(page.getByTestId("target-latency")).toHaveValue("0");
   await expect(page.getByTestId("render-group")).toHaveValue("0");
 });

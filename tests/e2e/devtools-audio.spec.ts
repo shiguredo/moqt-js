@@ -35,6 +35,7 @@ test("音声の設定が UI から URL へ反映され、生成された URL か
 
   // 生成された URL を開き直すと設定が復元される (UI → signal → URL → signal の往復)
   await page.goto(page.url());
+
   await expect(page.getByTestId("audio-source")).toHaveValue("none");
   await expect(page.getByTestId("audio-delivery")).toHaveValue("subgroup");
   await expect(page.getByTestId("audio-codec")).toHaveValue("aac");
@@ -48,13 +49,16 @@ test("Publisher と Subscriber、および Subscriber だけは音声出力デ�
 }) => {
   // 既定は両方を表示する。再生先は Subscriber のまとまりにある
   await page.goto(DEVTOOLS_URL);
+
   await expect(page.getByTestId("audio-output-fetch-devices")).toBeVisible();
 
   await page.goto(`${DEVTOOLS_URL}?mode=subscriber`);
+
   await expect(page.getByTestId("audio-output-fetch-devices")).toBeVisible();
 
   // Publisher だけは受信した音声を再生しない
   await page.goto(`${DEVTOOLS_URL}?mode=publisher`);
+
   await expect(page.getByTestId("audio-output-fetch-devices")).toHaveCount(0);
 });
 
@@ -89,12 +93,14 @@ test("音声再生トグルは既定で無効で、有効にすると直接出�
 
   // 別の再生バッファを挟まず Context の destination へ出す。audio 要素には繋がない。
   await toggle.click();
+
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
   await expect(toggle).toHaveText("Stop Audio");
   await expect(audioElement).toHaveCount(0);
 
   // 無効に戻すと Context が閉じられ、トグルも戻る。
   await toggle.click();
+
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await expect(toggle).toHaveText("Play Audio");
   await expect(audioElement).toHaveCount(0);
@@ -175,6 +181,7 @@ test("ダミー音声のストリームは指定したチャンネル数で実�
   });
 
   expect(results).toHaveLength(2);
+
   for (const result of results) {
     expect(result.numberOfChannels).toBe(result.requestedChannels);
     expect(result.numberOfFrames).toBeGreaterThan(0);
@@ -235,11 +242,13 @@ test("Tracks カードのトラック名が UI から URL へ反映され、生�
 
   // 生成された URL を開き直すと設定が復元される (UI → signal → URL → signal の往復)
   await page.goto(page.url());
+
   await expect(page.getByTestId("video-track-name")).toHaveValue("cam");
   await expect(page.getByTestId("audio-track-name")).toHaveValue("mic");
 
   // trackName は設定として読まないため、どちらのトラック名も既定のまま
   await page.goto(`${DEVTOOLS_URL}?trackName=legacy`);
+
   await expect(page.getByTestId("video-track-name")).toHaveValue("video");
   await expect(page.getByTestId("audio-track-name")).toHaveValue("audio");
 });
@@ -250,20 +259,24 @@ test("Tracks カードは同じトラック名に警告を出し、広告しな�
   page,
 }) => {
   await page.goto(`${DEVTOOLS_URL}?videoTrackName=same&audioTrackName=same`);
+
   await expect(page.getByTestId("tracks-name-warning")).toHaveText(
     /Audio and video track names must differ/,
   );
 
   // 別名にすると警告は消える
   await page.getByTestId("audio-track-name").fill("mic");
+
   await expect(page.getByTestId("tracks-name-warning")).toHaveCount(0);
 
   // 映像の名前を音声と同じにすると警告が出る
   await page.getByTestId("video-track-name").fill("mic");
+
   await expect(page.getByTestId("tracks-name-warning")).toHaveText(/must differ/);
 
   // 映像の入力を None にすると映像は広告しないため、同名でも警告しない
   await page.getByTestId("video-source").selectOption("none");
+
   await expect(page.getByTestId("tracks-name-warning")).toHaveCount(0);
 });
 
@@ -293,6 +306,7 @@ test("音声の TIMESTAMP のずれの計測を画面と window.moqtDevTools に
     ).moqtDevTools;
     return api.getPublisher().audio.timestampOffset;
   });
+
   expect(offset).toBeNull();
 });
 
@@ -318,11 +332,13 @@ test("前提から外れた状態の警告を Publisher の画面と window.moqt
     ).moqtDevTools;
     return api.getPublisher().warnings;
   });
+
   expect(warnings).toEqual([]);
 
   // 説明は、前提から外れる条件と、見直す判断 (識別子) を出す
   await page.getByTestId("publisher-warnings-help-button").click();
   const popover = page.getByTestId("publisher-warnings-help");
+
   await expect(popover).toBeVisible();
   await expect(popover.getByRole("term")).toHaveText([
     "timestampOffsetKeepsMoving",
@@ -337,10 +353,12 @@ test("音声コーデックを AAC に切り替えると、AAC のビットレ�
   // AAC を選ぶと配信が失敗する (Chrome 155 の macOS で実測)。AAC へ切り替えたときは
   // 下限 (96000 bps) まで上げる
   await page.goto(DEVTOOLS_URL);
+
   await expect(page.getByTestId("audio-codec")).toHaveValue("opus");
   await expect(page.getByTestId("audio-bitrate")).toHaveValue("64000");
 
   await page.getByTestId("audio-codec").selectOption("aac");
+
   await expect(page.getByTestId("audio-bitrate")).toHaveValue("96000");
 
   // 利用者が明示した下限以上の値は変えない
@@ -348,11 +366,13 @@ test("音声コーデックを AAC に切り替えると、AAC のビットレ�
   await page.getByTestId("audio-codec").selectOption("opus");
   await page.getByTestId("audio-bitrate").selectOption("128000");
   await page.getByTestId("audio-codec").selectOption("aac");
+
   await expect(page.getByTestId("audio-bitrate")).toHaveValue("128000");
 
   // 32000 bps のような下限未満の値は、AAC へ切り替えた時点で下限まで上げる
   await page.getByTestId("audio-bitrate").selectOption("32000");
   await page.getByTestId("audio-codec").selectOption("opus");
   await page.getByTestId("audio-codec").selectOption("aac");
+
   await expect(page.getByTestId("audio-bitrate")).toHaveValue("96000");
 });

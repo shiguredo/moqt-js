@@ -9,18 +9,23 @@ test("Playback Delay は既定で Off で、UI から動的に変更でき、URL
 }) => {
   await page.goto(`${DEVTOOLS_URL}?mode=subscriber`);
   const select = page.getByTestId("settings-pre-decode-delay");
+
   await expect(select).toHaveValue("0");
   await expect(select.locator("option:checked")).toHaveText("Off");
 
   // UI から変更すると signal が変わり、Copy URL にも載る
   await select.selectOption("2000");
+
   await expect(select).toHaveValue("2000");
+
   await page.getByTestId("copy-url").click();
+
   await expect(page).toHaveURL(/preDecodeDelayMs=2000/);
 
   // URL から復元できる
   await page.goto(`${DEVTOOLS_URL}?mode=subscriber&preDecodeDelayMs=2000`);
   const restored = page.getByTestId("settings-pre-decode-delay");
+
   await expect(restored).toHaveValue("2000");
   await expect(restored.locator("option:checked")).toHaveText("2000 ms");
 });

@@ -5,6 +5,7 @@ import { ActionButton } from "./ActionButton";
 import { MessageItem } from "./MessageItem";
 import { DatagramIcon, ClearIcon } from "./Icons";
 import { shouldSendOnEnter } from "../../utils/messageInput";
+import { trackSignal } from "../../signals/trackSignal";
 
 /**
  * データグラムパネル
@@ -13,7 +14,7 @@ export function DatagramPanel() {
   const input = useSignal("");
   // 追加の連番を読んで、データグラムが届くたびにこのパネルだけを再描画する。
   // 配列は作り直さないため、長さを読むだけでは再描画されない
-  void store.datagramMessagesVersion.value;
+  trackSignal(store.datagramMessagesVersion);
   const messages = store.datagramMessages;
   const messagesRef = useAutoScroll([messages.length]);
 

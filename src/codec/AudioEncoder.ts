@@ -217,7 +217,8 @@ export class AudioEncoderWrapper {
         return;
       }
       if (this.pendingFlush !== null) {
-        return this.pendingFlush;
+        await this.pendingFlush;
+        return;
       }
       const flush = new Promise<void>((resolve, reject) => {
         this.pendingFlushResolve = resolve;

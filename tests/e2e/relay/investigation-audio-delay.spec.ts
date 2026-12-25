@@ -262,8 +262,11 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
     params.set("audioRedundancy", redundancy);
   }
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
+
   await page.getByTestId("publisher-publish-button").click();
+
   await expect
     .poll(
       async () => {
@@ -276,6 +279,7 @@ async function startBoth(page: Page, moqtUri: string, namespace: string): Promis
       },
     )
     .toBeGreaterThan(0);
+
   await page.getByTestId("subscriber-subscribe-button").click();
   await ensureAudioPlaybackEnabled(page);
 }
@@ -662,7 +666,9 @@ async function installDatagramLoss(
 test("調査: A/V 同期と音声の遅延の内訳を 1 秒ごとに採る", async ({ page }) => {
   // 調査用のため、明示したときだけ動かす
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -875,7 +881,9 @@ function summarizeValues(values: readonly number[]): string {
 test("調査: 音声の出力の遅れを測る", async ({ page }) => {
   // 調査用のため、明示したときだけ動かす
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -925,7 +933,9 @@ test("調査: 音声の出力の遅れを測る", async ({ page }) => {
 test("調査: 受信した Object の時刻の間隔を数える", async ({ page }) => {
   // 調査用のため、明示したときだけ動かす
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;

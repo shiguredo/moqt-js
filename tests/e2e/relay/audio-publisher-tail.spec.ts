@@ -108,6 +108,7 @@ test.describe("ライブラリの配信停止の末尾", () => {
   for (const delivery of ["datagram", "subgroup"] as const) {
     test(`worker 符号化の末尾が停止で送られ、${delivery} で購読者へ届く`, async ({ browser }) => {
       test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
       const moqtUri = requireRelayUri();
       if (moqtUri === null) {
         return;

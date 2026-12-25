@@ -24,6 +24,7 @@ test("2 台のリレーをまたぐ SUBSCRIBE で上流の publisher の映像�
   browser,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const uris = requireRelayUris(2);
   if (uris === null) {
     return;
@@ -120,6 +121,7 @@ test("2 台のリレーをまたぐ SUBSCRIBE で上流の publisher の映像�
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
     expect(subscriberStatus.hasVideoTrack).toBe(true);
 

@@ -12,6 +12,7 @@ import {
 } from "./debugLog";
 import { autoScroll } from "./debug";
 import { formatElapsedTime } from "../utils/logFormatters";
+import { trackSignal } from "./trackSignal";
 
 // 表示用の文字列の形。追加時に整形した値がその形であることを確かめる
 const ABSOLUTE_TIME_PATTERN = /^\d{2}:\d{2}:\d{2}\.\d{3}$/;
@@ -323,7 +324,7 @@ test("logSequence: autoScroll の切り替えでは発火せず、追加とク�
   let fireCount = 0;
   const dispose = effect(() => {
     // signal を参照して effect の依存として登録する (値自体は使わない)
-    void logSequence.value;
+    trackSignal(logSequence);
     fireCount += 1;
   });
   try {

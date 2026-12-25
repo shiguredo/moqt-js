@@ -86,6 +86,7 @@ test("devtools の subscriber は publish-done の後も購読と最後のフレ
   page,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -108,8 +109,11 @@ test("devtools の subscriber は publish-done の後も購読と最後のフレ
 
   // Publisher を開始し、映像の Object が実際に流れ始めるまで待つ
   const publishButton = page.getByTestId("publisher-publish-button");
+
   await expect(publishButton).toHaveText("Publish");
+
   await publishButton.click();
+
   await expect
     .poll(
       async () => {
@@ -125,6 +129,7 @@ test("devtools の subscriber は publish-done の後も購読と最後のフレ
 
   // Subscriber を開始し、catalog と映像の購読が確立してフレームが描かれるまで待つ
   await page.getByTestId("subscriber-subscribe-button").click();
+
   await expect
     .poll(
       async () => {
@@ -153,6 +158,7 @@ test("devtools の subscriber は publish-done の後も購読と最後のフレ
   // publish-done で Publisher を停止する。PUBLISH_DONE は relay を経由して
   // Subscriber へ届き、SubscriberPanel は購読を維持したままトラックの終了を表示する
   await page.getByTestId("publisher-stop-button").click();
+
   await expect(page.getByTestId("publisher-stop-button")).toHaveCount(0);
   await expect(page.getByTestId("publisher-publish-button")).toHaveText("Publish");
 
@@ -166,6 +172,7 @@ test("devtools の subscriber は publish-done の後も購読と最後のフレ
   // 最後のフレームが残っていることを確かめる
   await page.waitForTimeout(OBSERVE_AFTER_STOP_MS);
   const canvas = await readCanvasPixels(page);
+
   expect(
     canvas.nonBackgroundPixels,
     `停止後に canvas の映像が消えている (${canvas.width}x${canvas.height})`,
@@ -173,6 +180,7 @@ test("devtools の subscriber は publish-done の後も購読と最後のフレ
 
   // 検証の後は購読を止める。Stop が押せたことは上で確認済み
   await page.getByTestId("subscriber-stop-button").click();
+
   await expect(page.getByTestId("subscriber-setup-button")).toBeEnabled();
 });
 

@@ -192,6 +192,7 @@ test("静音で埋めた欠落でも時間を詰めず、映像と復帰後の�
 
 for (const presentation of [media(MEDIA_START + 30_000, false), undefined]) {
   const reason = presentation === undefined ? "時刻のない" : "伸縮した";
+
   test(`${reason}実音と、それに続く補間へ古い媒体時刻を割り当てない`, () => {
     const renderer = createRenderer();
     renderer.enqueue(sound(0, 1440, media(MEDIA_START)));

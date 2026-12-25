@@ -23,6 +23,7 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
 }) => {
   // 停止の反映待ちと再開の待ちを 2 回ずつ取るため、通常の relay テストより長めにする
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 2);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -41,6 +42,7 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
       { url: moqtUri, namespace },
     );
     const activePublisherId = publisherId;
+
     await expect
       .poll(
         () =>
@@ -62,6 +64,7 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
       { url: moqtUri, namespace, trackName: "video" },
     );
     const activeSubscriberId = subscriberId;
+
     await expect
       .poll(
         () =>
@@ -82,7 +85,9 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
       (id) => window.__moqtE2E.setLowLevelSubscriberPaused(id, true),
       activeSubscriberId,
     );
+
     expect(pausedStatus.paused).toBe(true);
+
     await subscriberPage.waitForTimeout(1_500);
     const settled = await subscriberPage.evaluate(
       (id) => window.__moqtE2E.getLowLevelSubscriber(id),
@@ -93,6 +98,7 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
       (id) => window.__moqtE2E.getLowLevelSubscriber(id),
       activeSubscriberId,
     );
+
     expect(
       stopped.objectCount,
       `pause 中に Object の受信数が増えた (${settled.objectCount} → ${stopped.objectCount})`,
@@ -104,6 +110,7 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
       (id) => window.__moqtE2E.setLowLevelSubscriberPaused(id, false),
       activeSubscriberId,
     );
+
     expect(resumedStatus.paused).toBe(false);
     await expect
       .poll(
@@ -123,6 +130,7 @@ test("実リレーで REQUEST_UPDATE の PAUSED が publisher まで届き、Obj
       (id) => window.__moqtE2E.getLowLevelSubscriber(id),
       activeSubscriberId,
     );
+
     expect(finalStatus.state).toBe("active");
     expect(finalStatus.errors).toEqual([]);
 

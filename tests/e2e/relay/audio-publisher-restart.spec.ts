@@ -10,6 +10,7 @@ test.use({ launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"]
 // 同じ Publisher の stop / start を、実キャプチャと実エンコーダーで検査する。
 test("同じ音声 Publisher を停止して再開しても送信を続けられる", async ({ page }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const url = requireRelayUri();
   if (url === null) return;
   await openPlayoutPage(page);

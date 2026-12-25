@@ -11,6 +11,7 @@ for (const useWorker of [false, true]) {
     page,
   }) => {
     test.setTimeout(30_000);
+
     await openPlayoutPage(page);
     const result = await evaluatePlayout(
       page,

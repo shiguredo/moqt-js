@@ -112,15 +112,20 @@ async function startDevtoolsPublisher(
   });
   try {
     await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
     await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
 
     const announceCheckbox = page.getByTestId("publisher-announce-namespace");
+
     await expect(announceCheckbox).toBeEnabled();
+
     await announceCheckbox.check();
+
     await expect(announceCheckbox).toBeChecked();
 
     await page.getByTestId("publisher-publish-button").click();
+
     // 告知が relay に受理され (namespaceAnnouncement が "active")、映像の Object が
     // 流れ始めるまで待つ。この時点から Group が進むため、後から確立する結果 PUBLISH は
     // Group の途中からになる。
@@ -140,6 +145,7 @@ async function startDevtoolsPublisher(
         },
       )
       .toEqual({ connected: true, announcement: "active", publishing: true });
+
     return page;
   } catch (error) {
     await closeRelayPage(page);
@@ -171,13 +177,17 @@ async function startDevtoolsSubscriber(
   });
   try {
     await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
 
     const subscribeTracksCheckbox = page.getByTestId("subscriber-subscribe-tracks");
+
     await expect(subscribeTracksCheckbox).toBeEnabled();
+
     if (!(await subscribeTracksCheckbox.isChecked())) {
       await subscribeTracksCheckbox.check();
     }
+
     await expect(subscribeTracksCheckbox).toBeChecked();
 
     await page.getByTestId("subscriber-subscribe-button").click();
@@ -194,6 +204,7 @@ async function startDevtoolsSubscriber(
         },
       )
       .toBeGreaterThan(0);
+
     return page;
   } catch (error) {
     await closeRelayPage(page);
@@ -245,6 +256,7 @@ test("SUBSCRIBE_TRACKS の結果 PUBLISH が加わっても、実リレーで Ma
   browser,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -276,6 +288,7 @@ test("SUBSCRIBE_TRACKS の結果 PUBLISH が加わっても、実リレーで Ma
       decoded.framesDecoded,
       `映像のフレームが復号されていない (${summarizeSubscriber(decoded)})`,
     ).toBeGreaterThan(0);
+
     // 3. 復号が止まっていない (途中で Malformed になって止まる回帰を検出する)
     const beforeGrowth = subscriber.framesDecoded;
     await subscriberPage.waitForTimeout(GROWTH_OBSERVE_MS);
@@ -284,6 +297,7 @@ test("SUBSCRIBE_TRACKS の結果 PUBLISH が加わっても、実リレーで Ma
       `復号の増加: ${beforeGrowth} -> ${afterGrowth.framesDecoded} ` +
         `(${GROWTH_OBSERVE_MS} ms, ${summarizeSubscriber(afterGrowth)})`,
     );
+
     expect(
       afterGrowth.statusMessage,
       `観測中に MALFORMED_TRACK で購読が終了した (${summarizeSubscriber(afterGrowth)})`,

@@ -31,6 +31,7 @@ test("統計の説明は (?) を押したときだけポップオーバーに出
 
   // (?) を押すと説明を出す
   await button.click();
+
   await expect(popover).toBeVisible();
   // 区間の和の式と、区間ごとの説明を項目の並びで出す
   await expect(popover).toContainText(
@@ -44,6 +45,7 @@ test("統計の説明は (?) を押したときだけポップオーバーに出
   if (viewport === null || box === null) {
     throw new Error("ポップオーバーの位置か画面の大きさが取れない");
   }
+
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.y).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
@@ -51,18 +53,25 @@ test("統計の説明は (?) を押したときだけポップオーバーに出
 
   // Escape で閉じる
   await page.keyboard.press("Escape");
+
   await expect(popover).toBeHidden();
 
   // ポップオーバーの外を押しても閉じる
   await button.click();
+
   await expect(popover).toBeVisible();
+
   await page.getByRole("heading", { name: "MOQT DevTools" }).click();
+
   await expect(popover).toBeHidden();
 
   // (?) をもう一度押すと閉じる
   await button.click();
+
   await expect(popover).toBeVisible();
+
   await button.click();
+
   await expect(popover).toBeHidden();
 });
 
@@ -77,6 +86,7 @@ test("すべての統計の説明を (?) から開ける", async ({ page }) => {
   const buttonTestIds = await buttons.evaluateAll((elements) =>
     elements.map((element) => element.dataset.testid ?? ""),
   );
+
   // publisher と subscriber の両方に説明がある (空振りでないことの確認)
   expect(buttonTestIds).toContain("publisher-latency-breakdown-help-button");
   expect(buttonTestIds).toContain("subscriber-latency-breakdown-help-button");
@@ -85,10 +95,13 @@ test("すべての統計の説明を (?) から開ける", async ({ page }) => {
   for (const buttonTestId of buttonTestIds) {
     const popover = page.getByTestId(buttonTestId.replace(/-button$/, ""));
     await page.getByTestId(buttonTestId).click();
+
     // 押した (?) の説明だけを出し、説明には要約と項目がある
     await expect(popover, `${buttonTestId} の説明が出ない`).toBeVisible();
     await expect(popover.getByRole("term").first()).toBeVisible();
+
     await page.keyboard.press("Escape");
+
     await expect(popover).toBeHidden();
   }
 });

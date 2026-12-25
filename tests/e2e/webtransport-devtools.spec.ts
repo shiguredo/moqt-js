@@ -27,10 +27,12 @@ test("allowPooling と certificateHash の排他検証が働く", async ({ page 
 
   // certificateHash に入力すると allowPooling がオフになる
   await certificateHashInput.fill("hash");
+
   await expect(allowPoolingCheckbox).not.toBeChecked();
 
   // allowPooling をオンにすると certificateHash がクリアされ、入力欄が無効化される
   await allowPoolingCheckbox.check();
+
   await expect(certificateHashInput).toHaveValue("");
   await expect(certificateHashInput).toBeDisabled();
 });
@@ -63,6 +65,7 @@ test("静的 API 存在確認パネルに CR の新 API が表示される", asy
   // サマリは「存在」を示す文言で、分母付きで表示される。
   // 分母は 52 項目から deprecated の writable と詳細項目の createWritable を除いた 50
   const summary = page.getByTestId("api-presence-summary");
+
   await expect(summary).toHaveText(/(All Present|Partially Present) \(\d+ \/ 50\)/);
   // 存在確認にすぎない旨の注記
   await expect(page.getByText("Presence check only")).toBeVisible();
@@ -103,6 +106,7 @@ test("静的 API 存在確認パネルに CR の新 API が表示される", asy
 test("protocols にバッジが表示される", async ({ page }) => {
   // BCD の options_protocols_parameter (Chrome 143 / Firefox 155 / Safari 26.4) を表示する
   await page.goto(DEVTOOLS_URL);
+
   await expect(page.getByText("Chrome: 143+")).toBeVisible();
 });
 
@@ -118,7 +122,9 @@ test("接続失敗時は Disconnected ではなく Error と closed outcome が�
 
   await expect(page.getByTestId("connection-status")).toContainText("Error:", { timeout: 15_000 });
   await expect(page.getByTestId("closed-outcome-state")).toHaveText("rejected");
+
   const closedError = page.getByTestId("closed-outcome-error");
+
   await expect(closedError).not.toHaveText("undefined");
   await expect(closedError).toContainText(/failed|rejected|handshake|WebTransport/i);
 });
@@ -159,6 +165,7 @@ test("検証エラーの後も接続設定を編集して再試行できる", as
 
   await protocols.fill("プロトコル");
   await page.getByTestId("connection-connect").click();
+
   await expect(status).toContainText("Error:");
   await expect(status).toContainText("printable ASCII");
   await expect(protocols).toBeEnabled();
@@ -166,6 +173,7 @@ test("検証エラーの後も接続設定を編集して再試行できる", as
   // 値を直して再試行すると、検証エラーではなく接続エラーになる
   await protocols.fill("my-protocol");
   await page.getByTestId("connection-connect").click();
+
   await expect(status).not.toContainText("printable ASCII", { timeout: 15_000 });
   await expect(status).toContainText("Error:", { timeout: 15_000 });
 });
@@ -174,6 +182,7 @@ test("BCD の preview と experimental バッジが表示される", async ({ pa
   // Safari の maxBufferedDatagrams は preview、anticipated* と maxBuffered* は
   // experimental であることが UI に出る
   await page.goto(DEVTOOLS_URL);
+
   await expect(page.getByText("Safari: preview").first()).toBeVisible();
   await expect(page.getByText("experimental", { exact: true }).first()).toBeVisible();
 });
@@ -184,6 +193,7 @@ test("前回の closed outcome は次の接続試行でクリアされる", asyn
 
   await page.getByTestId("connection-url").fill("https://127.0.0.1:1/wt");
   await page.getByTestId("connection-connect").click();
+
   await expect(page.getByTestId("closed-outcome-state")).toHaveText("rejected", {
     timeout: 15_000,
   });
@@ -191,6 +201,7 @@ test("前回の closed outcome は次の接続試行でクリアされる", asyn
   // 不正な protocols で次の接続試行を始めると、前回の closed outcome は消える
   await page.getByTestId("connection-protocols").fill("プロトコル");
   await page.getByTestId("connection-connect").click();
+
   await expect(page.getByTestId("connection-status")).toContainText("printable ASCII");
   await expect(page.getByTestId("closed-outcome")).toHaveCount(0);
 });

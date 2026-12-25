@@ -14,6 +14,7 @@ test("Shaka Player は既定設定でキーフレーム間隔 10 秒の LOC 映�
   context,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const relayUri = requireRelayUri();
   if (relayUri === null) return;
   const namespace = createTestNamespace();

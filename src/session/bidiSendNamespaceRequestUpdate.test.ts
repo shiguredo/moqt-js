@@ -588,6 +588,7 @@ test("REQUEST_UPDATE は Alias 解決後に重複するトークンを送信し�
   for (const first of [value, register]) {
     const duplicate = send(first, value);
     resolvePendingRequestUpdate(session, 0n);
+
     await expect(duplicate).rejects.toThrow(/duplicate AUTHORIZATION_TOKEN/);
   }
   assert.isEmpty(written);
@@ -596,8 +597,10 @@ test("REQUEST_UPDATE は Alias 解決後に重複するトークンを送信し�
 
   const registered = send(register);
   const use = { aliasType: AuthorizationTokenAliasType.USE_ALIAS, tokenAlias: 7n } as const;
+
   // 先行 REGISTER が応答待ちでも、同じストリームではその値を解決して判定する。
   await expect(send(use, value)).rejects.toThrow(/duplicate AUTHORIZATION_TOKEN/);
+
   resolvePendingRequestUpdate(session, 0n);
   await registered;
 

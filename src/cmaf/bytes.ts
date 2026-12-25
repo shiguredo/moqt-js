@@ -31,11 +31,9 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
  */
 export class ByteWriter {
   private readonly parts: Uint8Array[] = [];
-  private totalLength = 0;
 
   private append(bytes: Uint8Array): void {
     this.parts.push(bytes);
-    this.totalLength += bytes.length;
   }
 
   writeUint8(value: number, field: string): void {

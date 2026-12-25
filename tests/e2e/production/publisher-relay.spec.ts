@@ -54,6 +54,7 @@ test("既定 useWorker の Publisher が production ビルドで配信を開始�
     result.ok,
     `Publisher の状態を取得できなかった: ${JSON.stringify(result)} / ページのエラー: ${JSON.stringify(consoleErrors)}`,
   ).toBe(true);
+
   if (result.ok) {
     // onError の通知は start() の reject には現れないため、状態と合わせて確認する
     expect(

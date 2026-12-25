@@ -677,10 +677,12 @@ async function startBoth(
     params.set(key, value);
   }
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
   await expect(page.getByTestId("publisher-stop-mode")).toHaveValue(publishStop);
 
   await page.getByTestId("publisher-publish-button").click();
+
   await expect
     .poll(
       async () => {
@@ -741,7 +743,9 @@ function writeEnvironment(moqtUri: string): void {
 // デジタル無音の穴) を波形から数えるための生データになる。判定はしない
 test("調査: 購読音声の出力波形を連続収録する", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 6);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -819,7 +823,9 @@ async function runStopMeasurement(
     stopMode === "subscriber-stop"
       ? page.getByTestId("subscriber-stop-button")
       : page.getByTestId("publisher-stop-button");
+
   await expect(stopTarget).toBeEnabled();
+
   // 最後の encode などを stop の直前に読んでおく
   const encodeBeforeStop = await readEncodeProbe(page);
   const stopClickAtMs = Date.now();
@@ -878,7 +884,9 @@ async function runStopMeasurement(
 // publisher の Stop で「何も送らずに配信だけ止める」場合。セッションは開いたまま残る
 test("調査: publisher の stop-sending で末尾がどう切れるかを測る", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -890,7 +898,9 @@ test("調査: publisher の stop-sending で末尾がどう切れるかを測る
 // publisher の Stop で PUBLISH_DONE を送らずにセッションを閉じる場合
 test("調査: publisher の close-session で末尾がどう切れるかを測る", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -902,7 +912,9 @@ test("調査: publisher の close-session で末尾がどう切れるかを測�
 // 購読側の Stop の場合。予約済みで未再生の音が AudioContext の close で切り捨てられる
 test("調査: 購読側の Stop で末尾がどう切れるかを測る", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -936,7 +948,9 @@ interface SubscriberStopRecord {
 // missedMs / playedMs を採る。値の判定はしない。
 test("調査: 購読側の Stop の切断量を 3 回測る", async ({ browser }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 8);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -1012,8 +1026,6 @@ test("調査: 購読側の Stop の切断量を 3 回測る", async ({ browser }
           } | null;
         }
       ).subscriber;
-      const stoppedBefore = beforeSubscriber?.audio.playoutTiming.missedMs ?? 0;
-      const stoppedAfter = afterSubscriber?.audio.playoutTiming.missedMs ?? 0;
       const record: SubscriberStopRecord = {
         round,
         stopClickAtMs,
@@ -1062,8 +1074,6 @@ test("調査: 購読側の Stop の切断量を 3 回測る", async ({ browser }
           `missedMs ${String(record.missedMs.before)} → ${String(record.missedMs.after)}, ` +
           `playedMs ${String(record.playedMs.before)} → ${String(record.playedMs.after)}`,
       );
-      void stoppedBefore;
-      void stoppedAfter;
     } finally {
       // 次回の計測に前のページの負荷を持ち越さない
       await page.context().close();
@@ -1081,7 +1091,9 @@ test("調査: 購読側の Stop の切断量を 3 回測る", async ({ browser }
 // 記録する。値の判定はしない。
 test("調査: pre-decode 遅延ありで購読を止めたときの drain", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -1142,7 +1154,9 @@ test("調査: pre-decode 遅延ありで購読を止めたときの drain", asyn
 // 440 Hz の連続音を流し、同じ AudioWorklet タップで録る。
 test("調査: タップ経路の対照実験として連続 440 Hz を録る", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 2);
+
   await installAudioOutputTap(page);
   await page.goto(DEVTOOLS_URL);
   const started = await page.evaluate(async () => {
@@ -1218,7 +1232,9 @@ test("調査: タップ経路の対照実験として連続 440 Hz を録る", a
 // AudioEncoder.encode を包んで数えた入力フレーム数・最後の AudioData の timestamp を採る。
 test("調査: publisher の publish-done で止めたときの encode 末尾を測る", async ({ page }) => {
   test.skip(process.env.MOQT_INVESTIGATION !== "1", "MOQT_INVESTIGATION=1 のときだけ動かす");
+
   test.setTimeout(RELAY_TEST_TIMEOUT_MS * 3);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;

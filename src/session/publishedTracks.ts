@@ -18,7 +18,12 @@
  * subscription ごとの配信状態の分離にそのまま使う。
  */
 
-import type { Publisher, PublisherImpl, SendDatagramParams, SendObjectParams } from "../publisher";
+import {
+  PublisherImpl,
+  type Publisher,
+  type SendDatagramParams,
+  type SendObjectParams,
+} from "../publisher";
 import type { Parameter } from "../message/parameter";
 import type { Property } from "../properties";
 import { MessageParameterType, MessageType, PublishDoneStatusCode } from "../message/types";
@@ -469,13 +474,16 @@ function publishedTracksPublishTrackIfMatching(
       (resolved: Publisher) => {
         // PUBLISH_OK より先に Track が終了した場合は、確立した購読を
         // PUBLISH_DONE (TRACK_ENDED) で閉じる。
-        const publisher = resolved as PublisherImpl;
-        const current = session.publishedTracks.get(key);
-        if (current === undefined || current !== track) {
-          void publishedTracksCloseDerivedSubscription(session, publisher);
+        // requestsPublishFromSubscribeTracks は PublisherImpl を解決する。
+        if (!(resolved instanceof PublisherImpl)) {
           return;
         }
-        current.subscriptions.add(publisher);
+        const current = session.publishedTracks.get(key);
+        if (current === undefined || current !== track) {
+          void publishedTracksCloseDerivedSubscription(session, resolved);
+          return;
+        }
+        current.subscriptions.add(resolved);
       },
       (error: unknown) => {
         // draft-ietf-moq-transport-23 §3.6.3:

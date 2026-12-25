@@ -168,6 +168,7 @@ for (const phase of ["starting", "playing"] as const) {
     page,
   }) => {
     test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
     if (!(await startBoth(page, "dummy", { preDecodeDelayMs: "500" }))) return;
     try {
       const configuredDelay = await page.evaluate(async () => {
@@ -235,6 +236,7 @@ for (const phase of ["starting", "playing"] as const) {
       );
       const after = await readProgress(page);
       assert.equal(after.decodeErrors, 0, "音声を再開しても映像の復号を継続すること");
+
       await test.info().attach("output-device-recovery.json", {
         body: JSON.stringify({ before, after }),
         contentType: "application/json",
@@ -248,6 +250,7 @@ for (const phase of ["starting", "playing"] as const) {
 
 test("音声トラックなしでも音声再生の ON / OFF に依存せず映像を表示する", async ({ page }) => {
   test.setTimeout(90000);
+
   if (!(await startBoth(page, "none"))) return;
   const rows: Progress[] = [];
   let toggleAtMs: number | null = null;
@@ -328,8 +331,10 @@ test("音声トラックなしでも音声再生の ON / OFF に依存せず映�
     await page.getByTestId("subscriber-stop-button").click();
     await page.getByTestId("publisher-stop-button").click();
   }
+
   // 購読中の即時読み出しは停止時に解除する。画面用に残った最後の統計とは区別する。
   await expect(page.getByTestId("subscriber-subscribe-button")).toBeEnabled();
+
   const stopped = await page.evaluate(() => {
     const api = window.moqtDevTools;
     const subscriber = api.getSubscribers()[0];
@@ -341,6 +346,7 @@ test("音声トラックなしでも音声再生の ON / OFF に依存せず映�
 
 test("音声を無音化・復帰・停止しても映像の配信と表示を継続する", async ({ page }) => {
   test.setTimeout(120000);
+
   if (!(await startBoth(page, "dummy"))) return;
   const changeAudio = async (state: "silent" | "audible" | "stopped") => {
     await page.evaluate(async (next) => {
@@ -395,6 +401,7 @@ test("映像の実復号エラー後は新しい Group を要求し、次の定�
   page,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   if (!(await startBoth(page, "dummy"))) return;
   try {
     await page.getByTestId("subscriber-audio-playback-toggle").click();
@@ -465,11 +472,13 @@ test("映像の実復号エラー後は新しい Group を要求し、次の定�
       after.atMs - before.atMs < 2000,
       "定期キーフレームを待たず 2 秒以内に表示を再開すること",
     );
+
     // 復帰用のキーフレームがデコーダーへ渡ると、Video ヘッダーの累計も増える。
     // 統計の表示は 1 秒ごとのため、復帰時間の検証後に表示の更新を待つ。
     await expect
       .poll(async () => Number(await page.getByTestId("subscriber-video-keyframes").textContent()))
       .toBeGreaterThan(before.keyFrames);
+
     await test.info().attach("native-decode-recovery.json", {
       body: JSON.stringify({ before, after }),
       contentType: "application/json",

@@ -39,7 +39,7 @@ import {
   encodeAuthorizationToken,
 } from "../message/authorizationToken";
 import { fullTrackNameKey } from "../fullTrackName";
-import type { PublisherImpl } from "../publisher";
+import { PublisherImpl } from "../publisher";
 import { decodeObjectDatagram, decodeSubgroupHeader, SubgroupHeaderType } from "../dataStream";
 import { buildSubscribeTracksParameters } from "./params";
 import {
@@ -283,7 +283,8 @@ async function publishTestTrack(
   const publisher = await promise;
   // 公開 API の戻り値は実 PublisherImpl である。publishedTracks の内部 API を
   // 検証するため、実装型として参照する (オブジェクトの偽装はしない)。
-  return publisher as PublisherImpl;
+  assert.instanceOf(publisher, PublisherImpl);
+  return publisher;
 }
 
 /**

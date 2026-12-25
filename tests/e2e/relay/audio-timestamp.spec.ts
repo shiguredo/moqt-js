@@ -783,6 +783,7 @@ async function expectSkewWithinBudget(
     .map((observation) => subscriberOf(observation).skewMs)
     .filter((value): value is number => value !== null);
   const recordedOverflowMs = maxSkewOverflowRunMs(recorded);
+
   expect(
     recordedOverflowMs,
     `音声と映像の表示時刻の差が予算に収まる (許す絶対値 ${AV_SKEW_MAX_MS} ms、続けて許す ${SKEW_OVERFLOW_MAX_MS} ms、共有していた観測 ${shared.length}/${observations.length} 回)\n観測した差: ${formatSkewSamples(recorded)}\n${report}`,
@@ -799,12 +800,14 @@ async function expectSkewWithinBudget(
     }
     await page.waitForTimeout(SAMPLE_INTERVAL_MS);
   }
+
   expect(
     observed.length,
     `共有が戻った後に、音声と映像の表示時刻の差が観測できる (${SKEW_OBSERVE_TIMEOUT_MS} ms で ${SKEW_MIN_SAMPLES} 件)\n${report}`,
   ).toBeGreaterThanOrEqual(SKEW_MIN_SAMPLES);
 
   const observedOverflowMs = maxSkewOverflowRunMs(observed);
+
   expect(
     observedOverflowMs,
     `共有が戻った後の音声と映像の表示時刻の差が予算に収まる (許す絶対値 ${AV_SKEW_MAX_MS} ms、続けて許す ${SKEW_OVERFLOW_MAX_MS} ms)\n観測した差: ${formatSkewSamples(observed)}\n${report}`,
@@ -874,6 +877,7 @@ async function expectUnsharedRecovers(
     // 保持は 30 秒であり、解除のきっかけが去ればさらに 2 秒で戻る。解除を最初に観測した時点を
     // 起点に、`AV_UNSHARED_RECOVERY_MAX_MS` のうちに戻らなければ、解除が解けていない
     const deadlineMs = (unshared[0]?.atMs ?? performance.now()) + AV_UNSHARED_RECOVERY_MAX_MS;
+
     await expect
       .poll(() => readSharingBases(page), {
         message: `解除された基準の共有が ${AV_UNSHARED_RECOVERY_MAX_MS / 1_000} 秒以内に戻る\n${report}`,
@@ -882,6 +886,7 @@ async function expectUnsharedRecovers(
       })
       .toBe(true);
   }
+
   expect(await readSharingBases(page), `観測の後、音声と映像の基準を共有している\n${report}`).toBe(
     true,
   );
@@ -898,6 +903,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   // 配信と購読の確立、受信側が定常になるまでの待ち (最大 READY_TIMEOUT_MS)、観測 (25 秒)、
   // 画面と Copy for LLM の確認、後始末を見込む
   test.setTimeout(RELAY_TEST_TIMEOUT_MS + READY_TIMEOUT_MS + 60_000);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -949,6 +955,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
 
   // 同じページで購読する
   await page.getByTestId("subscriber-subscribe-button").click();
+
   await expect
     .poll(
       async () => {
@@ -968,6 +975,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   // 実装が保証すべきことは、観測の間の不変条件として本体で見る)。購読の直後は、relay の
   // cache から届いた分と購読を始めるまでにたまった分をまとめて復号しており、値は過渡である
   const settled = await waitForSettledBaseDelays(page);
+
   expect(
     settled.ready,
     `受信側の音声と映像の基準の遅れが ${READY_SETTLED_MS / 1_000} 秒の間 ${READY_SETTLE_TOLERANCE_MS} ms を超えて動かないのを待つ (${READY_TIMEOUT_MS} ms)\n${formatSettleReport(settled.observations)}\n${formatObservationReport(settled.observations.slice(-READINESS_REPORT_SAMPLES), subscriberOf)}`,
@@ -988,6 +996,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   const missingSubscriber = observations.findIndex(
     (observation) => observation.subscriber === null,
   );
+
   expect(missingSubscriber, `観測の間に購読側の統計が読める\n${report}`).toBe(-1);
 
   // 観測の間に音声を復号し続けていること (増え続けていること)。止まれば、以降の値は
@@ -996,6 +1005,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   const stoppedDecoding = decodedCounts.findIndex(
     (count, index) => index > 0 && count <= (decodedCounts[index - 1] ?? 0),
   );
+
   expect(stoppedDecoding, `観測の間に復号した音声 Chunk の数が増え続ける\n${report}`).toBe(-1);
 
   // 受信側の音声の基準の遅れが増え続けないこと。前半の中央値に対して後半の中央値が
@@ -1003,14 +1013,19 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   const baseDelays = observations
     .map((observation) => subscriberOf(observation).baseDelayMs)
     .filter((value): value is number => value !== null);
+
   expect(baseDelays.length, `音声の基準の遅れが観測されている\n${report}`).toBe(OBSERVE_SECONDS);
+
   const thirdMedians = thirdsMedians(baseDelays);
   const baseDelayGrowthMs = (thirdMedians[2] ?? Number.NaN) - (thirdMedians[0] ?? Number.NaN);
+
   expect(
     baseDelayGrowthMs,
     `音声の基準の遅れが前半から後半へ増えない (増加 ${baseDelayGrowthMs.toFixed(1)} ms、許す上限 ${BASE_DELAY_GROWTH_MAX_MS} ms)\n${report}`,
   ).toBeLessThanOrEqual(BASE_DELAY_GROWTH_MAX_MS);
+
   const baseDelayRiseFromMinimumMs = (thirdMedians[2] ?? Number.NaN) - Math.min(...thirdMedians);
+
   expect(
     baseDelayRiseFromMinimumMs,
     `音声の基準の遅れが 3 等分したどの区間よりも増えない (増加 ${baseDelayRiseFromMinimumMs.toFixed(1)} ms、許す上限 ${BASE_DELAY_GROWTH_MAX_MS} ms)\n${report}`,
@@ -1019,6 +1034,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   // 鳴らなかった音が増えないこと。増え続けるなら、受信側が実時間に追いつけていない
   const missedFrames = observations.map((observation) => subscriberOf(observation).missedFrames);
   const missedGrowth = (missedFrames[missedFrames.length - 1] ?? 0) - (missedFrames[0] ?? 0);
+
   expect(
     missedGrowth,
     `観測の間に鳴らなかった音が増えない (増加 ${missedGrowth} 音)\n${report}`,
@@ -1027,6 +1043,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   // 基準の取り直しが過度に増えないこと。段差やドリフトで基準が合わなくなると続く
   const rebases = observations.map((observation) => subscriberOf(observation).playoutRebases);
   const rebaseGrowth = (rebases[rebases.length - 1] ?? 0) - (rebases[0] ?? 0);
+
   expect(
     rebaseGrowth,
     `観測の間に基準の取り直しが過度に増えない (増加 ${rebaseGrowth} 回、許す上限 ${PLAYOUT_REBASE_GROWTH_MAX} 回)\n${report}`,
@@ -1036,17 +1053,22 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   const baseDifferences = observations
     .map((observation) => subscriberOf(observation).baseDifferenceMs)
     .filter((value): value is number => value !== null);
+
   expect(baseDifferences.length, `基準の差が観測されている\n${report}`).toBe(OBSERVE_SECONDS);
+
   const baseDifferenceOverflow = baseDifferences.find(
     (difference) => Math.abs(difference) > BASE_DIFFERENCE_MAX_MS,
   );
+
   expect(
     baseDifferenceOverflow,
     `音声と映像の基準の差が妥当な範囲に収まる (許す絶対値 ${BASE_DIFFERENCE_MAX_MS} ms)\n${report}`,
   ).toBeUndefined();
+
   const differenceThirdMedians = thirdsMedians(baseDifferences);
   const baseDifferenceGrowthMs =
     (differenceThirdMedians[2] ?? Number.NaN) - (differenceThirdMedians[0] ?? Number.NaN);
+
   expect(
     baseDifferenceGrowthMs,
     `音声と映像の基準の差が前半から後半へ増えない (増加 ${baseDifferenceGrowthMs.toFixed(1)} ms、許す上限 ${BASE_DIFFERENCE_GROWTH_MAX_MS} ms)\n${report}`,
@@ -1067,25 +1089,32 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   // ずれていなければ傾きは 0 のままである)
   const appliedOffsets = observations.map((observation) => observation.publisher.appliedMs);
   const missingAppliedOffset = appliedOffsets.indexOf(null);
+
   expect(missingAppliedOffset, `観測の間に配信側の補正が決まっている\n${report}`).toBe(-1);
+
   const slopes = observations.map((observation) => observation.publisher.slope10sMsPerSecond);
   const longSlopes = observations.map((observation) => observation.publisher.slope60sMsPerSecond);
   const slopeOverflow = slopes.find(
     (slope) => slope !== null && Math.abs(slope) > TIMESTAMP_SLOPE_MAX_MS_PER_SECOND,
   );
+
   expect(
     slopeOverflow,
     `配信側の原点の 10 秒の傾きが 0 近傍 (許す傾き ${TIMESTAMP_SLOPE_MAX_MS_PER_SECOND} ms/秒)\n${report}`,
   ).toBeUndefined();
+
   const longSlopeOverflow = longSlopes.find(
     (slope) => slope !== null && Math.abs(slope) > TIMESTAMP_SLOPE_MAX_MS_PER_SECOND,
   );
+
   expect(
     longSlopeOverflow,
     `配信側の原点の 60 秒の傾きが 0 近傍 (許す傾き ${TIMESTAMP_SLOPE_MAX_MS_PER_SECOND} ms/秒)\n${report}`,
   ).toBeUndefined();
+
   const lastSlope = slopes[slopes.length - 1] ?? null;
   const lastLongSlope = longSlopes[longSlopes.length - 1] ?? null;
+
   expect(lastSlope, `10 秒の傾きが観測されている\n${report}`).not.toBeNull();
   expect(lastLongSlope, `60 秒の傾きが観測されている\n${report}`).not.toBeNull();
 
@@ -1099,8 +1128,11 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   const appliedSeries = observations
     .map((observation) => observation.publisher.appliedMs)
     .filter((value): value is number => value !== null);
+
   expect(appliedSeries.length, `配信側の補正が観測されている\n${report}`).toBe(OBSERVE_SECONDS);
+
   const appliedSpreadMs = Math.max(...appliedSeries) - Math.min(...appliedSeries);
+
   expect(
     appliedSpreadMs,
     `配信側が TIMESTAMP に足している補正が動かない (動いた幅 ${appliedSpreadMs.toFixed(1)} ms、許す上限 ${TIMESTAMP_CORRECTION_MAX_MS} ms)\n${report}`,
@@ -1111,8 +1143,11 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   const origins = observations
     .map((observation) => observation.publisher.currentMs)
     .filter((value): value is number => value !== null);
+
   expect(origins.length, `配信側の原点が観測されている\n${report}`).toBe(OBSERVE_SECONDS);
+
   const originWidthMs = Math.max(...origins) - Math.min(...origins);
+
   expect(
     originWidthMs,
     `配信側の原点の幅が小さい (観測した幅 ${originWidthMs.toFixed(1)} ms、許す上限 ${TIMESTAMP_WIDTH_MAX_MS} ms)\n${report}`,
@@ -1134,6 +1169,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
 
   // 配信側の観測が統計に出ていること
   const offset = stats.publisher.audio.timestampOffset;
+
   expect(offset, "配信側の TIMESTAMP のずれの観測").not.toBeNull();
   expect(offset?.samples ?? 0, "観測の数").toBeGreaterThan(0);
   expect(Number.isFinite(offset?.currentMs), "現在値").toBe(true);
@@ -1143,6 +1179,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
 
   // 画面からも読めること
   await page.getByTestId("publisher-statistics-toggle").click();
+
   await expect(page.getByTestId("publisher-audio-offset-current")).not.toHaveText("-");
   await expect(page.getByTestId("publisher-audio-offset-min")).not.toHaveText("-");
   await expect(page.getByTestId("publisher-audio-offset-max")).not.toHaveText("-");
@@ -1152,6 +1189,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   await page.getByRole("button", { name: /^Debug/ }).click();
   await clickCopyButton(page, "debug-log-copy-publisher");
   const text = await page.evaluate(() => navigator.clipboard.readText());
+
   expect(text).toContain("timestampOffset:");
   expect(text).toContain("slope10sMsPerSecond:");
   expect(text).toContain("slope60sMsPerSecond:");
@@ -1159,6 +1197,7 @@ test("実リレー経由で同じブラウザから音声を配信し、送る T
   // Debug パネルは本文に重ねて表示され、右側の操作を覆う。後始末のボタンを押せるよう、
   // パネルを閉じてから止める (タイムアウトは伸ばさない)
   await page.keyboard.press("Escape");
+
   await expect(page.getByRole("heading", { name: "Debug Logs" })).toBeHidden();
 
   // 後始末 (統計を読んでから止める)。リレー側から先に切れていることがあるため、

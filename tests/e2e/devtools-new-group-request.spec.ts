@@ -19,6 +19,7 @@ test("publisher が受けた新しい Group の要求の数を画面と window.m
       .moqtDevTools;
     return api.getPublisher().newGroupRequests;
   });
+
   // 配信していない状態では 0
   expect(newGroupRequests).toBe(0);
   await expect(page.getByTestId("publisher-new-group-requests")).toHaveText("0");
@@ -37,15 +38,18 @@ test("NEW_GROUP_REQUEST は SUBSCRIBE と同じ行に置き、購読していな
   await page.goto(DEVTOOLS_URL);
 
   const optionRow = page.getByTestId("subscriber-option-row");
+
   // 購読の開始時に送る SUBSCRIBE の指定と、購読中に送る REQUEST_UPDATE の操作である
   // ことを、項目の見出しで明示する
   await expect(optionRow.getByText("SUBSCRIBE", { exact: true })).toBeVisible();
   await expect(optionRow.getByTestId("subscriber-new-group-request")).toBeVisible();
   await expect(optionRow.getByText("REQUEST_UPDATE", { exact: true })).toBeVisible();
+
   const requestNewGroup = optionRow.getByRole("button", {
     name: "NEW_GROUP_REQUEST",
     exact: true,
   });
+
   await expect(requestNewGroup).toBeVisible();
   // 購読していない (subscriber が null) ため無効
   await expect(requestNewGroup).toBeDisabled();
@@ -53,6 +57,7 @@ test("NEW_GROUP_REQUEST は SUBSCRIBE と同じ行に置き、購読していな
   // 主要な操作の行は Play Audio、Setup、Subscribe の順に並ぶ。
   // Stop は購読を始めると Subscribe と同じボタンに現れる
   const buttonsRow = page.getByTestId("subscriber-subscribe-button").locator("..");
+
   await expect(buttonsRow.getByRole("button")).toHaveCount(3);
   await expect(
     buttonsRow.getByRole("button", { name: "NEW_GROUP_REQUEST", exact: true }),

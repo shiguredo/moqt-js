@@ -15,11 +15,13 @@ test("Keyframe Interval の選択肢は値と表示の組で固定される", as
   // 送受信とも Video ヘッダーに置き、開始前は他の映像指標と同じ「-」を出す。
   for (const role of ["publisher", "subscriber"] as const) {
     const keyframes = page.getByTestId(`${role}-video-keyframes`);
+
     await expect(keyframes).toHaveText("-");
     await expect(keyframes.locator("..").getByText("keyframes", { exact: true })).toBeVisible();
   }
 
   const select = page.getByTestId("keyframe-interval");
+
   // 既定は 10 秒
   await expect(select).toHaveValue("10");
 
@@ -38,6 +40,7 @@ test("Keyframe Interval の選択肢は値と表示の組で固定される", as
 
   // 選択肢の件数を先に待ってから、値と表示の組をまとめて比べる
   const options = select.locator("option");
+
   await expect(options).toHaveCount(expectedOptions.length);
   expect(
     await options.evaluateAll((elements) =>
@@ -55,10 +58,12 @@ test("Keyframe Interval は URL の有効な値だけを復元し、select を�
   page,
 }) => {
   await page.goto(`${DEVTOOLS_URL}?keyframeInterval=0`);
+
   await expect(page.getByTestId("keyframe-interval")).toHaveValue("10");
 
   // 選択肢にある値は復元する。signal に入った値に対応する option が無いと select は
   // 空表示になるため、値そのものを固定する
   await page.goto(`${DEVTOOLS_URL}?keyframeInterval=240`);
+
   await expect(page.getByTestId("keyframe-interval")).toHaveValue("240");
 });

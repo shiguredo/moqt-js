@@ -74,11 +74,13 @@ async function startDevtoolsPublisher(
   });
   try {
     await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
+
     await expect(page.getByTestId("moqt-uri")).toHaveValue(url);
     await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
 
     const effectiveNamespaceName = await page.getByTestId("namespace").inputValue();
     await page.getByTestId("publisher-publish-button").click();
+
     await expect
       .poll(
         () =>
@@ -97,6 +99,7 @@ async function startDevtoolsPublisher(
         },
       )
       .toBe(true);
+
     return { page, namespace: parseTrackNamespace(effectiveNamespaceName) };
   } catch (error) {
     await closeRelayPage(page);
@@ -108,6 +111,7 @@ test("moqt-devtools の publisher の catalog をライブラリの購読者が�
   browser,
 }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -145,6 +149,7 @@ test("moqt-devtools の publisher の catalog をライブラリの購読者が�
       activeSubscriberId,
     );
     console.log("購読者の状態", JSON.stringify(status));
+
     expect(status.errors).toEqual([]);
     expect(status.hasCatalog).toBe(true);
     expect(status.hasVideoTrack).toBe(true);
@@ -176,6 +181,7 @@ test("moqt-devtools の publisher の catalog をライブラリの購読者が�
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(statusAfterReceiving.errors).toEqual([]);
   } finally {
     if (subscriberId !== undefined) {

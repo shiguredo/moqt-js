@@ -51,6 +51,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも実リレー経由で
   page: publisherPage,
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
   const moqtUri = requireRelayUri();
   if (moqtUri === null) {
     return;
@@ -129,13 +130,16 @@ test("MediaStreamTrackProcessor が無いブラウザでも実リレー経由で
       (id) => window.__moqtE2E.getSubscriber(id),
       activeSubscriberId,
     );
+
     expect(subscriberStatus.errors).toEqual([]);
     expect(subscriberStatus.state).toBe("active");
     expect(subscriberStatus.hasCatalog).toBe(true);
     expect(subscriberStatus.audio?.framesReceived ?? 0).toBeGreaterThan(0);
+
     // 鳴らすと決めた音の長さを分母に、補間と捨ての割合が小さいこと。取り出し経路が
     // サンプルを取りこぼしていれば、この割合が観測時間とともに増える
     const playedMs = subscriberStatus.audio?.playedMs ?? 0;
+
     expect(playedMs).toBeGreaterThan(0);
     expect((subscriberStatus.audio?.concealedMs ?? 0) / playedMs).toBeLessThan(
       CONCEALMENT_RATIO_MAX,
@@ -146,6 +150,7 @@ test("MediaStreamTrackProcessor が無いブラウザでも実リレー経由で
       (id) => window.__moqtE2E.getPublisher(id),
       activePublisherId,
     );
+
     expect(publisherStatus.errors).toEqual([]);
     expect(publisherStatus.state).toBe("publishing");
     expect(publisherStatus.audio?.framesSent ?? 0).toBeGreaterThan(0);

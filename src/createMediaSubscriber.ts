@@ -1594,7 +1594,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // await を挟むため、state だけを見た単発性の判定では同時に呼ばれた 2 回目が早期 return を
     // 通過してしまう
     if (this.closing !== null) {
-      return this.closing;
+      await this.closing;
+      return;
     }
     if (this.currentState === "closed") {
       return;

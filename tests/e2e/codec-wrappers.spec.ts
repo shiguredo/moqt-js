@@ -161,6 +161,7 @@ test("VideoEncoderWrapper 直接モード: 状態遷移と keyFrame 指定と ch
   // 直接モードでは Worker を生成せず VideoEncoder を直接使う
   expect(result.test).toBe("videoEncoderDirect");
   expect(result.useWorker).toBe(false);
+
   expectVideoEncoderContract(result);
 
   // configure 直後のキューは空で、6 フレーム投入直後は 6 件が未処理で残る。
@@ -183,6 +184,7 @@ test("VideoEncoderWrapper Worker モード: Worker 経由でも同じ契約が�
   // Worker モードでは init → configured → encoded の往復で同じ結果になる
   expect(result.test).toBe("videoEncoderWorker");
   expect(result.useWorker).toBe(true);
+
   expectVideoEncoderContract(result);
 
   // Worker モードの encodeQueueSize は Worker へ送信してまだ encoded 応答が返っていない
@@ -270,6 +272,7 @@ function expectVideoDecoderContract(result: VideoDecoderTestResult): void {
 
   // 先頭フレームは赤で塗った canvas 由来のため、左上ピクセルは赤が支配的になる
   const firstFrame = result.frames[0];
+
   expect(firstFrame.firstPixel[0]).toBeGreaterThan(128);
   expect(firstFrame.firstPixel[1]).toBeLessThan(64);
   expect(firstFrame.firstPixel[2]).toBeLessThan(64);
@@ -298,6 +301,7 @@ test("VideoDecoderWrapper 直接モード: キーフレーム待ちと復号フ�
   // 直接モードでは Worker を生成せず VideoDecoder を直接使う
   expect(result.test).toBe("videoDecoderDirect");
   expect(result.useWorker).toBe(false);
+
   expectVideoDecoderContract(result);
 });
 
@@ -311,6 +315,7 @@ test("VideoDecoderWrapper Worker モード: Worker 経由の復号と resetKeyfr
   // Worker モードでは init → configured → decoded / skipped の往復で同じ結果になる
   expect(result.test).toBe("videoDecoderWorker");
   expect(result.useWorker).toBe(true);
+
   expectVideoDecoderContract(result);
 });
 
@@ -397,6 +402,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "videoDecoderUnsupportedCodecWorker");
+
     expectVideoDecoderUnsupportedCodecContract(result);
   });
 }
@@ -474,6 +480,7 @@ for (const name of ["videoDecoderResetBudgetDirect", "videoDecoderResetBudgetWor
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "videoDecoderResetBudgetWorker");
+
     expectVideoDecoderResetBudgetContract(result);
 
     // 打ち切り後は未構成のまま decode() が呼ばれ続ける (受信のたびに呼ばれる)。
@@ -515,6 +522,7 @@ for (const name of ["videoDecoderResetRestoreDirect", "videoDecoderResetRestoreW
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "videoDecoderResetRestoreWorker");
+
     expectVideoDecoderRestoreContract(result);
   });
 }
@@ -561,6 +569,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "videoDecoderConcurrentResetWorker");
+
     expectVideoDecoderConcurrentResetContract(result);
   });
 }
@@ -610,6 +619,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "videoDecoderCloseDuringConfigureWorker");
+
     expectVideoDecoderCloseDuringConfigureContract(result);
   });
 }
@@ -678,6 +688,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "devtoolsDecoderUnsupportedCodecWorker");
+
     expectDevtoolsDecoderUnsupportedCodecContract(result);
   });
 }
@@ -742,6 +753,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "devtoolsDecoderResetBudgetWorker");
+
     expectDevtoolsDecoderResetBudgetContract(result);
 
     // 打ち切り後は未構成のまま decode() が呼ばれ続ける (受信のたびに呼ばれる)。
@@ -805,6 +817,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "devtoolsDecoderCloseDuringConfigureWorker");
+
     expectDevtoolsDecoderCloseDuringConfigureContract(result);
   });
 }
@@ -851,6 +864,7 @@ for (const name of [
 
     expect(result.test).toBe(name);
     expect(result.useWorker).toBe(name === "devtoolsDecoderConcurrentConfigureWorker");
+
     expectDevtoolsDecoderConcurrentConfigureContract(result);
   });
 }
@@ -900,6 +914,7 @@ function expectAudioEncoderContract(result: AudioEncoderTestResult): void {
     expect(chunk.byteLength).toBeGreaterThan(0);
     expect(chunk.duration).not.toBeNull();
     expect(chunk.firstByte).toBeGreaterThanOrEqual(0);
+
     // opus は AudioSpecificConfig を運ばない (Chromium の opus encoder は OpusHead を
     // 返すが、Wrapper が運ばない判断をする)。aac は draft-ietf-moq-loc-05 §2.3.3.1 の
     // Audio Config として decoderConfig.description を運ぶが、Chromium が返すのは最初の
@@ -913,11 +928,14 @@ function expectAudioEncoderContract(result: AudioEncoderTestResult): void {
       expect(chunk.descriptionByteLength).toBeNull();
     }
   }
+
   expect(result.outputTimestamps[0]).toBe(0);
+
   expectMonotonicIncrease(result.outputTimestamps);
 
   // 末尾の chunk まで届き、1 秒分の入力がおおむね符号化されている
   const lastChunk = result.chunks[result.chunkCount - 1];
+
   expect(lastChunk.timestamp + (lastChunk.duration ?? 0)).toBeGreaterThanOrEqual(900_000);
 
   // close() 後の encode() も何も起きない
@@ -940,6 +958,7 @@ test("AudioEncoderWrapper 直接モード: 対応コーデックで chunk が出
   // 直接モードでは Worker を生成せず AudioEncoder を直接使う
   expect(result.test).toBe("audioEncoderDirect");
   expect(result.useWorker).toBe(false);
+
   expectAudioEncoderContract(result);
 });
 
@@ -951,6 +970,7 @@ test("AudioEncoderWrapper Worker モード: Worker 経由でも chunk が出力�
   // Worker モードでは init → configured → encoded の往復で同じ結果になる
   expect(result.test).toBe("audioEncoderWorker");
   expect(result.useWorker).toBe(true);
+
   expectAudioEncoderContract(result);
 });
 
@@ -1023,6 +1043,7 @@ test("AudioDecoderWrapper 直接モード: encode した chunk から AudioData 
   // 直接モードでは Worker を生成せず AudioDecoder を直接使う
   expect(result.test).toBe("audioDecoderDirect");
   expect(result.useWorker).toBe(false);
+
   expectAudioDecoderContract(result);
 });
 
@@ -1036,6 +1057,7 @@ test("AudioDecoderWrapper Worker モード: Worker 経由でも AudioData が得
   // Worker モードでは init → configured → decoded の往復で同じ結果になる
   expect(result.test).toBe("audioDecoderWorker");
   expect(result.useWorker).toBe(true);
+
   expectAudioDecoderContract(result);
 });
 
@@ -1141,6 +1163,7 @@ for (const name of ["videoEncoderReconfigureDirect", "videoEncoderReconfigureWor
  */
 function expectDevtoolsEncoderWorkerContract(result: DevtoolsEncoderWorkerTestResult): void {
   const encodeFrameCount = result.encodeFrameCount;
+
   expect(encodeFrameCount).toBeGreaterThan(0);
 
   // configure 前 (未設定) は 0、configure 直後 (送信中 0 件) も 0
@@ -1178,6 +1201,7 @@ function expectDevtoolsEncoderWorkerContract(result: DevtoolsEncoderWorkerTestRe
   expect(result.chunkCount).toBe(encodeFrameCount * 2);
   expect(result.keyChunkCount).toBe(2);
   expect(result.outputTimestamps[0]).toBe(0);
+
   expectMonotonicIncrease(result.outputTimestamps);
 
   // error コールバックへ届く経路 (初期化の後に届いた失敗の通知) は
@@ -1274,6 +1298,7 @@ test("devtools の EncoderWrapper Worker モード: encodeQueueSize が送信中
   // Worker モードの devtools EncoderWrapper を実 Chromium の Worker で駆動している
   expect(result.test).toBe("devtoolsEncoderWorker");
   expect(result.useWorker).toBe(true);
+
   expectDevtoolsEncoderWorkerContract(result);
   expectDevtoolsEncoderOutputThrowsContract(result);
   expectDevtoolsEncoderWorkerErrorContract(result);
@@ -1331,6 +1356,7 @@ test("devtools の EncoderWrapper 解放: configure() 中に close() したら�
   // Worker モードの devtools EncoderWrapper を実 Chromium の Worker で駆動している
   expect(result.test).toBe("devtoolsEncoderCloseDuringConfigure");
   expect(result.useWorker).toBe(true);
+
   expectDevtoolsEncoderCloseDuringConfigureContract(result);
 });
 
@@ -1351,6 +1377,7 @@ function expectDevtoolsEncoderFailedWorkerConfigureContract(
   result: DevtoolsEncoderFailedWorkerConfigureTestResult,
 ): void {
   const encodeFrameCount = result.encodeFrameCount;
+
   expect(encodeFrameCount).toBeGreaterThan(0);
 
   // 旧世代 (初期化に失敗する設定) の応答を待たずに後発 (成功する設定) の configure を呼ぶと、
@@ -1394,6 +1421,7 @@ test("devtools の EncoderWrapper 初期化失敗: 旧 Worker が初期化に失
   // Worker モードの devtools EncoderWrapper を実 Chromium の Worker で駆動している
   expect(result.test).toBe("devtoolsEncoderFailedWorkerConfigure");
   expect(result.useWorker).toBe(true);
+
   expectDevtoolsEncoderFailedWorkerConfigureContract(result);
 });
 
@@ -1480,6 +1508,7 @@ function expectCodecSelectionPrefix(
   order: readonly string[],
 ): void {
   const selectedIndex = order.indexOf(result.codec);
+
   expect(
     selectedIndex,
     `採用したコーデック ${result.codec} が候補にあること`,
@@ -1488,6 +1517,7 @@ function expectCodecSelectionPrefix(
     result.rejectedCodecs,
     `採用したコーデックより前の候補だけが除外されていること (${result.rejectedCodecs.join(", ")})`,
   ).toHaveLength(selectedIndex);
+
   for (const [index, rejected] of result.rejectedCodecs.entries()) {
     expect(rejected).toMatch(new RegExp(`^${order[index] ?? ""} \\(.+\\)$`));
   }
@@ -1536,11 +1566,14 @@ test("オーディオコーデックの選定: 候補が 1 つだけのときも
     // 除外は起きず、そのまま採用される
     expect(outcome.value.codec).toBe("aac");
     expect(outcome.value.rejectedCodecs).toEqual([]);
+
     expectAudioEncoderContract(outcome.value);
     return;
   }
+
   // 符号化できない環境では、候補の列挙と除外理由が載った Error になる
   expect(outcome.error).toBeInstanceOf(Error);
+
   if (outcome.error instanceof Error) {
     expect(outcome.error.message).toMatch(
       /no encodable audio codec in this browser \(candidates: aac\): aac \(.+/,

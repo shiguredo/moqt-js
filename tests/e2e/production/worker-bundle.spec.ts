@@ -49,6 +49,7 @@ test("production ビルドのアプリが配信され、moqt-js の公開 API �
 
   // dist を読み込めていれば版が取れる (空文字や undefined なら bundle が壊れている)
   const version = await page.evaluate(() => window.__moqtProduction.moqtVersion);
+
   expect(version).toMatch(/^\d+\.\d+\.\d+/);
 });
 
@@ -66,15 +67,18 @@ test("production ビルドが publisher の既定経路で使う worker を参�
 
 test("worker の参照先が preview から配信されている", async ({ request }) => {
   const references = await collectWorkerScriptReferences();
+
   expect(references.length).toBeGreaterThan(0);
 
   for (const reference of references) {
     if (reference.url.startsWith("data:")) {
       // インライン化された場合は JS へ埋め込まれているため、配信の確認は不要である
       expect(reference.url.startsWith("data:text/javascript")).toBe(true);
+
       continue;
     }
     const response = await request.get(toRuntimeUrl(reference));
+
     expect.soft(response.status(), `${referenceLabel(reference)} が配信されていない`).toBe(200);
     expect.soft(response.headers()["content-type"]).toContain("javascript");
   }
@@ -82,10 +86,12 @@ test("worker の参照先が preview から配信されている", async ({ requ
 
 test("worker スクリプトが自己完結している (モジュール解決を要求しない)", async () => {
   const references = await collectWorkerScriptReferences();
+
   expect(references.length).toBeGreaterThan(0);
 
   for (const reference of references) {
     const violations = findSelfContainmentViolations(reference.script);
+
     expect
       .soft(
         violations,
@@ -107,6 +113,7 @@ test("参照された worker が実 Chromium の実 Worker として起動し in
 
   const collected = await collectWorkerScriptReferences();
   const references = collected.filter((reference) => reference.referenced);
+
   expect(references.length).toBeGreaterThan(0);
 
   for (const reference of references) {
@@ -123,6 +130,7 @@ test("参照された worker が実 Chromium の実 Worker として起動し in
     ).toBe("message");
 
     const data = result.kind === "message" ? (result.data as { type?: unknown }) : null;
+
     expect
       .soft(
         data?.type,
@@ -141,6 +149,7 @@ test("参照された worker は data URL へインライン化しても起動�
   // 残っていれば起動しない (ファイル出力された成果物でも同じバイト列である)。
   const collected = await collectWorkerScriptReferences();
   const references = collected.filter((reference) => reference.referenced);
+
   expect(references.length).toBeGreaterThan(0);
 
   for (const reference of references) {
@@ -148,6 +157,7 @@ test("参照された worker は data URL へインライン化しても起動�
       ([url, config]) => window.__moqtProduction.probeWorkerModule(url, config),
       [toWorkerDataUrl(reference.script), initConfigForKind(reference.kind)] as const,
     );
+
     expect(
       result.kind,
       `${referenceLabel(reference)} を data URL として起動できなかった: ${JSON.stringify(result)}`,
@@ -167,6 +177,7 @@ test("URL として不正な参照では probe が構築失敗としてエラー
   );
 
   expect(result.kind, `エラー応答にならなかった: ${JSON.stringify(result)}`).toBe("error");
+
   if (result.kind === "error") {
     expect(result.phase, `同期の構築失敗として扱われていない: ${JSON.stringify(result)}`).toBe(
       "construct",
@@ -188,6 +199,7 @@ test("存在しない同一オリジンの参照では probe がロード失敗�
   );
 
   expect(result.kind, `エラー応答にならなかった: ${JSON.stringify(result)}`).toBe("error");
+
   if (result.kind === "error") {
     expect(result.phase, `ロード失敗として扱われていない: ${JSON.stringify(result)}`).toBe("load");
   }
@@ -269,6 +281,7 @@ test("production アプリのビルドが src alias を持たない (dist を検
   // vite.config.ts の assertMoqtJsResolvesToDist がビルド時に同じ前提を検査しており、
   // ここではその検査が外れていないことと、alias が書かれていないことを確かめる。
   const config = await readFile(new URL("./vite.config.ts", import.meta.url), "utf8");
+
   expect(config).toContain("assertMoqtJsResolvesToDist");
   // src への alias は resolve.alias に moqt-js をキーとして書く形でしか成立しない
   // (コメント中の言及と区別するため、キーとしての形だけを見る)
