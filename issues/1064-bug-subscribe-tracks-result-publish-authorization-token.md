@@ -1,7 +1,7 @@
 # SUBSCRIBE_TRACKS の結果 PUBLISH に配信者の AUTHORIZATION_TOKEN を載せる
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-subscribe-tracks-result-publish-authorization-token
 - Polished: 2026-12-27
 
@@ -76,3 +76,16 @@ SUBSCRIBE_TRACKS のトークンはコピーせず、元の PUBLISH に指定さ
   `src/session/publishedTracks.ts` と `src/session/requests.ts` のコメントも同じ内容に合わせる。
 - 実リレーの E2E で、認可トークンが設定された接続を使い、SUBSCRIBE_TRACKS だけを送る購読者が結果 PUBLISH 経由で映像 Object を受信できることを確認する。トークンのない環境では skip として記録し、暗黙の成功にしない。この経路では、`tests/e2e/main.ts` の `startTracksSubscriber` が高レベル API と同じく SETUP のトークンを `subscribeTracks` に渡す必要がある。
 - `vp check`、`vp test run`、`tsc --noEmit` が通る。
+
+## 解決方法
+
+結果 PUBLISH に、その Track を公開した配信者の AUTHORIZATION_TOKEN を載せるようにした。SUBSCRIBE_TRACKS に載っていたトークンはコピーしない。
+
+- `src/session/types.ts` の `PublishedTrackState` に `publisherAuthorizationTokens` を追加し、Publisher ごとに元の PUBLISH のトークンを保持するようにした。
+- `src/session/publishedTracks.ts` の `publishedTracksRegisterPublisher` でトークンを受け取り、DELETE を除いてコピーを保持した。Publisher の終了・PUBLISH 失敗・peer cancel 時に削除し、結果 PUBLISH では生存中の最後に登録されたトークンを持つ Publisher のトークンを選ぶ。トークンを持つ生存中の Publisher がなければ載せない。
+- `src/session/requests.ts` に結果 PUBLISH 用の正規化を追加し、SETUP の Alias を既存の正規化で処理した後に DELETE を落とし、残った REGISTER を USE_VALUE に変換するようにした。
+- `src/session/publicTypes.ts`、`docs/LOW_LEVEL_API.md`、`docs/HIGH_LEVEL_API.md` とコードコメントを更新した。
+- `src/session/publishedTracks.test.ts` に、トークン A/B の分離、REGISTER の USE_VALUE 変換、複数 Publisher のトークン選択と終了後のフォールバック、SETUP Alias の登録成功・失敗・DELETE 後、DELETE を載せないこと、保持値がアプリの書き換えの影響を受けないことを確認するテストを追加した。
+- `tests/e2e/main.ts` の `startTracksSubscriber` が SETUP のトークンを `subscribeTracks` に渡すようにし、`tests/e2e/relay/subscribe-tracks.spec.ts` に認可トークン付きの 2 台のリレーで結果 PUBLISH 経由の映像 Object を受信するテストを追加した。認可トークンが設定されていない環境では skip する。
+- `vp check`、`vp run typecheck`、`vp test run` が通ることを確認した。実リレー E2E は手元に接続先と認可トークンがないため実行せず、CI で実行する。
+- `CHANGES.md` は `CODEBASE.md` の MOQT RFC ドラフト中の特別ルールに従い更新していない。
