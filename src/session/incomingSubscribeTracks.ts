@@ -820,7 +820,7 @@ async function incomingSubscribeTracksPrepareRequestUpdate(
   }
 
   // §3.6: prefix が変わる場合、Token が省略されていても新しい範囲を認可する。
-  // §9.19.2: 更新の Token は認可にだけ使い、結果 PUBLISH には載せない。
+  // §9.19.2: 更新の Token は認可にだけ使い、結果 PUBLISH にはコピーしない。
   if (
     namespacePrefix !== subscription.namespacePrefix ||
     parameters.some((candidate) => candidate.type === MessageParameterType.AUTHORIZATION_TOKEN)
