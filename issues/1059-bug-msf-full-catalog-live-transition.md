@@ -3,11 +3,11 @@
 - Created: 2026-12-27
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-msf-full-catalog-live-transition
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-27
 
 ## 目的
 
-draft-ietf-moq-msf-02 §5.2.8 はカタログ更新で `isLive` が false の後に true を送ることを禁止する。本実装では delta と同様に full 更新でもこの遷移を拒否し、購読側で終了済みのトラックを再び live と扱わないようにする。受信時の拒否方法自体を仕様の MUST とはしない。
+draft-ietf-moq-msf-02 §5.2.8 はカタログ更新で `isLive` が false の後に true を送ることを禁止する。draft-ietf-moq-cmsf-02 §2 により、この制約は MSF を拡張する CMSF にも適用される。本実装では delta と同様に full 更新でもこの遷移を拒否し、購読側で終了済みのトラックを再び live と扱わないようにする。受信時の拒否方法自体を仕様の MUST とはしない。
 
 ## 現状
 
@@ -16,10 +16,10 @@ draft-ietf-moq-msf-02 §5.2.8 はカタログ更新で `isLive` が false の後
 
 ## 設計方針
 
-- MSF full の受信時、変数の置換と一意性検査を済ませてから、直前と今回のトラックを名前空間の継承を反映した Full Track Name で比較する。並び順や名前だけで比較しない。`tracks` と `publishTracks` の両方を照合対象に含める。
+- `processCatalogPayload` の MSF と CMSF の両方の full 受信経路で、既存の変数置換 (MSF で変数を指定した場合のみ)、一意性検査、`isComplete` の検査を済ませてから、直前と今回のトラックを名前空間の継承を反映した Full Track Name で比較する。並び順や名前だけで比較しない。`tracks` と `publishTracks` の両方を照合対象に含める。
 - 禁止遷移があれば `kind: "error"` で直前のカタログを返す。初回、直前に該当トラックがない場合、異なる名前空間の同名トラックには適用しない。履歴をさかのぼった追跡は行わない。
 
 ## 完了条件
 
-- 同じ Full Track Name の false から true への full 更新を拒否する。名前空間の省略と明示が継承で一致する場合や変数の置換後に一致する場合も同様とする。
-- true から false、同じ値の継続、新規トラック、別名前空間は許容する。`isComplete` の制約と delta の既存検証も維持することをテストする。
+- 同じ Full Track Name の false から true への full 更新を拒否する。名前空間の省略と明示が継承で一致する場合や MSF の変数置換後に一致する場合も同様とする。
+- true から false、同じ値の継続、新規トラック、別名前空間は許容する。拒否と許容を MSF 同士、CMSF 同士、両形式の切り替えでテストする。`isComplete` の制約と delta の既存検証を維持し、CMSF の変数置換と delta は引き続き未対応として拒否する。
