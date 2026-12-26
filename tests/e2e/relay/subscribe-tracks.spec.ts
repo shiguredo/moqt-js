@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Browser, type Page } from "@playwright/test";
 import {
   RELAY_TEST_TIMEOUT_MS,
   closeRelayPage,
@@ -19,6 +19,160 @@ function matchesNamespacePrefix(prefix: string[], namespace: string[]): boolean 
     return false;
   }
   return prefix.every((field, index) => field === namespace[index]);
+}
+
+/**
+ * 接続先の MOQT URI に認可トークンが設定されていることを確かめる
+ *
+ * 実リレー E2E のうち認可のある relay を前提にするテストが使う。接続 URI の
+ * msf fragment に cat があり SETUP に AUTHORIZATION TOKEN が載るかを connectRelay で
+ * 確認する。設定されていない環境では skip として記録し、暗黙の成功にしない。
+ */
+async function requireRelayAuthorizationToken(page: Page, moqtUri: string): Promise<void> {
+  const result = await page.evaluate((options) => window.__moqtE2E.connectRelay(options), {
+    url: moqtUri,
+  });
+  test.skip(
+    !result.authorizationTokenPresent,
+    "接続先の MOQT URI に認可トークンが設定されていないため、認可のあるリレーのテストを実行しない",
+  );
+}
+
+/**
+ * TEST_MOQT_URIS から 2 台のリレーの URI を取得する
+ */
+function requireTwoRelayUris(): [string, string] | null {
+  const uris = requireRelayUris(2);
+  if (uris === null) {
+    return null;
+  }
+  const [publisherUri, subscriberUri] = uris;
+  if (publisherUri === undefined || subscriberUri === undefined) {
+    // requireRelayUris(2) が 2 本以上を保証するため到達しない
+    throw new Error("TEST_MOQT_URIS の先頭 2 本を取得できなかった");
+  }
+  return [publisherUri, subscriberUri];
+}
+
+/**
+ * 2 台のリレーをまたぐ SUBSCRIBE_TRACKS の検証本体
+ *
+ * Publisher を 1 台目のリレーへ、Subscriber を 2 台目のリレーへ接続する。2 台目は
+ * 1 台目へ上流の SUBSCRIBE_TRACKS を送り、それを受けた 1 台目が Publisher へ
+ * SUBSCRIBE_TRACKS を転送する。認可トークンが設定された接続で実行する場合は、
+ * 結果 PUBLISH が relay に拒否されず、下流の購読者が結果 PUBLISH 経由で映像 Object を
+ * 受信できることも確認する。
+ */
+async function runTwoRelaySubscribeTracks(
+  browser: Browser,
+  publisherUri: string,
+  subscriberUri: string,
+  options: { requireAuthorizationTokens: boolean },
+): Promise<void> {
+  const namespace = createTestNamespace();
+  const publisherPage = await openRelayPage(browser);
+  let subscriberPage: Page;
+  try {
+    subscriberPage = await openRelayPage(browser);
+  } catch (error) {
+    await closeRelayPage(publisherPage);
+    throw error;
+  }
+  let publisherId: string | undefined;
+  let tracksSubscriberId: string | undefined;
+
+  try {
+    if (options.requireAuthorizationTokens) {
+      await requireRelayAuthorizationToken(publisherPage, publisherUri);
+      await requireRelayAuthorizationToken(subscriberPage, subscriberUri);
+    }
+
+    publisherId = await publisherPage.evaluate(
+      (options) => window.__moqtE2E.startPublisher(options),
+      { url: publisherUri, namespace, announceNamespace: true },
+    );
+    const activePublisherId = publisherId;
+
+    await expect
+      .poll(
+        () =>
+          publisherPage.evaluate(
+            (id) => window.__moqtE2E.getPublisher(id).framesSent,
+            activePublisherId,
+          ),
+        {
+          message: "Publisher が映像フレームを送信し始めるのを待つ",
+          timeout: 30_000,
+        },
+      )
+      .toBeGreaterThan(0);
+
+    tracksSubscriberId = await subscriberPage.evaluate(
+      (options) => window.__moqtE2E.startTracksSubscriber(options),
+      { url: subscriberUri, trackNamespacePrefix: namespace },
+    );
+    const activeTracksSubscriberId = tracksSubscriberId;
+
+    await expectTracksPublicationReceived(subscriberPage, activeTracksSubscriberId, "video");
+
+    const tracksStatus = await subscriberPage.evaluate(
+      (id) => window.__moqtE2E.getTracksSubscriber(id),
+      activeTracksSubscriberId,
+    );
+    const videoPublication = tracksStatus.publications.find(
+      (publication) => publication.trackName === "video",
+    );
+
+    // 1. Subscriber が PUBLISH を受け取っている
+    expect(videoPublication).toBeDefined();
+
+    for (const publication of tracksStatus.publications) {
+      expect(publication.namespace).toEqual(namespace);
+    }
+    // 2. 結果 PUBLISH で映像の Object を受信している
+    const receivedObjects = await expectTracksObjectsReceived(
+      subscriberPage,
+      activeTracksSubscriberId,
+      "video",
+    );
+    console.log(`2 台のリレーをまたいだ結果 PUBLISH で受信した映像 Object 数: ${receivedObjects}`);
+
+    // relay は PUBLISH の後に上流へ通常 SUBSCRIBE を送り、クライアント専用の
+    // moqt-js が拒否すると PUBLISH 購読を打ち切ることがある。セッションの state と
+    // errors はこの打ち切りの影響で時点によって変わるため assert しない。
+    const publisherStatus = await publisherPage.evaluate(
+      (id) => window.__moqtE2E.getPublisher(id),
+      activePublisherId,
+    );
+
+    console.log(
+      `2 台のリレーをまたいで publisher が受信した SUBSCRIBE_TRACKS: ${JSON.stringify(
+        publisherStatus.subscribeTracks,
+      )}`,
+    );
+
+    // 3. 2 台目のリレーが 1 台目へ送った上流の SUBSCRIBE_TRACKS が Publisher まで
+    // 届いていること。prefix は relay が広げる場合があるため、namespace の先頭との
+    // 一致だけを確かめる
+    expect(publisherStatus.subscribeTracks.received).toBeGreaterThan(0);
+
+    for (const request of publisherStatus.subscribeTracks.requests) {
+      expect(matchesNamespacePrefix(request.trackNamespacePrefix, namespace)).toBe(true);
+      expect(request.accepted).toBe(true);
+    }
+  } finally {
+    if (tracksSubscriberId !== undefined) {
+      await subscriberPage
+        .evaluate((id) => window.__moqtE2E.stopTracksSubscriber(id), tracksSubscriberId)
+        .catch(() => {});
+    }
+    if (publisherId !== undefined) {
+      await publisherPage
+        .evaluate((id) => window.__moqtE2E.stopPublisher(id), publisherId)
+        .catch(() => {});
+    }
+    await Promise.allSettled([closeRelayPage(subscriberPage), closeRelayPage(publisherPage)]);
+  }
 }
 
 /**
@@ -105,8 +259,8 @@ async function expectTracksObjectsReceived(
 // 2026-11-15 の実測では、検証環境のリレーは SUBSCRIBE_TRACKS を Publisher へ転送し、
 // Publisher が返した catalog と video の PUBLISH を受理した (Publisher 側の受信記録も
 // prefix が一致して受理済み)。2026-11-16 には、返却 PUBLISH の Subgroup ID を Track 全体で
-// 共有する修正 (closed 0967) と、relay の打ち切りで publisher セッションを閉じない修正
-// (closed 0966) の後に、結果 PUBLISH で映像の Object が届くことも確認した。
+// 共有する修正と、relay の打ち切りで publisher セッションを閉じない修正の後に、
+// 結果 PUBLISH で映像の Object が届くことも確認した。
 // そのためこのテストは PUBLISH の受理と映像 Object の受信の両方を固定する。
 test("実リレーで SUBSCRIBE_TRACKS が publisher に転送され、PUBLISH と映像 Object が届く", async ({
   browser,
@@ -236,109 +390,32 @@ test("2 台のリレーをまたぐ SUBSCRIBE_TRACKS で PUBLISH が上流の pu
 }) => {
   test.setTimeout(RELAY_TEST_TIMEOUT_MS);
 
-  const uris = requireRelayUris(2);
+  const uris = requireTwoRelayUris();
   if (uris === null) {
     return;
   }
-  const publisherUri = uris[0];
-  const subscriberUri = uris[1];
-  if (publisherUri === undefined || subscriberUri === undefined) {
-    // requireRelayUris(2) が 2 本以上を保証するため到達しない
-    throw new Error("TEST_MOQT_URIS の先頭 2 本を取得できなかった");
+  await runTwoRelaySubscribeTracks(browser, uris[0], uris[1], {
+    requireAuthorizationTokens: false,
+  });
+});
+
+// 認可トークンが設定された接続で、SUBSCRIBE_TRACKS の結果 PUBLISH が relay に
+// 拒否されず、下流の購読者が結果 PUBLISH 経由で映像 Object を受信できることを確認する。
+//
+// draft-ietf-moq-msf-02 §11.5.3 (Presenting Authorization)
+//
+// 接続先の MOQT URI に認可トークンが設定されていない環境では skip として記録し、
+// 暗黙の成功にしない。
+test("認可トークン付きの 2 台のリレーで SUBSCRIBE_TRACKS の結果 PUBLISH が拒否されない", async ({
+  browser,
+}) => {
+  test.setTimeout(RELAY_TEST_TIMEOUT_MS);
+
+  const uris = requireTwoRelayUris();
+  if (uris === null) {
+    return;
   }
-
-  const namespace = createTestNamespace();
-  const publisherPage = await openRelayPage(browser);
-  const subscriberPage = await openRelayPage(browser);
-  let publisherId: string | undefined;
-  let tracksSubscriberId: string | undefined;
-
-  try {
-    publisherId = await publisherPage.evaluate(
-      (options) => window.__moqtE2E.startPublisher(options),
-      { url: publisherUri, namespace, announceNamespace: true },
-    );
-    const activePublisherId = publisherId;
-
-    await expect
-      .poll(
-        () =>
-          publisherPage.evaluate(
-            (id) => window.__moqtE2E.getPublisher(id).framesSent,
-            activePublisherId,
-          ),
-        {
-          message: "Publisher が映像フレームを送信し始めるのを待つ",
-          timeout: 30_000,
-        },
-      )
-      .toBeGreaterThan(0);
-
-    tracksSubscriberId = await subscriberPage.evaluate(
-      (options) => window.__moqtE2E.startTracksSubscriber(options),
-      { url: subscriberUri, trackNamespacePrefix: namespace },
-    );
-    const activeTracksSubscriberId = tracksSubscriberId;
-
-    await expectTracksPublicationReceived(subscriberPage, activeTracksSubscriberId, "video");
-
-    const tracksStatus = await subscriberPage.evaluate(
-      (id) => window.__moqtE2E.getTracksSubscriber(id),
-      activeTracksSubscriberId,
-    );
-    const videoPublication = tracksStatus.publications.find(
-      (publication) => publication.trackName === "video",
-    );
-
-    // 1. Subscriber が PUBLISH を受け取っている
-    expect(videoPublication).toBeDefined();
-
-    for (const publication of tracksStatus.publications) {
-      expect(publication.namespace).toEqual(namespace);
-    }
-    // 2. 結果 PUBLISH で映像の Object を受信している
-    const receivedObjects = await expectTracksObjectsReceived(
-      subscriberPage,
-      activeTracksSubscriberId,
-      "video",
-    );
-    console.log(`2 台のリレーをまたいだ結果 PUBLISH で受信した映像 Object 数: ${receivedObjects}`);
-
-    // relay は PUBLISH の後に上流へ通常 SUBSCRIBE を送り、クライアント専用の
-    // moqt-js が拒否すると PUBLISH 購読を打ち切ることがある。セッションの state と
-    // errors はこの打ち切りの影響で時点によって変わるため assert しない。
-    const publisherStatus = await publisherPage.evaluate(
-      (id) => window.__moqtE2E.getPublisher(id),
-      activePublisherId,
-    );
-
-    console.log(
-      `2 台のリレーをまたいで publisher が受信した SUBSCRIBE_TRACKS: ${JSON.stringify(
-        publisherStatus.subscribeTracks,
-      )}`,
-    );
-
-    // 3. 2 台目のリレーが 1 台目へ送った上流の SUBSCRIBE_TRACKS が Publisher まで
-    // 届いていること。prefix は relay が広げる場合があるため、namespace の先頭との
-    // 一致だけを確かめる
-    expect(publisherStatus.subscribeTracks.received).toBeGreaterThan(0);
-
-    for (const request of publisherStatus.subscribeTracks.requests) {
-      expect(matchesNamespacePrefix(request.trackNamespacePrefix, namespace)).toBe(true);
-      expect(request.accepted).toBe(true);
-    }
-  } finally {
-    if (tracksSubscriberId !== undefined) {
-      await subscriberPage
-        .evaluate((id) => window.__moqtE2E.stopTracksSubscriber(id), tracksSubscriberId)
-        .catch(() => {});
-    }
-    if (publisherId !== undefined) {
-      await publisherPage
-        .evaluate((id) => window.__moqtE2E.stopPublisher(id), publisherId)
-        .catch(() => {});
-    }
-    await closeRelayPage(subscriberPage);
-    await closeRelayPage(publisherPage);
-  }
+  await runTwoRelaySubscribeTracks(browser, uris[0], uris[1], {
+    requireAuthorizationTokens: true,
+  });
 });

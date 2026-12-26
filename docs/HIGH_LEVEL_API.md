@@ -874,6 +874,13 @@ MediaPublisherOptions も `audio` / `video` / `useWorker` / `serverCertificateHa
   `getAuthorizationToken` を指定した場合はそちらが優先される
 - `REQUEST_UPDATE` は `SUBSCRIBE` と同じトークンを `Subscriber` が保持して送る
 - `createMediaPublisher` は catalog / 音声 / 映像の `PUBLISH` と `PUBLISH_NAMESPACE` に付与する
+- `SUBSCRIBE_TRACKS` の結果として配信側が送る `PUBLISH` には、その Track を公開した
+  `PUBLISH` のトークンを載せる。`SUBSCRIBE_TRACKS` に載せた視聴側のトークンはコピーしない
+  (draft-ietf-moq-transport-23 §9.19.2 の MUST NOT)。同じ Track を複数回 publish した場合は
+  生存している最後に登録された Publisher のうちトークンを持つもののトークンを使い、
+  トークンを持たない Publisher は飛ばす。トークンを持つ生存中の Publisher がない場合は
+  載せない。`SETUP` にトークンを載せていても、元の `PUBLISH` にトークンを渡していなければ
+  自動で補わない
 
 ### コールバック
 

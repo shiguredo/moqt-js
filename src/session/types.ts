@@ -224,6 +224,22 @@ export interface PublishedTrackState {
   readonly sharedLargestLocation: SharedLargestLocation;
   /** アプリが publish した Publisher (最後の 1 つが終了するまで registry に残す) */
   readonly publishers: Set<PublisherImpl>;
+  /**
+   * 結果 PUBLISH に載せる配信者自身の AUTHORIZATION_TOKEN (Publisher ごと)
+   *
+   * draft-ietf-moq-msf-02 §11.5.3 (Presenting Authorization):
+   * track に紐づくトークンは、その track に関係し AUTHORIZATION_TOKEN を受け付ける
+   * すべての制御メッセージへ MUST で載せる。結果 PUBLISH は配信者が送る PUBLISH
+   * であり、元の PUBLISH に指定されたトークンをここから選んで載せる。
+   * draft-ietf-moq-transport-23 §9.19.2 (AUTHORIZATION TOKEN Parameter) の MUST NOT は
+   * SUBSCRIBE_TRACKS のトークンを結果 PUBLISH へコピーすることだけを禁じる。
+   *
+   * 同じ Full Track Name を複数回 publish した場合は Publisher ごとに保持し、
+   * 終了した Publisher の分は削除する。値はアプリが指定したトークンをコピーして
+   * 保持し、結果 PUBLISH の送信時に正規化する。
+   * 根拠の仕様はドラフトであり、将来変更される可能性がある。
+   */
+  readonly publisherAuthorizationTokens: Map<PublisherImpl, AuthorizationToken>;
   /** その Track の全 PUBLISH subscription (アプリ由来と SUBSCRIBE_TRACKS 由来の両方) */
   readonly subscriptions: Set<PublisherImpl>;
 }
