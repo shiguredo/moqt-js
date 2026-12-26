@@ -44,20 +44,20 @@ SUBSCRIBE_TRACKS のトークンはコピーせず、元の PUBLISH に指定さ
     アプリが新しいトークンで同じ Track を再 publish した後、購読者が再度 SUBSCRIBE_TRACKS を送ると、新しい結果 PUBLISH に新しいトークンが載る。
 - `publishedTracksPublishTrackIfMatching` は選んだトークンを `publishOptions.authorizationToken` に設定して `requestsPublishFromSubscribeTracks` を呼ぶ。`extraParameters` には入れない。`requestsPublishInternal` の既存の正規化・予約・パラメータ組み立て・送信の経路を通す。
 - 結果 PUBLISH のトークンは、`requestsPublishInternal` の `origin === "subscribe-tracks"` の経路で次の順に処理する。
-  `DELETE` は `requestsTokenUnlessDelete` で落とす。
-  `requestsNormalizeAuthorizationToken` で SETUP に登録した Alias を正規化する (draft-ietf-moq-transport-23 §9.1.4 (AUTHORIZATION TOKEN))。
+  `requestsNormalizeAuthorizationToken` で SETUP に登録した Alias を正規化する (draft-ietf-moq-transport-23 §8.9 / §9.1.4 (AUTHORIZATION TOKEN))。
+  その後に `DELETE` は `requestsTokenUnlessDelete` で落とす。
   正規化後に `REGISTER` が残っていれば `USE_VALUE` へ変換する。
   SETUP の Alias など、正規化で `USE_ALIAS` になったトークンはそのまま使う。
   - `REGISTER` を残したまま送ると、元の PUBLISH と同じ Alias の再登録になり、受信側は DUPLICATE_AUTH_TOKEN_ALIAS でセッションを閉じる (draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression))。
     元の PUBLISH の `REGISTER` を `USE_ALIAS` に変換しても、元の PUBLISH の応答を受け取る前はその REGISTER とは別のストリームで使えない (§8.9 の MUST NOT)。
     結果 PUBLISH は元の PUBLISH の送信前に送られ得るため、この `USE_ALIAS` は使えない。
     `USE_VALUE` は Alias を使わず Token Type と Token Value を直接含めるもので、同じ効果を持つ (§8.9)。
-    また、未応答の `USE_ALIAS` や既登録 Alias の再 `REGISTER` は送信側の `reserveAuthorizationTokenForSend` でもローカルエラーになり、結果 PUBLISH は送信されず `PUBLISH_SKIPPED` になる。
+    また、未応答の `USE_ALIAS` は送信側の `reserveAuthorizationTokenForSend` でもローカルエラーになり、結果 PUBLISH は送信されず `PUBLISH_SKIPPED` になる。
   - `USE_ALIAS` は、その Alias が登録済みで応答を受け取っている場合に限りそのまま使える。
     元の PUBLISH が `USE_ALIAS` を使えた時点でその条件は満たしている。
     SETUP の Alias の扱いは既存の `normalizeAuthorizationTokenForSend` に従う (登録成功なら `USE_ALIAS`、失敗なら `USE_VALUE`)。
     SETUP の Alias が DELETE で退役した後の `REGISTER` は `USE_VALUE` になる。
-    Alias が後から DELETE された場合、ライブラリは `USE_ALIAS` の値を復元できないため、アプリは新しいトークンで publish する。
+    結果 PUBLISH に使うトークンが SETUP の Alias ではない `USE_ALIAS` で、その Alias が後から DELETE された場合、ライブラリはその Alias の値を保持していないため `USE_VALUE` に復元できない。アプリは新しいトークンで publish する。
   - `DELETE` は Alias の退役であり、認可トークンではない。結果 PUBLISH に載せない。
 - 結果 PUBLISH に使えるトークンを持つ生存中の Publisher が 1 つもない場合 (元の PUBLISH にトークンを指定していない場合を含む) は、結果 PUBLISH に AUTHORIZATION_TOKEN を付けない。SETUP にトークンを載せていても、`Session.publish` にトークンを渡していなければ自動で補わない。低レベル API の利用者は `Session.setupAuthorizationToken` を `Session.publish` にも渡す必要があり、高レベル API は既にそうしている。
 - SUBSCRIBE_TRACKS の AUTHORIZATION_TOKEN は引き続き結果 PUBLISH にコピーしない (§9.19.2 の MUST NOT)。`PUBLISH_COPYABLE_PARAMETER_TYPES` の対象と、`FILL_PARAMETERS` を載せない既存の制限は変更しない。既存のコメントとテストのメッセージは「SUBSCRIBE_TRACKS のトークンはコピーしない」「トークンを指定していない publish では載せない」と範囲を明確にする。
@@ -69,7 +69,7 @@ SUBSCRIBE_TRACKS のトークンはコピーせず、元の PUBLISH に指定さ
 ## 完了条件
 
 - `Session.publish` にトークン A を指定し、SUBSCRIBE_TRACKS に別のトークン B を指定すると、結果 PUBLISH に A が載り、B は載らない。トークンを指定していない publish では、既存のテストのとおり結果 PUBLISH に AUTHORIZATION_TOKEN が載らない。
-- 正規化後に REGISTER が残るトークン (SETUP に登録した Alias に一致しない REGISTER) を `Session.publish` に指定したとき、元の PUBLISH の PUBLISH_OK を返す前に生成される結果 PUBLISH の AUTHORIZATION_TOKEN が USE_VALUE になり、REGISTER にも未応答の USE_ALIAS にもならない。Token Type と Token Value は元のトークンと同じである。
+- 正規化後に REGISTER が残るトークン (SETUP に登録した Alias と Token Type / Token Value も一致しない REGISTER) を `Session.publish` に指定したとき、元の PUBLISH の PUBLISH_OK を返す前に生成される結果 PUBLISH の AUTHORIZATION_TOKEN が USE_VALUE になり、REGISTER にも未応答の USE_ALIAS にもならない。Token Type と Token Value は元のトークンと同じである。
 - 同じ Full Track Name をトークン A、B の順に publish した場合、新しい SUBSCRIBE_TRACKS への結果 PUBLISH には最後に登録された生存中の Publisher の B が載る。B の Publisher が終了した後は A が載る。トークンを持つ生存中の Publisher がなければ載らない。
 - SETUP に登録した Alias の正規化 (登録成功は USE_ALIAS、失敗は USE_VALUE、DELETE 後の REGISTER は USE_VALUE)、USE_ALIAS の再利用、DELETE を引き継がないことは、既存の `normalizeAuthorizationTokenForSend` / `requestsTokenUnlessDelete` の経路を使い、結果 PUBLISH の経路でも壊れないことをテストで確認する。
 - `docs/LOW_LEVEL_API.md` の「受信 SUBSCRIBE_TRACKS の受理」と `docs/HIGH_LEVEL_API.md` のトークン付与の説明に、結果 PUBLISH には配信者自身のトークンを載せ、SUBSCRIBE_TRACKS のトークンはコピーしないことと、トークンを持つ生存中の Publisher がない場合は付けないこと (元の PUBLISH にトークンを指定していない場合を含む) を明記する。
