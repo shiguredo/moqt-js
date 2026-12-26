@@ -3,7 +3,7 @@
 - Created: 2026-12-27
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-cat-kid-byte-string
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-27
 
 ## 目的
 
@@ -17,7 +17,7 @@ RFC 8392 §7.1 に従って有効な COSE ヘッダーを発行する。RFC 9052
 ## 設計方針
 
 - CAT から COSE メッセージを組み立てる時点で `coseKeyIdAsBytes` など既存の変換を使い、文字列は UTF-8 バイト列、バイト列は元の内容で `kid` を格納する。未指定なら追加しない。
-- 既存データの受信互換性を維持する。汎用 COSE の復号時に型を書き換えたり、テキストの `kid` を持つ既存のトークンを拒否したりしない。compact 形式の識別子は対象外とする。
+- 変換は `CatTokenBuilder` が署名または MAC の入力を作る前に protected ヘッダーを組み立てる箇所に限る。汎用 COSE の符号化・復号では `kid` の型を保ち、テキストの `kid` を持つ既存のトークンも元の protected ヘッダーで検証できるようにする。
 
 ## 完了条件
 
