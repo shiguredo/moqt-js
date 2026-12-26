@@ -3,7 +3,7 @@
 - Created: 2026-12-27
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-subgroup-first-object-omission
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-27
 
 ## 目的
 
@@ -16,10 +16,14 @@ draft-ietf-moq-transport-23 §2.2 / §11.3.1 の `FIRST_OBJECT` は元の Publis
 
 ## 設計方針
 
-- 先頭の決定は現在の発行側の規則を維持する。他の購読も先頭を確定していない例では Object 1 が新しい Subgroup の先頭となる。別の購読で既に Object 0 を先頭として発行している場合は、その Subgroup と先頭を共有する。
-- 見送りの登録、書き込み成功時の取り消し、ストリーム終了時の参照を同じ Subgroup に対応付ける。購読ごとの Start Location より前の Object は不足に数えない。終了待ちのストリームが見る履歴を次の Subgroup の開始で失わないようにする。
+- 発行側の `resolveSubgroupForObject` の規則を維持する。同じ Group でその購読が使っている Subgroup、Track 共通の Subgroup の順に参照し、どちらもなければ Object ID を新しい Subgroup ID の候補とする。見送りだけでは先頭を確定せず、いずれかの購読が送信を受け付けた時点で先頭と Publisher Priority を確定する。
+- `sendObject` は呼び出し元の購読を評価してから他の購読へ配信する。先頭候補を先に見送った購読でも、同じ呼び出しで他の購読がその候補を受け付ければ、その Subgroup の先頭の不足として扱う。全購読が未確定の候補を見送った場合は、次に別の Object から始まる Subgroup の不足に数えない。
+- 送信受付後にキュー内で pause やフィルターの変更により見送った場合は、ヘッダー送信前でも当該 Object の送信先として確定した Subgroup に記録する。開いているストリームの値に補正した場合はその値を使う。
+- 見送りは購読ごとに Group ID と Subgroup ID で区別し、同じ Subgroup で同じ Object の書き込みに成功したときだけ取り消す。Start Location より前の Object は不足に数えない。`requiresSubgroupReset` は閉じるストリームの履歴を参照し、次の Subgroup の開始や `markClosed` で失わないようにする。別途 `omittedObjects` が立っている場合の RESET は維持する。
 
 ## 完了条件
 
-- 上記の単独購読で Object 1 から開くストリームは `FIRST_OBJECT=1` で FIN する。別の購読で先頭が確定済みで、同じ Subgroup の配信対象の先頭だけを見送った購読では `FIRST_OBJECT=0` で RESET する。
-- 同一 Group の別 Subgroup、Start Location より前の見送り、見送った Object の再送成功を区別し、ヘッダーと実際の終了方法をテストで確認する。
+- 上記の単独購読と、全購読が同様に Object 0 を見送った場合は、Object 1 から Subgroup ID 1、`FIRST_OBJECT=1` で開き、FIN する。ストリーム作成前の見送りを一律に RESET とする単体テストと、`groupsWithOmissions` を使うプロパティテストの期待を修正する。
+- 同じ `sendObject` で片方だけが Object 0 を受け付け、両方が Object 1 を送る場合は、どちらが呼び出し元でも Subgroup ID 0 と Publisher Priority を共有する。先頭から送った側は `FIRST_OBJECT=1` で FIN、先頭を見送った側は `FIRST_OBJECT=0` で RESET する。ただし後者の Start Location が Group 0 の Object 1 なら `FIRST_OBJECT=0` で FIN する。
+- Object 0 を受け付けた後にキュー内で見送り、同じ Subgroup の Object 1 だけを送れば `FIRST_OBJECT=0` で RESET する。Object 0 を送り、見送った Object 1 も同じ Subgroup で再送に成功すれば FIN する。
+- Group 0 の Subgroup 0 で Object 1 を見送り、Group 1 への切り替えで RESET が完了した後、Group 0 の Object 2 だけを新たに送ると、Subgroup ID 2、`FIRST_OBJECT=1` で FIN する。以上のヘッダーと実際の終了方法をテストで確認する。
