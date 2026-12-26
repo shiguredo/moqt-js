@@ -3,7 +3,7 @@
 - Created: 2026-12-27
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-setup-control-stream-close
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-27
 
 ## 目的
 
@@ -16,10 +16,11 @@
 
 ## 設計方針
 
-- `connectionReadSetupMessages` で read の完了とピア起因のストリームエラーを判別する。確立後の lifecycle モジュールの判定に合わせ、セッションが有効なら `closeWithError` で終了し、同じコードの `SessionError` で初期化を失敗させる。reader のロックは従来どおり解放する。
-- Type の識別前や WebTransport セッション全体の終了を制御ストリームだけの閉鎖とみなさない。既に終了したセッションへ重ねてエラーを通知しない。`ControlStreamReader.feed` による長さ超過や他の例外は従来の扱いを維持する。
+- 従来 `Connection closed before SETUP` を識別前の終了と同様に扱っていた判断を、Type が確定した後に限って変更する。`connectionReadSetupMessages` で `sessionState === "connected"` のときに FIN または `isPeerStreamError` に該当する read 失敗を検出したら、`CLOSED_CONTROL_STREAM` の `SessionError` を `closeWithError` に渡し、同じ例外で初期化を失敗させる。reader のロックは従来どおり解放する。
+- `closeWithError` が開始する `sessionClose` は制御送信ストリームの終了を待ってから `transport.close` を呼ぶ。この失敗に対しては `connect` の後始末が先に実行されても `INTERNAL_ERROR` ではなく `CLOSED_CONTROL_STREAM` で閉じるようにする。他の初期化失敗時の後始末は変えない。
+- Type の識別前は従来どおりとする。終了済みなら再通知せず、初期化は FIN では `NO_ERROR` の `SessionError`、read 失敗では元の例外で失敗させる。WebTransport セッション全体の終了に起因する read 失敗も元の例外を伝播させる。`ControlStreamReader.feed` による長さ超過や他の例外は従来の扱いを維持する。
 
 ## 完了条件
 
-- SETUP の Type だけ、または本文の途中まで受信した後の FIN とストリーム起因の read 失敗について、初期化の失敗とセッションの終了コードがともに `CLOSED_CONTROL_STREAM` になることを単体テストで確認する。
-- セッション起因の read 失敗や終了済みの状態では誤通知せず、上限超過は `FIELD_LENGTH_EXCEEDED` のままである。分割された正常な SETUP も受理する。
+- 接続が有効なまま SETUP の Type だけ、または本文の途中まで受信した後の FIN とストリーム起因の read 失敗について、初期化の失敗とセッションの終了コードがともに `CLOSED_CONTROL_STREAM` になることを単体テストで確認する。`connect` 経由で制御送信ストリームの終了が遅れても、最初の `transport.close` のコードが同じになる。
+- セッション起因の read 失敗や終了済みの状態では誤通知せず、元の例外または FIN 時の `NO_ERROR` を維持する。上限超過は `FIELD_LENGTH_EXCEEDED` のままである。分割された正常な SETUP も受理する。
