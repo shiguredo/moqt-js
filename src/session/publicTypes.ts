@@ -536,6 +536,12 @@ export interface PublishOptions {
    * AUTHORIZATION TOKEN パラメータを受け付けるすべての制御メッセージへ MUST 付与する
    * (publisher は PUBLISH と PUBLISH_NAMESPACE)。高レベル API は SETUP に載せた
    * トークンを既定で付与する (`Session.setupAuthorizationToken`)。
+   *
+   * このトークンは、この Track に対する受信 SUBSCRIBE_TRACKS への結果 PUBLISH にも
+   * 使う。SUBSCRIBE_TRACKS に載っていたトークンはコピーせず、トークンを持つ生存中の
+   * Publisher がない場合は結果 PUBLISH に載せない。同じ Track を複数回 publish した
+   * 場合は、トークンを持つ生存中の Publisher のうち最後に登録されたもののトークンを
+   * 使う。`DELETE` は認可トークンではないため、結果 PUBLISH に載せない。
    */
   authorizationToken?: AuthorizationToken;
 }

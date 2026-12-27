@@ -36,7 +36,10 @@ import { decodeVarint } from "../varint";
 import { RequestError, RequestErrorCode } from "../error";
 import {
   AuthorizationTokenAliasType,
+  decodeAuthorizationToken,
   encodeAuthorizationToken,
+  type AuthorizationToken,
+  type AuthorizationTokenRegister,
 } from "../message/authorizationToken";
 import { fullTrackNameKey } from "../fullTrackName";
 import { PublisherImpl } from "../publisher";
@@ -373,6 +376,67 @@ function decodeResultPublish(
 }
 
 /**
+ * 結果 PUBLISH の AUTHORIZATION_TOKEN を復号して期待値と比較する
+ */
+function assertResultPublishToken(
+  stream: TestBidirectionalStream,
+  expectedToken: AuthorizationToken,
+  message: string,
+): void {
+  const decoded = decodeResultPublish(stream);
+  const parameter = findParameter(decoded.parameters, MessageParameterType.AUTHORIZATION_TOKEN);
+  assert.isDefined(parameter, `${message}: 結果 PUBLISH に AUTHORIZATION_TOKEN が載る`);
+  if (parameter === undefined) {
+    throw new Error(`${message}: AUTHORIZATION_TOKEN が無い`);
+  }
+  assert.deepEqual(decodeAuthorizationToken(parameter.value), expectedToken, message);
+}
+
+/**
+ * SETUP に載せた Authorization Token の登録状態を設定する
+ *
+ * initialize() を経由しないテストで、ピアの SETUP を受信した後の状態を作る。
+ * SessionImpl.normalizeAuthorizationTokenForSend が参照する setupTokenRegistration と
+ * SETUP トークンを設定する。登録に成功した場合は送信側の Alias キャッシュにも登録する
+ * (USE_ALIAS の予約に必要)。
+ */
+function setSetupAuthorizationToken(
+  context: PublishedTracksTestContext,
+  token: AuthorizationTokenRegister,
+  registered: boolean,
+): void {
+  (context.impl as unknown as { setupAuthToken: AuthorizationToken }).setupAuthToken = token;
+  context.impl.setupTokenRegistration = { tokenAlias: token.tokenAlias, registered };
+  // registered=false はピアの上限に収まらなかった状態なので、上限は 0 にする。
+  // registered=true でも、退役後の再 REGISTER を予約できるよう十分な上限を与える。
+  context.impl.peerMaxAuthTokenCacheSize = registered ? 1024n : 0n;
+  if (registered) {
+    context.impl.pendingAuthTokenRequests.rememberSetup(token);
+  }
+}
+
+/**
+ * SETUP の Alias を DELETE で退役させる
+ *
+ * 送信側の予約と確定の経路を通し、normalizeAuthorizationTokenForSend が
+ * 退役済みの SETUP Alias を REGISTER のまま返す状態を作る。
+ */
+function retireSetupAuthorizationToken(
+  context: PublishedTracksTestContext,
+  tokenAlias: bigint,
+): void {
+  const requestId = 999n;
+  const reserved = context.impl.pendingAuthTokenRequests.reserve(
+    [{ aliasType: AuthorizationTokenAliasType.DELETE, tokenAlias }],
+    requestId,
+    requestId,
+    context.impl.peerMaxAuthTokenCacheSize,
+  );
+  assert.isTrue(reserved, "DELETE の予約が成功する");
+  context.impl.pendingAuthTokenRequests.finish(requestId);
+}
+
+/**
  * 結果 PUBLISH に PUBLISH_OK を返して購読を確立し、実 PublisherImpl を返す
  */
 async function establishResultPublish(
@@ -705,7 +769,8 @@ test("publishedTracks: Track 条件と Object 条件の SetID を fan-out まで
  * draft-ietf-moq-transport-23 §3.6.2 / §9.8 / §9.19.2 / §9.19.21 / §9.19.22:
  * - §9.8 の一覧にある SUBSCRIBE_TRACKS の parameter を載せる
  * - SUBSCRIBE_TRACKS_ID に受信 SUBSCRIBE_TRACKS の Request ID を載せる
- * - AUTHORIZATION_TOKEN と INCLUDE_PROPERTIES は載せない
+ * - SUBSCRIBE_TRACKS の AUTHORIZATION_TOKEN はコピーしない (§9.19.2 の MUST NOT)
+ * - INCLUDE_PROPERTIES は載せない
  * - Range Filters / TRACK_PROPERTY_FILTER は載せない
  * - FILL_PARAMETERS は載せない (fill fetch ストリームを送る実装が無いため)
  * - INCLUDE_PROPERTIES=0 のときは Track Properties を空にする
@@ -786,10 +851,11 @@ test("publishedTracks: 結果 PUBLISH に §9.8 の parameter と SUBSCRIBE_TRAC
     );
   }
 
-  // §9.19.2 の MUST NOT: AUTHORIZATION_TOKEN は結果 PUBLISH にコピーしない。
+  // §9.19.2 の MUST NOT: SUBSCRIBE_TRACKS の AUTHORIZATION_TOKEN を結果 PUBLISH に
+  // コピーしない。元の PUBLISH にもトークンを指定していないため、ここには載らない。
   assert.isUndefined(
     findParameter(decoded.parameters, MessageParameterType.AUTHORIZATION_TOKEN),
-    "AUTHORIZATION_TOKEN は結果 PUBLISH に載らない",
+    "SUBSCRIBE_TRACKS の AUTHORIZATION_TOKEN は結果 PUBLISH にコピーされない",
   );
   // §3.4: FILL_PARAMETERS を載せた PUBLISH は fill fetch ストリームを開く義務を
   // 負うが、結果 PUBLISH の送信経路は fill に対応していないため載せない。
@@ -825,6 +891,357 @@ test("publishedTracks: 結果 PUBLISH に §9.8 の parameter と SUBSCRIBE_TRAC
     derivedPublisher.getLocationFilter(),
     { startGroup: 1n },
     "LOCATION_FILTER が購読ごとの送信状態に反映される",
+  );
+});
+
+/**
+ * 結果 PUBLISH の配信者自身のトークン
+ *
+ * draft-ietf-moq-msf-02 §11.5.3 (Presenting Authorization):
+ * track に紐づくトークンは、その track に関係し AUTHORIZATION_TOKEN を受け付ける
+ * すべての制御メッセージへ MUST で載せる。結果 PUBLISH は配信者が送る PUBLISH
+ * なので、元の PUBLISH に指定されたトークンを載せる。
+ * draft-ietf-moq-transport-23 §9.19.2 (AUTHORIZATION TOKEN Parameter):
+ * SUBSCRIBE_TRACKS のトークンを結果 PUBLISH へコピーしてはならない。
+ */
+test("publishedTracks: 結果 PUBLISH に配信者自身のトークンを載せ、SUBSCRIBE_TRACKS のトークンは使わない", async () => {
+  const context = createPublishedTracksTestContext();
+  const publishTokenValue = new Uint8Array([0x0a, 0x0b]);
+  const originalPublishTokenValue = publishTokenValue.slice();
+  const publishToken: AuthorizationToken = {
+    aliasType: AuthorizationTokenAliasType.USE_VALUE,
+    tokenType: 1n,
+    tokenValue: publishTokenValue,
+  };
+  const subscribeTracksToken: AuthorizationToken = {
+    aliasType: AuthorizationTokenAliasType.USE_VALUE,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x0c, 0x0d]),
+  };
+  await publishTestTrack(context, ["ns"], "alpha", { authorizationToken: publishToken });
+  // アプリが publish 後にトークン値を書き換えても、保持したコピーは変わらない。
+  publishTokenValue.fill(0x00);
+  const parameters = buildSubscribeTracksParameters({
+    authorizationToken: subscribeTracksToken,
+  });
+  const incoming = createIncomingTracksSubscription(context, 11n, ["ns"], parameters);
+  const resultStreams = await acceptSubscribeTracks(context, incoming.state, 1);
+  const resultStream = resultStreams[0];
+  if (resultStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(
+    resultStream,
+    {
+      aliasType: AuthorizationTokenAliasType.USE_VALUE,
+      tokenType: 1n,
+      tokenValue: originalPublishTokenValue,
+    },
+    "配信者自身のトークン A が結果 PUBLISH に載る",
+  );
+  // SUBSCRIBE_TRACKS のトークン B は使わず、A だけを 1 つ載せる。
+  const resultPublish = decodeResultPublish(resultStream);
+  assert.lengthOf(
+    resultPublish.parameters.filter(
+      (parameter) => parameter.type === MessageParameterType.AUTHORIZATION_TOKEN,
+    ),
+    1,
+    "結果 PUBLISH に AUTHORIZATION_TOKEN は 1 つだけ載る",
+  );
+});
+
+/**
+ * REGISTER のトークンを結果 PUBLISH に載せる場合
+ *
+ * draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression):
+ * REGISTER を残したまま送ると、元の PUBLISH と同じ Alias の再登録になり、受信側は
+ * DUPLICATE_AUTH_TOKEN_ALIAS でセッションを閉じる。USE_ALIAS への変換も、元の
+ * PUBLISH の応答を受け取る前はその REGISTER とは別のストリームで使えない。
+ * 結果 PUBLISH は元の PUBLISH の PUBLISH_OK より先に送られ得るため、値が手元にある
+ * REGISTER は USE_VALUE に変換する。
+ */
+test("publishedTracks: REGISTER のトークンは結果 PUBLISH で USE_VALUE に変換する", async () => {
+  const context = createPublishedTracksTestContext();
+  // 元の PUBLISH の PUBLISH_OK を返す前に結果 PUBLISH を生成させるため、
+  // 受信 SUBSCRIBE_TRACKS を先に用意してから publish する。
+  createIncomingTracksSubscription(context, 11n, ["ns"]);
+  const registerToken: AuthorizationToken = {
+    aliasType: AuthorizationTokenAliasType.REGISTER,
+    tokenAlias: 5n,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x21, 0x22, 0x23]),
+  };
+  // 元の PUBLISH の REGISTER がピアの MAX_AUTH_TOKEN_CACHE_SIZE に収まるようにする。
+  // 結果 PUBLISH は USE_VALUE に変換されるため、この上限を消費しない。
+  context.impl.peerMaxAuthTokenCacheSize = 1024n;
+  const originalRequestId = context.impl.nextRequestId;
+  const originalPublish = context.impl.publish(["ns"], "alpha", undefined, {
+    authorizationToken: registerToken,
+  });
+
+  // 元の PUBLISH はまだ PUBLISH_OK を受けていない。結果 PUBLISH はこの時点で送られる。
+  const resultStream = await waitForResultPublishStream(context, 0);
+  assertResultPublishToken(
+    resultStream,
+    {
+      aliasType: AuthorizationTokenAliasType.USE_VALUE,
+      tokenType: 1n,
+      tokenValue: new Uint8Array([0x21, 0x22, 0x23]),
+    },
+    "REGISTER は USE_VALUE に変換されて結果 PUBLISH に載る",
+  );
+
+  // 元の PUBLISH を確立して、pending のまま残さない。
+  const originalStream = await waitForPublishStream(context, originalRequestId, 0);
+  feedPublishOk(originalStream);
+  await originalPublish;
+});
+
+/**
+ * 同じ Track を複数回 publish した場合のトークン選択
+ *
+ * 最初の Publisher のトークンに固定すると、最初の Publisher の終了後や、アプリが
+ * 新しいトークンで同じ Track を再 publish して更新した後に古いトークンを送り続ける。
+ * 生存中の最後に登録された Publisher のトークンを使い、トークンを持たない Publisher
+ * は飛ばす。トークンを持つ生存中の Publisher がなければ AUTHORIZATION_TOKEN を付けない。
+ */
+test("publishedTracks: 結果 PUBLISH は最後に登録された生存 Publisher のトークンを使う", async () => {
+  const context = createPublishedTracksTestContext();
+  const tokenA: AuthorizationToken = {
+    aliasType: AuthorizationTokenAliasType.USE_VALUE,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x0a]),
+  };
+  const tokenB: AuthorizationToken = {
+    aliasType: AuthorizationTokenAliasType.USE_VALUE,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x0b]),
+  };
+  const firstPublisher = await publishTestTrack(context, ["ns"], "alpha", {
+    authorizationToken: tokenA,
+  });
+  const secondPublisher = await publishTestTrack(context, ["ns"], "alpha", {
+    authorizationToken: tokenB,
+  });
+
+  const firstIncoming = createIncomingTracksSubscription(context, 11n, ["ns"]);
+  const firstStreams = await acceptSubscribeTracks(context, firstIncoming.state, 1);
+  const firstStream = firstStreams[0];
+  if (firstStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(firstStream, tokenB, "最後に登録された Publisher のトークン B を使う");
+
+  await secondPublisher.done();
+  const trackAfterSecondDone = context.session.publishedTracks.get(
+    fullTrackNameKey(["ns"], "alpha"),
+  );
+  assert.isDefined(trackAfterSecondDone, "他の Publisher が残る間は Track の registry を維持する");
+  assert.isFalse(
+    trackAfterSecondDone?.publisherAuthorizationTokens.has(secondPublisher) === true,
+    "終了した Publisher のトークンは選択対象から外す",
+  );
+  const secondIncoming = createIncomingTracksSubscription(context, 13n, ["ns"]);
+  const secondStreams = await acceptSubscribeTracks(context, secondIncoming.state, 1);
+  const secondStream = secondStreams[0];
+  if (secondStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(
+    secondStream,
+    tokenA,
+    "B の Publisher が終了した後は残っている A のトークンを使う",
+  );
+
+  // トークンを持たない Publisher を追加しても、生存中のトークンを持つ Publisher の
+  // トークンを使う。
+  await publishTestTrack(context, ["ns"], "alpha");
+  const thirdIncoming = createIncomingTracksSubscription(context, 15n, ["ns"]);
+  const thirdStreams = await acceptSubscribeTracks(context, thirdIncoming.state, 1);
+  const thirdStream = thirdStreams[0];
+  if (thirdStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(thirdStream, tokenA, "トークンを持たない Publisher は飛ばす");
+
+  // トークンを持つ最後の Publisher が終了すると、トークンを持たない Publisher が
+  // 残っていても結果 PUBLISH に AUTHORIZATION_TOKEN を付けない。
+  await firstPublisher.done();
+  const trackAfterFirstDone = context.session.publishedTracks.get(
+    fullTrackNameKey(["ns"], "alpha"),
+  );
+  assert.isDefined(
+    trackAfterFirstDone,
+    "トークンを持たない Publisher が残る間は registry を維持する",
+  );
+  assert.isFalse(
+    trackAfterFirstDone?.publisherAuthorizationTokens.has(firstPublisher) === true,
+    "終了した Publisher のトークンは選択対象から外す",
+  );
+  const fourthIncoming = createIncomingTracksSubscription(context, 17n, ["ns"]);
+  const fourthStreams = await acceptSubscribeTracks(context, fourthIncoming.state, 1);
+  const fourthStream = fourthStreams[0];
+  if (fourthStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  const fourthPublish = decodeResultPublish(fourthStream);
+  assert.isUndefined(
+    findParameter(fourthPublish.parameters, MessageParameterType.AUTHORIZATION_TOKEN),
+    "トークンを持つ生存中の Publisher がなければ AUTHORIZATION_TOKEN を載せない",
+  );
+});
+
+/**
+ * SETUP に登録した Alias の正規化
+ *
+ * draft-ietf-moq-transport-23 §9.1.4 (AUTHORIZATION TOKEN): SETUP の REGISTER は
+ * 登録に成功すると USE_ALIAS、失敗すると USE_VALUE に正規化する。結果 PUBLISH でも
+ * 同じ正規化を通す。
+ */
+test("publishedTracks: SETUP の Alias を結果 PUBLISH で正規化する", async () => {
+  // 登録成功: USE_ALIAS
+  const registered = createPublishedTracksTestContext();
+  const registeredToken: AuthorizationTokenRegister = {
+    aliasType: AuthorizationTokenAliasType.REGISTER,
+    tokenAlias: 7n,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x31, 0x32]),
+  };
+  setSetupAuthorizationToken(registered, registeredToken, true);
+  await publishTestTrack(registered, ["ns"], "alpha", {
+    authorizationToken: registeredToken,
+  });
+  const registeredIncoming = createIncomingTracksSubscription(registered, 11n, ["ns"]);
+  const registeredStreams = await acceptSubscribeTracks(registered, registeredIncoming.state, 1);
+  const registeredStream = registeredStreams[0];
+  if (registeredStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(
+    registeredStream,
+    { aliasType: AuthorizationTokenAliasType.USE_ALIAS, tokenAlias: 7n },
+    "登録に成功した SETUP の Alias は USE_ALIAS で結果 PUBLISH に載る",
+  );
+
+  // 登録失敗: USE_VALUE
+  const failed = createPublishedTracksTestContext();
+  const failedToken: AuthorizationTokenRegister = {
+    aliasType: AuthorizationTokenAliasType.REGISTER,
+    tokenAlias: 8n,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x41, 0x42]),
+  };
+  setSetupAuthorizationToken(failed, failedToken, false);
+  await publishTestTrack(failed, ["ns"], "alpha", {
+    authorizationToken: failedToken,
+  });
+  const failedIncoming = createIncomingTracksSubscription(failed, 11n, ["ns"]);
+  const failedStreams = await acceptSubscribeTracks(failed, failedIncoming.state, 1);
+  const failedStream = failedStreams[0];
+  if (failedStream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(
+    failedStream,
+    {
+      aliasType: AuthorizationTokenAliasType.USE_VALUE,
+      tokenType: 1n,
+      tokenValue: failedToken.tokenValue,
+    },
+    "登録に失敗した SETUP の REGISTER は USE_VALUE で結果 PUBLISH に載る",
+  );
+});
+
+/**
+ * SETUP のトークンだけでは結果 PUBLISH に付けない
+ *
+ * draft-ietf-moq-msf-02 §11.5.3 は track に紐づくトークンを PUBLISH に MUST で載せるが、
+ * 元の PUBLISH にトークンを渡していない場合、ライブラリは SETUP のトークンを自動で
+ * 補わない。結果 PUBLISH のトークンは元の PUBLISH に指定されたものだけを使う。
+ */
+test("publishedTracks: SETUP のトークンがあっても元の PUBLISH に指定しなければ結果 PUBLISH に付けない", async () => {
+  const context = createPublishedTracksTestContext();
+  const setupToken: AuthorizationTokenRegister = {
+    aliasType: AuthorizationTokenAliasType.REGISTER,
+    tokenAlias: 10n,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x61, 0x62]),
+  };
+  setSetupAuthorizationToken(context, setupToken, true);
+  await publishTestTrack(context, ["ns"], "alpha");
+  const incoming = createIncomingTracksSubscription(context, 11n, ["ns"]);
+  const streams = await acceptSubscribeTracks(context, incoming.state, 1);
+  const stream = streams[0];
+  if (stream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  const decoded = decodeResultPublish(stream);
+  assert.isUndefined(
+    findParameter(decoded.parameters, MessageParameterType.AUTHORIZATION_TOKEN),
+    "SETUP のトークンは結果 PUBLISH に自動で補わない",
+  );
+});
+
+/**
+ * DELETE で退役した SETUP の Alias
+ *
+ * draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression):
+ * DELETE は Alias の退役指示であり、認可トークンではない。退役後の REGISTER を
+ * 結果 PUBLISH に出すと、元の PUBLISH の応答を受け取る前の再 REGISTER と
+ * 同じく扱いが難しくなるため、値が手元にある USE_VALUE に変換する。
+ */
+test("publishedTracks: DELETE で退役した SETUP の Alias を結果 PUBLISH で正規化する", async () => {
+  const context = createPublishedTracksTestContext();
+  const setupToken: AuthorizationTokenRegister = {
+    aliasType: AuthorizationTokenAliasType.REGISTER,
+    tokenAlias: 9n,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x51, 0x52]),
+  };
+  setSetupAuthorizationToken(context, setupToken, true);
+  retireSetupAuthorizationToken(context, 9n);
+  await publishTestTrack(context, ["ns"], "alpha", { authorizationToken: setupToken });
+  const incoming = createIncomingTracksSubscription(context, 11n, ["ns"]);
+  const streams = await acceptSubscribeTracks(context, incoming.state, 1);
+  const stream = streams[0];
+  if (stream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  assertResultPublishToken(
+    stream,
+    {
+      aliasType: AuthorizationTokenAliasType.USE_VALUE,
+      tokenType: 1n,
+      tokenValue: setupToken.tokenValue,
+    },
+    "DELETE 後の SETUP の REGISTER は USE_VALUE で結果 PUBLISH に載る",
+  );
+});
+
+/**
+ * DELETE のトークンを指定した publish
+ *
+ * draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression):
+ * DELETE は Alias の退役指示であり、認可トークンではない。結果 PUBLISH には
+ * 引き継がない。
+ */
+test("publishedTracks: DELETE を指定した publish の結果 PUBLISH に AUTHORIZATION_TOKEN を載せない", async () => {
+  const context = createPublishedTracksTestContext();
+  const deleteToken: AuthorizationToken = {
+    aliasType: AuthorizationTokenAliasType.DELETE,
+    tokenAlias: 6n,
+  };
+  await publishTestTrack(context, ["ns"], "alpha", { authorizationToken: deleteToken });
+  const incoming = createIncomingTracksSubscription(context, 11n, ["ns"]);
+  const streams = await acceptSubscribeTracks(context, incoming.state, 1);
+  const stream = streams[0];
+  if (stream === undefined) {
+    throw new Error("結果 PUBLISH ストリームが生成されていない");
+  }
+  const decoded = decodeResultPublish(stream);
+  assert.isUndefined(
+    findParameter(decoded.parameters, MessageParameterType.AUTHORIZATION_TOKEN),
+    "DELETE は結果 PUBLISH に載せない",
   );
 });
 

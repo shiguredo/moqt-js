@@ -68,6 +68,8 @@ export interface ConnectRelayOptions {
 export interface ConnectRelayResult {
   /** SETUP の交換まで完了していれば "connected" */
   state: string;
+  /** SETUP に AUTHORIZATION TOKEN を載せたか */
+  authorizationTokenPresent: boolean;
   /** 閉じたことを通知されたか */
   closeNotified: boolean;
   /** 通知された close code (未通知は null) */
@@ -854,6 +856,7 @@ async function connectRelay(options: ConnectRelayOptions): Promise<ConnectRelayR
   );
 
   const state = session.state;
+  const authorizationTokenPresent = session.setupAuthorizationToken !== undefined;
   await session.close();
 
   // 通知が届くまで待つ。届かない場合は接続が異常であるため、上限で打ち切って結果を返し、
@@ -865,7 +868,7 @@ async function connectRelay(options: ConnectRelayOptions): Promise<ConnectRelayR
     }),
   ]);
 
-  return { state, closeNotified, closeCode, closeReason, errors };
+  return { state, authorizationTokenPresent, closeNotified, closeCode, closeReason, errors };
 }
 
 /**
@@ -1103,36 +1106,44 @@ async function startTracksSubscriber(options: StartTracksSubscriberOptions): Pro
 
   let subscription: TracksSubscription;
   try {
-    subscription = await session.subscribeTracks(options.trackNamespacePrefix, {
-      onPublish: (namespaceSuffix, trackName) => {
-        // PUBLISH ごとに購読が 1 つ確立する。同じ Track に複数の PUBLISH が届いても
-        // 取り違えないよう、観測値はこの購読専用のオブジェクトに集める
-        const publication: TracksSubscriberPublicationStatus = {
-          namespace: [...options.trackNamespacePrefix, ...namespaceSuffix],
-          trackName,
-          objectCount: 0,
-          errors: [],
-        };
-        publications.push(publication);
-        return {
-          object: () => {
-            publication.objectCount += 1;
-          },
-          error: (error) => {
-            publication.errors.push(toErrorMessage(error));
-          },
-        };
+    const authorizationToken = session.setupAuthorizationToken;
+    subscription = await session.subscribeTracks(
+      options.trackNamespacePrefix,
+      {
+        onPublish: (namespaceSuffix, trackName) => {
+          // PUBLISH ごとに購読が 1 つ確立する。同じ Track に複数の PUBLISH が届いても
+          // 取り違えないよう、観測値はこの購読専用のオブジェクトに集める
+          const publication: TracksSubscriberPublicationStatus = {
+            namespace: [...options.trackNamespacePrefix, ...namespaceSuffix],
+            trackName,
+            objectCount: 0,
+            errors: [],
+          };
+          publications.push(publication);
+          return {
+            object: () => {
+              publication.objectCount += 1;
+            },
+            error: (error) => {
+              publication.errors.push(toErrorMessage(error));
+            },
+          };
+        },
+        onPublishSkipped: (namespaceSuffix, trackName) => {
+          skipped.push({
+            namespace: [...options.trackNamespacePrefix, ...namespaceSuffix],
+            trackName,
+          });
+        },
+        error: (error) => {
+          errors.push(toErrorMessage(error));
+        },
       },
-      onPublishSkipped: (namespaceSuffix, trackName) => {
-        skipped.push({
-          namespace: [...options.trackNamespacePrefix, ...namespaceSuffix],
-          trackName,
-        });
-      },
-      error: (error) => {
-        errors.push(toErrorMessage(error));
-      },
-    });
+      // 高レベル API と同じく、SETUP に載せたトークンを SUBSCRIBE_TRACKS にも付与する。
+      // SUBSCRIBE_TRACKS のトークンは結果 PUBLISH へコピーせず、配信者自身のトークンが
+      // 結果 PUBLISH に載ることを実リレーで確かめるための経路である。
+      authorizationToken === undefined ? {} : { authorizationToken },
+    );
   } catch (error) {
     // close の失敗で元のエラーを隠さない
     await session.close().catch(() => {});

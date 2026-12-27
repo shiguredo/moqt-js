@@ -24,6 +24,7 @@ import {
   type SendDatagramParams,
   type SendObjectParams,
 } from "../publisher";
+import { copyAuthorizationToken, type AuthorizationToken } from "../message/authorizationToken";
 import type { Parameter } from "../message/parameter";
 import type { Property } from "../properties";
 import { MessageParameterType, MessageType, PublishDoneStatusCode } from "../message/types";
@@ -39,7 +40,11 @@ import { fullTrackNameKey } from "../fullTrackName";
 import { RequestError } from "../error";
 import type { BidiSessionInternal } from "./bidi";
 import type { IncomingTracksSubscriptionState, PublishedTrackState } from "./types";
-import { requestsPublishFromSubscribeTracks, type RequestsSessionInternal } from "./requests";
+import {
+  requestsPublishFromSubscribeTracks,
+  requestsTokenUnlessDelete,
+  type RequestsSessionInternal,
+} from "./requests";
 import { matchNamespacePrefix } from "./params";
 
 /**
@@ -47,7 +52,9 @@ import { matchNamespacePrefix } from "./params";
  *
  * draft-ietf-moq-transport-23 §9.8 (PUBLISH) の明示一覧のうち、§3.6.2 が
  * subscription の初期条件として結果 PUBLISH に載せるとするものである。
- * - AUTHORIZATION_TOKEN は §9.19.2 の MUST NOT によりコピーしない
+ * - AUTHORIZATION_TOKEN は SUBSCRIBE_TRACKS からコピーしない (§9.19.2 の MUST NOT)。
+ *   配信者自身のトークンは publishedTracksPublishTrackIfMatching が
+ *   publishOptions.authorizationToken に設定する (draft-ietf-moq-msf-02 §11.5.3)
  * - PAUSED は subscription.paused から送信時に組み立てる
  * - Range Filters / TRACK_PROPERTY_FILTER は送信時の評価にだけ使い、PUBLISH には載せない
  * - INCLUDE_PROPERTIES は PUBLISH の parameter ではなく、Track Properties の
@@ -81,6 +88,35 @@ function publishedTracksFindState(
     return undefined;
   }
   return session.publishedTracks.get(key);
+}
+
+/**
+ * 結果 PUBLISH に載せる配信者自身の AUTHORIZATION_TOKEN を選ぶ
+ *
+ * draft-ietf-moq-msf-02 §11.5.3 (Presenting Authorization):
+ * track に紐づくトークンは、その track に関係し AUTHORIZATION_TOKEN を受け付ける
+ * すべての制御メッセージへ MUST で載せる。結果 PUBLISH は配信者が送る PUBLISH
+ * であり、元の PUBLISH に指定されたトークンを載せる。
+ *
+ * 同じ Full Track Name の生存中の Publisher が複数ある場合は、最後に登録された
+ * Publisher のトークンを使う。トークンを持たない Publisher は飛ばし、トークンを
+ * 持つ生存中の Publisher がなければ undefined を返す。最初の PUBLISH の値に固定すると、
+ * 最初の Publisher の終了後や、アプリが新しいトークンで再 publish して更新した後に
+ * 古いトークンを送り続けるため、Track Properties / EXPIRES とは別にこの規則を使う。
+ * DELETE は保持時に落としている。
+ * 根拠の仕様はドラフトであり、将来変更される可能性がある。
+ */
+function publishedTracksResolveAuthorizationToken(
+  track: PublishedTrackState,
+): AuthorizationToken | undefined {
+  let token: AuthorizationToken | undefined;
+  for (const publisher of track.publishers) {
+    const candidate = track.publisherAuthorizationTokens.get(publisher);
+    if (candidate !== undefined) {
+      token = candidate;
+    }
+  }
+  return token === undefined ? undefined : copyAuthorizationToken(token);
 }
 
 /**
@@ -133,6 +169,9 @@ export function publishedTracksHasMatch(
  *
  * 登録後、既に受理済みの受信 SUBSCRIBE_TRACKS のうち一致する要求へ結果 PUBLISH を
  * 送る (§3.6: 受理時と、その後に公開された Track の両方が対象)。
+ *
+ * `authorizationToken` はアプリが PUBLISH に指定したトークンであり、結果 PUBLISH に
+ * 載せるため Publisher ごとにコピーして保持する。
  */
 export function publishedTracksRegisterPublisher(
   session: BidiSessionInternal,
@@ -141,6 +180,7 @@ export function publishedTracksRegisterPublisher(
   trackName: string,
   trackProperties: Property[],
   expires?: bigint,
+  authorizationToken?: AuthorizationToken,
 ): PublishedTrackState {
   const key = fullTrackNameKey(namespace, trackName);
   let track = session.publishedTracks.get(key);
@@ -168,11 +208,22 @@ export function publishedTracksRegisterPublisher(
       },
       sharedLargestLocation: { largest: null },
       publishers: new Set(),
+      publisherAuthorizationTokens: new Map(),
       subscriptions: new Set(),
     };
     session.publishedTracks.set(key, track);
   }
   track.publishers.add(publisher);
+  // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは結果 PUBLISH にも MUST で
+  // 載せる。元の PUBLISH に指定されたトークンを Publisher ごとに保持し、結果 PUBLISH の
+  // 送信時に正規化する。DELETE は Alias の退役指示であり認可トークンではないため保持しない。
+  const publishAuthorizationToken = requestsTokenUnlessDelete(authorizationToken);
+  if (publishAuthorizationToken !== undefined) {
+    track.publisherAuthorizationTokens.set(
+      publisher,
+      copyAuthorizationToken(publishAuthorizationToken),
+    );
+  }
   publisher.setPublishedTrackContext(key, "app");
   publisher.setSharedSubgroupState(track.sharedSubgroup);
   publisher.setSharedLargestLocation(track.sharedLargestLocation);
@@ -233,6 +284,7 @@ export function publishedTracksOnPublishFailure(
     return;
   }
   track.publishers.delete(publisher);
+  track.publisherAuthorizationTokens.delete(publisher);
   if (track.publishers.size === 0) {
     void publishedTracksCloseTrack(session, track);
   }
@@ -263,6 +315,7 @@ export async function publishedTracksOnSubscriptionDone(
 
   if (publisher.getPublishedTrackOrigin() === "app") {
     track.publishers.delete(publisher);
+    track.publisherAuthorizationTokens.delete(publisher);
     if (track.publishers.size > 0) {
       return;
     }
@@ -295,6 +348,7 @@ export async function publishedTracksOnPeerCancel(
     return;
   }
   track.publishers.delete(publisher);
+  track.publisherAuthorizationTokens.delete(publisher);
   if (track.publishers.size === 0) {
     await publishedTracksCloseTrack(session, track);
   }
@@ -437,6 +491,7 @@ function publishedTracksPublishTrackIfMatching(
 
   const trackProperties = publishedTracksResolveTrackProperties(subscription, track);
   const extraParameters = publishedTracksBuildPublishParameters(subscription);
+  const authorizationToken = publishedTracksResolveAuthorizationToken(track);
   // §9.5.2: 同じ SUBSCRIBE_TRACKS で既に PUBLISH した Track を再 PUBLISH しては
   // ならない。送信を開始した時点で記録する (応答待ちの間に再送しない)。
   subscription.publishedTracks.add(key);
@@ -450,7 +505,12 @@ function publishedTracksPublishTrackIfMatching(
       {
         // §9.8 / §9.19.18: PAUSED は結果 PUBLISH の初期状態として載せる。
         // false のときは既定値 0 と同じなので parameter を省略する。
-        publishOptions: { paused: subscription.paused },
+        publishOptions: {
+          paused: subscription.paused,
+          // draft-ietf-moq-msf-02 §11.5.3: 元の PUBLISH に指定された配信者自身の
+          // トークンを載せる。SUBSCRIBE_TRACKS のトークンはコピーしない (§9.19.2)。
+          ...(authorizationToken === undefined ? {} : { authorizationToken }),
+        },
         extraParameters,
         trackProperties,
         onCreated: (publisher) => {
@@ -535,7 +595,9 @@ function publishedTracksResolveTrackProperties(
  * draft-ietf-moq-transport-23 §3.6.2 / §9.8 / §9.19.21:
  * - §9.8 の PUBLISH 許可一覧のうち、subscription の初期条件になる parameter だけを
  *   SUBSCRIBE_TRACKS から引き継ぐ
- * - AUTHORIZATION_TOKEN はコピーしない (§9.19.2 の MUST NOT)
+ * - AUTHORIZATION_TOKEN は SUBSCRIBE_TRACKS からコピーしない (§9.19.2 の MUST NOT)。
+ *   配信者自身のトークンは publishOptions.authorizationToken で別に載せる
+ *   (draft-ietf-moq-msf-02 §11.5.3)
  * - Range Filters / TRACK_PROPERTY_FILTER / INCLUDE_PROPERTIES は載せない
  * - FILL_PARAMETERS は載せない。fill fetch ストリームを送る実装が無く、
  *   §3.4 の fill の約束を果たせないためである (PUBLISH_COPYABLE_PARAMETER_TYPES 参照)

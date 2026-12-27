@@ -230,8 +230,10 @@ export interface SubscribeTracksPublishOptions {
   /**
    * 結果 PUBLISH の基本オプション
    *
-   * PAUSED は受信 SUBSCRIBE_TRACKS の状態から設定する。AUTHORIZATION_TOKEN は
-   * §9.19.2 の MUST NOT により結果 PUBLISH に載せないため、ここには指定しない。
+   * PAUSED は受信 SUBSCRIBE_TRACKS の状態から設定する。SUBSCRIBE_TRACKS に載って
+   * いた AUTHORIZATION_TOKEN は §9.19.2 の MUST NOT によりコピーしない。結果 PUBLISH
+   * には、元の PUBLISH に指定された配信者自身の AUTHORIZATION_TOKEN をここで渡す
+   * (draft-ietf-moq-msf-02 §11.5.3)。
    */
   publishOptions?: PublishOptions;
   /**
@@ -428,8 +430,10 @@ function requestsPublishInternal(
   // buildSubscribeParameters / fetch() の buildFetchParameters と同じ手順)。
   // draft-ietf-moq-transport-23 §8.9 / §9.1.4: SETUP の REGISTER の登録成否に応じて
   // 後続メッセージへ付与するトークンを正規化する (登録成功 → USE_ALIAS、
-  // 登録失敗 → USE_VALUE)。詳細は normalizeAuthorizationTokenForSend の JSDoc。
-  const normalizedOptions = requestsNormalizeAuthorizationToken(session, options);
+  // 登録失敗 → USE_VALUE)。結果 PUBLISH ではさらに残った REGISTER を USE_VALUE に
+  // 変換する。詳細は normalizeAuthorizationTokenForSend と
+  // requestsNormalizeResultPublishAuthorizationToken の JSDoc。
+  const normalizedOptions = requestsNormalizePublishOptions(session, options, origin);
   const parameters = buildPublishParameters(normalizedOptions, extraParameters);
   // §9.19.17: 既に Object を公開した Track の PUBLISH には最大位置を載せる。
   const largest = session.publishedTracks.get(fullTrackNameKey(namespace, trackName))
@@ -475,6 +479,7 @@ function requestsPublishInternal(
       trackName,
       trackProperties,
       options?.expires,
+      options?.authorizationToken,
     );
   }
   // 派生 subscription の PublisherImpl へ registry のキーと購読フィルタを設定する。
@@ -1490,6 +1495,68 @@ export function requestsNormalizeAuthorizationToken<
 }
 
 /**
+ * 結果 PUBLISH に付与する Authorization Token を正規化する
+ *
+ * draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression):
+ * - DELETE は Alias の退役指示であり、認可トークンではないため落とす
+ * - REGISTER を残したまま送ると、元の PUBLISH と同じ Alias の再登録になり、受信側は
+ *   DUPLICATE_AUTH_TOKEN_ALIAS でセッションを閉じる。USE_ALIAS への変換も、元の
+ *   PUBLISH の応答を受け取る前はその REGISTER とは別のストリームで使えない (MUST NOT)。
+ *   結果 PUBLISH は元の PUBLISH の送信前に送られ得るため、値が手元にある REGISTER は
+ *   USE_VALUE に変換する
+ * - USE_ALIAS は登録済みの Alias を参照する。SETUP の Alias は呼び出し元の
+ *   normalizeAuthorizationTokenForSend で処理済みである
+ * 根拠の仕様はドラフトであり、将来変更される可能性がある。
+ */
+function requestsNormalizeResultPublishAuthorizationToken(
+  token: AuthorizationToken | undefined,
+): AuthorizationToken | undefined {
+  const tokenWithoutDelete = requestsTokenUnlessDelete(token);
+  if (tokenWithoutDelete === undefined) {
+    return undefined;
+  }
+  if (tokenWithoutDelete.aliasType !== AuthorizationTokenAliasType.REGISTER) {
+    return tokenWithoutDelete;
+  }
+  return {
+    aliasType: AuthorizationTokenAliasType.USE_VALUE,
+    tokenType: tokenWithoutDelete.tokenType,
+    tokenValue: tokenWithoutDelete.tokenValue,
+  };
+}
+
+/**
+ * PUBLISH の送信用オプションを組み立てる
+ *
+ * アプリの PUBLISH は既存の SETUP Alias の正規化だけを行い、結果 PUBLISH
+ * (origin が "subscribe-tracks") はさらに DELETE を落とし、残った REGISTER を
+ * USE_VALUE に変換する。詳細は requestsNormalizeResultPublishAuthorizationToken の
+ * JSDoc を参照する。
+ */
+function requestsNormalizePublishOptions(
+  session: RequestsSessionInternal,
+  options: PublishOptions | undefined,
+  origin: "app" | "subscribe-tracks",
+): PublishOptions | undefined {
+  const normalizedOptions = requestsNormalizeAuthorizationToken(session, options);
+  if (origin !== "subscribe-tracks" || normalizedOptions === undefined) {
+    return normalizedOptions;
+  }
+  const authorizationToken = requestsNormalizeResultPublishAuthorizationToken(
+    normalizedOptions.authorizationToken,
+  );
+  if (authorizationToken === normalizedOptions.authorizationToken) {
+    return normalizedOptions;
+  }
+  if (authorizationToken === undefined) {
+    // exactOptionalPropertyTypes では undefined を代入できないため、プロパティごと外す。
+    const { authorizationToken: _authorizationToken, ...rest } = normalizedOptions;
+    return rest;
+  }
+  return { ...normalizedOptions, authorizationToken };
+}
+
+/**
  * REGISTER のストリームを開く前から追跡する。通常の登録サイズの予約は write の直前に行う。
  */
 export function requestsTrackOpeningAuthTokenRegistration(
@@ -1508,7 +1575,7 @@ export function requestsTrackOpeningAuthTokenRegistration(
  * draft-ietf-moq-transport-23 §8.9:
  * DELETE は Alias の退役を指示するものであり、後続の制御メッセージで繰り返すと
  * UNKNOWN_AUTH_TOKEN_ALIAS と解され得る。購読状態に保持して REQUEST_UPDATE へ
- * 引き継ぐ対象からは外す。
+ * 引き継ぐ対象からは外す。結果 PUBLISH に載せる配信者自身のトークンからも外す。
  */
 export function requestsTokenUnlessDelete(
   token: AuthorizationToken | undefined,

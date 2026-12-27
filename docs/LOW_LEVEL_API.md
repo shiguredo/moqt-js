@@ -51,6 +51,21 @@ Message Parameters を持ち、戻り値の `SubscribeTracksDecision` で受理 
 `PUBLISH` を送れない Track は `PUBLISH_SKIPPED` で通知し、アプリがその Track を新たに
 公開するまで `PUBLISH` を送らない (§3.6.3)。
 
+結果 `PUBLISH` には、配信者が元の `PUBLISH` に指定した `AUTHORIZATION_TOKEN` を載せる
+(draft-ietf-moq-msf-02 §11.5.3)。`SUBSCRIBE_TRACKS` に載っていた `AUTHORIZATION_TOKEN`
+は結果 `PUBLISH` へコピーしない (draft-ietf-moq-transport-23 §9.19.2 の MUST NOT)。
+同じ Track を複数回 publish した場合は、生存している最後に登録された Publisher の
+うちトークンを持つもののトークンを使い、トークンを持たない Publisher は飛ばす。
+トークンを持つ生存中の Publisher がない場合は載せない。`SETUP` にトークンを載せていても、
+元の `PUBLISH` にトークンを渡していなければ自動で補わない。`SETUP` に登録した Alias と
+Token Type / Token Value も一致する `REGISTER` は既存の正規化に従い、登録成功なら
+`USE_ALIAS`、失敗なら `USE_VALUE` になる (§8.9 / §9.1.4)。正規化後に `REGISTER` が
+残った場合は、結果 `PUBLISH` では `USE_VALUE` に変換する。`SETUP` の Alias が DELETE で
+退役した後の `REGISTER` も、正規化後に残るため `USE_VALUE` になる。これは元の
+`PUBLISH` の応答を受け取る前に、その `REGISTER` とは別のストリームで `USE_ALIAS` を
+使えない (§8.9 の MUST NOT) ためである。`DELETE` は Alias の退役指示であり認可トークンでは
+ないため、結果 `PUBLISH` に載せない。
+
 結果 `PUBLISH` には、同じ Track が複数の `SUBSCRIBE_TRACKS` に一致した場合も含めて
 要求ごとに別の Track Alias を割り当てる (draft-ietf-moq-transport-23 §3.1 / §3.1.3)。
 同じ Track Alias を購読間で共有すると、購読ごとに異なる `PAUSED` の解除や
