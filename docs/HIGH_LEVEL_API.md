@@ -728,6 +728,13 @@ SDK の `stop()` / `close()` は SDK の再生処理を終了するが、利用�
 ```typescript
 interface MediaSubscriberOptions {
   namespace: string[];
+  // catalog の変数置換に使う値 (§5.4 / §11.5.2)。指定したときだけ受信した catalog の
+  // %name% を置換する。fragment からは catalogVariablesFromFragment で作る。予約名
+  // (cat / connection / wallclock-range / mediatime-range / location-range) も含み、
+  // cat の値は authInfo の %cat% や他の置換対象からも参照できる。msf でない fragment や
+  // parameter がない場合は空 map になり、MSF catalog にそのまま渡すと変数参照は空文字になる。
+  // 置換しない場合はこのオプション自体を省略する
+  catalogVariables?: Readonly<Record<string, string>>;
   audio?: {
     // 待ち時間の下限 (0〜100 ms、既定 50 ms)
     minDelayMs?: number;
@@ -1823,8 +1830,12 @@ const subscriber = await createMediaSubscriber(url, {
 
 - `cat` は §5.2.42 Table 10 の CAT のスキーム名である
 - `%cat%` は §11.1.1 の予約パラメータ `cat` を指す変数参照 (§5.4 / §5.2.43) であり、
-  視聴側は catalog を得た URI の fragment の `cat` で置換できる
-  (`resolveCatalogVariables`)。トークンそのものは catalog に載せない
+  視聴側は catalog を得た URI の fragment の `cat` で置換できる。高レベル API では
+  `MediaSubscriberOptions.catalogVariables` を指定したときだけ置換し、fragment からは
+  `catalogVariablesFromFragment` の結果を渡す。同関数は予約名も含め、fragment のすべての
+  parameter を変数として返し、`cat` の値は `authInfo` 以外の置換対象からも参照できる。
+  高レベル API を使わず直接呼ぶ場合は同じ結果を `resolveCatalogVariables` に渡す
+- トークンそのものは catalog に載せない
 - CAT 以外のトークンや、トークンが無いときは載せない
 
 ---

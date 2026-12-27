@@ -32,6 +32,7 @@ MSF 本文 §9.1 / §10.1 は log / metrics の payload 形式を companion draf
 - 高レベル: [`createMediaPublisher`](HIGH_LEVEL_API.md) / [`createMediaSubscriber`](HIGH_LEVEL_API.md)
 - URI fragment の `cat`（Base64 でエンコードされた C4M トークン）を `SETUP` の `AUTHORIZATION TOKEN` として送る: [`connect()`](LOW_LEVEL_API.md)（`src/msf/c4mAuthorization.ts`）
 - msf fragment の track-identifier（MSF namespace-name）を解析して Track Namespace、Track Name、parameter を取り出す（draft-ietf-moq-msf-02 §11.1）: `parseMsfFragmentValue` / `MsfFragmentValue`（`src/msf/fragment.ts`）
+- MSF fragment の parameter を catalog の変数として取り出し、`%name%` を置換する: `catalogVariablesFromFragment` / `resolveCatalogVariables`（`src/msf/fragment.ts` / `src/msf/variables.ts`）
 - `SETUP` に載せたトークンを、catalog の `SUBSCRIBE` と `authInfo` を持つトラックの `SUBSCRIBE` / `REQUEST_UPDATE` へ付与する（draft-ietf-moq-msf-02 §11.5.3）: [`createMediaSubscriber`](HIGH_LEVEL_API.md)（catalog の fill fetch stream は購読の認可を継承する）
 - `SETUP` に載せたトークンを `PUBLISH` / `PUBLISH_NAMESPACE` へ付与する（draft-ietf-moq-msf-02 §11.5.3）: [`createMediaPublisher`](HIGH_LEVEL_API.md) / [`connect()`](LOW_LEVEL_API.md)
 - Catalog（主要エントリポイント）: `encodeCatalog` / `encodeCatalogDelta` / `decodeCatalogMessage` / `applyCatalogDelta` / `createCatalog` / `createCompleteCatalog` / `MSF_VERSION` / `CATALOG_TRACK_NAME`（`src/msf/`）
