@@ -126,8 +126,12 @@ export interface StartPublisherOptions {
 
 /** Publisher の音声の観測結果 (音声を配信していなければ null) */
 export interface PublisherAudioStatus {
-  /** 送信した音声 Object の数 */
+  /** 送信を開始した音声 Object の数 (送信完了を待たずに数える) */
   framesSent: number;
+  /** 送信キューに残っている音声フレームの数 */
+  sendQueueFrames: number | null;
+  /** 直近に送信が終わった音声を撮ってから送信完了までの時間 (ミリ秒) */
+  sendLagMs: number | null;
   /** 停止時に encoder の flush で送れた末尾の Object の数 */
   tailFlushedFrames: number;
   /** 停止時に encoder の flush で送れた末尾の長さ (ミリ秒) */
@@ -263,6 +267,10 @@ export interface SubscriberAudioStatus {
   framesReceived: number;
   subgroupFramesReceived: number;
   datagramFramesReceived: number;
+  /** 直近に復号の出力で観測した、音声 Object の到着時刻と LOC TIMESTAMP の差 (ミリ秒) */
+  inputLagMs: number | null;
+  /** 復号順が確定した後に届いて復号に渡さなかった音声 Object の数 (累積) */
+  lateAudioObjectsDropped: number;
   /** 鳴らすと決めた音の長さ (ミリ秒)。補間率と捨て率の分母 */
   playedMs: number;
   /** 補間した合計 (ミリ秒) */
@@ -732,6 +740,8 @@ function readPublisherStatus(handle: PublisherHandle): PublisherStatus {
         ? null
         : {
             framesSent: audio.framesSent,
+            sendQueueFrames: audio.catchUp?.sendQueueFrames ?? null,
+            sendLagMs: audio.catchUp?.sendLagMs ?? null,
             tailFlushedFrames: audio.tailFlushedFrames,
             tailFlushedMs: audio.tailFlushedMs,
             tailDroppedFrames: audio.tailDroppedFrames,
@@ -780,6 +790,8 @@ function readSubscriberStatus(handle: SubscriberHandle): SubscriberStatus {
             framesReceived: audio.framesReceived,
             subgroupFramesReceived: audio.subgroupFramesReceived,
             datagramFramesReceived: audio.datagramFramesReceived,
+            inputLagMs: audio.playoutCatchUp.inputLagMs,
+            lateAudioObjectsDropped: audio.lateAudioObjectsDropped,
             playedMs: audio.playoutTiming.playedMs,
             concealedMs: audio.playoutConcealedMs,
             // 並べすぎとして捨てた長さ (捨て率の分子)
