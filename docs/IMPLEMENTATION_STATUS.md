@@ -232,6 +232,7 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
   - `buildCmafHeader` の `protection` で `encv` / `enca` の `sinf` (`frma` / `schm` / `schi` / `tenc`) を生成する (`cenc`、`tenc.default_KID`、per-sample IV 長 8 / 16 バイト)
 - LOCMAF Object
   - full header / delta header / rawBoxes の受信と canonical CMAF chunk の再構成
+  - 高レベル API の再生処理は rawBoxes から音声・映像の sample を抽出しない。新たに受理した rawBoxes の Object ごとに `onError` で再生非対応を通知する。低レベル API は rawBoxes のバイト列を保持し、devtools の購読はこの通知を行わない
   - sample ごとの presentation time、duration、key/delta、CENC の per-sample IV と subsample map の抽出
   - per-sample IV を使う保護された track では sample に CENC 情報 (per-sample IV、subsample 暗号化では subsample map) を必須にし、LOCMAF の chunk に載せる
   - LOCMAF Publisher は sample の subsample map を VP9 の uncompressed header / AV1 の OBU / H.265 の NAL と slice header の解析から生成する。解析できない入力は、不正な CENC metadata を作らずエラーにする
@@ -264,6 +265,7 @@ C4M の claim と認可の契約は [低レベル API](LOW_LEVEL_API.md) を参�
 - `cmaf` packaging の購読再生
 - SAP Type timeline の更新ルールの適用 (独立 timeline と増分更新)
 - 高レベル LOCMAF 再生経路での `track-property` 型初期化データの解決
+- 高レベル LOCMAF 再生経路の rawBoxes Object からの音声・映像の再生
 - CMSF catalog の delta update と `catalogVariables` による変数置換
 - LOCMAF の track を始点または終点とする track 切り替え
 

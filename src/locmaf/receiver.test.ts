@@ -108,7 +108,7 @@ test("LocmafTrackReceiver keeps its reference state after a failed object", () =
   assert.equal(second.object.header.kind, "delta");
 });
 
-test("LocmafTrackReceiver resets its reference state and clears it on rawBoxes", () => {
+test("LocmafTrackReceiver keeps rawBoxes bytes, clears its reference state, and recovers on a full header", () => {
   const trackInfo = videoTrackInfo();
   const { fullPayload, deltaPayload } = makeFullAndDelta(trackInfo);
   const receiver = new LocmafTrackReceiver(trackInfo);
@@ -121,15 +121,28 @@ test("LocmafTrackReceiver resets its reference state and clears it on rawBoxes",
   receiver.receive(fullPayload);
 
   // rawBoxes は chunk を返さず、参照状態を破棄する
+  const rawBoxesBytes = new Uint8Array([0x00, 0x00, 0x00, 0x08, 0x66, 0x72, 0x65, 0x65]);
   const rawBoxesPayload = encodeObject({
     kind: "rawBoxes",
-    rawBoxes: new Uint8Array([0x00, 0x00, 0x00, 0x08, 0x66, 0x72, 0x65, 0x65]),
+    rawBoxes: rawBoxesBytes,
   });
   const raw = receiver.receive(rawBoxesPayload);
   assert.equal(raw.object.kind, "rawBoxes");
   assert.isNull(raw.chunk);
   assert.isNull(raw.canonicalChunk);
+  // rawBoxes は chunk に変換せず、受け取った box 列の bytes そのものを保持する (§9.4)
+  if (raw.object.kind === "rawBoxes") {
+    assert.deepEqual(raw.object.rawBoxes, rawBoxesBytes);
+  }
+  // rawBoxes の直後の delta header は参照状態が無いため適用されない
   assert.throws(() => receiver.receive(deltaPayload));
+  // 次の full header から復帰できる
+  const recovered = receiver.receive(fullPayload);
+  assert.equal(recovered.object.kind, "chunk");
+  if (recovered.object.kind === "chunk") {
+    assert.equal(recovered.object.header.kind, "full");
+  }
+  assert.isNotNull(recovered.chunk);
 });
 
 test("LocmafTrackReceiver rejects invalid track information at construction", () => {

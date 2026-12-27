@@ -808,6 +808,11 @@ LOCMAF では catalog の完全な codec 文字列と CMAF Header の設定を�
 - LOCMAF の track を始点または終点とする `switchVideoTrack`
 - CMSF catalog の delta update
 - CMSF catalog への `catalogVariables` による変数置換
+- LOCMAF の `rawBoxes` Object からの音声・映像の再生
+
+LOCMAF の `rawBoxes` Object は、新たに受理した Object ごとに `onError` で再生非対応を
+通知する。通知は Object 単位であり、購読は終了しない。後続の full header など再生できる
+Object が届けば処理を続ける。
 
 CENC の `cbcs` scheme と ClearKey 以外の DRM も未対応である。ClearKey は `cenc` scheme だけを
 復号し、`clearKeys` に登録された鍵を CMAF Header の `tenc.default_KID` で選ぶ。鍵が不足して

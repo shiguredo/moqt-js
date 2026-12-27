@@ -37,6 +37,7 @@ import {
   LOCMAF_VIDEO_TIMESCALE,
   makeLocmafAudioFixture,
   makeLocmafMediaFixtures,
+  makeLocmafRawBoxesPayload,
 } from "../../../src/testSupport/locmafFixtures";
 import {
   LOCMAF_CLEARKEY_KEY_HEX,
@@ -692,7 +693,9 @@ test("LOCMAF の保護された映像と音声は ClearKey で復号し、鍵が
     entered.clearKeys,
   );
   assert.isTrue(videoPlayback.isEncrypted);
-  const firstFrames = videoPlayback.receiveObject(makeObject(1n, 0n, fixtures.video.firstPayload));
+  const firstFrames = videoPlayback.receiveObject(
+    makeObject(1n, 0n, fixtures.video.firstPayload),
+  ).frames;
   const firstFrame = firstFrames[0];
   if (firstFrame === undefined) {
     assert.fail("保護された映像の 1 つ目の frame が無い");
@@ -712,7 +715,9 @@ test("LOCMAF の保護された映像と音声は ClearKey で復号し、鍵が
     fixtures.audio.track,
     entered.clearKeys,
   );
-  const audioFrames = audioPlayback.receiveObject(makeObject(1n, 0n, fixtures.audio.payload));
+  const audioFrames = audioPlayback.receiveObject(
+    makeObject(1n, 0n, fixtures.audio.payload),
+  ).frames;
   const audioFrame = audioFrames[0];
   if (audioFrame === undefined) {
     assert.fail("保護された音声の frame が無い");
@@ -859,6 +864,88 @@ test("decodeLocmafAudioObject: 音声 sample を壁時計の時刻で復号し�
       decoder.close();
     });
   });
+});
+
+/**
+ * devtools の購読は高レベル API と違い、rawBoxes を再生非対応の通知として扱わない。
+ * 共有の `LocmafTrackPlayback.receiveObject` は受理結果を返すが、devtools はフレームだけを
+ * 使い、rawBoxes ではフレームを作らずエラーにもしないことを確認する。
+ */
+test("decodeLocmafVideoObject / decodeLocmafAudioObject: rawBoxes をエラーにせず、フレームも生成しない", async () => {
+  const { catalog, video, audio } = makeLocmafMediaFixtures("opus");
+  const videoPlayback = await createLocmafPlayback(catalog, video.track, {});
+  const audioPlayback = await createLocmafPlayback(catalog, audio.track, {});
+  const rawBoxesPayload = makeLocmafRawBoxesPayload();
+  const instance = createSubscriberInstance("locmaf-raw-boxes");
+  const timeline = new LocmafWallClockMapper();
+
+  const decodedVideo: ObservedVideoChunk[] = [];
+  const videoDecoder = new DecoderWrapper(false, {
+    output: () => {},
+    error: () => {},
+  });
+  await withVideoDecoder(createObservedVideoDecoder(decodedVideo, []), async () => {
+    await withEncodedVideoChunk(createObservedEncodedVideoChunk(), async () => {
+      await videoDecoder.configure(buildLocmafVideoDecoderConfig(videoPlayback, video.track));
+      const options = {
+        instance,
+        playback: videoPlayback,
+        decoder: videoDecoder,
+        decodeOrder: new VideoDecodeOrder(),
+        timeline,
+        playout: null,
+        playoutTiming: new PlayoutTimingStats(),
+        preDecodeKeyFrame: true,
+        timelineTimestamp: null,
+        isCurrent: () => true,
+      };
+
+      // key の full header の後、rawBoxes を挟んでも位置の連続性は保たれる
+      await decodeLocmafVideoObject({
+        ...options,
+        received: { object: makeObject(1n, 0n, video.firstPayload), receivedAtMs: 100 },
+      });
+      await decodeLocmafVideoObject({
+        ...options,
+        received: { object: makeObject(1n, 1n, rawBoxesPayload), receivedAtMs: 100 },
+      });
+    });
+  });
+  assert.lengthOf(decodedVideo, 1);
+  assert.equal(instance.chunksCreated.value, 1);
+  assert.equal(instance.decodeErrors.value, 0);
+  assert.equal(instance.staleFramesDropped.value, 0);
+  assert.equal(instance.missingReferenceFramesDropped.value, 0);
+
+  const decodedAudio: ObservedAudioChunk[] = [];
+  const configured: AudioDecoderConfig[] = [];
+  const audioStop = new SubscriberAudioStop();
+  await withEncodedAudioChunk(createObservedEncodedAudioChunk(), async () => {
+    await withAudioDecoder(createObservedAudioDecoder(decodedAudio, configured), async () => {
+      const audioDecoder = new AudioDecoderWrapper(false, {
+        output: () => {},
+        error: () => {},
+      });
+      await audioDecoder.configureConfig(
+        buildLocmafAudioDecoderConfig(audioPlayback, audio.track, 48_000, 2),
+      );
+      await decodeLocmafAudioObject({
+        instance,
+        object: makeObject(1n, 0n, rawBoxesPayload),
+        receivedAtMs: 1_000,
+        flushed: false,
+        playback: audioPlayback,
+        decoder: audioDecoder,
+        timeline,
+        playout: null,
+        audioStop,
+        isCurrent: () => true,
+      });
+    });
+  });
+  assert.isEmpty(decodedAudio);
+  assert.equal(instance.audioChunksDecoded.value, 0);
+  assert.equal(instance.decodeErrors.value, 0);
 });
 
 test("decodeLocmafAudioObject: 保護された音声 sample を ClearKey で平文にして復号器へ渡す", async () => {

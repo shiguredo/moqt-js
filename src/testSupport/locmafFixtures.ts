@@ -16,6 +16,7 @@ import {
   encodeFullObject,
   encodeObject,
   type CmafTrackInfo,
+  type LocmafChunk,
 } from "../locmaf";
 import { MSF_VERSION } from "../msf";
 
@@ -43,6 +44,12 @@ export interface LocmafVideoFixture {
   readonly firstPayload: Uint8Array;
   /** 同じ Group の delta header Object */
   readonly secondPayload: Uint8Array;
+  /**
+   * 同じ Group の非キーフレームを運ぶ full header Object
+   *
+   * rawBoxes の後に続く full header が位置判定で欠落扱いにならないことを確認する。
+   */
+  readonly nonKeyFullPayload: Uint8Array;
   readonly firstSample: Uint8Array;
   readonly secondSample: Uint8Array;
 }
@@ -141,6 +148,17 @@ export function makeLocmafVideoFixture(): LocmafVideoFixture {
     { trackInfo, defaultDuration: LOCMAF_VIDEO_SAMPLE_DURATION },
   );
   const secondEncoded = encodeDeltaObject(secondChunk.chunk, firstEncoded.nextState, trackInfo);
+  const nonKeyFullChunk = buildLocmafChunkFromSample(
+    {
+      data: Uint8Array.of(0xcc, 0xdd),
+      type: "delta",
+      timestamp: 0,
+      duration: LOCMAF_VIDEO_SAMPLE_DURATION,
+    },
+    createLocmafSampleTimingState(),
+    { trackInfo, defaultDuration: LOCMAF_VIDEO_SAMPLE_DURATION },
+  );
+  const nonKeyFullEncoded = encodeFullObject(nonKeyFullChunk.chunk, new GroupState(), trackInfo);
   return {
     catalog,
     track,
@@ -148,6 +166,7 @@ export function makeLocmafVideoFixture(): LocmafVideoFixture {
     trackInfo,
     firstPayload: encodeObject(firstEncoded.object),
     secondPayload: encodeObject(secondEncoded.object),
+    nonKeyFullPayload: encodeObject(nonKeyFullEncoded.object),
     firstSample,
     secondSample,
   };
@@ -217,4 +236,42 @@ export function makeLocmafMediaFixtures(audioCodec: "opus" | "aac" = "opus"): {
     initDataList,
   };
   return { catalog, video, audio };
+}
+
+/**
+ * テスト用の rawBoxes Object の payload を作る
+ *
+ * LOCMAF の rawBoxes は ISO BMFF box の列を運び、sample を含む chunk をそのまま運ぶことも
+ * できる (draft-einarsson-moq-locmaf-02 §8.4 / §9 / §9.4)。ここでは高レベル API の
+ * 再生処理が rawBoxes から sample を抽出しないことを確認するため、1 つの free box だけを
+ * 持ち sample を含まない rawBoxes を使う。
+ */
+export function makeLocmafRawBoxesPayload(): Uint8Array {
+  return encodeObject({
+    kind: "rawBoxes",
+    rawBoxes: Uint8Array.of(0x00, 0x00, 0x00, 0x08, 0x66, 0x72, 0x65, 0x65),
+  });
+}
+
+/**
+ * テスト用のイベントのみの full header Object の payload を作る
+ *
+ * draft-einarsson-moq-locmaf-02 §14 の event-only chunk は `trunSampleCount` が 0 で
+ * sample を持たない。rawBoxes ではない通常の Object で再生非対応を通知しないことを
+ * 確認するために使う。
+ */
+export function makeLocmafEventOnlyPayload(trackInfo: CmafTrackInfo): Uint8Array {
+  const chunk: LocmafChunk = {
+    sampleCount: 0,
+    baseMediaDecodeTime: 0n,
+    sequenceNumber: 0,
+    sampleDescriptionIndex: 1,
+    sampleDurations: [],
+    sampleSizes: [],
+    sampleFlags: [],
+    compositionTimeOffsets: [],
+    genBoxes: [],
+    mdatPayload: new Uint8Array(0),
+  };
+  return encodeObject(encodeFullObject(chunk, new GroupState(), trackInfo).object);
 }
