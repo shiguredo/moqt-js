@@ -1040,6 +1040,56 @@ test("handleCatalogObject: CMSF フル catalog を保存して onCatalog に渡�
 });
 
 /**
+ * draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1:
+ * locmaf は loc 専用の (packaging, role) 必須表を適用しない。framerate のない video と
+ * lang のない audiodescription を、CMSF のカタログ検証と購読時の処理で受理し、
+ * 省略した項目が省略されたままになることを確認する。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("processCatalogPayload: locmaf は framerate と lang を省略したまま受理する", () => {
+  const catalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "video",
+        packaging: "locmaf",
+        isLive: true,
+        role: "video",
+        codec: "vp09.00.10.08",
+        bitrate: 1_000_000,
+        packagingMetadata: "version=0.4",
+        initRef: "init-video",
+      },
+      {
+        name: "audio-description",
+        packaging: "locmaf",
+        isLive: true,
+        role: "audiodescription",
+        codec: "opus",
+        bitrate: 64_000,
+        samplerate: 48_000,
+        channelConfig: "2",
+        packagingMetadata: "version=0.4",
+        initRef: "init-audio",
+      },
+    ],
+    initDataList: [
+      { id: "init-video", type: "inline", data: "AAAA" },
+      { id: "init-audio", type: "inline", data: "BBBB" },
+    ],
+  };
+
+  const result = processCatalogPayload(null, encodeCmsfCatalog(catalog));
+  assert.equal(result.kind, "full");
+  if (result.kind !== "full" || result.catalog === null) {
+    throw new Error("locmaf の CMSF catalog が受理されなかった");
+  }
+  assert.isTrue(isCmsfCatalog(result.catalog));
+  assert.isUndefined(result.catalog.tracks[0]?.framerate);
+  assert.isUndefined(result.catalog.tracks[1]?.lang);
+});
+
+/**
  * draft-ietf-moq-msf-02 §5.4.2 / §11.1.1:
  * fragment の `cat` は予約パラメータだが変数としても使える。`catalogAuthInfoForSetupToken`
  * が生成した `%cat%` を、`catalogVariablesFromFragment` の結果で authInfo と他のフィールドの

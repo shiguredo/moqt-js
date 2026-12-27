@@ -407,6 +407,18 @@ export type CatalogMessage = Catalog | CatalogDelta;
  */
 export interface ValidationContext {
   source: "root" | "publishTracks" | "add" | "clone";
+
+  /**
+   * 検証へ渡す packaging と、呼び出し側が保持している元の packaging の対応
+   *
+   * packaging を別の値に置き換えて共通検証へ渡す場合に元の値を渡す。置き換えない track では
+   * 同じ値でもよい。CMSF の `locmaf` を MSF の `loc` として共通検証へ渡すときに `"locmaf"`
+   * を渡す。`locmaf` では `loc` 専用の (packaging, role) 必須項目表を適用せず、`codec` の
+   * role 条件を video / audio / audiodescription / signlanguage の 4 種に広げる
+   * (draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1 / §5.2.19)。
+   * 仕様の節番号と要件は将来の版で変わり得る。
+   */
+  originalPackaging?: string;
 }
 
 // =============================================================================
