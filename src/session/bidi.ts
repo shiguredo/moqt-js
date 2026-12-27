@@ -1220,6 +1220,12 @@ export async function bidiReadPublishResponse(
     handleRequestError: (context, payload) => {
       const { session, requestId, pending } = context;
       const decoded = decodeRequestErrorPayload(payload);
+      // draft-ietf-moq-transport-23 §6.4.2.2:
+      // 送るものがなく今後の REQUEST_UPDATE への応答も不要なため、失敗した
+      // リクエストは送信方向を FIN で閉じる (SHOULD)。削除後に引くと writer を
+      // 取得できないため、requestStreams の削除より前に発行する。完了は待たず、
+      // 元の RequestError で要求を失敗させる。
+      void closeRequestStreamWriter(session, requestId);
       session.pendingPublish.delete(requestId);
       session.requestStreams.delete(requestId);
       pending.reject(buildRequestErrorFromDecoded(decoded));
@@ -1228,9 +1234,17 @@ export async function bidiReadPublishResponse(
       const { session, requestId, pending } = context;
       const decoded = decodeGoawayPayload(payload);
       session.goawayReceivedOnRequestStreams.add(requestId);
+      // draft-ietf-moq-transport-23 §6.4.2.2 / §9.2:
+      // 確立前 GOAWAY でも送信方向を FIN で閉じる (SHOULD)。完了は待たず、元の
+      // GOAWAY のエラーで要求を失敗させ、重複 GOAWAY の読み取りを続ける。
+      void closeRequestStreamWriter(session, requestId);
       session.pendingPublish.delete(requestId);
       session.requestStreams.delete(requestId);
-      pending.impl.goawayCallback?.(decoded.newSessionUri);
+      try {
+        pending.impl.goawayCallback?.(decoded.newSessionUri);
+      } catch {
+        // アプリのコールバック例外はプロトコル違反ではないため黙殺する
+      }
       pending.reject(new Error("request stream goaway"));
       // draft-ietf-moq-transport-23 §9.2:
       // 確立前 GOAWAY で reject した後も読み取りを継続し、同一ストリームの
@@ -1385,6 +1399,9 @@ export async function bidiReadSubscribeResponse(
     handleRequestError: (context, payload) => {
       const { session, requestId, pending } = context;
       const decoded = decodeRequestErrorPayload(payload);
+      // 失敗したリクエストは送信方向を FIN で閉じる (§6.4.2.2 の SHOULD。削除前に
+      // writer を引く)。
+      void closeRequestStreamWriter(session, requestId);
       session.pendingSubscribe.delete(requestId);
       session.requestStreams.delete(requestId);
       deleteFillFetchTarget(session, requestId);
@@ -1398,11 +1415,17 @@ export async function bidiReadSubscribeResponse(
       const { session, requestId, pending } = context;
       const decoded = decodeGoawayPayload(payload);
       session.goawayReceivedOnRequestStreams.add(requestId);
+      // 確立前 GOAWAY でも送信方向を FIN で閉じる (§9.2 の SHOULD)。完了は待たない。
+      void closeRequestStreamWriter(session, requestId);
       session.pendingSubscribe.delete(requestId);
       session.requestStreams.delete(requestId);
       deleteFillFetchTarget(session, requestId);
       clearPriorGapTrackingIfUnused(session, pending.impl.getFullTrackNameKey());
-      pending.impl.goawayCallback?.(decoded.newSessionUri);
+      try {
+        pending.impl.goawayCallback?.(decoded.newSessionUri);
+      } catch {
+        // アプリのコールバック例外はプロトコル違反ではないため黙殺する
+      }
       pending.reject(new Error("request stream goaway"));
       // draft-ietf-moq-transport-23 §9.2:
       // 確立前 GOAWAY で reject した後も読み取りを継続し、同一ストリームの
@@ -1598,6 +1621,9 @@ export async function bidiReadFetchResponse(
     handleRequestError: (context, payload) => {
       const { session, requestId, pending } = context;
       const decoded = decodeRequestErrorPayload(payload);
+      // 失敗したリクエストは送信方向を FIN で閉じる (§6.4.2.2 の SHOULD。削除前に
+      // writer を引く)。
+      void closeRequestStreamWriter(session, requestId);
       session.pendingFetch.delete(requestId);
       session.requestStreams.delete(requestId);
       fireFetcherReadyCallbacks(session, requestId);
@@ -1610,11 +1636,17 @@ export async function bidiReadFetchResponse(
       const { session, requestId, pending } = context;
       const decoded = decodeGoawayPayload(payload);
       session.goawayReceivedOnRequestStreams.add(requestId);
+      // 確立前 GOAWAY でも送信方向を FIN で閉じる (§9.2 の SHOULD)。完了は待たない。
+      void closeRequestStreamWriter(session, requestId);
       session.pendingFetch.delete(requestId);
       session.requestStreams.delete(requestId);
       fireFetcherReadyCallbacks(session, requestId);
       clearPriorGapTrackingIfUnused(session, pending.impl.getFullTrackNameKey());
-      pending.impl.goawayCallback?.(decoded.newSessionUri);
+      try {
+        pending.impl.goawayCallback?.(decoded.newSessionUri);
+      } catch {
+        // アプリのコールバック例外はプロトコル違反ではないため黙殺する
+      }
       pending.reject(new Error("request stream goaway"));
       // draft-ietf-moq-transport-23 §9.2:
       // 確立前 GOAWAY で reject した後も読み取りを継続し、同一ストリームの
