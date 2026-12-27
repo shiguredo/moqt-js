@@ -18,7 +18,13 @@ import {
   validateGroupAndObjectIdRange,
   validatePublisherPriority,
 } from "../dataStream";
-import { ClosedSubgroupError, DataStreamErrorCode, SessionError, SessionErrorCode } from "../error";
+import {
+  ClosedSubgroupError,
+  DataStreamErrorCode,
+  ProtocolViolationError,
+  SessionError,
+  SessionErrorCode,
+} from "../error";
 import { MessageType, PublishDoneStatusCode, ObjectStatus } from "../message";
 import { encodeVarint } from "../varint";
 import {
@@ -116,6 +122,7 @@ export function publishSendObject(
     // ここへは到達しないが、内部送信関数を直接呼ぶ経路の防御として記録する。
     const streamState = session.publisherStreams.get(publisher.getTrackAlias());
     recordQueuedObjectOmission(publisher, params, queuedOmissionSubgroup(params, streamState));
+    params.reservation?.release();
     return Promise.resolve();
   }
 
@@ -134,6 +141,7 @@ export function publishSendObject(
     validatePublisherPriority(params.priority ?? 128);
   } catch (error) {
     const rejection = error instanceof Error ? error : new Error(String(error));
+    params.reservation?.release();
     publisher.handleError(rejection);
     return Promise.reject(rejection);
   }
@@ -178,6 +186,14 @@ export function publishSendObject(
       publishSendObjectInternal(session, publisher, params, providedAtMs, releasePendingSend),
     )
     .catch((err: unknown) => {
+      params.reservation?.release();
+      // 書き込みに失敗した送信は成立していない。END_OF_TRACK / END_OF_GROUP の
+      // 購読内の記録も解除し、後続の送信を塞がない。commit 後の処理は例外を投げない
+      // ため、成功した送信の記録を解除することはない。共有履歴がない経路では
+      // 既存の挙動を変えないよう、予約がある場合だけ解除する。
+      if (params.reservation !== undefined) {
+        params.onOmitted?.();
+      }
       if (closedGroupRejected && pendingSubgroup !== undefined) {
         // 通知先が状態を参照する前に、拒否した送信の受付状態を片付ける。
         releasePendingSend();
@@ -192,6 +208,9 @@ export function publishSendObject(
       publisher.handleError(err instanceof Error ? err : new Error(String(err)));
     })
     .finally(() => {
+      // 成功で確定済みなら no-op。見送り・失敗・onOmitted を通らない早期終了でも
+      // この送信の予約だけを解除する。
+      params.reservation?.release();
       releasePendingSend();
       clearFinishedGroupSendState(session, publisher, trackAlias, pendingSubgroup);
     });
@@ -779,6 +798,9 @@ export async function publishSendObjectInternal(
   if (omitTimedOutObject(streamState, params)) return;
 
   // 状態を更新
+  // draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+  // WebTransport への Object 本体の書き込みに成功した時点で予約を確定する。
+  params.reservation?.commit();
   publisher.recordPublishedLocation(groupId, objectId);
   streamState.previousObjectId = objectId;
   publisher.recordWrittenSubgroupObject(
@@ -1538,6 +1560,10 @@ export async function publishCloseSubgroupStream(
 /**
  * datagram を送信する
  * draft-ietf-moq-transport-23 Section 11.2 (Datagrams)
+ *
+ * サイズと期限の検査を通った Datagram は、書き込みの前に共有の送信履歴へ予約する。
+ * 書き込みの成功で確定し、失敗で予約だけを解除する。終端ビット付きの Datagram 自身も
+ * 実 Object として扱う (§2.1.2 / §11.1.1 / §12.1 条件 10)。
  */
 export function publishSendDatagram(
   session: SessionInternal,
@@ -1630,10 +1656,29 @@ export function publishSendDatagram(
     return Promise.resolve();
   }
   const writer = publishGetDatagramWriter(session);
+  // draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 (条件 10):
+  // サイズと期限の検査を通った Datagram を、書き込みの前に共有履歴へ予約する。
+  // 終端ビット付きの Datagram 自身も実 Object として扱う。
+  const reservation = publisher.reserveDatagramSend(params);
+  if (reservation instanceof ProtocolViolationError) {
+    publisher.handleError(reservation);
+    throw reservation;
+  }
+  let written: Promise<void>;
+  try {
+    written = writer.write(datagram);
+  } catch (error) {
+    reservation?.release();
+    throw error;
+  }
   // 受理した Datagram で最大位置を更新する。失敗は error 通知し、未処理の reject は残さない。
-  const completed = writer.write(datagram).then(
-    () => publisher.recordPublishedLocation(groupId, objectId),
+  const completed = written.then(
+    () => {
+      reservation?.commit();
+      publisher.recordPublishedLocation(groupId, objectId);
+    },
     (err: unknown) => {
+      reservation?.release();
       if (session.sessionState !== "closed") {
         try {
           publisher.handleError(err instanceof Error ? err : new Error(String(err)));

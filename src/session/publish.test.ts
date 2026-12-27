@@ -7,7 +7,7 @@
 
 import { test, assert, expect } from "vite-plus/test";
 import { PublisherImpl, isErrorNotifiedByPublisher } from "../publisher";
-import { SessionError } from "../error";
+import { ProtocolViolationError, SessionError } from "../error";
 import { concatUint8Arrays } from "../testSupport/helpers";
 import {
   publishClosePublisherStream,
@@ -23,6 +23,7 @@ import {
   createTestWebTransport,
 } from "../testSupport/bidi";
 import { rememberClosedSubgroup } from "./closedSubgroups";
+import { createPublishedSendHistory } from "./publishedSendHistory";
 import { encodeObjectFields, decodeObjectDatagram, SubgroupHeaderType } from "../dataStream";
 import { ObjectStatus } from "../message";
 import { calculateObjectIdDelta } from "./params";
@@ -1352,4 +1353,287 @@ test("publishSendDatagram: paused では datagram writer を取得しない", ()
 
   // 送信経路に入っていれば datagramWriter が取得されるため、未取得を検証する
   assert.isUndefined(session.datagramWriter);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §11.2.1 / §12.1 (条件 10):
+ * 書き込みに成功した時点で、共有の送信履歴へ予約を確定する。
+ */
+test("publishSendDatagram: 書き込み成功で予約を確定する", async () => {
+  const { writable, chunks } = createRecordingWritable();
+  const session = createSessionWithDatagramApis({ writable });
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publishSendDatagram(session, publisher, {
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  assert.lengthOf(chunks, 1);
+  assert.equal(history.reservations.size, 0, "確定した予約を残さない");
+  assert.deepEqual(history.groups.get(5n), {
+    maxObjectId: 5n,
+    endOfGroupBitId: 5n,
+    endOfGroupStatusId: undefined,
+  });
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.2.1 / §12.1 (条件 10):
+ * 書き込みが失敗したら確定せず、その送信の予約だけを解除する。通知と Promise の
+ * 扱いは変えない。
+ */
+test("publishSendDatagram: 書き込み失敗で予約だけを解除し、通知と Promise は変えない", async () => {
+  const failure = new Error("Datagram の書き込みが失敗した");
+  const session = createSessionWithDatagramApis({
+    writable: new WritableStream<Uint8Array>({
+      write() {
+        throw failure;
+      },
+    }),
+  });
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n, (error) => {
+    errors.push(error);
+  });
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publishSendDatagram(session, publisher, {
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  assert.deepEqual(errors, [failure]);
+  assert.equal(history.reservations.size, 0, "失敗した送信の予約を残さない");
+  assert.equal(history.groups.size, 0, "失敗した送信を確定しない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+ * ヘッダーは書き込めても Object 本体の書き込みに失敗した場合は確定しない。
+ */
+test("publishSendObject: 本体の書き込みに失敗したら予約を確定しない", async () => {
+  const failure = new Error("Object 本体の書き込みが失敗した");
+  let writes = 0;
+  let failed = false;
+  const session = createSessionWithStreamFactory(async () => {
+    let streamWrites = 0;
+    return new WritableStream<Uint8Array>({
+      write() {
+        writes += 1;
+        streamWrites += 1;
+        // 最初のストリームの 2 回目 (本体) だけ失敗させる。再送用のストリームは成功する。
+        if (!failed && streamWrites >= 2) {
+          failed = true;
+          throw failure;
+        }
+      },
+    });
+  });
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n, (error) => {
+    errors.push(error);
+  });
+  publisher.onSendObject = (params) => publishSendObject(session, publisher, params);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publisher.sendObject({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  assert.deepEqual(errors, [failure]);
+  assert.equal(writes, 2, "ヘッダーは成功し本体の書き込みで失敗する");
+  assert.isNull(history.endOfTrackLocation, "失敗した送信を確定しない");
+  assert.equal(history.reservations.size, 0, "失敗した送信の予約を残さない");
+  // 失敗した END_OF_TRACK の記録は解除され、後続の Group へ送信できる。
+  await publisher.sendObject({ groupId: 6, objectId: 0, payload: new Uint8Array([1]) });
+  assert.deepEqual(errors, [failure], "後続の送信は成功し error 通知も増えない");
+  assert.equal(history.groups.get(6n)?.maxObjectId, 0n, "後続の送信は確定する");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §3.1.1 / §12.1 (条件 10):
+ * キュー待機中に paused へ変わって見送った送信も、予約だけを解除する。
+ */
+test("publishSendObject: キュー待機中に見送った送信の予約を解放する", async () => {
+  const { session, unidirectionalStreamCreated } = createSessionForPublish();
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n);
+  publisher.onSendObject = (params) => publishSendObject(session, publisher, params);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  // 同一トラックの先行送信をキューに残したままにする
+  let releaseFirst!: () => void;
+  const firstSend = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  session.publisherSendQueues.set(1n, firstSend);
+  const sendPromise = publisher.sendObject({
+    groupId: 5,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+  });
+  // キュー待機中に paused へ変える
+  publisher.setPaused(true);
+  releaseFirst();
+  await sendPromise;
+  // paused 中に実行されたためストリームは生成されない
+  assert.equal(unidirectionalStreamCreated(), 0);
+  assert.equal(history.reservations.size, 0, "見送った送信の予約を残さない");
+  assert.equal(history.groups.size, 0, "見送った送信を確定しない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+ * 共有履歴と矛盾する Datagram は、通知してから同期 throw し、書き込まない。
+ */
+test("publishSendDatagram: 共有履歴と矛盾する送信は通知して throw し、書き込まない", async () => {
+  const { writable, chunks } = createRecordingWritable();
+  const session = createSessionWithDatagramApis({ writable });
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n, (error) => {
+    errors.push(error);
+  });
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publishSendDatagram(session, publisher, {
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  let thrown: unknown = null;
+  try {
+    void publishSendDatagram(session, publisher, {
+      groupId: 5,
+      objectId: 6,
+      payload: new Uint8Array([2]),
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, ProtocolViolationError);
+  assert.deepEqual(errors, [thrown]);
+  assert.lengthOf(chunks, 1, "拒否した Datagram は書き込まない");
+  assert.equal(history.reservations.size, 0, "拒否した送信の予約を残さない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.2 / §11.2.1:
+ * サイズ超過で見送る Datagram は、書き込みの前に return するため予約しない。
+ */
+test("publishSendDatagram: サイズ超過で見送った Datagram は予約しない", async () => {
+  const { writable, chunks } = createRecordingWritable();
+  const session = createSessionWithDatagramApis({ writable });
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publishSendDatagram(session, publisher, {
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array(70_000),
+    endOfGroup: true,
+  });
+  assert.lengthOf(chunks, 0);
+  assert.equal(history.reservations.size, 0, "見送った送信の予約を残さない");
+  assert.equal(history.groups.size, 0, "見送った送信を確定しない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §3.1.1 / §12.1 (条件 10):
+ * paused で見送った Datagram は、送信経路に入らないため予約しない。
+ */
+test("publishSendDatagram: paused で見送った Datagram は予約しない", async () => {
+  const { writable, chunks } = createRecordingWritable();
+  const session = createSessionWithDatagramApis({ writable });
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  publisher.setPaused(true);
+  await publishSendDatagram(session, publisher, {
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  assert.lengthOf(chunks, 0);
+  assert.equal(history.reservations.size, 0, "見送った送信の予約を残さない");
+  assert.equal(history.groups.size, 0);
+  publisher.setPaused(false);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+ * Object の書き込みが失敗した場合も、予約だけを解除して確定しない。
+ */
+test("publishSendObject: 書き込み失敗で予約だけを解除する", async () => {
+  const failure = new Error("Object の書き込みが失敗した");
+  const session = createSessionWithStreamFactory(
+    async () =>
+      new WritableStream<Uint8Array>({
+        write() {
+          throw failure;
+        },
+      }),
+  );
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n, (error) => {
+    errors.push(error);
+  });
+  publisher.onSendObject = (params) => publishSendObject(session, publisher, params);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publisher.sendObject({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  assert.deepEqual(errors, [failure]);
+  assert.equal(history.reservations.size, 0, "失敗した送信の予約を残さない");
+  assert.isNull(history.endOfTrackLocation, "失敗した送信の終端境界を確定しない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * END_OF_GROUP ステータスのストリーム生成に失敗した場合、Group を閉じる記録を
+ * 解除して同じ Group へ再送できる。ストリーム登録前の失敗を使うのは、本体の
+ * 書き込み失敗では Group 自体が閉じてしまい、同じ Group への再送を比較できないため。
+ */
+test("publishSendObject: END_OF_GROUP のストリーム生成失敗後は同じ Group へ再送できる", async () => {
+  const failure = new Error("ストリーム生成が失敗した");
+  let created = 0;
+  const session = createSessionWithStreamFactory(async () => {
+    created += 1;
+    if (created === 1) throw failure;
+    return new WritableStream<Uint8Array>();
+  });
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["test"], "track", 0n, 1n, (error) => {
+    errors.push(error);
+  });
+  publisher.onSendObject = (params) => publishSendObject(session, publisher, params);
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  await publisher.sendObject({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  assert.deepEqual(errors, [failure]);
+  assert.equal(history.reservations.size, 0, "失敗した送信の予約を残さない");
+  assert.isUndefined(
+    history.groups.get(5n)?.endOfGroupStatusId,
+    "失敗した END_OF_GROUP を確定しない",
+  );
+  // END_OF_GROUP の購読内の記録が解除されているため、同じ Group の ID 6 を送れる。
+  await publisher.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([1]) });
+  assert.equal(created, 2, "再送で新しいストリームを生成する");
+  assert.equal(history.groups.get(5n)?.maxObjectId, 6n, "再送した Object を確定する");
+  assert.deepEqual(errors, [failure], "再送は成功し error 通知も増えない");
 });

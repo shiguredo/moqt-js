@@ -14,6 +14,8 @@
  */
 
 import { clearReceivedObjectHistory } from "./receivedObjectHistory";
+import { disposePublishedSendHistory } from "./publishedSendHistory";
+import type { FullTrackNameKey } from "../fullTrackName";
 import type { ControlStreamReader } from "../controlStream";
 import { SessionError, SessionErrorCode } from "../error";
 import {
@@ -33,7 +35,11 @@ import { deleteSubscriber, fireFetcherReadyCallbacks } from "./bidi";
 import type { SubscriberImpl } from "../subscriber";
 import type { EndOfGroupTracking } from "./endOfGroupTracking";
 import type { ClosedSubgroupTracking } from "./closedSubgroups";
-import type { IncomingTracksSubscriptionState, SessionInternal } from "./types";
+import type {
+  IncomingTracksSubscriptionState,
+  PublishedTrackState,
+  SessionInternal,
+} from "./types";
 import type { ConnectCallbacks, SessionState } from "./publicTypes";
 import type { AuthTokenCache, PendingAuthTokenRequests } from "./authTokenCache";
 import type { PendingSubgroupBuffer } from "../pendingSubgroupBuffer";
@@ -121,7 +127,7 @@ export interface SessionLifecycleInternal {
    * セッション終了時は購読状態も Track とともに破棄する。writer は transport の
    * 終了で閉じるため、ここでは Map を clear するだけにする。
    */
-  readonly publishedTracks: Map<unknown, unknown>;
+  readonly publishedTracks: Map<FullTrackNameKey, PublishedTrackState>;
   /**
    * 受信 SUBSCRIBE_TRACKS の受理状態
    *
@@ -312,6 +318,13 @@ export function sessionFinishTermination(session: SessionLifecycleInternal, reas
   for (const pending of session.publisherPendingCloses.values()) pending.cancel();
   session.publisherPendingCloses.clear();
   sessionRejectPendingRequests(session, reason);
+  // draft-ietf-moq-transport-23 §11.1.1 / §11.2.1:
+  // セッション終了時は公開済み Track の共有送信履歴も解放する。ピア起点の終了や
+  // 読み取り側で先に終了を検出した経路でも呼ばれるため、遅れて完了した書き込みで
+  // 履歴を復活させない。
+  for (const track of session.publishedTracks.values()) {
+    disposePublishedSendHistory(track.sharedSendHistory);
+  }
   // ピア起点の終了や読み取り側で先に終了を検出した場合も、先着データを解放する。
   for (const requestId of session.fetcherReadyCallbacks.keys()) {
     fireFetcherReadyCallbacks(session, requestId);

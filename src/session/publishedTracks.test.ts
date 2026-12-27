@@ -14,6 +14,8 @@
 import { test, assert } from "vite-plus/test";
 import { SessionImpl, type ConnectCallbacks } from "../session";
 import { ObjectStatus } from "../message";
+import { ProtocolViolationError } from "../error";
+import { reservePublishedSend } from "./publishedSendHistory";
 import { ControlStreamReader, ControlStreamWriter } from "../controlStream";
 import { MessageParameterType, MessageType, PublishDoneStatusCode } from "../message/types";
 import { decodePublishPayload } from "../message/publish";
@@ -94,10 +96,12 @@ function createPublishedTracksTestContext(
   unidirectionalStream?: (
     record: SubgroupStreamRecord,
   ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>,
+  datagramWritable?: WritableStream<Uint8Array>,
 ): PublishedTracksTestContext {
-  const testTransport = createTestWebTransport(
-    unidirectionalStream === undefined ? {} : { unidirectionalStream },
-  );
+  const testTransport = createTestWebTransport({
+    ...(unidirectionalStream === undefined ? {} : { unidirectionalStream }),
+    ...(datagramWritable === undefined ? {} : { datagramWritable }),
+  });
   const impl = new SessionImpl(testTransport.transport, callbacks);
   impl.controlWriter = new ControlStreamWriter();
   return {
@@ -4194,4 +4198,669 @@ test("publishedTracks: 結果 PUBLISH の双方向ストリームを確保でき
     0,
     "PUBLISH_SKIPPED を送った Track には PUBLISH を送らない",
   );
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 (条件 10):
+ * Datagram の END_OF_GROUP ビットで宣言した終端と、同じ Track の別購読が送る
+ * より大きい ID の Object が矛盾する場合、送信を通知付きで拒否する。
+ */
+test("publishedTracks: Datagram の終端ビットを超える Object を別購読で送らない", async () => {
+  const context = createPublishedTracksTestContext();
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  // Datagram の終端ビット ID 5 を送る。両購読への書き込みが成功して確定する。
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 2,
+    "2 つの購読へ終端ビットの Datagram が届く",
+  );
+  // 同じ Group の ID 6 の Object は、別購読から送っても拒否される。
+  let rejected: unknown = null;
+  try {
+    await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected]);
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 0, "拒否した Object は書き込まない");
+  // 終端より小さい ID 4 は送信できる。
+  await second.sendObject({ groupId: 5, objectId: 4, payload: new Uint8Array([3]) });
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2, "ID 4 は 2 つの購読へ送る");
+  // 別 Group の ID 6 は送信できる。
+  await second.sendObject({ groupId: 6, objectId: 6, payload: new Uint8Array([4]) });
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 4, "別 Group は 2 つの購読へ送る");
+  // Datagram の ID 6 も同期 throw で拒否する。
+  let datagramThrown: unknown = null;
+  try {
+    void second.sendDatagram({ groupId: 5, objectId: 6, payload: new Uint8Array([5]) });
+  } catch (error) {
+    datagramThrown = error;
+  }
+  assert.instanceOf(datagramThrown, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected, datagramThrown]);
+  assert.lengthOf(context.testTransport.datagramChunks, 2, "拒否した Datagram は書き込まない");
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 (条件 10):
+ * 既知の実 Object より小さい ID での終端ビットの宣言は、別の購読が先に送った
+ * Object と矛盾するため拒否する。
+ */
+test("publishedTracks: 既知の Object より小さい ID の終端ビットを拒否する", async () => {
+  const context = createPublishedTracksTestContext();
+  const firstErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => firstErrors.push(error),
+  });
+  const second = await publishTestTrack(context, ["ns"], "alpha");
+  // 通常 Object ID 6 を先に送る。
+  await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([1]) });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Object 6 を受け取る",
+  );
+  // 既知の実 Object 6 より小さい ID 5 の終端ビットは拒否する。
+  let thrown: unknown = null;
+  try {
+    void first.sendDatagram({
+      groupId: 5,
+      objectId: 5,
+      payload: new Uint8Array([2]),
+      endOfGroup: true,
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, ProtocolViolationError);
+  assert.deepEqual(firstErrors, [thrown]);
+  assert.lengthOf(context.testTransport.datagramChunks, 0, "拒否した Datagram は書き込まない");
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §2.1.2 / §12.1 (条件 10):
+ * END_OF_GROUP ステータスが宣言した範囲にある終端ビットは、後から送っても拒否する。
+ * 2 つ目の購読は paused で END_OF_GROUP ステータスの配送を見送らせ、既存の
+ * guard ではなく共有履歴の検査で拒否されることを確認する。
+ */
+test("publishedTracks: END_OF_GROUP ステータスの範囲内の終端ビットを後から拒否する", async () => {
+  const context = createPublishedTracksTestContext();
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  second.setPaused(false);
+  let thrown: unknown = null;
+  try {
+    void second.sendDatagram({
+      groupId: 5,
+      objectId: 5,
+      payload: new Uint8Array([1]),
+      endOfGroup: true,
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [thrown]);
+  assert.lengthOf(context.testTransport.datagramChunks, 0, "拒否した Datagram は書き込まない");
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §2.1.2 / §12.1 (条件 10):
+ * 先に終端ビットを確定した後は、END_OF_GROUP ステータスの範囲と矛盾するため
+ * ステータスを拒否する。fan-out 先の購読にも同じ違反として通知される。
+ */
+test("publishedTracks: 終端ビットの範囲内の END_OF_GROUP ステータスを後から拒否する", async () => {
+  const context = createPublishedTracksTestContext();
+  const firstErrors: Error[] = [];
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => firstErrors.push(error),
+  });
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 2,
+    "2 つの購読へ終端ビットの Datagram が届く",
+  );
+  let rejected: unknown = null;
+  try {
+    await second.sendObject({
+      groupId: 5,
+      objectId: 5,
+      payload: new Uint8Array(0),
+      status: ObjectStatus.END_OF_GROUP,
+    });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected]);
+  assert.lengthOf(firstErrors, 1, "fan-out 先の購読にも同じ違反を通知する");
+  assert.instanceOf(firstErrors[0], ProtocolViolationError);
+  assert.lengthOf(
+    context.testTransport.unidirectionalStreams,
+    0,
+    "拒否したステータスは書き込まない",
+  );
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.2.1 / §12.1 (条件 10):
+ * 全購読が paused で終端ビットを見送った場合、書き込みは起きず予約も残さない。
+ */
+test("publishedTracks: 全購読で終端ビットを見送った場合は制約を残さない", async () => {
+  const context = createPublishedTracksTestContext();
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha");
+  first.setPaused(true);
+  second.setPaused(true);
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  assert.lengthOf(context.testTransport.datagramChunks, 0, "paused の購読へは書き込まない");
+  first.setPaused(false);
+  second.setPaused(false);
+  // 見送った終端ビットの制約は残っておらず、同じ Group の ID 6 を送れる。
+  await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2, "ID 6 を 2 つの購読へ送る");
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 終端ビットを送った購読が終了しても、Track の共有履歴は残る。
+ */
+test("publishedTracks: 終端ビットの購読が終了しても別購読で矛盾を検出する", async () => {
+  const context = createPublishedTracksTestContext();
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 2,
+    "2 つの購読へ終端ビットの Datagram が届く",
+  );
+  // 1 つ目の購読を終了しても、Track の共有履歴は残る。
+  await first.done();
+  let rejected: unknown = null;
+  try {
+    await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected]);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 送信履歴は同じ Full Track Name の購読で共有し、別の Track とは共有しない。
+ */
+test("publishedTracks: 別の Track は終端ビットの履歴を共有しない", async () => {
+  const context = createPublishedTracksTestContext();
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const other = await publishTestTrack(context, ["ns"], "beta");
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 1,
+    "alpha の終端ビットが届く",
+  );
+  // 別 Track の同じ Group / ID は拒否されない。
+  await other.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 1, "別 Track の ID 6 を送る");
+  await first.done();
+  await other.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 最後の購読が終了して Track が閉じると共有履歴も解放され、同じ Full Track Name を
+ * 再 publish したときは新しい履歴になる。
+ */
+test("publishedTracks: Track の終了後は再 publish した Track で新しい履歴を使う", async () => {
+  const context = createPublishedTracksTestContext();
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 1,
+    "終端ビットの Datagram が届く",
+  );
+  // 最後の購読を終了すると Track が閉じられ、共有履歴も解放される。
+  await first.done();
+  assert.equal(context.session.publishedTracks.size, 0, "Track の registry から削除される");
+  // 同じ Full Track Name を再 publish する。新しい Track の履歴は空である。
+  const second = await publishTestTrack(context, ["ns"], "alpha");
+  await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  assert.lengthOf(
+    context.testTransport.unidirectionalStreams,
+    1,
+    "再 publish した Track の ID 6 を送る",
+  );
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §3.6 / §11.1.1 / §12.1 (条件 10):
+ * SUBSCRIBE_TRACKS 由来の購読も同じ Track の送信履歴を共有する。
+ */
+test("publishedTracks: SUBSCRIBE_TRACKS 由来の購読も終端ビットの矛盾を検出する", async () => {
+  const context = createPublishedTracksTestContext();
+  const application = await publishTestTrack(context, ["ns"], "alpha");
+  const incoming = createIncomingTracksSubscription(context, 11n, ["ns"]);
+  const [stream] = await acceptSubscribeTracks(context, incoming.state, 1);
+  if (stream === undefined) throw new Error("結果 PUBLISH が見つからない");
+  const derived = await establishResultPublish(context, stream);
+  await waitForCondition(
+    () =>
+      context.session.publishedTracks
+        .get(fullTrackNameKey(["ns"], "alpha"))
+        ?.subscriptions.has(derived) === true,
+    "派生購読が Track に追加される",
+  );
+  await application.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 2,
+    "アプリと派生購読へ終端ビットの Datagram が届く",
+  );
+  // 派生購読から同じ Group の ID 6 を送ると拒否される。
+  let rejected: unknown = null;
+  try {
+    await derived.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  await application.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.2.1 / §12.1 (条件 10):
+ * 全購読で終端ビットの書き込みが失敗した場合、送信は確定せず予約も残さない。
+ */
+test("publishedTracks: 全購読で終端ビットの書き込みが失敗した場合は制約を残さない", async () => {
+  const failure = new Error("Datagram の書き込みが失敗した");
+  const datagramWritable = new WritableStream<Uint8Array>({
+    write() {
+      throw failure;
+    },
+  });
+  const context = createPublishedTracksTestContext({}, undefined, datagramWritable);
+  const errors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => errors.push(error),
+  });
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => errors.push(error),
+  });
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  assert.deepEqual(errors, [failure, failure], "2 つの購読で書き込み失敗を通知する");
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) throw new Error("Track が見つからない");
+  assert.equal(track.sharedSendHistory.reservations.size, 0, "失敗した送信の予約を残さない");
+  assert.equal(track.sharedSendHistory.groups.size, 0, "失敗した送信を確定しない");
+  // 終端ビットは確定していないため、同じ Group の ID 6 を送信できる。
+  await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2, "ID 6 を 2 つの購読へ送る");
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+ * 書き込みが終わる前の未確定の予約とも矛盾を検査し、先の送信を待たない
+ * 呼び出しを拒否する。
+ */
+test("publishedTracks: 書き込みが終わる前の終端ビットの予約と矛盾する送信を拒否する", async () => {
+  let releaseWrite!: () => void;
+  const writeGate = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  let heldWrites = 0;
+  const datagramWritable = new WritableStream<Uint8Array>({
+    async write() {
+      heldWrites += 1;
+      if (heldWrites <= 2) await writeGate;
+    },
+  });
+  const context = createPublishedTracksTestContext({}, undefined, datagramWritable);
+  const firstErrors: Error[] = [];
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => firstErrors.push(error),
+  });
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  // 書き込みを止めたまま、終端ビットの Datagram を送る。
+  const pending = first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  // 書き込みが終わる前 (確定前) でも、予約と矛盾する送信を拒否する。
+  let rejected: unknown = null;
+  try {
+    await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected]);
+  assert.lengthOf(firstErrors, 1, "fan-out 先の購読にも同じ違反を通知する");
+  releaseWrite();
+  await pending;
+  // 確定後も同じ Group の ID 6 は拒否される。
+  let confirmedRejected: unknown = null;
+  try {
+    await second.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    confirmedRejected = error;
+  }
+  assert.instanceOf(confirmedRejected, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected, confirmedRejected]);
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * ピア起点のセッション終了でも共有履歴を解放し、遅れて完了した書き込みで
+ * 履歴を復活させない。
+ */
+test("publishedTracks: ピア起点のセッション終了で共有履歴を解放し、遅れた確定で復活させない", async () => {
+  const context = createPublishedTracksTestContext();
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 1,
+    "終端ビットの Datagram が届く",
+  );
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) throw new Error("Track が見つからない");
+  // 別 Group の未確定の予約を作っておき、セッション終了後に確定しても履歴を復活させない。
+  const pending = reservePublishedSend(track.sharedSendHistory, "object", 6n, 0n);
+  if (!pending.ok) throw new Error(`予約が拒否された: ${pending.detail}`);
+  // transport.closed の解決 (ピア起点の終了) で共通後始末が走る。
+  context.testTransport.resolveClosed();
+  await waitForCondition(
+    () => track.sharedSendHistory.disposed,
+    "セッション終了で共有履歴が解放される",
+  );
+  pending.reservation.commit();
+  assert.equal(track.sharedSendHistory.groups.size, 0, "遅れた確定で履歴を復活させない");
+  assert.equal(track.sharedSendHistory.reservations.size, 0);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 公開 Track の終了で共有履歴を解放し、遅れて完了した書き込みで復活させない。
+ */
+test("publishedTracks: Track の終了で共有履歴を解放し、遅れた確定で復活させない", async () => {
+  const context = createPublishedTracksTestContext();
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 1,
+    "終端ビットの Datagram が届く",
+  );
+  // 終端ビットより後ろの Location に END_OF_TRACK を送り、Track 全体の終端境界も
+  // 確定させる。
+  await first.sendObject({
+    groupId: 5,
+    objectId: 6,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) throw new Error("Track が見つからない");
+  assert.deepEqual(track.sharedSendHistory.endOfTrackLocation, { group: 5n, object: 6n });
+  // 未確定の予約を作っておき、Track 終了後の確定で履歴を復活させない。
+  const pending = reservePublishedSend(track.sharedSendHistory, "object", 4n, 0n);
+  if (!pending.ok) throw new Error(`予約が拒否された: ${pending.detail}`);
+  // 最後の購読を終了すると Track が閉じられ、共有履歴が解放される。
+  await first.done();
+  assert.isTrue(track.sharedSendHistory.disposed, "Track 終了で共有履歴を解放する");
+  assert.equal(track.sharedSendHistory.groups.size, 0);
+  assert.equal(track.sharedSendHistory.reservations.size, 0);
+  assert.isNull(track.sharedSendHistory.endOfTrackLocation);
+  pending.reservation.commit();
+  assert.equal(track.sharedSendHistory.groups.size, 0, "遅れた確定で履歴を復活させない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 (条件 10):
+ * 同じ購読で宣言した終端ビットの後に、同じ Group のより大きい ID の Object と
+ * Datagram を送れないことを確認する。
+ */
+test("publishedTracks: 単一購読でも自分の終端ビットを超える Object を送れない", async () => {
+  const context = createPublishedTracksTestContext();
+  const errors: Error[] = [];
+  const publisher = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => errors.push(error),
+  });
+  await publisher.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 1,
+    "終端ビットの Datagram が届く",
+  );
+  let rejected: unknown = null;
+  try {
+    await publisher.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  let datagramThrown: unknown = null;
+  try {
+    void publisher.sendDatagram({ groupId: 5, objectId: 6, payload: new Uint8Array([3]) });
+  } catch (error) {
+    datagramThrown = error;
+  }
+  assert.instanceOf(datagramThrown, ProtocolViolationError);
+  assert.deepEqual(errors, [rejected, datagramThrown]);
+  assert.lengthOf(context.testTransport.datagramChunks, 1, "拒否した Datagram は書き込まない");
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 0, "拒否した Object は書き込まない");
+  await publisher.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+ * 通常 Datagram を先に送った後は、既知の実 Object より小さい ID の終端ビットを
+ * 同じ購読から宣言できないことを確認する。
+ */
+test("publishedTracks: 単一購読でも通常 Datagram の後に小さい ID の終端ビットを拒否する", async () => {
+  const context = createPublishedTracksTestContext();
+  const errors: Error[] = [];
+  const publisher = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => errors.push(error),
+  });
+  await publisher.sendDatagram({ groupId: 5, objectId: 6, payload: new Uint8Array([1]) });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 1,
+    "通常 Datagram が届く",
+  );
+  let thrown: unknown = null;
+  try {
+    void publisher.sendDatagram({
+      groupId: 5,
+      objectId: 5,
+      payload: new Uint8Array([2]),
+      endOfGroup: true,
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, ProtocolViolationError);
+  assert.deepEqual(errors, [thrown]);
+  assert.lengthOf(context.testTransport.datagramChunks, 1, "拒否した Datagram は書き込まない");
+  await publisher.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §2.1.2 / §12.1 (条件 10):
+ * END_OF_TRACK ステータスが宣言した Location 以上にある終端ビットは、後から
+ * 送っても拒否する。
+ */
+test("publishedTracks: END_OF_TRACK ステータスの範囲内の終端ビットを後から拒否する", async () => {
+  const context = createPublishedTracksTestContext();
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  second.setPaused(false);
+  let thrown: unknown = null;
+  try {
+    void second.sendDatagram({
+      groupId: 5,
+      objectId: 5,
+      payload: new Uint8Array([1]),
+      endOfGroup: true,
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [thrown]);
+  assert.lengthOf(context.testTransport.datagramChunks, 0, "拒否した Datagram は書き込まない");
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §2.1.2 / §12.1 (条件 10):
+ * 先に終端ビットを確定した後は、END_OF_TRACK ステータスの Location と矛盾するため、
+ * END_OF_TRACK ステータスを拒否する。
+ */
+test("publishedTracks: 終端ビットの Location 以前の END_OF_TRACK ステータスを後から拒否する", async () => {
+  const context = createPublishedTracksTestContext();
+  const firstErrors: Error[] = [];
+  const secondErrors: Error[] = [];
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => firstErrors.push(error),
+  });
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, {
+    error: (error) => secondErrors.push(error),
+  });
+  await first.sendDatagram({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  await waitForCondition(
+    () => context.testTransport.datagramChunks.length === 2,
+    "2 つの購読へ終端ビットの Datagram が届く",
+  );
+  let rejected: unknown = null;
+  try {
+    await second.sendObject({
+      groupId: 5,
+      objectId: 5,
+      payload: new Uint8Array(0),
+      status: ObjectStatus.END_OF_TRACK,
+    });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(secondErrors, [rejected]);
+  assert.lengthOf(firstErrors, 1, "fan-out 先の購読にも同じ違反を通知する");
+  assert.instanceOf(firstErrors[0], ProtocolViolationError);
+  assert.lengthOf(
+    context.testTransport.unidirectionalStreams,
+    0,
+    "拒否したステータスは書き込まない",
+  );
+  await first.done();
+  await second.done();
 });

@@ -32,6 +32,12 @@ import {
   validatePublisherPriority,
 } from "./dataStream/moqtObject";
 import { ClosedGroupIds } from "./session/closedSubgroups";
+import {
+  type PublishedSendHistory,
+  type PublishedSendKind,
+  type PublishedSendReservation,
+  reservePublishedSend,
+} from "./session/publishedSendHistory";
 
 /**
  * publisher 層が error コールバックで通知した error の印
@@ -366,8 +372,14 @@ export type SendObjectParamsInternal = SendObjectParams & {
   sendFilterRevision?: number;
   /** §5.2: 送信キューに入れる前にアプリから Object を受け取った時刻。 */
   providedAtMs?: number;
-  /** キュー投入後に見送った終端 Object の予約を取り消す。 */
+  /** 見送りや失敗時に、終端 Object の購読内の記録を取り消す。 */
   onOmitted?: () => void;
+  /**
+   * Internal: 共有の送信履歴に対する予約
+   *
+   * 書き込み成功時に確定し、見送りや失敗で解除する。共有履歴がない場合は省略する。
+   */
+  reservation?: PublishedSendReservation;
 };
 
 /**
@@ -442,11 +454,20 @@ export interface Publisher {
    * その他の送信失敗 (書き込み失敗等) は error 通知のみで返値は resolve する。
    * 範囲外・非整数の priority も fail-fast で error 通知 + 返値の reject になる。
    * status / payload の組み合わせ違反と END_OF_TRACK 送信後の呼び出しも
-   * fail-fast で error 通知 + 返値の reject になる
-   * (組み合わせ規則は draft-ietf-moq-transport-23 §11.1.1 / §11.1.2、
-   * END_OF_TRACK 後は §11.1.2 の EOT 定義による解釈)。
+   * fail-fast で error 通知 + 返値の reject になる。非 NORMAL の status では payload に
+   * 加えて properties と delivery timeout の properties も拒否する
+   * (組み合わせ規則は draft-ietf-moq-transport-23 §11.1.1 / §11.1.2、END_OF_TRACK 後は
+   * §11.1.1 の EOT 定義による解釈)。
    * END_OF_GROUP を送信済みの Group への後続送信も同じ扱いになる
-   * (§11.1.2 の END_OF_GROUP の定義による解釈)。
+   * (§11.1.1 の END_OF_GROUP の定義による解釈)。
+   * 同じ Track の共有履歴と矛盾する送信も fail-fast で error 通知 + 返値の reject になる
+   * (draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 条件 10)。
+   * END_OF_GROUP ビットが宣言した終端を超える実 Object、既知の実 Object より小さい ID での
+   * 終端ビットの宣言、END_OF_GROUP / END_OF_TRACK ステータスと終端ビット付き Datagram の
+   * 矛盾が対象で、同じ Track の全購読の先行送信と未確定の書き込みも照合する。確定履歴は
+   * Track ごとに初回確定順で直近 1024 Group を保持し、破棄された Group の確定履歴に
+   * 依存する矛盾は検出できない (END_OF_TRACK の終端境界は Group の上限と関係なく保持する)。
+   * 1024 は仕様値ではなく本実装の上限である。非存在を保証する責任はアプリケーションに残る。
    *
    * 返値が reject する経路は必ず error 通知を伴う (1 件の失敗につき通知は 1 回)。
    * reject を受けた呼び出し側は通知し直さなくてよい。
@@ -491,7 +512,17 @@ export interface Publisher {
    * (セッションは閉じない)。Publisher が終了処理中または closed の場合は検証の前に同期 throw する。
    * 範囲外・非整数の priority も error 通知 + throw になる。
    * END_OF_TRACK / END_OF_GROUP 送信後の呼び出しも error 通知 + throw になる
-   * (§11.1.2 の EOT / END_OF_GROUP の定義による解釈)。
+   * (§11.1.1 の EOT / END_OF_GROUP の定義による解釈)。
+   * 同じ Track の共有履歴と矛盾する送信も error 通知 + throw になる
+   * (draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 条件 10)。
+   * endOfGroup ビット付きの Datagram は実 Object として記録し、終端を超える Object、
+   * 既知の実 Object より小さい ID での終端宣言、END_OF_GROUP / END_OF_TRACK ステータスとの
+   * 矛盾を拒否する。endOfGroup ビットなしの Datagram は同じ Group の END_OF_GROUP ビットとの
+   * 矛盾だけを検査する (ステータスとの矛盾は対象外)。同じ Track の全購読の先行送信と
+   * 未確定の書き込みも照合する。確定履歴は
+   * Track ごとに初回確定順で直近 1024 Group を保持し、破棄された Group の確定履歴に
+   * 依存する矛盾は検出できない (END_OF_TRACK の終端境界は Group の上限と関係なく保持する)。
+   * 1024 は仕様値ではなく本実装の上限である。非存在を保証する責任はアプリケーションに残る。
    * 購読の Location Filter の範囲外 Datagram は送信せず、何もせず return する
    * (draft-ietf-moq-transport-23 §3.3.1)。購読の Range Filters (§3.3.2) を
    * 通過しない Datagram も送信しない (§3.3.3)。Datagram は Subgroup を持たない
@@ -651,9 +682,14 @@ export class PublisherImpl implements Publisher {
   // (Group の終端を宣言済みのため)。購読終了で null に戻す。
   // 公開 API の groupId は number (安全整数) のため number で保持する。
   private endOfGroupSentGroupId: number | null = null;
+  // END_OF_GROUP 記録の世代。古い送信の解除が、後から受理した記録を消さないために使う。
+  private endOfGroupSentGeneration = 0;
 
   // registry に属する Publisher は同じ Track の状態を共有する。
   private largestLocationState: SharedLargestLocation = { largest: null };
+  // draft-ietf-moq-transport-23 §11.1.1 / §11.2.1 / §2.1.2:
+  // 同じ Track の全購読で共有する送信履歴。registry 未登録の Publisher は null。
+  private sharedSendHistory: PublishedSendHistory | null = null;
 
   // draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §3.4 (Fill Semantics):
   // REQUEST_UPDATE で受信した購読の Location Filter を、受理時点の
@@ -883,6 +919,65 @@ export class PublisherImpl implements Publisher {
   /** 購読の確立前に、公開 Track の Largest Object を参照する。 */
   setSharedLargestLocation(state: SharedLargestLocation): void {
     this.largestLocationState = state;
+  }
+
+  /**
+   * Internal: Track 共通の送信履歴を設定する (セッションからのみ呼ぶ)
+   *
+   * draft-ietf-moq-transport-23 §11.1.1 / §11.2.1 / §2.1.2 / §12.1 (条件 10):
+   * 同じ Full Track Name の全 PUBLISH subscription は、END_OF_GROUP ビットと
+   * END_OF_GROUP / END_OF_TRACK ステータスが宣言する非存在の範囲と、実際に送った
+   * Object が矛盾しないよう、1 つの送信履歴を共有する。
+   */
+  setSharedSendHistory(state: PublishedSendHistory): void {
+    this.sharedSendHistory = state;
+  }
+
+  /**
+   * Internal: Object / ステータスの送信を予約する (sendObjectToSubscription からのみ呼ぶ)
+   *
+   * 共有履歴がない (registry 未登録の) Publisher は予約しない (undefined)。矛盾する
+   * 場合は ProtocolViolationError を返す。通知は呼び出し側で行う。
+   */
+  private reserveObjectSend(
+    params: SendObjectParams,
+  ): PublishedSendReservation | ProtocolViolationError | undefined {
+    if (this.sharedSendHistory === null) return undefined;
+    const status = params.status ?? ObjectStatus.NORMAL;
+    const kind: PublishedSendKind =
+      status === ObjectStatus.END_OF_TRACK
+        ? "endOfTrackStatus"
+        : status === ObjectStatus.END_OF_GROUP
+          ? "endOfGroupStatus"
+          : "object";
+    const result = reservePublishedSend(
+      this.sharedSendHistory,
+      kind,
+      BigInt(params.groupId),
+      BigInt(params.objectId),
+    );
+    return result.ok ? result.reservation : new ProtocolViolationError(result.detail);
+  }
+
+  /**
+   * Internal: Datagram の送信を予約する (publishSendDatagram からのみ呼ぶ)
+   *
+   * 終端ビット付きの Datagram 自身も実 Object として扱う。共有履歴がない
+   * (registry 未登録の) Publisher は予約しない (undefined)。矛盾する場合は
+   * ProtocolViolationError を返す。通知は呼び出し側で行う。
+   */
+  reserveDatagramSend(
+    params: SendDatagramParams,
+  ): PublishedSendReservation | ProtocolViolationError | undefined {
+    if (this.sharedSendHistory === null) return undefined;
+    const result = reservePublishedSend(
+      this.sharedSendHistory,
+      "object",
+      BigInt(params.groupId),
+      BigInt(params.objectId),
+      params.endOfGroup ?? false,
+    );
+    return result.ok ? result.reservation : new ProtocolViolationError(result.detail);
   }
 
   /**
@@ -1863,8 +1958,12 @@ export class PublisherImpl implements Publisher {
    *
    * 事前検証 (guard / status) の違反は自分で error 通知してから返値の reject になる。
    * guard 違反は END_OF_TRACK 送信後と END_OF_GROUP 送信済み Group への送信である
-   * (組み合わせ規則は draft-ietf-moq-transport-23 §11.1.1 / §11.1.2、
-   * END_OF_TRACK 後と END_OF_GROUP 済み Group は §11.1.2 の各定義による解釈)。
+   * (組み合わせ規則は draft-ietf-moq-transport-23 §11.1.1 / §11.1.2、END_OF_TRACK 後と
+   * END_OF_GROUP 済み Group は §11.1.1 の各定義による解釈)。
+   * 同じ Track の全購読で END_OF_GROUP ビットが宣言した終端を超える実 Object や、
+   * 既知の実 Object より小さい ID での終端ビット宣言、END_OF_GROUP / END_OF_TRACK
+   * ステータスと終端ビット付き Datagram の矛盾も通知してから reject する
+   * (§2.1.2 / §11.1.1 / §11.2.1 / §12.1 条件 10)。
    * 委譲先 (onSendObject) の ID / priority 検証も自分で error 通知してから reject する。
    * どちらの経路も reject は必ず通知を伴うため、呼び出し側は通知し直さなくてよい。
    *
@@ -1978,6 +2077,14 @@ export class PublisherImpl implements Publisher {
       this.recordOmittedSubgroupObject(params, subgroup ?? undefined);
       return Promise.resolve();
     }
+    // draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+    // 同じ Track の別購読で確定・予約した非存在の範囲と矛盾する送信を、Subgroup の
+    // 確定やキュー投入の前に拒否する。拒否した送信は通知してから reject する。
+    const reservation = this.reserveObjectSend(params);
+    if (reservation instanceof ProtocolViolationError) {
+      this.handleError(reservation);
+      return Promise.reject(reservation);
+    }
     // 送信を受け付けた Object で Subgroup Header の識別値を確定する。
     // フィルタで見送った Object や FIN 完了済み Group への送信は Subgroup を
     // 確定しないため、ここでは更新しない。
@@ -2006,22 +2113,48 @@ export class PublisherImpl implements Publisher {
       sendFilterRevision: this.sendFilterRevision,
       providedAtMs,
       acceptedBeforeSharedGroupClose,
+      ...(reservation === undefined ? {} : { reservation }),
     };
     if (preparedProperties !== undefined) internalParams.preparedProperties = preparedProperties;
 
     const isEndOfTrack = (params.status ?? ObjectStatus.NORMAL) === ObjectStatus.END_OF_TRACK;
+    const isEndOfGroup = (params.status ?? ObjectStatus.NORMAL) === ObjectStatus.END_OF_GROUP;
+    return this.dispatchSendObject(internalParams, isEndOfTrack, isEndOfGroup, reservation);
+  }
+
+  /**
+   * Internal: 予約を伴う送信を onSendObject へ委譲する
+   *
+   * END_OF_TRACK / END_OF_GROUP の購読内の記録と予約を管理する。委譲先がない場合と
+   * 同期 throw 時、委譲先の Promise が確定したときに予約を解放する。
+   */
+  private dispatchSendObject(
+    internalParams: SendObjectParamsInternal,
+    isEndOfTrack: boolean,
+    isEndOfGroup: boolean,
+    reservation: PublishedSendReservation | undefined,
+  ): Promise<void> {
+    // 予約がない既存経路では Promise をそのまま返し、解決のタイミングを変えない。
+    const settle = (result: Promise<void>): Promise<void> => {
+      if (reservation === undefined) return result;
+      return result.finally(() => {
+        reservation.release();
+      });
+    };
     // draft-ietf-moq-transport-23 §11.1.1 (Object Status):
     // END_OF_GROUP は Group の最終 Object を宣言するため、同一 Group への後続送信は
     // guardSend で拒否する。受理した Group ID はここで記録する。
-    const isEndOfGroup = (params.status ?? ObjectStatus.NORMAL) === ObjectStatus.END_OF_GROUP;
     if (!this.onSendObject) {
       // 委譲先がなくても END_OF_TRACK / END_OF_GROUP の意味論は保つ
       if (isEndOfTrack) {
         this.endOfTrackSent = true;
       }
       if (isEndOfGroup) {
-        this.endOfGroupSentGroupId = params.groupId;
+        this.endOfGroupSentGroupId = internalParams.groupId;
+        this.endOfGroupSentGeneration += 1;
       }
+      // 委譲先がないので書き込みは起きない。確保した予約を残さない。
+      reservation?.release();
       return Promise.resolve();
     }
 
@@ -2029,7 +2162,12 @@ export class PublisherImpl implements Publisher {
     // キュー投入後にフィルタを通過しなかった場合も、予約を解除して再送を許す。
     if (isEndOfTrack) {
       this.endOfTrackSent = true;
+      // onOmitted と委譲先の reject の両方から呼ばれても、この送信の解除は一度だけ行う。
+      // 二度目に解除すると、後から受理した別の END_OF_TRACK の記録まで消してしまう。
+      let cleared = false;
       const clearEndOfTrack = () => {
+        if (cleared) return;
+        cleared = true;
         this.endOfTrackSent = false;
       };
       internalParams.onOmitted = clearEndOfTrack;
@@ -2038,18 +2176,30 @@ export class PublisherImpl implements Publisher {
         result = this.onSendObject(internalParams);
       } catch (error) {
         clearEndOfTrack();
+        reservation?.release();
         throw error;
       }
       void result.catch(clearEndOfTrack);
-      return result;
+      // 委譲先が commit / release を呼ばない場合でも、送信の結果が確定したら予約を残さない。
+      return settle(result);
     }
 
     // END_OF_GROUP も受け付け時に記録する (未 await の連続呼び出しを塞ぐ)。
     // 委譲先の同期 throw・非同期 reject 時は記録を取り消して再送できる。
     if (isEndOfGroup) {
-      this.endOfGroupSentGroupId = params.groupId;
+      this.endOfGroupSentGroupId = internalParams.groupId;
+      this.endOfGroupSentGeneration += 1;
+      const generation = this.endOfGroupSentGeneration;
+      let cleared = false;
       const clearEndOfGroup = () => {
-        if (this.endOfGroupSentGroupId === params.groupId) this.endOfGroupSentGroupId = null;
+        if (cleared) return;
+        cleared = true;
+        if (
+          this.endOfGroupSentGroupId === internalParams.groupId &&
+          this.endOfGroupSentGeneration === generation
+        ) {
+          this.endOfGroupSentGroupId = null;
+        }
       };
       internalParams.onOmitted = clearEndOfGroup;
       let result: Promise<void>;
@@ -2057,12 +2207,20 @@ export class PublisherImpl implements Publisher {
         result = this.onSendObject(internalParams);
       } catch (error) {
         clearEndOfGroup();
+        reservation?.release();
         throw error;
       }
       void result.catch(clearEndOfGroup);
-      return result;
+      return settle(result);
     }
-    return this.onSendObject(internalParams);
+    let result: Promise<void>;
+    try {
+      result = this.onSendObject(internalParams);
+    } catch (error) {
+      reservation?.release();
+      throw error;
+    }
+    return settle(result);
   }
 
   /**
@@ -2073,11 +2231,13 @@ export class PublisherImpl implements Publisher {
    * コールバック (onSendDatagramFanOut) で同じ Track の他の subscription へ
    * 配信する (§3.1)。fan-out の失敗は自分の送信の結果を変えない。
    *
-   * 事前検証 (guard) の違反は自分で error 通知してから throw になる。
+   * 事前検証 (guard / 共有履歴) の違反は自分で error 通知してから throw になる。
    * guard 違反は END_OF_TRACK 送信後と END_OF_GROUP 送信済み Group への送信である
-   * (§11.1.2 の EOT / END_OF_GROUP の各定義による解釈。END_OF_GROUP 済みの判定は
-   * sendObject が END_OF_GROUP を受理した Group による。Datagram 自身の
-   * endOfGroup は記録しないため、後続の送信は妨げない)。
+   * (§11.1.1 の EOT / END_OF_GROUP の各定義による解釈)。endOfGroup ビット付きの
+   * Datagram は実 Object として共有履歴に記録し、終端を超える Object、既知の実 Object
+   * より小さい終端宣言、END_OF_GROUP / END_OF_TRACK ステータスとの矛盾を拒否する。
+   * endOfGroup ビットなしの Datagram は同じ Group の END_OF_GROUP ビットとの矛盾だけを
+   * 検査する (§2.1.2 / §11.1.1 / §11.2.1 / §12.1 条件 10)。
    * paused (subscription が paused) の間は送信せず、通知もなく return する
    * (§3.1.1)。
    * Publisher が終了処理中または closed の場合は検証の前に同期 throw する (通知は行わない)。
