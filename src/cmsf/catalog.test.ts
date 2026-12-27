@@ -17,6 +17,7 @@ import {
   encodeCmsfCatalog,
   type CmsfCatalog,
   type CmsfCatalogTrack,
+  type CmsfContentProtection,
 } from "./index";
 
 /** エンコード結果の JSON を読むための最小の形 */
@@ -25,6 +26,7 @@ interface JsonTrack {
   packaging?: string;
   packagingMetadata?: string;
   initRef?: string;
+  label?: string;
 }
 
 /** エンコード結果の initDataList を読むための最小の形 */
@@ -231,6 +233,106 @@ test("encodeCmsfCatalog accepts cmaf tracks with initRef", () => {
   assert.equal(tracks[0]?.packaging, "cmaf");
   assert.equal(tracks[0]?.packagingMetadata, undefined);
   assert.equal(tracks[0]?.initRef, "init-video");
+});
+
+/**
+ * draft-ietf-moq-cmsf-02 §2 により、MSF §5.4.1 の「変数参照の一部以外に % を置かない」
+ * 制約は CMSF にも適用される。known フィールド、未知の入れ子、contentProtections の
+ * 入れ子の文字列を、実際に出力する JSON を parse した値で拒否する。
+ */
+test("encodeCmsfCatalog rejects literal percent outside variable references (§5.4.1)", () => {
+  for (const label of ["100%", "%", "abc%def", "%%", "%a% %", "%%a%%"]) {
+    assert.throws(
+      () => encodeCmsfCatalog(makeCatalog(undefined, { label })),
+      /invalid CMSF catalog: literal % at tracks\[0\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    );
+  }
+
+  const rootExtension = makeCatalog({
+    extra: { list: ["ok", { deeper: "50%" }] },
+  } as unknown as Partial<CmsfCatalog>);
+  assert.throws(() => encodeCmsfCatalog(rootExtension), /literal % at extra\.list\[1\]\.deeper/);
+
+  const trackExtension = makeCatalog(undefined, {
+    custom: { list: ["ok", "10%"] },
+  } as unknown as Partial<CmsfCatalogTrack>);
+  assert.throws(
+    () => encodeCmsfCatalog(trackExtension),
+    /literal % at tracks\[0\]\.custom\.list\[1\]/,
+  );
+
+  // contentProtections は CMSF の既知フィールドで、入れ子に URL の値を持つ
+  const contentProtection = {
+    refID: "1",
+    defaultKID: ["01234567-89ab-cdef-0123-456789abcdef"],
+    scheme: "cenc",
+    drmSystem: {
+      systemID: "01234567-89ab-cdef-0123-456789abcdef",
+      laURL: { url: "https://license.example.com/%20" },
+    },
+  } satisfies CmsfContentProtection;
+  assert.throws(
+    () => encodeCmsfCatalog(makeCatalog({ contentProtections: [contentProtection] })),
+    /literal % at contentProtections\[0\]\.drmSystem\.laURL\.url/,
+  );
+});
+
+/**
+ * draft-ietf-moq-cmsf-02 §2 / draft-ietf-moq-msf-02 §5.4.1:
+ * 受信側の decode に新しい拒否条件を加えない。literal `%` を含む値も wire からは読み取れる
+ * ままにする。
+ */
+test("decodeCmsfCatalog does not reject literal percent field values (§5.4.1)", () => {
+  const raw = makeCatalog(undefined, { label: "100%" });
+  const decoded = decodeCmsfCatalog(new TextEncoder().encode(JSON.stringify(raw)));
+  assert.strictEqual(decoded.tracks[0]?.label, "100%");
+});
+
+/**
+ * draft-ietf-moq-cmsf-02 §2 / draft-ietf-moq-msf-02 §5.4 / §5.4.1:
+ * 発行時は参照を解決せず保持し、object のキーと JSON に出力されない値だけにある `%` は
+ * 拒否しない。toJSON の結果を含めた出力が検査対象であることを確認する。
+ */
+test("encodeCmsfCatalog preserves variable references and ignores keys and unoutput values", () => {
+  for (const label of ["%name%", "%a%%b%", "plain text"]) {
+    const json = decodeJson(encodeCmsfCatalog(makeCatalog(undefined, { label })));
+    assert.strictEqual(json.tracks?.[0]?.label, label);
+  }
+
+  const keyOnly = makeCatalog(
+    { extra: { "100%": "ok" } } as unknown as Partial<CmsfCatalog>,
+    { custom: { "50%": "ok" } } as unknown as Partial<CmsfCatalogTrack>,
+  );
+  const json = JSON.parse(new TextDecoder().decode(encodeCmsfCatalog(keyOnly))) as {
+    tracks: { custom: Record<string, unknown> }[];
+    extra: Record<string, unknown>;
+  };
+  assert.isTrue(Object.hasOwn(json.tracks[0].custom, "50%"));
+  assert.isTrue(Object.hasOwn(json.extra, "100%"));
+
+  // toJSON が出力する値に % を導入する場合は拒否する
+  const introduced = makeCatalog(undefined, {
+    label: { toJSON: () => "100%" },
+  } as unknown as Partial<CmsfCatalogTrack>);
+  assert.throws(
+    () => encodeCmsfCatalog(introduced),
+    /invalid CMSF catalog: literal % at tracks\[0\]\.label/,
+  );
+
+  // toJSON が % を含まない値に変換する場合、変換前の値ではなく出力を検査する
+  const transformed = makeCatalog(undefined, {
+    label: { value: "100%", toJSON: () => "safe" },
+  } as unknown as Partial<CmsfCatalogTrack>);
+  const transformedJson = decodeJson(encodeCmsfCatalog(transformed));
+  assert.strictEqual(transformedJson.tracks?.[0]?.label, "safe");
+
+  // 列挙不可の own property は JSON に出力されない
+  const hiddenCatalog = makeCatalog();
+  Object.defineProperty(hiddenCatalog.tracks[0], "hidden", {
+    value: "100%",
+    enumerable: false,
+  });
+  assert.doesNotThrow(() => encodeCmsfCatalog(hiddenCatalog));
 });
 
 test("encodeCmsfCatalog requires version=0.4 and initRef for locmaf", () => {

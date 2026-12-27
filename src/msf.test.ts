@@ -59,6 +59,7 @@ import {
   selectHighestBitrateTrack,
   selectLowestBitrateTrack,
   resolveCatalogVariables,
+  resolveCatalogDeltaVariables,
   resolveInitData,
   parseMsfFragmentValue,
   getConnectionParameter,
@@ -3245,6 +3246,354 @@ test("Catalog: initDataList の id 重複は reject (§5.1.7)", () => {
 // Variable Substitution (§5.4)
 // =============================================================================
 
+/**
+ * draft-ietf-moq-msf-02 §5.4.1:
+ * The percent character (%) MUST NOT appear in catalog field values except as part of a
+ * variable reference. 発行時に、参照の構文を満たさない `%` を拒否する。
+ */
+test("Catalog: encodeCatalog は変数参照以外の % を拒否する (§5.4.1)", () => {
+  for (const label of ["100%", "%", "abc%def", "%%", "%a% %", "%%a%%"]) {
+    const catalog: Catalog = {
+      version: "draft-02",
+      tracks: [{ name: "v", packaging: "loc", isLive: true, label }],
+    };
+    assert.throws(
+      () => encodeCatalog(catalog),
+      /invalid catalog: literal % at tracks\[0\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    );
+  }
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.1:
+ * 受信側の decode に新しい拒否条件を加えない。変数参照の解決は購読側の明示的な処理に
+ * 任せ、literal `%` を含む値も wire からは読み取れるままにする。
+ */
+test("Catalog: decodeCatalogMessage は literal % を含む値を受信時に拒否しない (§5.4.1)", () => {
+  const raw = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        label: "100%",
+        custom: { list: ["50%"] },
+      },
+    ],
+  };
+  const decoded = decodeCatalogMessage(encodeRaw(raw)) as Catalog;
+  assert.strictEqual(decoded.tracks[0]?.label, "100%");
+  assert.deepEqual((decoded.tracks[0] as unknown as Record<string, unknown>).custom, {
+    list: ["50%"],
+  });
+
+  const rawDelta = {
+    generatedAt: 1,
+    deltaUpdate: [
+      {
+        op: "add",
+        tracks: [{ name: "v", packaging: "loc", isLive: true, label: "100%" }],
+      },
+    ],
+  };
+  const decodedDelta = decodeCatalogMessage(encodeRaw(rawDelta)) as CatalogDelta;
+  const operation = decodedDelta.operations[0];
+  if (operation?.type !== "add") {
+    throw new Error("decode した delta の operation が add でない");
+  }
+  assert.strictEqual(operation.tracks[0]?.label, "100%");
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.1:
+ * delta の add / clone / update / remove と、`createCatalog` が呼ぶ事前検査でも、
+ * 同じ構文検査を通す。
+ */
+test("Catalog: encodeCatalogDelta と createCatalog は変数参照以外の % を拒否する (§5.4.1)", () => {
+  const invalidValues = ["100%", "%", "abc%def", "%%", "%a% %", "%%a%%"];
+  // delta の add は、値のパターンをすべて検査する
+  for (const label of invalidValues) {
+    const delta: CatalogDelta = {
+      deltaUpdate: true,
+      generatedAt: 1,
+      operations: [
+        {
+          type: "add",
+          tracks: [{ name: "v", packaging: "loc", isLive: true, label }],
+        },
+      ],
+    };
+    assert.throws(
+      () => encodeCatalogDelta(delta),
+      /invalid catalog delta: literal % at deltaUpdate\[0\]\.tracks\[0\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    );
+  }
+
+  // clone / update / remove の track も検査対象になる
+  const otherOperationDeltas: CatalogDelta[] = [
+    {
+      deltaUpdate: true,
+      generatedAt: 1,
+      operations: [
+        {
+          type: "clone",
+          tracks: [
+            { name: "v2", packaging: "loc", isLive: true, parentName: "v", label: "abc%def" },
+          ],
+        },
+      ],
+    },
+    {
+      deltaUpdate: true,
+      generatedAt: 1,
+      operations: [{ type: "update", tracks: [{ parentName: "v", label: "%%" }] }],
+    },
+    {
+      deltaUpdate: true,
+      generatedAt: 1,
+      operations: [{ type: "remove", tracks: [{ name: "%a% %" }] }],
+    },
+  ];
+  const otherPatterns = [
+    /invalid catalog delta: literal % at deltaUpdate\[0\]\.tracks\[0\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    /invalid catalog delta: literal % at deltaUpdate\[0\]\.tracks\[0\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    /invalid catalog delta: literal % at deltaUpdate\[0\]\.tracks\[0\]\.name='[^']*' is not allowed per §5\.4\.1/,
+  ];
+  for (let index = 0; index < otherOperationDeltas.length; index++) {
+    const delta = otherOperationDeltas[index];
+    const pattern = otherPatterns[index];
+    if (delta === undefined || pattern === undefined) {
+      throw new Error("準備した delta と pattern が定義されていない");
+    }
+    assert.throws(() => encodeCatalogDelta(delta), pattern);
+  }
+
+  // createCatalog が呼ぶ assertCatalogEncodable も、full と同じ検査経路を通る
+  for (const label of invalidValues) {
+    assert.throws(
+      () => createCatalog([{ name: "v", packaging: "loc", isLive: true, label }]),
+      /invalid catalog: literal % at tracks\[0\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    );
+  }
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.1:
+ * 検査対象は実際に出力する JSON を parse した値であり、未知フィールドやネストした
+ * 文字列も対象になる。object のキーと、JSON に出力されない値だけにある `%` は拒否しない。
+ */
+test("Catalog: encodeCatalog は出力に残る未知の入れ子を検査し、キーと出力されない値は対象外とする", () => {
+  const rootExtension = {
+    version: "draft-02",
+    tracks: [],
+    extra: { list: ["ok", { deeper: "50%" }] },
+  } as unknown as Catalog;
+  assert.throws(() => encodeCatalog(rootExtension), /literal % at extra\.list\[1\]\.deeper/);
+
+  const trackExtension = {
+    version: "draft-02",
+    tracks: [{ name: "v", packaging: "loc", isLive: true, custom: { list: ["ok", "10%"] } }],
+  } as unknown as Catalog;
+  assert.throws(() => encodeCatalog(trackExtension), /literal % at tracks\[0\]\.custom\.list\[1\]/);
+
+  // decode の正規化で落ちる未知フィールドも、送る JSON では残るため検査対象になる
+  const initDataExtra = {
+    version: "draft-02",
+    tracks: [],
+    initDataList: [{ id: "init", type: "inline", data: "AAAA", extra: "100%" }],
+  } as unknown as Catalog;
+  assert.throws(() => encodeCatalog(initDataExtra), /literal % at initDataList\[0\]\.extra/);
+  const accessibilityExtra = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        accessibility: [{ scheme: "x", value: "y", extra: "50%" }],
+      },
+    ],
+  } as unknown as Catalog;
+  assert.throws(
+    () => encodeCatalog(accessibilityExtra),
+    /literal % at tracks\[0\]\.accessibility\[0\]\.extra/,
+  );
+
+  // キーはフィールド値ではないため、% を含むキーだけでは拒否しない
+  const keyOnly = {
+    version: "draft-02",
+    tracks: [{ name: "v", packaging: "loc", isLive: true, custom: { "50%": "ok" } }],
+    extra: { "100%": "ok" },
+  } as unknown as Catalog;
+  const json = JSON.parse(new TextDecoder().decode(encodeCatalog(keyOnly))) as {
+    tracks: { custom: Record<string, unknown> }[];
+    extra: Record<string, unknown>;
+  };
+  assert.isTrue(Object.hasOwn(json.tracks[0].custom, "50%"));
+  assert.isTrue(Object.hasOwn(json.extra, "100%"));
+
+  // toJSON の結果が実際の出力になる。変換前の値に % があっても、出力に無ければ拒否しない
+  const transformed = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        custom: { value: "100%", toJSON: () => "safe" },
+      },
+    ],
+  } as unknown as Catalog;
+  const transformedJson = JSON.parse(new TextDecoder().decode(encodeCatalog(transformed))) as {
+    tracks: { custom: unknown }[];
+  };
+  assert.strictEqual(transformedJson.tracks[0].custom, "safe");
+
+  // toJSON が undefined を返す値は出力されないため、内部の % は対象外
+  const omitted = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        custom: { value: "100%", toJSON: () => undefined },
+      },
+    ],
+  } as unknown as Catalog;
+  assert.doesNotThrow(() => encodeCatalog(omitted));
+
+  // 列挙不可の own property も JSON に出力されない
+  const hiddenTrack = Object.defineProperty(
+    { name: "v", packaging: "loc", isLive: true },
+    "hidden",
+    { value: "100%", enumerable: false },
+  );
+  assert.doesNotThrow(() =>
+    encodeCatalog({ version: "draft-02", tracks: [hiddenTrack] } as Catalog),
+  );
+
+  // 逆に、toJSON が出力する側で % を導入する場合は拒否する
+  const introduced = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        custom: { toJSON: () => "100%" },
+      },
+    ],
+  } as unknown as Catalog;
+  assert.throws(() => encodeCatalog(introduced), /literal % at tracks\[0\]\.custom/);
+
+  // delta でも、キーと JSON に出力されない値だけの % は拒否しない
+  const keyOnlyDelta: CatalogDelta = {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [
+      {
+        type: "add",
+        tracks: [
+          {
+            name: "v",
+            packaging: "loc",
+            isLive: true,
+            custom: { "50%": "ok" },
+          } as unknown as CatalogTrack,
+        ],
+      },
+    ],
+  };
+  const keyOnlyDeltaJson = JSON.parse(
+    new TextDecoder().decode(encodeCatalogDelta(keyOnlyDelta)),
+  ) as { deltaUpdate: { tracks: { custom: Record<string, unknown> }[] }[] };
+  assert.isTrue(Object.hasOwn(keyOnlyDeltaJson.deltaUpdate[0].tracks[0].custom, "50%"));
+
+  const hiddenDeltaTrack = Object.defineProperty(
+    { name: "v", packaging: "loc", isLive: true },
+    "hidden",
+    { value: "100%", enumerable: false },
+  );
+  const hiddenDelta: CatalogDelta = {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [{ type: "add", tracks: [hiddenDeltaTrack as unknown as CatalogTrack] }],
+  };
+  assert.doesNotThrow(() => encodeCatalogDelta(hiddenDelta));
+
+  // delta でも toJSON の結果を検査する
+  const transformedDelta: CatalogDelta = {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [
+      {
+        type: "add",
+        tracks: [
+          {
+            name: "v",
+            packaging: "loc",
+            isLive: true,
+            custom: { value: "100%", toJSON: () => "safe" },
+          } as unknown as CatalogTrack,
+        ],
+      },
+    ],
+  };
+  const transformedDeltaJson = JSON.parse(
+    new TextDecoder().decode(encodeCatalogDelta(transformedDelta)),
+  ) as { deltaUpdate: { tracks: { custom: unknown }[] }[] };
+  assert.strictEqual(transformedDeltaJson.deltaUpdate[0].tracks[0].custom, "safe");
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4:
+ * 発行時は変数参照を置換せず、送る JSON に参照をそのまま保持する。full、delta、
+ * `createCatalog` の事前検査のいずれでも同じ文字列を保つ。
+ */
+test("Catalog: encodeCatalog / encodeCatalogDelta / createCatalog は変数参照を解決せず保持する", () => {
+  for (const label of ["%name%", "%a%%b%", "plain text"]) {
+    const created = createCatalog([{ name: "v", packaging: "loc", isLive: true, label }]);
+    assert.strictEqual(created.tracks[0]?.label, label);
+
+    const decoded = decodeCatalogMessage(encodeCatalog(created)) as Catalog;
+    assert.strictEqual(decoded.tracks[0]?.label, label);
+
+    const delta: CatalogDelta = {
+      deltaUpdate: true,
+      generatedAt: 1,
+      operations: [{ type: "add", tracks: [{ name: "v", packaging: "loc", isLive: true, label }] }],
+    };
+    const decodedDelta = decodeCatalogMessage(encodeCatalogDelta(delta)) as CatalogDelta;
+    const operation = decodedDelta.operations[0];
+    if (operation?.type !== "add") {
+      throw new Error("decode した operation が add でない");
+    }
+    assert.strictEqual(operation.tracks[0]?.label, label);
+  }
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.1:
+ * Variable names are case-sensitive. 置換時は大文字小文字を区別し、未定義の参照だけを
+ * 空文字にする。
+ */
+test("resolveCatalogVariables: 変数名の大文字小文字を区別する (§5.4.1)", () => {
+  const catalog: Catalog = {
+    version: "draft-02",
+    tracks: [{ name: "v", packaging: "loc", isLive: true, label: "%Name%-%name%" }],
+  };
+  assert.strictEqual(
+    resolveCatalogVariables(catalog, { Name: "upper", name: "lower" }).tracks[0]?.label,
+    "upper-lower",
+  );
+  assert.strictEqual(
+    resolveCatalogVariables(catalog, { name: "lower" }).tracks[0]?.label,
+    "-lower",
+  );
+});
+
 test("resolveCatalogVariables: 正常置換の round-trip", () => {
   const catalog: Catalog = {
     version: "draft-02",
@@ -3303,6 +3652,63 @@ test("resolveCatalogVariables: 空の変数参照は literal の % として rej
     tracks: [{ name: "v", packaging: "loc", isLive: true, label: "%%" }],
   };
   assert.throws(() => resolveCatalogVariables(catalog, {}), /literal %/);
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.1:
+ * 置換前の literal `%` を、変数値と結合した後の文字列で参照と誤認しない。置換後の値で
+ * 参照の除去をやり直すと、`%%a%%` が変数値 x により `%x%` となって受理される退行が起きる。
+ */
+test("resolveCatalogVariables: 置換前の literal % は変数値と結合して新しい参照になっても拒否する (§5.4.1)", () => {
+  const cases: { label: string; variables: Record<string, string> }[] = [
+    { label: "%%a%%", variables: { a: "x" } },
+    { label: "50%%a%%", variables: { a: "x" } },
+    { label: "%%a%%b%%", variables: { a: "x", b: "y" } },
+    { label: "%%a%x%", variables: { a: "A" } },
+  ];
+  for (const { label, variables } of cases) {
+    const catalog: Catalog = {
+      version: "draft-02",
+      tracks: [{ name: "v", packaging: "loc", isLive: true, label }],
+    };
+    assert.throws(
+      () => resolveCatalogVariables(catalog, variables),
+      /invalid catalog: literal % at tracks\[\]\.label='[^']*' is not allowed per §5\.4\.1/,
+    );
+  }
+
+  // エラーには置換前の値を表示し、変数値は含めない
+  const secretCatalog: Catalog = {
+    version: "draft-02",
+    tracks: [{ name: "v", packaging: "loc", isLive: true, label: "100%%secret%" }],
+  };
+  let thrown: unknown;
+  try {
+    resolveCatalogVariables(secretCatalog, { secret: "SECRET" });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, Error);
+  if (thrown instanceof Error) {
+    assert.include(thrown.message, "tracks[].label='100%%secret%'");
+    assert.notInclude(thrown.message, "SECRET");
+  }
+
+  // delta の置換も同じ substituteString を使う
+  const delta: CatalogDelta = {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [
+      {
+        type: "add",
+        tracks: [{ name: "v", packaging: "loc", isLive: true, label: "%%a%%" }],
+      },
+    ],
+  };
+  assert.throws(
+    () => resolveCatalogDeltaVariables(delta, { a: "x" }),
+    /invalid catalog: literal % at tracks\[\]\.label='%%a%%' is not allowed per §5\.4\.1/,
+  );
 });
 
 // §5.2.14 / §5.1.7: 置換前は validateCatalog が % を含む initRef の参照先を判定できないため

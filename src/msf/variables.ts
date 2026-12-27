@@ -5,6 +5,8 @@
  * 置換を行う `resolveCatalogVariables` が、置換後の Catalog の initRef が initDataList の
  * エントリを指していることも確かめる (置換前は `validateCatalog` が `%` を含む値を対象外に
  * しているため、参照切れの最後の砦になる)。
+ * 置換時の literal `%` の検出と、発行時に送る JSON の構文検査は、同じ参照パターンと
+ * 除去処理を共有する (§5.4.1)。
  *
  * 参照: draft-ietf-moq-msf-02
  */
@@ -45,6 +47,92 @@ const VARIABLE_VALUE_PATTERN = /^[A-Za-z0-9_@+/.=-]*$/;
  * 扱う。空の参照 (`%%`) は変数参照として解釈せず、literal の `%` として拒否する。
  */
 const VARIABLE_REFERENCE_PATTERN = /%([^%]+)%/g;
+
+/**
+ * 変数参照の部分を取り除く
+ *
+ * 空の参照 (`%%`) と閉じていない `%` は参照として扱わない。取り除いた後に `%` が残るかで
+ * 変数参照以外の `%` の有無を判定する。置換時の literal `%` 検出と、発行時の JSON の
+ * 構文検査で、この関数による同じ解釈を共有する。
+ *
+ * @param value - 変数参照の除去対象の文字列
+ * @returns 変数参照を取り除いた文字列
+ */
+function stripVariableReferences(value: string): string {
+  return value.replaceAll(VARIABLE_REFERENCE_PATTERN, "");
+}
+
+/**
+ * 変数参照以外の `%` を示すエラーを作る (draft-ietf-moq-msf-02 §5.4.1)
+ *
+ * @param fieldPath - エラーに表示するフィールドの位置
+ * @param value - エラーに表示する値
+ * @param context - エラーに表示する文脈 (`catalog` / `catalog delta` / `CMSF catalog`)
+ * @returns literal `%` のエラー
+ */
+function literalPercentError(fieldPath: string, value: string, context: string): Error {
+  return new Error(
+    `invalid ${context}: literal % at ${fieldPath}='${value}' is not allowed per §5.4.1`,
+  );
+}
+
+/**
+ * 文字列の `%` が変数参照の一部としてのみ現れることを検証する (draft-ietf-moq-msf-02 §5.4.1)
+ *
+ * §5.4.1: The percent character (%) MUST NOT appear in catalog field values except as
+ * part of a variable reference. Literal percent characters are not permitted.
+ * 変数名の文字集合は仕様で定められていないため、`%` に挟まれた非空の文字列を参照として扱う。
+ * 空の参照 (`%%`) や閉じていない参照に含まれる `%` は、参照の一部ではない literal の `%`
+ * として拒否する。仕様の節番号と要件は将来の版で変わり得る。
+ *
+ * @param value - 検査する文字列
+ * @param fieldPath - エラーに表示するフィールドの位置
+ * @param context - エラーに表示する文脈 (`catalog` / `catalog delta` / `CMSF catalog`)
+ * @throws Error 変数参照以外の `%` を含むとき
+ */
+function assertOnlyVariableReferences(value: string, fieldPath: string, context: string): void {
+  if (stripVariableReferences(value).includes("%")) {
+    throw literalPercentError(fieldPath, value, context);
+  }
+}
+
+/**
+ * JSON に出力する値のすべての string に、変数参照以外の `%` がないことを検証する
+ *
+ * draft-ietf-moq-msf-02 §5.4.1: The percent character (%) MUST NOT appear in catalog field
+ * values except as part of a variable reference. draft-ietf-moq-cmsf-02 §2 により、この制約は
+ * CMSF のカタログにも適用される。
+ *
+ * 出力する JSON を parse した値に対して呼ぶ。object のキーと、JSON に出力されない値は
+ * 対象外とし、既知のフィールドに限らず未知フィールドやネストした object / array 内の
+ * 文字列も検査する。encode は発行する値を変数置換せず、正しい参照をそのまま保持する。
+ * 受信側の decode からは呼ばず、受信の受理条件を増やさない。仕様の節番号と要件は将来の
+ * 版で変わり得る。
+ *
+ * @param value - JSON に出力する値を parse したもの
+ * @param context - エラーに表示する文脈 (`catalog` / `catalog delta` / `CMSF catalog`)
+ * @throws Error 変数参照以外の `%` を含む文字列があるとき
+ */
+export function assertVariableReferenceSyntax(value: unknown, context: string): void {
+  const visit = (current: unknown, path: string): void => {
+    if (typeof current === "string") {
+      assertOnlyVariableReferences(current, path, context);
+      return;
+    }
+    if (Array.isArray(current)) {
+      for (const [index, item] of current.entries()) {
+        visit(item, `${path}[${index}]`);
+      }
+      return;
+    }
+    if (typeof current === "object" && current !== null) {
+      for (const [key, child] of Object.entries(current)) {
+        visit(child, path.length === 0 ? key : `${path}.${key}`);
+      }
+    }
+  };
+  visit(value, "");
+}
 
 /**
  * Catalog 内の string 値に対して `%name%` を置換した新しい Catalog を返す。
@@ -172,6 +260,9 @@ function substituteString(
   variables: Readonly<Record<string, string>>,
   fieldPath: string,
 ): string {
+  // §5.4.1: 置換前の値で変数参照の構文を検査する。置換後の値で参照の除去をやり直すと、
+  // 元の literal `%` が変数値と結合して新しい参照の形になったものを誤って受理する
+  assertOnlyVariableReferences(value, fieldPath, "catalog");
   const replaced = value.replaceAll(VARIABLE_REFERENCE_PATTERN, (_match, name: string) => {
     if (!Object.hasOwn(variables, name)) {
       return "";
@@ -184,11 +275,10 @@ function substituteString(
     }
     return replacement;
   });
-  // 置換後に残った `%` は literal とみなして reject (§5.4.1)
+  // 変数値は validateVariableValues が `%` を含まないよう検証するため通常は到達しない。
+  // 置換後に `%` が残る経路を防御し、エラーには置換前の値を表示して変数値を含めない
   if (replaced.includes("%")) {
-    throw new Error(
-      `invalid catalog: literal % at ${fieldPath}='${value}' is not allowed per §5.4.1`,
-    );
+    throw literalPercentError(fieldPath, value, "catalog");
   }
   return replaced;
 }

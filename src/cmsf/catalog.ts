@@ -12,6 +12,7 @@ import { KNOWN_CATALOG_ROOT_FIELDS, validateCatalog } from "../msf/catalogValida
 import { validateMediaTimelineTemplate } from "../msf/catalogTrackValidation";
 import { assertFiniteNumber } from "../msf/json";
 import { parsePackagingMetadata, resolveLocStreamMapping } from "../msf/version";
+import { assertVariableReferenceSyntax } from "../msf/variables";
 import type { InitDataEntry } from "../msf/types";
 import { CMSF_PACKAGING_VALUES, CMSF_SAP_EVENT_TYPE } from "./version";
 import {
@@ -802,6 +803,10 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
  * contentProtections と track の contentProtectionRefIDs は §5.2.1 / §5.2.2 に従って
  * 検証し、同じ JSON に含める。
  *
+ * draft-ietf-moq-cmsf-02 §2 により、MSF §5.4.1 の変数参照以外の `%` を禁止する制約も
+ * 適用される。送る JSON を parse した値の string を、object のキーを除いて検査し、変数参照は
+ * 置換せず保持する。仕様の節番号と要件は将来の版で変わり得る。
+ *
  * @throws Error 入力が CMSF catalog の MUST を満たさない場合
  */
 export function encodeCmsfCatalog(catalog: CmsfCatalog): Uint8Array {
@@ -828,6 +833,9 @@ export function encodeCmsfCatalog(catalog: CmsfCatalog): Uint8Array {
       { cause: error },
     );
   }
+  // draft-ietf-moq-cmsf-02 §2 により、MSF §5.4.1 の変数参照以外の `%` を禁止する制約が
+  // CMSF にも適用される。送る JSON を parse した値の、キー以外の全文字列を検査する
+  assertVariableReferenceSyntax(parsed, "CMSF catalog");
   validateCmsfCatalogObject(parsed);
   return bytes;
 }

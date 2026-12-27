@@ -80,6 +80,21 @@ const roleArb = fc.constantFrom<TrackRole>(
 );
 
 /**
+ * 変数参照の構文を満たす任意文字列
+ *
+ * 発行時に draft-ietf-moq-msf-02 §5.4.1 の制約で拒否される literal の `%` を生成しない
+ * よう、`%` をすべて非空の変数名を使った参照 `%v%` に置き換える。通常の文字列の任意性は
+ * 保ち、変数参照を含む正常系も生成できる。変数名の文字集合は仕様で制限されていないため、
+ * この変換後の文字列は構文検査を通る。
+ *
+ * @param arbitrary - 変換前の文字列の Arbitrary
+ * @returns `%` を含む場合はすべて変数参照に置き換えた文字列の Arbitrary
+ */
+function withVariableReferenceSyntax(arbitrary: fc.Arbitrary<string>): fc.Arbitrary<string> {
+  return arbitrary.map((value) => value.replaceAll("%", "%v%"));
+}
+
+/**
  * codec の Arbitrary
  *
  * codec は role と独立に生成されるため、audio codec の接頭辞で始まる文字列が事実上生成されないと
@@ -90,7 +105,7 @@ const roleArb = fc.constantFrom<TrackRole>(
 const codecArb: fc.Arbitrary<string> = fc.oneof(
   { weight: 1, arbitrary: fc.constantFrom("av01.0.04M.08", "vp8") },
   { weight: 1, arbitrary: fc.constantFrom("opus", "mp4a.40.2", "pcm-s16", "flac") },
-  { weight: 2, arbitrary: fc.string({ maxLength: 64 }) },
+  { weight: 2, arbitrary: withVariableReferenceSyntax(fc.string({ maxLength: 64 })) },
 );
 
 /** 非負の bigint を生成する Arbitrary (Location 等で利用) */
@@ -140,8 +155,8 @@ const templateForTrackArb: fc.Arbitrary<MediaTimelineTemplate> = fc
  */
 const accessibilityArb = fc.array(
   fc.record({
-    scheme: fc.string({ minLength: 1, maxLength: 32 }),
-    value: fc.string({ minLength: 0, maxLength: 32 }),
+    scheme: withVariableReferenceSyntax(fc.string({ minLength: 1, maxLength: 32 })),
+    value: withVariableReferenceSyntax(fc.string({ minLength: 0, maxLength: 32 })),
   }),
   { maxLength: 3 },
 );
@@ -151,7 +166,10 @@ const accessibilityArb = fc.array(
  */
 const authInfoArb = fc.dictionary(
   fc.string({ minLength: 1, maxLength: 16 }),
-  fc.oneof(fc.string({ maxLength: 32 }), fc.record({ note: fc.string({ maxLength: 16 }) })),
+  fc.oneof(
+    withVariableReferenceSyntax(fc.string({ maxLength: 32 })),
+    fc.record({ note: withVariableReferenceSyntax(fc.string({ maxLength: 16 })) }),
+  ),
   { maxKeys: 3 },
 );
 
@@ -203,11 +221,15 @@ const catalogTrackArb: fc.Arbitrary<CatalogTrack> = fc
       isLive: fc.boolean(),
       namespace: fc.option(catalogNamespaceArb, { nil: undefined }),
       role: fc.option(roleArb, { nil: undefined }),
-      label: fc.option(fc.string({ maxLength: 64 }), { nil: undefined }),
+      label: fc.option(withVariableReferenceSyntax(fc.string({ maxLength: 64 })), {
+        nil: undefined,
+      }),
       renderGroup: fc.option(fc.nat({ max: 100 }), { nil: undefined }),
       altGroup: fc.option(fc.nat({ max: 100 }), { nil: undefined }),
       codec: fc.option(codecArb, { nil: undefined }),
-      mimeType: fc.option(fc.string({ maxLength: 64 }), { nil: undefined }),
+      mimeType: fc.option(withVariableReferenceSyntax(fc.string({ maxLength: 64 })), {
+        nil: undefined,
+      }),
       framerate: fc.option(fc.nat({ max: 120 }), { nil: undefined }),
       timescale: fc.option(fc.nat({ max: 1_000_000 }), { nil: undefined }),
       bitrate: fc.option(fc.nat({ max: 100_000_000 }), { nil: undefined }),
@@ -225,8 +247,13 @@ const catalogTrackArb: fc.Arbitrary<CatalogTrack> = fc
       }),
       // draft-02 新規フィールド
       template: fc.option(templateForTrackArb, { nil: undefined }),
-      keyId: fc.option(fc.string({ minLength: 1, maxLength: 32 }), { nil: undefined }),
-      trackBaseKey: fc.option(fc.string({ minLength: 1, maxLength: 64 }), { nil: undefined }),
+      keyId: fc.option(withVariableReferenceSyntax(fc.string({ minLength: 1, maxLength: 32 })), {
+        nil: undefined,
+      }),
+      trackBaseKey: fc.option(
+        withVariableReferenceSyntax(fc.string({ minLength: 1, maxLength: 64 })),
+        { nil: undefined },
+      ),
       authInfo: fc.option(authInfoArb, { nil: undefined }),
       accessibility: fc.option(accessibilityArb, { nil: undefined }),
       // §5.2.9 / §5.2.10 排他用 enum: "none" → どちらも無し、"latency" → targetLatency のみ、
@@ -313,7 +340,7 @@ const catalogTrackArb: fc.Arbitrary<CatalogTrack> = fc
  * InitDataEntry の Arbitrary。§5.1.7 で `type` は inline のみ定義、Base64 文字列を想定。
  */
 const initDataEntryArb = fc.record({
-  id: fc.string({ minLength: 1, maxLength: 16 }),
+  id: withVariableReferenceSyntax(fc.string({ minLength: 1, maxLength: 16 })),
   type: fc.constant("inline"),
   data: fc.stringMatching(/^[A-Za-z0-9+/]{0,32}={0,2}$/),
 });
