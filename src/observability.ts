@@ -124,21 +124,3 @@ export function observabilityNamespaceTemplate(prefix: readonly [string, string]
   const fields = assertNamespacePrefix(prefix, "observability");
   return `${fields.join("/")}/%resourceId%`;
 }
-
-/**
- * catalog namespace のテンプレートから MOQT の Track Namespace フィールド列を作る
- *
- * `%resourceId%` を resourceId で置き換え、`/` で分割する。catalog のテンプレート
- * (§5.2.2) から SUBSCRIBE に渡す配列を作るときに使う。
- *
- * @param template - `observabilityNamespaceTemplate` が返す文字列
- * @param resourceId - 置換する resource ID
- * @returns 3 field の Track Namespace
- */
-export function observabilityTrackNamespaceFromTemplate(
-  template: string,
-  resourceId: string,
-): string[] {
-  const expanded = template.replaceAll("%resourceId%", resourceId);
-  return expanded.split("/");
-}
