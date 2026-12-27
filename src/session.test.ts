@@ -16499,6 +16499,39 @@ test("initialize: ピアの MAX_CONTROL_MESSAGE_SIZE が最小値未満なら MA
 });
 
 /**
+ * draft-ietf-moq-transport-23 §9.1 / §9.1.8 / §12.2:
+ * ピアの SETUP に MAX_CONTROL_MESSAGE_SIZE が複数あり、先頭が正常でも後続に
+ * 65535 未満の値があれば MALFORMED_KEY_VALUE でセッションを閉じる。
+ */
+test("initialize: 正常な MAX_CONTROL_MESSAGE_SIZE の後続の不正値でも MALFORMED_KEY_VALUE で閉じる", async () => {
+  const serverSetupPayload = encodeSetupPayload({
+    type: MessageType.SETUP,
+    parameters: [
+      { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(65535) },
+      { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(65534) },
+      { type: SetupOptionType.MOQT_IMPLEMENTATION, value: new TextEncoder().encode("peer") },
+    ],
+  });
+  const { transport, closeCalls } = createSetupExchangeTransport([
+    buildServerSetupControlBytes(serverSetupPayload),
+  ]);
+  const session = new SessionImpl(transport, {});
+
+  let rejected: unknown;
+  try {
+    await session.initialize();
+  } catch (error) {
+    rejected = error;
+  }
+
+  assert.instanceOf(rejected, SessionError);
+  assert.equal((rejected as SessionError).code, SessionErrorCode.MALFORMED_KEY_VALUE);
+  await waitForMacrotask();
+  assert.equal(closeCalls.length, 1);
+  assert.equal(closeCalls[0]?.closeCode, SessionErrorCode.MALFORMED_KEY_VALUE);
+});
+
+/**
  * draft-ietf-moq-transport-23 §9:
  * SETUP 自身も受信上限の対象である。ピアの SETUP が宣言した Message Length が
  * ローカル上限 (既定値 65535) を超えた場合は FIELD_LENGTH_EXCEEDED でセッションを閉じる。

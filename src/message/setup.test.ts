@@ -491,3 +491,51 @@ test("Setup: MAX_CONTROL_MESSAGE_SIZE の Length 0 は MALFORMED_KEY_VALUE と�
 
   assertMalformedKeyValueError(() => getSetupMaxControlMessageSize(decoded), /not a complete vi64/);
 });
+
+/**
+ * draft-ietf-moq-transport-23 §9.1 / §8.3 / §9.1.8 / §12.2:
+ * MAX_CONTROL_MESSAGE_SIZE が複数ある場合、先頭が正常でも後続の Value を
+ * すべて検証する。空、途中で切れた vi64、余剰バイト、65535 未満のいずれも
+ * MALFORMED_KEY_VALUE とする。
+ */
+test("Setup: 正常な MAX_CONTROL_MESSAGE_SIZE の後続にある不正値も MALFORMED_KEY_VALUE", () => {
+  const invalidValues: readonly { value: Uint8Array; pattern: RegExp }[] = [
+    { value: new Uint8Array(0), pattern: /not a complete vi64/ },
+    { value: new Uint8Array([0xc1]), pattern: /not a complete vi64/ },
+    { value: new Uint8Array([0xc1, 0x00, 0x00, 0x00]), pattern: /does not match vi64 length/ },
+    { value: encodeVarint(65534), pattern: /below the minimum 65535/ },
+  ];
+  for (const { value, pattern } of invalidValues) {
+    const decoded = decodeSetupPayload(
+      encodeKeyValuePairs([
+        { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(65535) },
+        { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value },
+      ]),
+    );
+
+    assertMalformedKeyValueError(() => getSetupMaxControlMessageSize(decoded), pattern);
+  }
+});
+
+/**
+ * draft-ietf-moq-transport-23 §9.1 / §9.1.8:
+ * 同じ MAX_CONTROL_MESSAGE_SIZE が複数あっても、重複自体では拒否しない。
+ * すべて正常なら先頭の値を採用し、順序を入れ替えても先頭が優先される。
+ */
+test("Setup: 正常な MAX_CONTROL_MESSAGE_SIZE が複数ある場合は先頭を採用する", () => {
+  const largeFirst = decodeSetupPayload(
+    encodeKeyValuePairs([
+      { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(131072) },
+      { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(65535) },
+    ]),
+  );
+  assert.equal(getSetupMaxControlMessageSize(largeFirst), 131072);
+
+  const smallFirst = decodeSetupPayload(
+    encodeKeyValuePairs([
+      { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(65535) },
+      { type: SetupOptionType.MAX_CONTROL_MESSAGE_SIZE, value: encodeVarint(131072) },
+    ]),
+  );
+  assert.equal(getSetupMaxControlMessageSize(smallFirst), 65535);
+});
