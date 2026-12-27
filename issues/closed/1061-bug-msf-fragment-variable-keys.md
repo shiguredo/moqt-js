@@ -1,7 +1,7 @@
 # MSF の fragment の各キーを予約名も含めてカタログ変数として保持する
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-msf-fragment-variable-keys
 - Polished: 2026-12-27
 
@@ -26,3 +26,12 @@ draft-ietf-moq-msf-02 §5.4.2 に従い、MSF fragment の各パラメーター�
 - 上記の置換結果が `alice/a/b` になる。`toString` や `__proto__` も指定時だけ対応する文字列に置換できる。
 - 予約名 5 個と大文字小文字だけ違う名前を別々に置換できる。重複時の先頭優先、継承された値や query の不使用、MSF 以外の fragment では空の変数マップになることをテストする。
 - `catalogVariablesFromFragment` の結果を使い、`authInfo` の `%cat%` が fragment の値に置き換わることを直接の置換と高レベル購読の両方でテストする。不正な変数値は拒否し、その値が検証エラーに含まれないことを確認する。
+
+## 解決方法
+
+- `src/msf/fragment.ts` の `catalogVariablesFromFragment` から `cat` / `connection` / `*-range` の除外をなくし、`parseMsfFragmentValue` の parameters の全 key を変数にした。重複は `Object.hasOwn` で判定し、`setOwnField` で `__proto__` も own property として保持する。キーは大文字小文字を区別し、同じ key は最初の値を使う。query parameter は変数にせず、msf 以外の fragment では空 map を返す。値の文字集合はこの関数では検証せず、`resolveCatalogVariables` が §5.4.1 に従って拒否する。
+- `src/msf/fragment.ts`、`src/codec/types.ts`、`docs/HIGH_LEVEL_API.md`、`docs/MSF.md` の公開説明に、予約名も含むすべての fragment parameter が変数になること、`cat` の値が `authInfo` の `%cat%` とそれ以外の置換対象から参照できること、高レベル API では `catalogVariables` を指定したときだけ置換され、MSF catalog に空 map を渡すと変数参照が空文字になること、置換しない場合はオプション自体を省略することを明記した。仕様由来の JSDoc には将来変更の注記を追加した。
+- `src/msf/variables.ts` の `validateVariableValues` は、許可されない文字を含む変数値のエラーに値そのものを載せず、変数名と節番号だけを示すようにした。§5.4.1 の値検証自体は維持した。`resolveCatalogVariables` と `resolveCatalogDeltaVariables`、高レベル購読のすべてが同じ検証を通る。
+- `src/msf/authInfo.ts` とテストコメントに残っていた `c4m` の誤記を `cat` に修正し、認可情報の説明にある許可文字を draft-02 §5.4.1 の現行の集合に合わせた。
+- テストで、予約名 5 個と予約名以外の `-range`、重複時の先頭優先、`toString` / `constructor` / `__proto__` の指定時と未指定、大文字小文字違い、上記の置換結果 `alice/a/b`、query の拒否、非 MSF の空 map を確認した。直接の置換と高レベル購読の両方で、`catalogAuthInfoForSetupToken` が返す `%cat%` が fragment の `cat` で置換されること、不正な変数値は拒否されて値がエラーに含まれないことを確認した。
+- `vp check`、`vp exec tsc --noEmit`、`vp test run` (6596 件)、関連 4 ファイル (701 件)、`prek run` が成功し、差分レビュー 3 周で致命的・重要 0 件を確認した。

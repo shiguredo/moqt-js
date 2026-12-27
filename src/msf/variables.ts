@@ -145,6 +145,7 @@ export function assertVariableReferenceSyntax(value: unknown, context: string): 
  *
  * §5.4.2: 変数は URL fragment 由来のみで解決する。query parameter MUST NOT。
  * 入力 `variables` の出所制御は呼び出し側の責務。
+ * 仕様の節番号と要件は将来の版で変わり得る。
  *
  * 走査対象は `Catalog` の既知 named field 内 string 値に加え、root / track の未知フィールド
  * （`validateCatalog` が保持する未知フィールド等）の string 値も含む。未知フィールドは
@@ -159,6 +160,7 @@ export function assertVariableReferenceSyntax(value: unknown, context: string): 
  *   packaging と role の組み合わせを条件にする §5.2.4.1、置換で初めて生じる §5.2.3 の
  *   Full Track Name 重複と §5.1.7 の `initDataList` の id 重複、§5.2.14 の initRef 参照切れを
  *   すべて再検証する
+ * - 変数値の制約 (§5.4.1): 許可されない文字を含む値は拒否し、値そのものはエラーに載せない
  *
  * 未定義変数は空文字になる (§5.4 は未定義変数の扱いを定めていない) ため、`initRef: "%missing%"`
  * は id が空文字のエントリが無ければ参照切れとして throw する。
@@ -202,13 +204,14 @@ export function resolveCatalogVariables(
  * 変数値の制約を検証する (draft-ietf-moq-msf-02 §5.4.1)
  *
  * 変数名の文字集合は draft-02 で撤廃されたため検証しない。値の制約は注入対策として
- * §5.4.1 が定めているため残す。
+ * §5.4.1 が定めているため残す。許可されない文字を含む値は、機密になり得る値そのものを
+ * エラーに含めず、変数名だけを示して拒否する。仕様の節番号と要件は将来の版で変わり得る。
  */
 function validateVariableValues(variables: Readonly<Record<string, string>>): void {
   for (const [name, value] of Object.entries(variables)) {
     if (!VARIABLE_VALUE_PATTERN.test(value)) {
       throw new Error(
-        `invalid variable value for '${name}': '${value}' contains disallowed characters per §5.4.1`,
+        `invalid variable value for '${name}': contains disallowed characters per §5.4.1`,
       );
     }
   }
@@ -369,7 +372,7 @@ function substituteTrack(
       substituteString(connectionURI, variables, "tracks[].connectionURI"),
     );
   }
-  // 未知フィールド（KNOWN_TRACK_FIELDS 以外）にも %var% 置換を適用する（§5.4、§5.6.14 例 c4m）。
+  // 未知フィールド（KNOWN_TRACK_FIELDS 以外）にも %var% 置換を適用する（§5.4、§5.6.14）。
   // §5.4 にネスト再帰規則は無いが、本実装ではネスト object / array 内の string も走査する
   // （再帰方針は本実装で定義しテストで固定する）。
   // result は spread 済みのため setOwnField に揃えても挙動は変わらない

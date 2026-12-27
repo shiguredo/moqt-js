@@ -542,7 +542,13 @@ export interface MediaSubscriberOptions {
    * catalog の変数置換に使う値 (draft-02 §5.4 / §11.5.2)
    *
    * 指定すると、受信した catalog の `%name%` をこの値で置換してから適用する。
-   * fragment から作る場合は `catalogVariablesFromFragment` を使う。
+   * fragment から作る場合は `catalogVariablesFromFragment` を使う。同関数は予約名
+   * (`wallclock-range` / `mediatime-range` / `location-range` / `cat` / `connection`) も含めて
+   * fragment のすべての parameter を変数として返し、`cat` の値は認可情報 (`authInfo`) の
+   * `%cat%` や、それ以外の置換対象からも参照できる。fragment が msf でない場合や
+   * parameter がない場合、同関数は空 map を返すため、MSF catalog にそのまま渡すと変数参照は
+   * 空文字になる。置換を行わない場合はこのオプション自体を省略する。仕様の節番号と要件は
+   * 将来の版で変わり得る。
    */
   catalogVariables?: Readonly<Record<string, string>>;
   audio?: AudioSubscribeOptions;

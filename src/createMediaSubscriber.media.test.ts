@@ -2235,7 +2235,7 @@ test("subscribeCatalog: LARGEST_OBJECT が無い場合は fill を待たずに l
  * draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラックに関係する
  * AUTHORIZATION TOKEN パラメータを受け付けるすべての制御メッセージへ MUST 付与する。
  * catalog の authInfo (§5.2.42) は catalog を受信するまで分からないため、SETUP Option (0x03)
- * として送ったトークン (MOQT URI の msf fragment の c4m を含む) を catalog の
+ * として送ったトークン (MOQT URI の msf fragment の cat を含む) を catalog の
  * SUBSCRIBE に付与する。fill fetch stream は購読のパラメータ (認可を含む) を継承する
  * ため (draft-ietf-moq-transport-23 §3.4)、fill 用の別リクエストは送らない。
  */

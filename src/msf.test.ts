@@ -3603,16 +3603,24 @@ test("resolveCatalogVariables: 正常置換の round-trip", () => {
   assert.strictEqual(resolved.tracks[0].label, "watermark-alice");
 });
 
-test("resolveCatalogVariables: 変数値の文字種違反は reject (§5.4.1)", () => {
+test("resolveCatalogVariables: 変数値の文字種違反は reject し、値をエラーに含めない (§5.4.1)", () => {
   const catalog: Catalog = {
     version: "draft-02",
     tracks: [{ name: "v", packaging: "loc", isLive: true, label: "x" }],
   };
   // ; は禁止文字 (§5.4.1)
-  assert.throws(
-    () => resolveCatalogVariables(catalog, { user: "ali;ce" }),
-    /contains disallowed characters/,
-  );
+  let thrown: unknown;
+  try {
+    resolveCatalogVariables(catalog, { user: "ali;ce" });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, Error);
+  if (thrown instanceof Error) {
+    assert.include(thrown.message, "invalid variable value for 'user'");
+    assert.include(thrown.message, "contains disallowed characters per §5.4.1");
+    assert.notInclude(thrown.message, "ali;ce");
+  }
 });
 
 test("resolveCatalogVariables: 変数名の文字集合は draft-02 で制限されない (§5.4.1)", () => {
@@ -4762,13 +4770,145 @@ test("assertCompressionScope: Track と Object の併用を拒否する (§12.1)
   assert.doesNotThrow(() => assertCompressionScope(trackProps, []));
 });
 
-test("catalogVariablesFromFragment: msf fragment の parameter から変数を作る (§5.4.2)", () => {
-  assert.deepStrictEqual(
-    catalogVariablesFromFragment({
-      type: "msf",
-      value: "room--catalog&token=abc&token=def&cat=AQID&connection=wt&wallclock-range=1-2",
-    }),
-    { token: "abc" },
+/**
+ * draft-ietf-moq-msf-02 §5.4.2 / §11.1.1:
+ * fragment の各 parameter の key を変数名として扱い、予約名も変数解決から除外しない。
+ * 同じ key が複数ある場合は最初の値を使う。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("catalogVariablesFromFragment: 予約名を含む fragment の全 parameter を変数にする (§5.4.2)", () => {
+  const fragment = {
+    type: "msf",
+    value:
+      "room--catalog&token=abc&token=def&cat=AQID&connection=wt&wallclock-range=1-2&mediatime-range=3-4&location-range=5.0-6.1&foo-range=a",
+  };
+  assert.deepStrictEqual(catalogVariablesFromFragment(fragment), {
+    token: "abc",
+    cat: "AQID",
+    connection: "wt",
+    "wallclock-range": "1-2",
+    "mediatime-range": "3-4",
+    "location-range": "5.0-6.1",
+    "foo-range": "a",
+  });
+
+  // 予約名 5 個と予約名以外の -range を、それぞれの変数として置換できる
+  const catalog: Catalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        label:
+          "%cat%/%connection%/%wallclock-range%/%mediatime-range%/%location-range%/%foo-range%",
+      },
+    ],
+  };
+  const resolved = resolveCatalogVariables(catalog, catalogVariablesFromFragment(fragment));
+  assert.strictEqual(resolved.tracks[0].label, "AQID/wt/1-2/3-4/5.0-6.1/a");
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.2 / §11.1.1:
+ * 予約名だけでなく、`Object.prototype` と同名の key も指定時だけ変数になる。
+ * key は大文字小文字を区別し、`__proto__` は own property として保持する。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("catalogVariablesFromFragment: toString と __proto__ も指定時だけ変数になり、大文字小文字を区別する", () => {
+  const fragment = {
+    type: "msf",
+    value:
+      "ns--catalog&user=alice&foo-range=a&constructor=b&toString=t&__proto__=p&cat=lower&Cat=upper&CAT=upper2",
+  };
+  const variables = catalogVariablesFromFragment(fragment);
+  // __proto__ を own property として持っても prototype は書き換わらない
+  assertOwnProtoField(variables, "p");
+  assert.strictEqual(Object.getOwnPropertyDescriptor(variables, "toString")?.value, "t");
+  assert.strictEqual(Object.getOwnPropertyDescriptor(variables, "constructor")?.value, "b");
+  // 予約名と大文字小文字だけ違う名前を別々に置換できる
+  assert.strictEqual(Object.getOwnPropertyDescriptor(variables, "cat")?.value, "lower");
+  assert.strictEqual(Object.getOwnPropertyDescriptor(variables, "Cat")?.value, "upper");
+  assert.strictEqual(Object.getOwnPropertyDescriptor(variables, "CAT")?.value, "upper2");
+
+  // 予約名以外の -range と constructor を同時に置換する
+  const exampleCatalog: Catalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        label: "%user%/%foo-range%/%constructor%",
+      },
+    ],
+  };
+  assert.strictEqual(
+    resolveCatalogVariables(
+      exampleCatalog,
+      catalogVariablesFromFragment({
+        type: "msf",
+        value: "ns--catalog&user=alice&foo-range=a&constructor=b",
+      }),
+    ).tracks[0].label,
+    "alice/a/b",
+  );
+
+  const allCatalog: Catalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        label: "%user%/%toString%/%constructor%/%__proto__%/%cat%/%Cat%/%CAT%",
+      },
+    ],
+  };
+  assert.strictEqual(
+    resolveCatalogVariables(allCatalog, variables).tracks[0].label,
+    "alice/t/b/p/lower/upper/upper2",
+  );
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.2:
+ * 継承された値と query parameter は変数として使わない。msf 以外の fragment では空の
+ * 変数 map を返す。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("catalogVariablesFromFragment: 継承された値と query を使わず、msf 以外は空を返す", () => {
+  const variables = catalogVariablesFromFragment({
+    type: "msf",
+    value: "ns--catalog&user=alice",
+  });
+  assert.isFalse(Object.hasOwn(variables, "toString"));
+  assert.isFalse(Object.hasOwn(variables, "constructor"));
+  assert.isFalse(Object.hasOwn(variables, "__proto__"));
+
+  // 未指定の Object.prototype 由来の名前は置換で空文字になる
+  const catalog: Catalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "v",
+        packaging: "loc",
+        isLive: true,
+        label: "%user%/%toString%/%constructor%/%__proto__%",
+      },
+    ],
+  };
+  assert.strictEqual(resolveCatalogVariables(catalog, variables).tracks[0].label, "alice///");
+
+  // query parameter は fragment に含められず、変数にもならない
+  // (parseMsfFragmentValue の既存テストと同じ契約を抽出経路でも確認する)
+  assert.throws(
+    () =>
+      catalogVariablesFromFragment({
+        type: "msf",
+        value: "room--catalog?a=1",
+      }),
+    /'\?' must be percent-encoded/,
   );
   // msf 以外は空
   assert.deepStrictEqual(catalogVariablesFromFragment({ type: "loc", value: "room--v&a=b" }), {});
@@ -5427,8 +5567,9 @@ test("catalogAuthInfoForSetupToken: CAT の USE_VALUE と REGISTER だけが aut
  *
  * - §5.2.42: authInfo は Track Object の Object であり、decodeCatalogMessage が保持する
  * - §5.4 / §5.2.43: 変数参照 `%cat%` は、catalog を得た URI の fragment の `cat` の値で
- *   置換できる。§5.4.1 は変数の値に英数字 / `-` / `_` / `@` しか許さないため、`-` と `_` を
- *   含むパディング無しの base64url の値でも置換できる
+ *   置換できる。§5.4.1 は変数の値に英数字 / `-` / `_` / `+` / `/` / `=` / `.` / `@` を
+ *   許すため、`-` と `_` を含むパディング無しの base64url の値でも置換できる
+ * - 仕様の節番号と要件は将来の版で変わり得る
  */
 test("catalogAuthInfoForSetupToken: 書いた authInfo が読め、fragment の cat で置換できる", () => {
   const authInfo = catalogAuthInfoForSetupToken({
@@ -5461,7 +5602,12 @@ test("catalogAuthInfoForSetupToken: 書いた authInfo が読め、fragment の 
 
   // パディング無しの base64url は - と _ を含みうる
   const cat = "0oRD-_ab";
-  const resolved = resolveCatalogVariables(decoded, { cat });
+  const variables = catalogVariablesFromFragment({
+    type: "msf",
+    value: `room--catalog&cat=${cat}`,
+  });
+  assert.deepStrictEqual(variables, { cat });
+  const resolved = resolveCatalogVariables(decoded, variables);
   assert.deepEqual(resolved.tracks[0].authInfo, { cat });
 });
 

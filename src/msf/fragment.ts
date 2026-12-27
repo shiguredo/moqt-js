@@ -8,6 +8,7 @@
  */
 
 import { parseFullTrackNameSegment } from "../fullTrackName";
+import { setOwnField } from "./ownFields";
 
 // =============================================================================
 // MSF URI fragment 解析 (draft-ietf-moq-msf-02 §11.1)
@@ -174,10 +175,21 @@ export function assertMsfConnectionSupported(
  * MSF URI fragment の parameter から catalog の変数 map を作る (draft-02 §5.4.2 / §11.5.2)
  *
  * §5.4.2: 変数は URL fragment 由来のみで解決する (query parameter は MUST NOT)。
- * 同じ key が複数ある場合は最初の値を使う (`getCatParameter` と同じ規則)。
+ * fragment の各 parameter の key を変数名として扱い、値はそのまま使う。§11.1.1 の予約名
+ * (`wallclock-range` / `mediatime-range` / `location-range` / `cat` / `connection`) も
+ * 変数として除外しない。したがって `cat` の値は認可情報 (`authInfo`) の `%cat%` だけでなく、
+ * それ以外の変数置換の対象からも参照できる。キーは大文字小文字を区別する。
+ * 同じ key が複数ある場合、変数 map には最初の値を使う (`getCatParameter` と同じ規則)。
+ * §11.1.1 の range の union は専用の helper が扱う。
+ * 値の文字集合はこの関数では検証せず、`resolveCatalogVariables` が §5.4.1 に従って
+ * 許可されない値を拒否する。
+ *
+ * 変数 map は通常の object として返すが、`__proto__` のように `Object.prototype` と
+ * 同じ名前の key も own property として保持する。継承されたプロパティは変数として扱わない。
+ * 仕様の節番号と要件は将来の版で変わり得る。
  *
  * @param fragment - MOQT URI の fragment (`type` と `value`)
- * @returns 変数名から値への map。fragment が msf でなければ空
+ * @returns 変数名から値への map。予約名も含む。fragment が msf でなければ空
  * @throws Error fragment が msf の形式に反するとき
  */
 export function catalogVariablesFromFragment(fragment: {
@@ -190,15 +202,11 @@ export function catalogVariablesFromFragment(fragment: {
   const parsed = parseMsfFragmentValue(fragment.value);
   const variables: Record<string, string> = {};
   for (const [key, value] of parsed.parameters) {
-    // 予約パラメータ (cat / connection / range) は変数ではない
-    if (key === "cat" || key === "connection") {
-      continue;
-    }
-    if (key.endsWith("-range")) {
-      continue;
-    }
-    if (!(key in variables)) {
-      variables[key] = value;
+    // §5.4.2: 各 key を変数名として使う。予約名 (cat / connection / *-range) も除外しない。
+    // 同一 key は最初の値を優先し、Object.hasOwn で Object.prototype 由来の名前も
+    // 「既出」と誤認しない。__proto__ の key は setOwnField で own property にする
+    if (!Object.hasOwn(variables, key)) {
+      setOwnField(variables, key, value);
     }
   }
   return variables;

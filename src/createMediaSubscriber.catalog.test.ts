@@ -16,6 +16,8 @@ import type { Subscriber } from "./subscriber";
 import type { AudioDelivery, MediaSubscriberCatalog } from "./codec/types";
 
 import {
+  catalogAuthInfoForSetupToken,
+  catalogVariablesFromFragment,
   compressGzip,
   encodeCatalog,
   encodeCatalogDelta,
@@ -37,6 +39,7 @@ import { MSFPropertyId, encodeProperties } from "./properties";
 import { type MoqtObject } from "./dataStream";
 
 import type { AuthorizationToken, Location } from "./message";
+import { AuthorizationTokenAliasType } from "./message/authorizationToken";
 
 import { useValueToken } from "./testSupport/helpers";
 import { makeLocmafMediaFixtures, makeLocmafVideoFixture } from "./testSupport/locmafFixtures";
@@ -1034,6 +1037,87 @@ test("handleCatalogObject: CMSF フル catalog を保存して onCatalog に渡�
   if (catalog !== undefined) {
     assert.isTrue(isCmsfCatalog(catalog));
   }
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.2 / §11.1.1:
+ * fragment の `cat` は予約パラメータだが変数としても使える。`catalogAuthInfoForSetupToken`
+ * が生成した `%cat%` を、`catalogVariablesFromFragment` の結果で authInfo と他のフィールドの
+ * 両方から置換できることを高レベル購読で確認する。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("handleCatalogObject: fragment 由来の変数で authInfo の %cat% と他のフィールドを置換する", async () => {
+  const authInfo = catalogAuthInfoForSetupToken({
+    aliasType: AuthorizationTokenAliasType.USE_VALUE,
+    tokenType: 1n,
+    tokenValue: new Uint8Array([0x01, 0x02, 0x03]),
+  });
+  if (authInfo === undefined) {
+    throw new Error("CAT の authInfo が得られなかった");
+  }
+  const variables = catalogVariablesFromFragment({
+    type: "msf",
+    value: "live--catalog&cat=0oRD-_ab",
+  });
+  const { subscriber, catalogs, errors } = createTestSubscriber({
+    namespace: [],
+    catalogVariables: variables,
+  });
+  const control = subscriber as unknown as SubscriberCatalogDeltaControl;
+  await control.handleCatalogObject({
+    ...makeCatalogObject(0n, 0n),
+    payload: encodeCatalog(
+      makeCatalog([
+        {
+          name: "video",
+          packaging: "loc",
+          isLive: true,
+          label: "%cat%",
+          authInfo,
+        },
+      ]),
+    ),
+  });
+
+  assert.deepEqual(errors, []);
+  assert.equal(catalogs.length, 1);
+  const track = catalogs[0]?.tracks[0];
+  assert.equal(track?.label, "0oRD-_ab");
+  assert.deepEqual(track?.authInfo, { cat: "0oRD-_ab" });
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.4.1 / §5.4.2:
+ * fragment 由来の変数値が許可されない文字を含む場合は購読側で拒否し、値そのものを
+ * エラーに含めない。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("handleCatalogObject: 不正な変数値は拒否し、値をエラーに含めない", async () => {
+  const variables = catalogVariablesFromFragment({
+    type: "msf",
+    value: "live--catalog&cat=ali;ce",
+  });
+  const { subscriber, catalogs, errors } = createTestSubscriber({
+    namespace: [],
+    catalogVariables: variables,
+  });
+  const control = subscriber as unknown as SubscriberCatalogDeltaControl;
+  await control.handleCatalogObject({
+    ...makeCatalogObject(0n, 0n),
+    payload: encodeCatalog(
+      makeCatalog([{ name: "video", packaging: "loc", isLive: true, label: "%cat%" }]),
+    ),
+  });
+
+  assert.equal(catalogs.length, 0);
+  assert.equal(errors.length, 1);
+  const error = errors[0];
+  if (error === undefined) {
+    throw new Error("変数値のエラーが通知されなかった");
+  }
+  assert.include(error.message, "invalid variable value for 'cat'");
+  assert.include(error.message, "contains disallowed characters per §5.4.1");
+  assert.notInclude(error.message, "ali;ce");
 });
 
 // ============================================================================
