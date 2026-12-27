@@ -91,8 +91,156 @@ test("JWK のエンコードとデコードを往復できる", () => {
     d: encodeBase64Url(decodeHex(ES256_PRIVATE_KEY_HEX)),
   };
   assert.deepEqual(decodeJwk(encodeJwk(privateJwk)), privateJwk);
-  // 公開鍵だけのときは d を出力しない
-  assert.equal(encodeJwk(publicJwk).includes('"d"'), false);
+});
+
+test("encodeJwk は base64url メンバーをパディングなしに正規化する", () => {
+  // RFC 7515 Section 2 の base64url はパディングを付けない。直接組み立てた JWK と
+  // decodeJwk を介して読み込んだ JWK のどちらでも、符号化時に同じパディングなしの
+  // メンバーを出力し、kty / crv / alg は変換しない
+  const cases: Array<{ padded: Jwk; normalized: Jwk; paddedJson: string; expected: string }> = [
+    {
+      padded: { kty: "EC", crv: "P-256", x: "Zg==", y: "Zm8=", d: "Zm8=" },
+      normalized: { kty: "EC", crv: "P-256", x: "Zg", y: "Zm8", d: "Zm8" },
+      paddedJson: '{"kty":"EC","crv":"P-256","x":"Zg==","y":"Zm8=","d":"Zm8="}',
+      expected: '{"kty":"EC","crv":"P-256","x":"Zg","y":"Zm8","d":"Zm8"}',
+    },
+    {
+      padded: { kty: "OKP", crv: "Ed25519", x: "Zg==", d: "Zm8=" },
+      normalized: { kty: "OKP", crv: "Ed25519", x: "Zg", d: "Zm8" },
+      paddedJson: '{"kty":"OKP","crv":"Ed25519","x":"Zg==","d":"Zm8="}',
+      expected: '{"kty":"OKP","crv":"Ed25519","x":"Zg","d":"Zm8"}',
+    },
+    {
+      padded: { kty: "AKP", alg: "ML-DSA-65", pub: "Zg==", priv: "Zm8=" },
+      normalized: { kty: "AKP", alg: "ML-DSA-65", pub: "Zg", priv: "Zm8" },
+      paddedJson: '{"kty":"AKP","alg":"ML-DSA-65","pub":"Zg==","priv":"Zm8="}',
+      expected: '{"kty":"AKP","alg":"ML-DSA-65","pub":"Zg","priv":"Zm8"}',
+    },
+    {
+      padded: { kty: "oct", k: "Zg==" },
+      normalized: { kty: "oct", k: "Zg" },
+      paddedJson: '{"kty":"oct","k":"Zg=="}',
+      expected: '{"kty":"oct","k":"Zg"}',
+    },
+  ];
+  for (const { padded, normalized, paddedJson, expected } of cases) {
+    // パディングの有無にかかわらず、同じバイト列の JWK から同じ出力になる
+    assert.equal(encodeJwk(padded), expected, `パディング付き JWK の出力が異なる: ${padded.kty}`);
+    assert.equal(
+      encodeJwk(normalized),
+      expected,
+      `パディングなし JWK の出力が異なる: ${normalized.kty}`,
+    );
+    // decodeJwk を介した入力も同じ出力になる
+    assert.equal(
+      encodeJwk(decodeJwk(paddedJson)),
+      expected,
+      `decodeJwk 経由の出力が異なる: ${padded.kty}`,
+    );
+    // 正規化した出力を読み直すと、パディングなしのメンバーへ戻る
+    assert.deepEqual(
+      decodeJwk(expected),
+      normalized,
+      `正規化した JWK を読み戻せない: ${padded.kty}`,
+    );
+  }
+});
+
+test("encodeJwk は任意メンバーを未指定なら出力しない", () => {
+  // d / priv が undefined のときは、正規化の後もメンバー自体を出力しない
+  const cases: Array<{ jwk: Jwk; expected: string }> = [
+    {
+      jwk: { kty: "EC", crv: "P-256", x: "Zg==", y: "Zm8=", d: undefined },
+      expected: '{"kty":"EC","crv":"P-256","x":"Zg","y":"Zm8"}',
+    },
+    {
+      jwk: { kty: "OKP", crv: "Ed25519", x: "Zg==", d: undefined },
+      expected: '{"kty":"OKP","crv":"Ed25519","x":"Zg"}',
+    },
+    {
+      jwk: { kty: "AKP", alg: "ML-DSA-65", pub: "Zg==", priv: undefined },
+      expected: '{"kty":"AKP","alg":"ML-DSA-65","pub":"Zg"}',
+    },
+  ];
+  for (const { jwk, expected } of cases) {
+    assert.equal(encodeJwk(jwk), expected, `任意メンバーの出力が異なる: ${jwk.kty}`);
+  }
+});
+
+test("encodeJwk は復号できない base64url メンバーを拒否する", () => {
+  // decodeJwk は文字列をそのまま受理し、encodeJwk が正規化の段階で invalidBase64 にする
+  const invalid: Jwk[] = [
+    { kty: "EC", crv: "P-256", x: "!!", y: "AA", d: undefined },
+    { kty: "EC", crv: "P-256", x: "AA", y: "!!", d: undefined },
+    { kty: "EC", crv: "P-256", x: "AA", y: "AA", d: "!!" },
+    { kty: "OKP", crv: "Ed25519", x: "!!", d: undefined },
+    { kty: "OKP", crv: "Ed25519", x: "AA", d: "!!" },
+    { kty: "AKP", alg: "ML-DSA-65", pub: "!!", priv: undefined },
+    { kty: "AKP", alg: "ML-DSA-65", pub: "AA", priv: "!!" },
+    { kty: "oct", k: "!!" },
+    // アルファベット外の文字だけでなく、長さやパディングが不正な値も同じ経路で拒否する
+    { kty: "oct", k: "A" },
+    { kty: "oct", k: "Zg=" },
+  ];
+  for (const jwk of invalid) {
+    assertJwkError(() => encodeJwk(jwk), "invalidBase64");
+  }
+  // decodeJwk を介した値でも符号化時に拒否する
+  const decoded = decodeJwk('{"kty":"oct","k":"!!"}');
+  assertJwkError(() => encodeJwk(decoded), "invalidBase64");
+});
+
+test("encodeJwk と canonicalJwkJson の invalidBase64 エラーはメンバー名を含む", () => {
+  // どのメンバーが原因か呼び出し側で判別できるよう、decodeField と同じく detail に
+  // メンバー名を含める
+  const ecError = assertJwkError(
+    () => encodeJwk({ kty: "EC", crv: "P-256", x: "AA", y: "!!", d: undefined }),
+    "invalidBase64",
+  );
+  assert.equal(ecError.detail, "y: invalid base64 character: !");
+  const akpError = assertJwkError(
+    () => encodeJwk({ kty: "AKP", alg: "ML-DSA-65", pub: "AA", priv: "!!" }),
+    "invalidBase64",
+  );
+  assert.equal(akpError.detail, "priv: invalid base64 character: !");
+  // canonicalJwkJson も同じくメンバー名を含める
+  const canonicalError = assertJwkError(
+    () => canonicalJwkJson({ kty: "oct", k: "!!" }),
+    "invalidBase64",
+  );
+  assert.equal(canonicalError.detail, "k: invalid base64 character: !");
+  const canonicalEcXError = assertJwkError(
+    () => canonicalJwkJson({ kty: "EC", crv: "P-256", x: "!!", y: "AA", d: undefined }),
+    "invalidBase64",
+  );
+  assert.equal(canonicalEcXError.detail, "x: invalid base64 character: !");
+  const canonicalEcYError = assertJwkError(
+    () => canonicalJwkJson({ kty: "EC", crv: "P-256", x: "AA", y: "!!", d: undefined }),
+    "invalidBase64",
+  );
+  assert.equal(canonicalEcYError.detail, "y: invalid base64 character: !");
+  const canonicalOkpError = assertJwkError(
+    () => canonicalJwkJson({ kty: "OKP", crv: "Ed25519", x: "!!", d: undefined }),
+    "invalidBase64",
+  );
+  assert.equal(canonicalOkpError.detail, "x: invalid base64 character: !");
+  const canonicalAkpError = assertJwkError(
+    () => canonicalJwkJson({ kty: "AKP", alg: "ML-DSA-65", pub: "!!", priv: undefined }),
+    "invalidBase64",
+  );
+  assert.equal(canonicalAkpError.detail, "pub: invalid base64 character: !");
+});
+
+test("decodeJwk はパディング付きの base64url メンバーをそのまま保持する", () => {
+  // 入力の受理範囲を狭めず、正規化は encodeJwk で行う
+  assert.deepEqual(decodeJwk('{"kty":"oct","k":"Zg=="}'), { kty: "oct", k: "Zg==" });
+  assert.deepEqual(decodeJwk('{"kty":"EC","crv":"P-256","x":"Zg==","y":"Zm8="}'), {
+    kty: "EC",
+    crv: "P-256",
+    x: "Zg==",
+    y: "Zm8=",
+    d: undefined,
+  });
 });
 
 test("秘密鍵付き EC JWK を CoseKey へ変換できる", () => {
@@ -159,7 +307,7 @@ test("不正な JWK を拒否する", () => {
   assertJwkError(() => decodeJwk("[1,2,3]"), "unexpectedType");
   assertJwkError(() => decodeJwk('{"crv":"P-256"}'), "unexpectedType");
   assertJwkError(() => decodeJwk('{"kty":"RSA","n":"AQAB","e":"AQAB"}'), "unsupportedKeyType");
-  // 曲線と base64url の検証は CoseKey への変換時に行う
+  // decodeJwk は曲線と base64url を検証せず、CoseKey への変換時に検証する
   assertJwkError(
     () => jwkToCoseKey(decodeJwk('{"kty":"EC","crv":"secp256k1","x":"AA","y":"AA"}')),
     "unsupportedCurve",

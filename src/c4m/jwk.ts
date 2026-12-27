@@ -39,7 +39,9 @@ import { unreachableValue } from "./unreachable";
 /**
  * JWK (RFC 7517 Section 4)
  *
- * `x` / `y` / `d` / `k` は base64url (パディング無し) の文字列として保持する。
+ * `x` / `y` / `d` / `pub` / `priv` / `k` は base64url の文字列として保持する。
+ * `decodeJwk` は base64url メンバーの文字列を検証・正規化せず保持し、`encodeJwk` が
+ * 出力時にパディングなしへ正規化する。`kty` / `crv` / `alg` は base64url ではない。
  */
 export type Jwk =
   | {
@@ -154,6 +156,9 @@ function optionalString(record: Record<string, unknown>, name: string): string |
 /**
  * JWK の JSON をデコードする
  *
+ * base64url メンバーの検証と正規化は行わず、入力の文字列をそのまま保持する。
+ * パディング付きの値も保持する。
+ *
  * @param text - JWK の JSON 文字列
  */
 export function decodeJwk(text: string): Jwk {
@@ -201,34 +206,54 @@ export function decodeJwk(text: string): Jwk {
 /**
  * JWK を JSON 文字列へエンコードする
  *
- * `kty` を先頭にした読みやすい順序で出力する。正規化が必要な用途
- * (サムプリント) では `canonicalJwkJson` を使う。
+ * `kty` を先頭にした読みやすい順序で出力する。`x` / `y` / `d` / `pub` / `priv` /
+ * `k` は RFC 7515 Section 2 の base64url に従い、パディングなしに正規化する
+ * (EC の `x` / `y` / `d` が RFC 7518 Section 6.2.1.2 / 6.2.1.3 / 6.2.2.1、oct の
+ * `k` が RFC 7518 Section 6.4.1、OKP の `x` / `d` が RFC 8037 Section 2、AKP の
+ * `pub` / `priv` が RFC 9964 Section 3 による)。鍵材の長さは検証しない。復号できない
+ * 値は `JwkError` の `invalidBase64` で失敗する。RFC 7638 の正規化 JSON が必要な場合
+ * (サムプリント) は `canonicalJwkJson` を使う。
  */
 export function encodeJwk(jwk: Jwk): string {
   switch (jwk.kty) {
     case "EC": {
-      const members: Record<string, string> = { kty: "EC", crv: jwk.crv, x: jwk.x, y: jwk.y };
+      // 鍵のバイト列を表すメンバーだけを正規化し、kty / crv は変換しない
+      const members: Record<string, string> = {
+        kty: "EC",
+        crv: jwk.crv,
+        x: normalizeBase64Url("x", jwk.x),
+        y: normalizeBase64Url("y", jwk.y),
+      };
       if (jwk.d !== undefined) {
-        members["d"] = jwk.d;
+        members["d"] = normalizeBase64Url("d", jwk.d);
       }
       return JSON.stringify(members);
     }
     case "OKP": {
-      const members: Record<string, string> = { kty: "OKP", crv: jwk.crv, x: jwk.x };
+      const members: Record<string, string> = {
+        kty: "OKP",
+        crv: jwk.crv,
+        x: normalizeBase64Url("x", jwk.x),
+      };
       if (jwk.d !== undefined) {
-        members["d"] = jwk.d;
+        members["d"] = normalizeBase64Url("d", jwk.d);
       }
       return JSON.stringify(members);
     }
     case "AKP": {
-      const members: Record<string, string> = { kty: "AKP", alg: jwk.alg, pub: jwk.pub };
+      // alg は base64url で表す値ではないため変換しない
+      const members: Record<string, string> = {
+        kty: "AKP",
+        alg: jwk.alg,
+        pub: normalizeBase64Url("pub", jwk.pub),
+      };
       if (jwk.priv !== undefined) {
-        members["priv"] = jwk.priv;
+        members["priv"] = normalizeBase64Url("priv", jwk.priv);
       }
       return JSON.stringify(members);
     }
     case "oct":
-      return JSON.stringify({ kty: "oct", k: jwk.k });
+      return JSON.stringify({ kty: "oct", k: normalizeBase64Url("k", jwk.k) });
     default:
       return unreachableValue(jwk);
   }
@@ -236,16 +261,11 @@ export function encodeJwk(jwk: Jwk): string {
 
 /**
  * base64url をパディング無しに正規化する
+ *
+ * 復号とエラー変換は `decodeField` に任せ、detail の形式をそろえる。
  */
-function normalizeBase64Url(value: string): string {
-  try {
-    return encodeBase64Url(decodeBase64Url(value));
-  } catch (error) {
-    if (error instanceof Base64DecodeError) {
-      throw new JwkError("invalidBase64", error.message);
-    }
-    throw error;
-  }
+function normalizeBase64Url(name: string, value: string): string {
+  return encodeBase64Url(decodeField(name, value));
 }
 
 /**
@@ -261,8 +281,8 @@ export function canonicalJwkJson(jwk: Jwk): string {
       const members: Record<string, string> = {
         crv: jwk.crv,
         kty: "EC",
-        x: normalizeBase64Url(jwk.x),
-        y: normalizeBase64Url(jwk.y),
+        x: normalizeBase64Url("x", jwk.x),
+        y: normalizeBase64Url("y", jwk.y),
       };
       return JSON.stringify(members);
     }
@@ -270,7 +290,7 @@ export function canonicalJwkJson(jwk: Jwk): string {
       const members: Record<string, string> = {
         crv: jwk.crv,
         kty: "OKP",
-        x: normalizeBase64Url(jwk.x),
+        x: normalizeBase64Url("x", jwk.x),
       };
       return JSON.stringify(members);
     }
@@ -280,12 +300,15 @@ export function canonicalJwkJson(jwk: Jwk): string {
       const members: Record<string, string> = {
         alg: jwk.alg,
         kty: "AKP",
-        pub: normalizeBase64Url(jwk.pub),
+        pub: normalizeBase64Url("pub", jwk.pub),
       };
       return JSON.stringify(members);
     }
     case "oct": {
-      const members: Record<string, string> = { k: normalizeBase64Url(jwk.k), kty: "oct" };
+      const members: Record<string, string> = {
+        k: normalizeBase64Url("k", jwk.k),
+        kty: "oct",
+      };
       return JSON.stringify(members);
     }
     default:
