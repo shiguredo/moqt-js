@@ -18,6 +18,7 @@ import {
 import { validateMediaTimelineTemplate } from "./catalogTrackValidation";
 import { assertFiniteNumber } from "./json";
 import { setOwnField } from "./ownFields";
+import { assertVariableReferenceSyntax } from "./variables";
 import type {
   Catalog,
   CatalogDelta,
@@ -31,6 +32,21 @@ import type {
 // =============================================================================
 // Catalog encode/decode
 // =============================================================================
+
+/**
+ * catalog を encode するときの文脈
+ *
+ * draft-02 §13.2: Publishers MUST NOT include a trackBaseKey in a catalog unless that
+ * catalog is encrypted end-to-end such that only authorized subscribers can read it, or is
+ * delivered to subscribers over a channel that relays cannot observe.
+ *
+ * 既定では E2E 暗号化されていないものとして扱い、`trackBaseKey` を持つ track を拒否する。
+ * E2E 暗号化された catalog を扱う経路だけ true を渡す。
+ */
+export interface EncodeCatalogOptions {
+  /** catalog が E2E 暗号化されているか (§13.2)。既定 false */
+  e2eEncrypted?: boolean;
+}
 
 /**
  * フルカタログを JSON バイト列にエンコードする
@@ -49,23 +65,13 @@ import type {
  * (V8 / SpiderMonkey / JavaScriptCore の標準動作)。fixed-order object
  * literal で構築することで draft-01 の MUST 順序を守る。
  *
+ * draft-ietf-moq-msf-02 §5.4.1: The percent character (%) MUST NOT appear in catalog field
+ * values except as part of a variable reference. 送る JSON を parse した値の string について、
+ * 変数参照以外の `%` を拒否する。参照は置換せずそのまま送る。object のキーと JSON に出力
+ * されない値は検査しない。仕様の節番号と要件は将来の版で変わり得る。
+ *
  * フィールド順序: `version → generatedAt → isComplete → tracks → publishTracks → initDataList`
  */
-/**
- * catalog を encode するときの文脈
- *
- * draft-02 §13.2: Publishers MUST NOT include a trackBaseKey in a catalog unless that
- * catalog is encrypted end-to-end such that only authorized subscribers can read it, or is
- * delivered to subscribers over a channel that relays cannot observe.
- *
- * 既定では E2E 暗号化されていないものとして扱い、`trackBaseKey` を持つ track を拒否する。
- * E2E 暗号化された catalog を扱う経路だけ true を渡す。
- */
-export interface EncodeCatalogOptions {
-  /** catalog が E2E 暗号化されているか (§13.2)。既定 false */
-  e2eEncrypted?: boolean;
-}
-
 export function encodeCatalog(catalog: Catalog, options?: EncodeCatalogOptions): Uint8Array {
   // 構造の検証を先に通す。壊れた入力に対して trackBaseKey の検査が先に走ると、
   // 本来の型エラーではなく TypeError になってしまう
@@ -97,25 +103,14 @@ function assertNoTrackBaseKey(tracks: readonly CatalogTrack[], context: string):
  * Catalog がそのまま送れるかを検証する
  *
  * `createCatalog` が生成の時点で違反に気づくために使う。検証は `encodeCatalog` と同じ経路
- * (作ったバイト列を `decodeCatalogMessage` に通す) で行う。検証だけを行う入口は公開しない
- * (`src/msf.ts` / `src/index.ts` は Catalog / Timeline / fragment の解析 / トラック検索を公開し、
- * 内部ヘルパーはモジュール内に留める方針)。
+ * (変数参照の構文検査 (§5.4.1) と、作ったバイト列を `decodeCatalogMessage` に通す検証) で
+ * 行う。検証だけを行う入口は公開しない (`src/msf.ts` / `src/index.ts` は Catalog / Timeline /
+ * fragment の解析 / トラック検索を公開し、内部ヘルパーはモジュール内に留める方針)。
  */
 export function assertCatalogEncodable(catalog: Catalog): void {
   buildCatalogBytes(catalog);
 }
 
-/**
- * Catalog を wire のバイト列にする
- *
- * 検証は内部表現ではなく、実際に送る JSON に対して行う。`JSON.stringify` は toJSON と getter を
- * 呼び、非有限数を null にし、値が undefined のプロパティを落とし、疎配列の穴を null にする。
- * 内部表現をそのまま検証すると、これらの変換の分だけ「検証した値」と「送る値」がずれる。
- * 作ったバイト列をそのまま `decodeCatalogMessage` に通すことで、検証対象と送る対象を一致させる。
- *
- * JSON に出せない値 (template 以外の bigint、循環参照) は `JSON.stringify` が TypeError になる
- * (Catalog の型では表現できない入力であり、本関数では塞がない)。
- */
 /**
  * track の数値フィールドが有限数であることを確認する (§5.2)
  *
@@ -171,6 +166,21 @@ function assertFiniteTrackNumbers(tracks: readonly CatalogTrack[], context: stri
   }
 }
 
+/**
+ * Catalog を wire のバイト列にする
+ *
+ * 検証は内部表現ではなく、実際に送る JSON に対して行う。`JSON.stringify` は toJSON と getter を
+ * 呼び、非有限数を null にし、値が undefined のプロパティを落とし、疎配列の穴を null にする。
+ * 内部表現をそのまま検証すると、これらの変換の分だけ「検証した値」と「送る値」がずれる。
+ * 作ったバイト列をそのまま `decodeCatalogMessage` に通すことで、検証対象と送る対象を一致させる。
+ *
+ * 変数参照の構文検査 (§5.4.1) も、作った JSON を parse した値の string に対して行う。
+ * decode が未知フィールドを正規化するより前に見るため、出力に含まれる未知フィールドや
+ * 入れ子の値も検査でき、toJSON で変換された後の実際に送る値と検査対象が一致する。
+ *
+ * JSON に出せない値 (template 以外の bigint、循環参照) は `JSON.stringify` が TypeError になる
+ * (Catalog の型では表現できない入力であり、本関数では塞がない)。
+ */
 function buildCatalogBytes(catalog: Catalog): Uint8Array {
   // §5.1.2 / §5.2: 非有限数は JSON で null になり、wire では number でなくなる。送る前に拒否する
   if (typeof catalog.generatedAt === "number") {
@@ -217,7 +227,12 @@ function buildCatalogBytes(catalog: Catalog): Uint8Array {
     }
   }
 
-  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  const json = JSON.stringify(obj);
+  const bytes = new TextEncoder().encode(json);
+  // §5.4.1: 変数参照以外の `%` をカタログのフィールド値に含めない。送る JSON を parse した
+  // 値の、キー以外の全文字列を検査する。decode の正規化より前に見るため、未知フィールドや
+  // ネストした値も対象になる。toJSON などで変換された後の、実際に送る値を見る
+  assertVariableReferenceSyntax(JSON.parse(json) as unknown, "catalog");
   // 実際に送るバイト列を自分で decode して検証する (検証対象と送る対象を一致させる)
   const decoded = decodeCatalogMessage(bytes);
   // root の未知フィールドが `deltaUpdate` のときは delta update として読まれる。full catalog を
@@ -308,6 +323,10 @@ function serializeTrackForJson(track: CatalogTrack): Record<string, unknown> {
  * 実行時には JavaScript から組み立てた delta で `operations` や operation の型が崩れ得るため、
  * それらは plain `Error` で拒否する (配列の `length` や operation のフィールドを無条件に読むと
  * TypeError になる)。
+ *
+ * draft-ietf-moq-msf-02 §5.4.1: 変数参照以外の `%` をカタログのフィールド値に含めない。送る
+ * JSON を parse した値の、キー以外の全文字列について参照の構文を検査する。delta も参照を
+ * 置換せずそのまま出力する。仕様の節番号と要件は将来の版で変わり得る。
  */
 export function encodeCatalogDelta(
   delta: CatalogDelta,
@@ -328,6 +347,8 @@ export function encodeCatalogDelta(
 
 /**
  * CatalogDelta を wire のバイト列にする (内部実装。呼び出し側は encodeCatalogDelta を使う)
+ *
+ * 送る JSON を parse した値の string に、変数参照以外の `%` がないことを検査する (§5.4.1)。
  */
 function buildCatalogDeltaBytes(delta: CatalogDelta): Uint8Array {
   // 実行時には配列でない値もあり得る (§5.3: at least one operation の MUST は要素数で判定する)
@@ -380,6 +401,9 @@ function buildCatalogDeltaBytes(delta: CatalogDelta): Uint8Array {
   const obj: Record<string, unknown> = { generatedAt, deltaUpdate };
 
   const json = JSON.stringify(obj);
+  // §5.4.1: delta の track の値にも、変数参照以外の `%` を含めない。送る JSON を
+  // parse した値で検査する (CMSF catalog と違い、delta は発行時に自己 decode しない)
+  assertVariableReferenceSyntax(JSON.parse(json) as unknown, "catalog delta");
   return new TextEncoder().encode(json);
 }
 
