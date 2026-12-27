@@ -36,11 +36,14 @@ test.use({
   permissions: ["microphone"],
 });
 
-/** 往復の観測を続ける秒数 */
-const OBSERVE_SECONDS = 10;
+/** 送受信数と再生の指標を判定する区間 (ミリ秒) */
+const OBSERVE_MS = 10_000;
 
 /** 観測の間隔 (ミリ秒) */
 const SAMPLE_INTERVAL_MS = 1_000;
+
+/** Subgroup の受信不足が続くかを判定後に調べる回数。合否には使わない */
+const SUBGROUP_FOLLOW_UP_SAMPLES = 3;
 
 /**
  * Subgroup の往復で許す、まだ届いていない Object の数
@@ -81,8 +84,8 @@ const DROP_RATIO_MAX = 0.2;
 
 /** 配信側と購読側の観測 (近い時点で読む) */
 interface RoundObservation {
-  publisher: PublisherStatus;
-  subscriber: SubscriberStatus;
+  publisher: PublisherStatus & { observedAtMs: number };
+  subscriber: SubscriberStatus & { observedAtMs: number };
 }
 
 /** 配信側と購読側の統計を 1 回の往復でまとめて読む */
@@ -92,11 +95,54 @@ async function readRound(
   subscriberPage: Page,
   subscriberId: string,
 ): Promise<RoundObservation> {
+  // 片方のタブだけが止まると、同時に読み始めても観測時刻がずれる。
+  // タブごとに異なる performance.now() の起点を揃え、実際に統計を読んだ時刻を残す。
   const [publisher, subscriber] = await Promise.all([
-    publisherPage.evaluate((id) => window.__moqtE2E.getPublisher(id), publisherId),
-    subscriberPage.evaluate((id) => window.__moqtE2E.getSubscriber(id), subscriberId),
+    publisherPage.evaluate(
+      (id) => ({
+        ...window.__moqtE2E.getPublisher(id),
+        observedAtMs: performance.timeOrigin + performance.now(),
+      }),
+      publisherId,
+    ),
+    subscriberPage.evaluate(
+      (id) => ({
+        ...window.__moqtE2E.getSubscriber(id),
+        observedAtMs: performance.timeOrigin + performance.now(),
+      }),
+      subscriberId,
+    ),
   ]);
   return { publisher, subscriber };
+}
+
+/** 途中の観測も判定も、購読開始後の同じ時点を基準にして比べる */
+function deliveryGrowth(before: RoundObservation, current: RoundObservation) {
+  const sentGrowth =
+    (current.publisher.audio?.framesSent ?? 0) - (before.publisher.audio?.framesSent ?? 0);
+  const receivedGrowth =
+    (current.subscriber.audio?.framesReceived ?? 0) -
+    (before.subscriber.audio?.framesReceived ?? 0);
+  return { sentGrowth, receivedGrowth, gap: sentGrowth - receivedGrowth };
+}
+
+/** 送信数は送信完了前、受信数は復号直前に増える。差だけで経路上の欠落とは判断しない */
+function logSubgroupObservation(
+  before: RoundObservation,
+  current: RoundObservation,
+  phase: "観測中" | "判定時" | "判定後",
+): void {
+  const { sentGrowth, receivedGrowth, gap } = deliveryGrowth(before, current);
+  const startMs = before.publisher.observedAtMs;
+  const publisherMs = Math.round(current.publisher.observedAtMs - startMs);
+  const subscriberMs = Math.round(current.subscriber.observedAtMs - startMs);
+  const publisher = current.publisher.audio;
+  const subscriber = current.subscriber.audio;
+  console.log(
+    `音声 Subgroup (${phase}) 送信 ${publisherMs} ms で ${sentGrowth} 件 / 受信 ${subscriberMs} ms で ${receivedGrowth} 件 / 差 ${gap} 件、` +
+      `送信未完了 ${publisher?.sendQueueFrames ?? "-"} 件、送信完了の遅れ ${publisher?.sendLagMs?.toFixed(1) ?? "-"} ms、` +
+      `到着の遅れ ${subscriber?.inputLagMs?.toFixed(1) ?? "-"} ms、復号前の遅着破棄 ${subscriber?.lateAudioObjectsDropped ?? "-"} 件 (累積)`,
+  );
 }
 
 /**
@@ -110,23 +156,19 @@ function expectDeliveryInvariants(
   before: RoundObservation,
   after: RoundObservation,
 ): void {
-  const publisherAudio = after.publisher.audio;
   const subscriberAudio = after.subscriber.audio;
 
   // 失敗がしきい値の内側に紛れないよう、両側のエラーを先に見る
   expect(after.publisher.errors, `配信側のエラーが無い (${delivery})`).toEqual([]);
   expect(after.subscriber.errors, `購読側のエラーが無い (${delivery})`).toEqual([]);
 
-  const beforePublisherAudio = before.publisher.audio;
   const beforeSubscriberAudio = before.subscriber.audio;
 
   // 送信側が実際にどちらの経路を使ったかは受信側の経路別の受信数で判定する (配信側の統計は
   // 送り方を公開していないため、指定した値をそのまま突き合わせても意味が無い)
   expect(subscriberAudio, `音声の統計が読める (${delivery})`).not.toBeNull();
 
-  const sentGrowth = (publisherAudio?.framesSent ?? 0) - (beforePublisherAudio?.framesSent ?? 0);
-  const receivedGrowth =
-    (subscriberAudio?.framesReceived ?? 0) - (beforeSubscriberAudio?.framesReceived ?? 0);
+  const { sentGrowth, receivedGrowth, gap } = deliveryGrowth(before, after);
 
   expect(sentGrowth, `観測の間に音声 Object が送られている (${delivery})`).toBeGreaterThan(0);
   expect(receivedGrowth, `観測の間に音声 Object を受信している (${delivery})`).toBeGreaterThan(0);
@@ -138,16 +180,15 @@ function expectDeliveryInvariants(
   );
 
   if (delivery === "subgroup") {
-    // Subgroup は再送される Data Stream で届くため、観測の間に送られた分は欠落しない。
-    // 購読より前に送られた分が relay の cache から届くこともあるため、受信は送信以上になる
+    // 観測開始時に移動中だった音声が届いて受信が送信を上回ることもあるため、上限だけを設ける。
     expect(
       subscriberAudio?.datagramFramesReceived ?? 0,
       `Subgroup の往復では Datagram で受信しない (${delivery})`,
     ).toBe(0);
     expect(
-      receivedGrowth + SUBGROUP_IN_FLIGHT_FRAMES_MAX,
-      `Subgroup の往復で受信数が送信数を下回らない (送信 ${sentGrowth} 件 / 受信 ${receivedGrowth} 件)`,
-    ).toBeGreaterThanOrEqual(sentGrowth);
+      gap,
+      `Subgroup の送受信の差が許容範囲内 (送信 ${sentGrowth} 件 / 受信 ${receivedGrowth} 件)`,
+    ).toBeLessThanOrEqual(SUBGROUP_IN_FLIGHT_FRAMES_MAX);
   } else {
     // Datagram は再送されない。届いた分だけを数え、欠落率を数値で読めることを確かめる
     expect(
@@ -252,21 +293,44 @@ async function runDeliveryRound(
       )
       .toBeGreaterThan(0);
 
-    const before = await readRound(
-      publisherPage,
-      activePublisherId,
-      subscriberPage,
-      activeSubscriberId,
-    );
-    for (let second = 0; second < OBSERVE_SECONDS; second++) {
-      await subscriberPage.waitForTimeout(SAMPLE_INTERVAL_MS);
+    const sample = () =>
+      readRound(publisherPage, activePublisherId, subscriberPage, activeSubscriberId);
+    const before = await sample();
+    const startMs = performance.now();
+    if (expectedDelivery === "subgroup") {
+      logSubgroupObservation(before, before, "観測中");
+      // 途中の統計を読む時間を判定区間に足さない。過ぎた時点の観測は取り直さない。
+      for (
+        let elapsedMs = SAMPLE_INTERVAL_MS;
+        elapsedMs < OBSERVE_MS;
+        elapsedMs += SAMPLE_INTERVAL_MS
+      ) {
+        const remainingMs = startMs + elapsedMs - performance.now();
+        if (remainingMs > 0) {
+          await subscriberPage.waitForTimeout(remainingMs);
+          logSubgroupObservation(before, await sample(), "観測中");
+        }
+      }
     }
-    const after = await readRound(
-      publisherPage,
-      activePublisherId,
-      subscriberPage,
-      activeSubscriberId,
-    );
+    await subscriberPage.waitForTimeout(Math.max(0, startMs + OBSERVE_MS - performance.now()));
+    const after = await sample();
+    if (expectedDelivery === "subgroup") {
+      logSubgroupObservation(before, after, "判定時");
+      if (deliveryGrowth(before, after).gap > SUBGROUP_IN_FLIGHT_FRAMES_MAX) {
+        // 送信を続けたまま差が縮むかを見る。追いついても、追加の観測に失敗しても、
+        // 送受信数・補間率・捨て率は必ず元の 10 秒間の値で判定する。
+        try {
+          for (let index = 0; index < SUBGROUP_FOLLOW_UP_SAMPLES; index++) {
+            await subscriberPage.waitForTimeout(SAMPLE_INTERVAL_MS);
+            logSubgroupObservation(before, await sample(), "判定後");
+          }
+        } catch (error) {
+          console.log(
+            `音声 Subgroup の追加観測に失敗 (${error instanceof Error ? error.name : "不明"})`,
+          );
+        }
+      }
+    }
     expectDeliveryInvariants(expectedDelivery, before, after);
   } finally {
     // 後始末は購読 → 配信の順に行う。リレー側から先に切れていることがあるため、
