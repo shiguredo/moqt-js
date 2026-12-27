@@ -134,6 +134,8 @@ export interface LocmafVideoDecodeOptions {
  * `EncodedVideoChunk` を作る。複数 sample は順に await して復号する。
  * `LocmafMissingReferenceError` は Group の途中参加で先着した delta として静かに捨て、
  * それ以外の解析エラーは呼び出し側へ投げる (既存の decode error として扱う)。
+ * rawBoxes の受理結果は使わず、sample を抽出しない Object として扱う (高レベル API のような
+ * 再生非対応の通知はしない)。
  */
 export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions): Promise<void> {
   const {
@@ -168,7 +170,7 @@ export async function decodeLocmafVideoObject(options: LocmafVideoDecodeOptions)
 
   let frames: readonly LocmafFrame[];
   try {
-    frames = playback.receiveObject(obj);
+    frames = playback.receiveObject(obj).frames;
   } catch (error) {
     if (error instanceof LocmafMissingReferenceError) {
       // Group の途中から購読した場合の先着 delta は、次の full header まで待つ
@@ -300,6 +302,8 @@ export interface LocmafAudioDecodeOptions {
  * 読まない。sample の presentation time を共通の壁時計へ写し、`wallClock` の入力として
  * 再生の入口へ記録する。複数 sample は順に await して復号する。
  * LOC の復号順序器は使わない (呼び出し側が非同期チェーンで順序を保つ)。
+ * rawBoxes の受理結果は使わず、sample を抽出しない Object として扱う (高レベル API のような
+ * 再生非対応の通知はしない)。
  */
 export async function decodeLocmafAudioObject(options: LocmafAudioDecodeOptions): Promise<void> {
   const {
@@ -323,7 +327,7 @@ export async function decodeLocmafAudioObject(options: LocmafAudioDecodeOptions)
 
   let frames: readonly LocmafFrame[];
   try {
-    frames = playback.receiveObject(object);
+    frames = playback.receiveObject(object).frames;
   } catch (error) {
     if (error instanceof LocmafMissingReferenceError) {
       return;

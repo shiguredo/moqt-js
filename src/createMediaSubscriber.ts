@@ -93,13 +93,13 @@ import {
 import {
   LocmafTrackPlayback,
   LocmafWallClockMapper,
+  type LocmafReceiveObjectResult,
   type LocmafTrackPlaybackOptions,
 } from "./mediaSubscriber/locmafPlayback";
 import {
   buildLocmafAudioDecoderConfig,
   buildLocmafVideoDecoderConfig,
 } from "./mediaSubscriber/locmafDecoderConfig";
-import type { LocmafFrame } from "./mediaSubscriber/locmafFrames";
 import { LocmafMissingReferenceError } from "./locmaf";
 // 復号済みの音声と映像の再生の入口。時間軸 (jitter buffer)・音声の再生の組み立て・映像の
 // 表示の組み立て・計器・復号へ渡した入力の対応表を 1 か所にまとめる。組み立てをここへ
@@ -291,6 +291,18 @@ function resolveRendezvousTimeout(value: number | undefined): bigint | undefined
  */
 function moqtObjectBufferedBytes(obj: MoqtObject): number {
   return obj.payload.byteLength + (obj.properties?.byteLength ?? 0);
+}
+
+/**
+ * 高レベル API が LOCMAF の rawBoxes Object を再生できないことを伝えるエラーを作る
+ *
+ * rawBoxes は ISO BMFF box の列であり、この再生処理は box を解析して sample を取り出さない
+ * (draft-einarsson-moq-locmaf-02 §8.4 / §9 / §9.4)。通知は MediaSubscriberImpl が
+ * notifyErrorSafely で行い、共有の LocmafTrackPlayback は例外を投げずに受理結果を
+ * 戻り値で返す。仕様の節番号と要件は将来の版で変わり得る。
+ */
+function locmafRawBoxesPlaybackError(): Error {
+  return new Error("LOCMAF rawBoxes playback is not supported");
 }
 
 /**
@@ -3575,9 +3587,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     ) {
       return;
     }
-    let frames: readonly LocmafFrame[];
+    let received: LocmafReceiveObjectResult;
     try {
-      frames = playback.receiveObject(obj);
+      received = playback.receiveObject(obj);
     } catch (error) {
       if (error instanceof LocmafMissingReferenceError) {
         return;
@@ -3585,6 +3597,12 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       this.notifyErrorSafely(error);
       return;
     }
+    if (received.rawBoxesAccepted) {
+      // この再生処理では rawBoxes を解析して sample を取り出さない。新たに受理した
+      // Object ごとに 1 回通知する
+      this.notifyErrorSafely(locmafRawBoxesPlaybackError());
+    }
+    const frames = received.frames;
     if (frames.length === 0) {
       return;
     }
@@ -4260,9 +4278,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       return;
     }
 
-    let frames: readonly LocmafFrame[];
+    let received: LocmafReceiveObjectResult;
     try {
-      frames = playback.receiveObject(obj);
+      received = playback.receiveObject(obj);
     } catch (error) {
       if (error instanceof LocmafMissingReferenceError) {
         // Group の途中から購読した場合の先着 delta は、次の full header まで待つ
@@ -4272,9 +4290,15 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       return;
     }
 
+    if (received.rawBoxesAccepted) {
+      // この再生処理では rawBoxes を解析して sample を取り出さない。新たに受理した
+      // Object ごとに 1 回通知し、下の位置更新は通常どおり続ける
+      this.notifyErrorSafely(locmafRawBoxesPlaybackError());
+    }
+    const frames = received.frames;
     if (frames.length === 0) {
-      // rawBoxes / event-only の Object は sample を持たない。位置の連続性だけを進めて
-      // 後続 Object の参照判定を継続する
+      // rawBoxes / event-only の Object はこの再生処理で sample を抽出しない。位置の
+      // 連続性だけを進めて後続 Object の参照判定を継続する
       this.videoDecodeOrder.admit({
         groupId: obj.groupId,
         objectId: obj.objectId,

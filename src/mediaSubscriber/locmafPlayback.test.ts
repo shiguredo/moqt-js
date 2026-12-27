@@ -418,7 +418,9 @@ test("LocmafTrackPlayback.receiveObject: 映像 Object を sample に戻し、ke
   // アダプターは Object の Properties を変更しない
   const originalProperties = Uint8Array.of(0x20, 0x01);
   const firstObject = makeObject(1n, 0n, payloads.first, originalProperties);
-  const firstFrames = adapter.receiveObject(firstObject);
+  const firstResult = adapter.receiveObject(firstObject);
+  const firstFrames = firstResult.frames;
+  assert.isFalse(firstResult.rawBoxesAccepted);
   assert.lengthOf(firstFrames, 1);
   const firstFrameInfo = firstFrame(firstFrames);
   assert.deepEqual(firstFrameInfo.data, new Uint8Array([0xaa, 0xbb, 0xcc]));
@@ -428,10 +430,13 @@ test("LocmafTrackPlayback.receiveObject: 映像 Object を sample に戻し、ke
   assert.strictEqual(firstObject.properties, originalProperties);
 
   // 同じ受信 Object の変換結果は再利用され、受信状態を二重に進めない
-  assert.strictEqual(adapter.receiveObject(firstObject), firstFrames);
+  const cachedResult = adapter.receiveObject(firstObject);
+  assert.strictEqual(cachedResult.frames, firstFrames);
+  // キャッシュヒットは新しい受理ではない
+  assert.isFalse(cachedResult.rawBoxesAccepted);
 
   const secondObject = makeObject(1n, 1n, payloads.second);
-  const secondFrames = adapter.receiveObject(secondObject);
+  const secondFrames = adapter.receiveObject(secondObject).frames;
   assert.lengthOf(secondFrames, 1);
   const secondFrameInfo = firstFrame(secondFrames);
   assert.deepEqual(secondFrameInfo.data, new Uint8Array([0xdd, 0xee]));
@@ -452,7 +457,7 @@ test("LocmafTrackPlayback.receiveObject: 音声 Object は元の Property を保
   const payload = makeOpusObject(playbackHeader.trackInfo);
   const originalProperties = Uint8Array.of(0x20, 0x01);
   const object = makeObject(2n, 0n, payload, originalProperties);
-  const frames = adapter.receiveObject(object);
+  const frames = adapter.receiveObject(object).frames;
 
   assert.lengthOf(frames, 1);
   const frame = firstFrame(frames);
@@ -462,6 +467,50 @@ test("LocmafTrackPlayback.receiveObject: 音声 Object は元の Property を保
   assert.equal(frame.duration, 21_333);
   assert.isTrue(frame.isKeyFrame);
   assert.strictEqual(object.properties, originalProperties);
+});
+
+test("LocmafTrackPlayback.receiveObject: 新たに受理した rawBoxes を rawBoxesAccepted で伝え、キャッシュヒットでは false にする", async () => {
+  const header = buildCmafHeader({
+    trackId: 1,
+    timescale: VIDEO_TIMESCALE,
+    track: { kind: "video", codec: "av01.0.04M.08", width: 640, height: 480 },
+  });
+  const track = makeVideoTrack();
+  const catalog = makeCatalog(track, header.bytes);
+  const adapter = await LocmafTrackPlayback.create(catalog, track);
+  const rawBoxesPayload = encodeObject({
+    kind: "rawBoxes",
+    rawBoxes: Uint8Array.of(0x00, 0x00, 0x00, 0x08, 0x66, 0x72, 0x65, 0x65),
+  });
+  const rawBoxes = makeObject(1n, 0n, rawBoxesPayload);
+
+  // 新たに受理した rawBoxes はフレームを返さず、受理したことを別に伝える
+  const first = adapter.receiveObject(rawBoxes);
+  assert.lengthOf(first.frames, 0);
+  assert.isTrue(first.rawBoxesAccepted);
+
+  // 同じ Object のキャッシュヒットは新しい受理ではない
+  const cached = adapter.receiveObject(rawBoxes);
+  assert.lengthOf(cached.frames, 0);
+  assert.isFalse(cached.rawBoxesAccepted);
+
+  // 別の位置の rawBoxes は新たに受理する
+  const next = adapter.receiveObject(makeObject(1n, 1n, rawBoxesPayload));
+  assert.lengthOf(next.frames, 0);
+  assert.isTrue(next.rawBoxesAccepted);
+
+  // NORMAL 以外のステータスは payload が rawBoxes でも受信処理に入らない
+  const ended = adapter.receiveObject({
+    ...makeObject(1n, 2n, rawBoxesPayload),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  assert.lengthOf(ended.frames, 0);
+  assert.isFalse(ended.rawBoxesAccepted);
+
+  // NORMAL でも payload が空なら rawBoxes として受理しない
+  const empty = adapter.receiveObject(makeObject(1n, 3n, new Uint8Array(0)));
+  assert.lengthOf(empty.frames, 0);
+  assert.isFalse(empty.rawBoxesAccepted);
 });
 
 test("LocmafTrackPlayback.dataForFrame: 平文 track の sample data をそのまま返す", async () => {
@@ -475,7 +524,7 @@ test("LocmafTrackPlayback.dataForFrame: 平文 track の sample data をその�
   const catalog = makeCatalog(track, header.bytes);
   const adapter = await LocmafTrackPlayback.create(catalog, track);
   const payloads = makeAv1Objects(playbackHeader.trackInfo);
-  const frames = adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+  const frames = adapter.receiveObject(makeObject(1n, 0n, payloads.first)).frames;
   const frame = firstFrame(frames);
   assert.deepEqual(await adapter.dataForFrame(frame), new Uint8Array([0xaa, 0xbb, 0xcc]));
 });
@@ -502,7 +551,7 @@ test("LocmafTrackPlayback.receiveObject: 参照のない Group の delta Object 
   assert.instanceOf(thrown, LocmafMissingReferenceError);
 
   // 解析に失敗した Group の状態は破棄され、次の full header から再開できる。
-  const frames = adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+  const frames = adapter.receiveObject(makeObject(1n, 0n, payloads.first)).frames;
   assert.lengthOf(frames, 1);
   assert.isTrue(firstFrame(frames).isKeyFrame);
 });
@@ -512,7 +561,7 @@ test("LocmafTrackPlayback.receiveObject: Group 内で Object が欠けた delta 
   const payloads = makeProtectedVp9Objects(trackInfo);
 
   // Object 0 (full header) は受信できた
-  const firstFrames = adapter.receiveObject(makeObject(1n, 0n, payloads.first));
+  const firstFrames = adapter.receiveObject(makeObject(1n, 0n, payloads.first)).frames;
   assert.lengthOf(firstFrames, 1);
 
   // Object 1 が届かず、Object 1 を基準にした delta の Object 2 が届いた。
@@ -535,7 +584,7 @@ test("LocmafTrackPlayback.receiveObject: Group 内で Object が欠けた delta 
   assert.instanceOf(delayed, LocmafMissingReferenceError);
 
   // 次の Group の full header から復帰できる
-  const recovered = adapter.receiveObject(makeObject(2n, 0n, payloads.first));
+  const recovered = adapter.receiveObject(makeObject(2n, 0n, payloads.first)).frames;
   assert.lengthOf(recovered, 1);
   assert.isTrue(firstFrame(recovered).isKeyFrame);
 });
@@ -547,7 +596,7 @@ test("LocmafTrackPlayback.receiveObject: Prior Object ID Gap が示す欠けは�
 
   // Object 1 と 2 は存在しない。Object 3 は Object 0 の次に存在する delta である
   const properties = encodeProperties([{ id: MOQTPropertyId.PRIOR_OBJECT_ID_GAP, value: 2n }]);
-  const frames = adapter.receiveObject(makeObject(1n, 3n, payloads.second, properties));
+  const frames = adapter.receiveObject(makeObject(1n, 3n, payloads.second, properties)).frames;
   assert.lengthOf(frames, 1);
   assert.isFalse(firstFrame(frames).isKeyFrame);
 });
@@ -558,7 +607,7 @@ test("LocmafTrackPlayback.receiveObject: 欠落後の full header は参照状�
   adapter.receiveObject(makeObject(1n, 0n, payloads.first));
 
   // Object 1 を飛ばして、同じ Group の Object 2 として full header が届いた場合
-  const frames = adapter.receiveObject(makeObject(1n, 2n, payloads.first));
+  const frames = adapter.receiveObject(makeObject(1n, 2n, payloads.first)).frames;
   assert.lengthOf(frames, 1);
   assert.isTrue(firstFrame(frames).isKeyFrame);
 });

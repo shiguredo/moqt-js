@@ -19,7 +19,9 @@ import { createTestSubscriber } from "./testSupport/mediaSubscriberTestSupport";
 import {
   LOCMAF_VIDEO_SAMPLE_DURATION,
   makeLocmafAudioFixture,
+  makeLocmafEventOnlyPayload,
   makeLocmafMediaFixtures,
+  makeLocmafRawBoxesPayload,
 } from "./testSupport/locmafFixtures";
 import {
   LOCMAF_CLEARKEY_KEY_HEX,
@@ -86,6 +88,11 @@ interface LocmafSubscriberControl {
     obj: { groupId: bigint; objectId: bigint; status: number; payload: Uint8Array },
     delivery: "subgroup" | "datagram",
   ): void;
+  decodeLocmafAudioObject(
+    obj: { groupId: bigint; objectId: bigint; status: number; payload: Uint8Array },
+    delivery: "subgroup" | "datagram",
+    arrivalWallClockMs: number,
+  ): void;
 }
 
 /**
@@ -103,8 +110,9 @@ async function setupLocmafSubscriber(
   readonly control: LocmafSubscriberControl;
   readonly videoConfigs: VideoDecoderConfig[];
   readonly audioConfigs: AudioDecoderConfig[];
+  readonly errors: Error[];
 }> {
-  const { subscriber } = createTestSubscriber({
+  const { subscriber, errors } = createTestSubscriber({
     ...(options.audio ? { audio: {} } : {}),
     ...(options.video ? { video: {} } : {}),
     ...(extraOptions?.clearKeys === undefined ? {} : { clearKeys: extraOptions.clearKeys }),
@@ -137,7 +145,7 @@ async function setupLocmafSubscriber(
       await control.setupDecoders(control.sessionGeneration);
     });
   });
-  return { subscriber, control, videoConfigs, audioConfigs };
+  return { subscriber, control, videoConfigs, audioConfigs, errors };
 }
 
 /**
@@ -379,4 +387,384 @@ test("setupDecoders: 保護された LOCMAF track で ClearKey が不足して�
   );
   assert.include(error.message, "requires a ClearKey for KID");
   assert.notInclude(error.message, LOCMAF_CLEARKEY_KEY_HEX);
+});
+
+/**
+ * 高レベル API は rawBoxes から sample を抽出できない。新たに受理した rawBoxes を
+ * `onError` で 1 回通知し、映像の位置判定は rawBoxes を欠落扱いしないことを確認する。
+ */
+test("handleVideoObject: rawBoxes は再生非対応を 1 回通知し、位置を更新して非キーの full header から再生を続ける", async () => {
+  const { catalog, video } = makeLocmafMediaFixtures("opus");
+  const { subscriber, control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: false,
+    video: true,
+  });
+  const decoded: RecordedVideoDecode[] = [];
+  control.videoDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: video.firstPayload,
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 1n,
+    status: ObjectStatus.NORMAL,
+    payload: makeLocmafRawBoxesPayload(),
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 2n,
+    status: ObjectStatus.NORMAL,
+    payload: video.nonKeyFullPayload,
+  });
+  await control.locmafVideoDecodeChain;
+
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]?.message, "LOCMAF rawBoxes playback is not supported");
+  // rawBoxes はフレームを作らず、その後の非キーの full header は欠落扱いにならずに復号される
+  assert.equal(decoded.length, 2);
+  assert.deepEqual(decoded[0]?.data, video.firstSample);
+  assert.equal(decoded[0]?.type, "key");
+  assert.deepEqual(decoded[1]?.data, Uint8Array.of(0xcc, 0xdd));
+  assert.equal(decoded[1]?.type, "delta");
+  const stats = subscriber.getStats().video;
+  assert.equal(stats?.framesReceived, 2);
+  assert.equal(stats?.missingReferenceFramesDropped, 0);
+});
+
+/**
+ * 重複・遅着・キャッシュヒットは新しい受理ではないため、rawBoxes の通知を繰り返さない。
+ * 映像では最初のキーフレームの後に rawBoxes を挟み、キャッシュヒットは
+ * キーフレーム待ちの新しい Group で同じ Object の実体を再投入して確かめる。
+ */
+test("handleVideoObject: rawBoxes の重複・遅着・キャッシュヒットでは再通知しない", async () => {
+  const { catalog, video } = makeLocmafMediaFixtures("opus");
+  const { control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: false,
+    video: true,
+  });
+  const decoded: RecordedVideoDecode[] = [];
+  control.videoDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+  const rawBoxesPayload = makeLocmafRawBoxesPayload();
+
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: video.firstPayload,
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 1n,
+    status: ObjectStatus.NORMAL,
+    payload: rawBoxesPayload,
+  });
+  assert.equal(errors.length, 1);
+
+  // 同じ位置の別 Object は重複として捨てられ、通知しない
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 1n,
+    status: ObjectStatus.NORMAL,
+    payload: rawBoxesPayload,
+  });
+  // 復号済みの位置より前の Object は遅着として捨てられ、通知しない
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: rawBoxesPayload,
+  });
+  assert.equal(errors.length, 1);
+
+  // キーフレーム待ちの新しい Group では、同じ Object の実体の 2 回目がキャッシュヒットになる。
+  // 1 回目だけを新たに受理した rawBoxes として通知する
+  const rawBoxes = {
+    groupId: 2n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: rawBoxesPayload,
+  };
+  control.handleVideoObject(rawBoxes);
+  control.handleVideoObject(rawBoxes);
+  await control.locmafVideoDecodeChain;
+
+  assert.equal(errors.length, 2);
+  for (const error of errors) {
+    assert.equal(error.message, "LOCMAF rawBoxes playback is not supported");
+  }
+  // rawBoxes からはフレームを作らない
+  assert.equal(decoded.length, 1);
+});
+
+/**
+ * rawBoxes は sample を抽出しないため、キーフレームとしても扱わない。Group が rawBoxes で
+ * 始まった場合、続く非キーの full header は参照のない delta として欠落扱いになる。
+ */
+test("handleVideoObject: rawBoxes はキーフレームとして扱わず、続く非キーの full header は欠落扱いになる", async () => {
+  const { catalog, video } = makeLocmafMediaFixtures("opus");
+  const { subscriber, control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: false,
+    video: true,
+  });
+  const decoded: RecordedVideoDecode[] = [];
+  control.videoDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: makeLocmafRawBoxesPayload(),
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 1n,
+    status: ObjectStatus.NORMAL,
+    payload: video.nonKeyFullPayload,
+  });
+  await control.locmafVideoDecodeChain;
+
+  assert.equal(errors.length, 1);
+  // rawBoxes がキーフレームとして扱われていれば次の非キー full が復号されるため、
+  // 欠落扱いになって復号されないことを確認する
+  assert.equal(decoded.length, 0);
+  assert.equal(subscriber.getStats().video?.missingReferenceFramesDropped, 1);
+});
+
+/**
+ * rawBoxes は参照状態を破棄する。直後の delta header は適用されず、その後に独立して
+ * 再生できる full header が届いたら復号を再開する。missing reference は既存どおり
+ * 通知せず、rawBoxes の非対応通知だけを残す。
+ */
+test("handleVideoObject: rawBoxes の直後の delta は適用せず、次の独立した full header から復帰する", async () => {
+  const { catalog, video } = makeLocmafMediaFixtures("opus");
+  const { subscriber, control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: false,
+    video: true,
+  });
+  const decoded: RecordedVideoDecode[] = [];
+  control.videoDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: video.firstPayload,
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 1n,
+    status: ObjectStatus.NORMAL,
+    payload: makeLocmafRawBoxesPayload(),
+  });
+  // rawBoxes が参照状態を破棄したため、直前の full header を基準にした delta は適用されない
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 2n,
+    status: ObjectStatus.NORMAL,
+    payload: video.secondPayload,
+  });
+  await control.locmafVideoDecodeChain;
+  assert.equal(decoded.length, 1);
+
+  // 次の Group のキーフレームを運ぶ full header から再生を再開する
+  control.handleVideoObject({
+    groupId: 2n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: video.firstPayload,
+  });
+  await control.locmafVideoDecodeChain;
+
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]?.message, "LOCMAF rawBoxes playback is not supported");
+  assert.equal(decoded.length, 2);
+  assert.deepEqual(decoded[0]?.data, video.firstSample);
+  assert.equal(decoded[0]?.type, "key");
+  assert.deepEqual(decoded[1]?.data, video.firstSample);
+  assert.equal(decoded[1]?.type, "key");
+  assert.equal(subscriber.getStats().video?.framesReceived, 2);
+});
+
+/**
+ * 音声でも、新たに受理した rawBoxes ごとに通知し、重複と遅着では再通知しない。
+ * rawBoxes からは sample を作らない。
+ */
+test("receiveAudioObject: rawBoxes は新たに受理した Object ごとに通知し、重複と遅着では再通知しない", async () => {
+  const { catalog } = makeLocmafMediaFixtures("opus");
+  const { subscriber, control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: true,
+    video: false,
+  });
+  const decoded: RecordedAudioDecode[] = [];
+  control.audioDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.audioDecoderConfigured = true;
+  const rawBoxesPayload = makeLocmafRawBoxesPayload();
+
+  control.receiveAudioObject(
+    { groupId: 1n, objectId: 2n, status: ObjectStatus.NORMAL, payload: rawBoxesPayload },
+    "subgroup",
+  );
+  control.receiveAudioObject(
+    { groupId: 1n, objectId: 3n, status: ObjectStatus.NORMAL, payload: rawBoxesPayload },
+    "subgroup",
+  );
+  assert.equal(errors.length, 2);
+
+  // 同じ位置を再度届けた重複は、再生アダプターへ渡る前に捨てられる
+  control.receiveAudioObject(
+    { groupId: 1n, objectId: 3n, status: ObjectStatus.NORMAL, payload: rawBoxesPayload },
+    "subgroup",
+  );
+  // 受理した位置より前の Object は、再生アダプターが遅着として無視する
+  control.receiveAudioObject(
+    { groupId: 1n, objectId: 1n, status: ObjectStatus.NORMAL, payload: rawBoxesPayload },
+    "subgroup",
+  );
+  await control.locmafAudioDecodeChain;
+
+  assert.equal(errors.length, 2);
+  for (const error of errors) {
+    assert.equal(error.message, "LOCMAF rawBoxes playback is not supported");
+  }
+  assert.equal(decoded.length, 0);
+  assert.equal(subscriber.getStats().audio?.framesReceived, 0);
+});
+
+/**
+ * 通常の Object に sample が無い場合 (event-only) と、payload の無いステータスは
+ * rawBoxes ではない。再生非対応の通知をしない。
+ */
+test("handleVideoObject: イベントのみの Object と空のステータスでは通知しない", async () => {
+  const { catalog, video } = makeLocmafMediaFixtures("opus");
+  const { control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: false,
+    video: true,
+  });
+  const decoded: RecordedVideoDecode[] = [];
+  control.videoDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.videoDecoderConfigured = true;
+
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: video.firstPayload,
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 1n,
+    status: ObjectStatus.NORMAL,
+    payload: makeLocmafEventOnlyPayload(video.trackInfo),
+  });
+  control.handleVideoObject({
+    groupId: 1n,
+    objectId: 2n,
+    status: ObjectStatus.END_OF_GROUP,
+    payload: new Uint8Array(0),
+  });
+  await control.locmafVideoDecodeChain;
+
+  assert.equal(errors.length, 0);
+  assert.equal(decoded.length, 1);
+});
+
+/**
+ * 重複除去と遅着判定を通った後、同じ Object の実体が再生処理へ再投入されて
+ * キャッシュヒットになった場合も、rawBoxes の通知を繰り返さない。
+ */
+test("decodeLocmafAudioObject: 同じ rawBoxes Object のキャッシュヒットでは再通知しない", async () => {
+  const { catalog } = makeLocmafMediaFixtures("opus");
+  const { control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: true,
+    video: false,
+  });
+  const decoded: RecordedAudioDecode[] = [];
+  control.audioDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.audioDecoderConfigured = true;
+  const rawBoxes = {
+    groupId: 1n,
+    objectId: 0n,
+    status: ObjectStatus.NORMAL,
+    payload: makeLocmafRawBoxesPayload(),
+  };
+  const arrivalWallClockMs = performance.timeOrigin + performance.now();
+
+  control.decodeLocmafAudioObject(rawBoxes, "subgroup", arrivalWallClockMs);
+  assert.equal(errors.length, 1);
+  control.decodeLocmafAudioObject(rawBoxes, "subgroup", arrivalWallClockMs);
+  await control.locmafAudioDecodeChain;
+
+  // 2 回目の呼び出しはキャッシュヒットであり、新しい受理ではない
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]?.message, "LOCMAF rawBoxes playback is not supported");
+  assert.equal(decoded.length, 0);
+});
+
+test("receiveAudioObject: イベントのみの Object と空のステータスでは通知しない", async () => {
+  const { catalog, audio } = makeLocmafMediaFixtures("opus");
+  const { control, errors } = await setupLocmafSubscriber(catalog, {
+    audio: true,
+    video: false,
+  });
+  const decoded: RecordedAudioDecode[] = [];
+  control.audioDecoder = {
+    decode(data, type, timestamp) {
+      decoded.push({ data: new Uint8Array(data), type, timestamp });
+    },
+  };
+  control.audioDecoderConfigured = true;
+
+  control.receiveAudioObject(
+    {
+      groupId: 1n,
+      objectId: 0n,
+      status: ObjectStatus.NORMAL,
+      payload: makeLocmafEventOnlyPayload(audio.trackInfo),
+    },
+    "subgroup",
+  );
+  control.receiveAudioObject(
+    { groupId: 1n, objectId: 1n, status: ObjectStatus.END_OF_GROUP, payload: new Uint8Array(0) },
+    "subgroup",
+  );
+  await control.locmafAudioDecodeChain;
+
+  assert.equal(errors.length, 0);
+  assert.equal(decoded.length, 0);
 });

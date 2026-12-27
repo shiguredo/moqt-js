@@ -1,7 +1,7 @@
 # LOCMAF の rawBoxes を再生できないときに非対応を明示する
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/update-locmaf-raw-boxes-playback
 - Polished: 2026-12-27
 
@@ -29,3 +29,14 @@ draft-einarsson-moq-locmaf-02 §8.4 / §9 は `rawBoxes` による Object の伝
 - 元のバイト列を低レベル API で取得できる。低レベルのテストで、`rawBoxes` の直後に同じ Group の delta header を適用せず、次の full header から復帰できることを確認する。
 - 高レベル API のテストで、映像の `rawBoxes` の位置更新と復帰、音声・映像の通知と非通知の条件を確認する。`VideoDecodeOrder` を飛ばさずに `isKeyFrame: false` と `priorObjectIdGap` で位置を更新するため、同じ Group の `full` (key) → `rawBoxes` → `full` (非 key) が位置判定で欠落扱いにならないこと、および `full` → `rawBoxes` → `delta` は拒否され、その後に独立して再生可能な `full` から復帰できることをテストする。いずれの full header でも映像再生できることや、抽出できない非キーを復号すべきことは要求しない。
 - 高レベル API 文書の「LOCMAF と CMSF catalog」の未対応一覧と、実装状況文書の LOCMAF の項目に、高レベル API では `rawBoxes` から音声・映像のフレームを生成できず非対応を通知することを記載する。
+
+## 解決方法
+
+- `src/mediaSubscriber/locmafPlayback.ts` に `LocmafReceiveObjectResult { frames, rawBoxesAccepted }` を追加し、`LocmafTrackPlayback.receiveObject` がフレーム配列とは別に受理結果を返すようにした。`LocmafTrackReceiver.receive` の成功後に `received.chunk === null` なら `received.object.kind === "rawBoxes"` のときだけ `rawBoxesAccepted` を true にする。参照状態の破棄・位置更新・キャッシュは従来どおりで、キャッシュヒット・重複・遅着・`NORMAL` 以外のステータス・空 payload では false にする。
+- `src/createMediaSubscriber.ts` の音声 `decodeLocmafAudioObject` と映像 `decodeLocmafVideoObject` は、`rawBoxesAccepted` のとき `notifyErrorSafely` で通常の `Error` (`LOCMAF rawBoxes playback is not supported`) を 1 回通知する。映像は通知後も既存の `videoDecodeOrder.admit({ isKeyFrame: false, priorObjectIdGap })` を実行し、位置更新と後続の full header からの復帰を維持する。`LocmafMissingReferenceError` と解析エラーの扱いは変えない。
+- `src/locmaf/receiver.ts` は変更せず、rawBoxes のバイト列保持と §9.3 の参照状態破棄を維持した。低レベルテストで bytes の取得、直後の delta の不適用、次の full header からの復帰を確認した。
+- devtools の `decodeLocmafVideoObject` / `decodeLocmafAudioObject` は `receiveObject` の `frames` だけを使い、rawBoxes を再生非対応として通知しない。高レベル API の通知は行わないことをテストで確認した。
+- 高レベル API のテストで、音声・映像の新規 rawBoxes ごとの通知、重複・遅着・キャッシュヒットでの非通知、イベントのみと空ステータスでの非通知、映像の key full → rawBoxes → 非 key full の位置更新、full → rawBoxes → delta の拒否と独立 full からの復帰、rawBoxes をキーフレームとして扱わないことを確認した。rawBoxes のステータスと空 payload の境界も `LocmafTrackPlayback.receiveObject` の単体テストで確認した。
+- テスト fixture に、非キー sample の full header、free box だけを持つ rawBoxes、event-only chunk の payload を追加した。
+- `docs/HIGH_LEVEL_API.md` の「LOCMAF と CMSF catalog」の未対応一覧と `docs/IMPLEMENTATION_STATUS.md` の LOCMAF 項目・未対応一覧に、高レベル API では rawBoxes から sample を抽出せず、新たに受理した Object ごとに `onError` で再生非対応を通知することを記載した。
+- `vp check`、`vp exec tsc --noEmit`、`vp test run` (6611 件)、`prek run` が成功し、差分レビュー 3 周で致命的・重要 0 件を確認した。

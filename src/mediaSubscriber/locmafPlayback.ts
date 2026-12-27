@@ -234,10 +234,35 @@ export interface LocmafTrackPlaybackOptions {
 }
 
 /**
+ * `receiveObject` が返す受理結果
+ *
+ * `frames` は、この呼び出しで sample を抽出できなかった場合に空になる。sample を抽出しない
+ * Object だけでなく、無視した重複・遅着でも空になる。キャッシュヒットではキャッシュ済みの
+ * frames を返す。
+ * `rawBoxesAccepted` は、`frames` とは別に、この呼び出しで rawBoxes Object を
+ * 新たに受理したかどうかを表す。キャッシュヒットや受理しなかった Object では false になる。
+ */
+export interface LocmafReceiveObjectResult {
+  /**
+   * 抽出した sample。sample を抽出しない Object や受理しない Object では空配列。
+   * キャッシュヒットではキャッシュ済みの配列を返す。
+   */
+  readonly frames: readonly LocmafFrame[];
+  /**
+   * この呼び出しで rawBoxes Object を新たに受理したか
+   *
+   * 同じ Object に対する 2 回目以降の呼び出し (キャッシュヒット) と、重複・遅着として
+   * 無視した Object では false。rawBoxes からの sample 抽出に対応するかは呼び出し側が
+   * 判断する。
+   */
+  readonly rawBoxesAccepted: boolean;
+}
+
+/**
  * 1 つの LOCMAF track を既存の購読・再生経路へ渡すアダプター
  *
  * 呼び出し側は既存の順序器を通した Object を復号の入口で `receiveObject` へ渡し、
- * 返った sample を `dataForFrame` で平文にして復号器へ渡す。
+ * 返った `frames` を `dataForFrame` で平文にして復号器へ渡す。
  */
 export class LocmafTrackPlayback {
   readonly trackInfo: CmafTrackInfo;
@@ -337,8 +362,15 @@ export class LocmafTrackPlayback {
    * 受信した LOCMAF Object を sample に戻す
    *
    * Group の参照状態は呼び出し側が保証する Object の到着順に進む。同じ Object の実体に
-   * 対して 2 回呼ばれた場合は、解析を繰り返さず同じ結果を返す。Object 自体は変更しない。
-   * rawBoxes や event-only の Object のように sample を持たない場合は空配列を返す。
+   * 対して 2 回呼ばれた場合は、解析を繰り返さずキャッシュした同じフレーム配列を返す。
+   * Object 自体は変更しない。
+   * `frames` は、rawBoxes や event-only の Object のようにこの処理で sample を抽出しない
+   * Object では空配列になる。rawBoxes は ISO BMFF box の列を運ぶが、このクラスは box を
+   * 解析して sample を取り出さない (draft-einarsson-moq-locmaf-02 §8.4 / §9 / §9.4)。
+   * 仕様の節番号と要件は将来の版で変わり得る。
+   * rawBoxes を新たに受理した場合は、`frames` とは別に `rawBoxesAccepted` を true にする。
+   * この判別は `LocmafTrackReceiver.receive` が成功した結果の `object.kind` で行い、
+   * rawBoxes の追加の解析は行わない。例外は投げず、受理結果を戻り値で伝える。
    *
    * 参照状態のない Group で delta header を受けた場合は
    * LocmafMissingReferenceError を throw し、Group の状態を破棄する。呼び出し側は
@@ -348,23 +380,25 @@ export class LocmafTrackPlayback {
    * その他の解析失敗も Group の状態を破棄して throw する。
    *
    * @param object - 順序の確定した LOCMAF Object
-   * @returns sample 情報。sample を持たない場合は空配列
+   * @returns sample 情報と、この呼び出しで新たに受理した rawBoxes Object の有無
    * @throws Error LOCMAF Object の解析に失敗したとき
    */
-  receiveObject(object: MoqtObject): readonly LocmafFrame[] {
+  receiveObject(object: MoqtObject): LocmafReceiveObjectResult {
     const cached = this.framesByObject.get(object);
     if (cached !== undefined) {
-      return cached;
+      // キャッシュヒットは新しい受理ではない。rawBoxes を再度通知しない
+      return { frames: cached, rawBoxesAccepted: false };
     }
 
     let frames: readonly LocmafFrame[] = [];
+    let rawBoxesAccepted = false;
     if (object.status === ObjectStatus.NORMAL && object.payload.byteLength > 0) {
       const previousObjectId = this.lastObjectIds.get(object.groupId);
       if (previousObjectId !== undefined && this.receivers.has(object.groupId)) {
         if (object.objectId <= previousObjectId) {
           // 重複または遅着した Object は参照状態を進めない。キャッシュ済みなら
           // 先頭で返しているため、ここへ来るのは別の Object である。
-          return [];
+          return { frames: [], rawBoxesAccepted: false };
         }
         if (!this.isReferenceEstablishingObject(object.payload)) {
           const expectedObjectId = previousObjectId + 1n + priorObjectIdGapOf(object.properties);
@@ -393,13 +427,17 @@ export class LocmafTrackPlayback {
       }
       if (received.chunk !== null) {
         frames = extractLocmafFrames(received.chunk, this.trackInfo);
+      } else {
+        // chunk を持たない受理結果は rawBoxes だけである (draft-einarsson-moq-locmaf-02 §9.4)。
+        // ここでは追加の解析をせず、新たに受理したことだけを再生処理へ伝える
+        rawBoxesAccepted = received.object.kind === "rawBoxes";
       }
     } else if (this.receivers.has(object.groupId)) {
       // sample を持たない Object も位置の連続性には影響する。参照状態は変えない
       this.lastObjectIds.set(object.groupId, object.objectId);
     }
     this.framesByObject.set(object, frames);
-    return frames;
+    return { frames, rawBoxesAccepted };
   }
 
   /**
