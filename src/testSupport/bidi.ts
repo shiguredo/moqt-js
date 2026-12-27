@@ -801,9 +801,13 @@ export function createPublishOkValidationContext(
 }
 
 /**
- * 応答読み取り用の session を実 SessionImpl で構築する
+ * 初回応答 (REQUEST_OK / REQUEST_ERROR / GOAWAY) の読み取りテスト用コンテキストを作る
+ *
+ * @param bidiSink - 双方向ストリームの writable sink。close の未完了や失敗を
+ *   注入して FIN の発行と後始末を観測する場合に指定する。省略時は write と close を
+ *   記録するだけの実 sink になる。
  */
-export function createOkResponseReadTestContext(): {
+export function createOkResponseReadTestContext(bidiSink?: () => UnderlyingSink<Uint8Array>): {
   session: BidiSessionInternal;
   stream: WebTransportBidirectionalStream;
   readableController: ReadableStreamDefaultController<Uint8Array>;
@@ -811,6 +815,10 @@ export function createOkResponseReadTestContext(): {
   controlWriter: ControlStreamWriter;
   getClosedWithError: () => SessionError | undefined;
   getClosedWithErrorCount: () => number;
+  /** 実 sink の write / close の発生順 ("write" | "close") */
+  events: string[];
+  /** writable の abort (RESET_STREAM 相当) に渡された理由 */
+  aborted: unknown[];
   order: string[];
   requestId: bigint;
 } {
@@ -822,7 +830,7 @@ export function createOkResponseReadTestContext(): {
       order.push("close");
     },
   });
-  const testTransport = createTestWebTransport();
+  const testTransport = createTestWebTransport(bidiSink === undefined ? {} : { bidiSink });
   const session = new SessionImpl(testTransport.transport, recorder.callbacks);
   session.nextRequestId = 100n;
   session.controlWriter = new ControlStreamWriter();
@@ -838,6 +846,8 @@ export function createOkResponseReadTestContext(): {
     // 値コピーではなく getter で返す (closeWithError 呼び出し後の代入を反映する)
     getClosedWithError: recorder.getClosedWithError,
     getClosedWithErrorCount: recorder.getClosedWithErrorCount,
+    events: requestStream.events,
+    aborted: requestStream.aborted,
     order,
     requestId,
   };
