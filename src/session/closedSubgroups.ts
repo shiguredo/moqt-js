@@ -1,8 +1,10 @@
 /**
- * 購読ごとに、既に閉じた Subgroup の Group ID を保持する。
+ * 購読ごとに、既に閉じた Subgroup ストリームの Group ID を保持する。
  *
- * 送信側は Group ごとに 1 つの Subgroup を使う。連続する 64 個の ID を
- * 1 つのビット集合に格納し、離れた ID の間は領域を確保しない。
+ * Group に送信中のストリームが RESET で閉じた場合は、その完了を確認するまで同じ
+ * Group の新しい Subgroup を開かない。FIN で閉じた Group は購読終了まで再訪しない。
+ * ピアの STOP_SENDING や配送期限超過で閉じた場合も、その Group は購読終了まで保持する。
+ * 連続する 64 個の ID を 1 つのビット集合に格納し、離れた ID の間は領域を確保しない。
  */
 const GROUP_BLOCK_SHIFT = 6n;
 const GROUP_BLOCK_MASK = (1n << GROUP_BLOCK_SHIFT) - 1n;

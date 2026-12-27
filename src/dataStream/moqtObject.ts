@@ -10,6 +10,7 @@
 import { ObjectStatus } from "../message/types";
 import { ProtocolViolationError, SessionErrorCode } from "../error";
 import { PropertyEncodingLimitReader } from "../properties";
+import { MAX_VARINT } from "../varint";
 
 // Priority Present の型で Publisher Priority が省略された場合のエラーメッセージ
 // (encodeSubgroupHeader と encodeObjectDatagram で共通)
@@ -30,6 +31,31 @@ export function validatePublisherPriority(priority: number): void {
   if (!Number.isInteger(priority) || priority < 0 || priority > 255) {
     throw new Error(`invalid publisher priority: ${priority}, expected integer 0 to 255`);
   }
+}
+
+/**
+ * Group ID / Object ID の値域を検証して bigint で返す
+ *
+ * draft-ietf-moq-transport-23 §11.3.1 / §11.2:
+ * Group ID / Object ID は 0 以上 2^64-1 以下の整数である
+ * (varint 上限と一致し、単一出所化のため MAX_VARINT を使う)。
+ * 不正値はローカル API 誤用のため throw で呼び出し元へ返す
+ * (セッションは閉じない)。
+ *
+ * @throws Error 非整数・範囲外の場合 (期待値と実際値を含む)
+ */
+export function validateGroupAndObjectIdRange(
+  kind: "group id" | "object id",
+  value: number,
+): bigint {
+  if (!Number.isInteger(value)) {
+    throw new Error(`invalid ${kind}: ${value}, expected integer 0 to ${MAX_VARINT}`);
+  }
+  const id = BigInt(value);
+  if (id < 0n || id > MAX_VARINT) {
+    throw new Error(`invalid ${kind}: ${value}, expected 0 to ${MAX_VARINT}`);
+  }
+  return id;
 }
 
 /**

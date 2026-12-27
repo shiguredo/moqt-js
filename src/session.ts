@@ -642,8 +642,8 @@ export class SessionImpl implements Session {
   // "A publisher that receives a STOP_SENDING on a Subgroup stream SHOULD NOT
   //  attempt to open a new stream to deliver additional Objects in that Subgroup."
   //
-  // 1 Group = 1 Subgroup = 1 Stream のため、Track Alias ごとに閉じた Group ID を保持する。
-  // sendObject は記録済みの Subgroup への送信を拒否する。
+  // 購読ごとに、閉じた Subgroup の Group ID を保持する。Track 全体の FIN は
+  // Track 共通の状態でも記録し、sendObject は閉じた Group への送信を拒否する。
   closedSubgroups: ClosedSubgroupTracking = new Map();
 
   /**

@@ -267,7 +267,12 @@ test("sendObject: OBJECTID_FILTER を通過しない Object は送信しない",
   assert.equal(context.publisher.getLargestLocation()?.group, 0n);
   assert.equal(context.publisher.getLargestLocation()?.object, 10n);
   // 9 と 11 を見送ったため、閉じる時は FIN ではなく RESET
-  assert.isTrue(context.session.publisherStreams.get(trackAlias)?.subgroupOmissions?.has(0n));
+  const omissions = context.session.publisherStreams
+    .get(trackAlias)
+    ?.subgroupOmissions?.get(0n)
+    ?.get(5n);
+  assert.isTrue(omissions?.has(9n));
+  assert.isTrue(omissions?.has(11n));
   assert.equal(await publishCloseSubgroupStream(context.session, trackAlias), "reset");
   assert.equal(subgroupStream(context, 0).abortCount, 1);
   assert.equal(subgroupStream(context, 0).closeCount, 0);

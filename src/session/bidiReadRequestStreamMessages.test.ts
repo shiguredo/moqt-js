@@ -1093,16 +1093,20 @@ test("bidiReadRequestStreamMessages: セッションが閉じない REQUEST_UPDA
 });
 
 /**
- * draft-ietf-moq-transport-23 §9.9:
- * PUBLISH_DONE 送信前にデータストリームを閉じる (done() 経路と同形)。
- * 書き込み順序でデータストリーム close 先行を検証する。
+ * draft-ietf-moq-transport-23 §9.5.1 / §9.9 / §11.3.2:
+ * REQUEST_UPDATE 拒否による購読終了は購読単位の早期終了であり、PUBLISH_DONE
+ * (UPDATE_FAILED) 送信前にデータストリームを RESET で閉じる。書き込み順序で
+ * データストリームの RESET が先行することを検証する。
  */
-test("bidiReadRequestStreamMessages: REQUEST_UPDATE 拒否でデータストリームを閉じてから PUBLISH_DONE が送信される (publish ロール)", async () => {
-  // データストリーム close が PUBLISH_DONE 送信より先に試行される
+test("bidiReadRequestStreamMessages: REQUEST_UPDATE 拒否でデータストリームを RESET してから PUBLISH_DONE が送信される (publish ロール)", async () => {
+  // データストリームの RESET が PUBLISH_DONE 送信より先に試行される
   const ctx = createPublishReadTestContext({});
   const dataWritable = new WritableStream<Uint8Array>({
     close() {
       ctx.events.push("data-close");
+    },
+    abort() {
+      ctx.events.push("data-abort");
     },
   });
   // テスト publisher (trackAlias 1n) の開設済みデータストリームを登録する
@@ -1136,8 +1140,8 @@ test("bidiReadRequestStreamMessages: REQUEST_UPDATE 拒否でデータストリ�
   ctx.readableController.close();
   await readPromise;
 
-  // REQUEST_ERROR 書き込み → データストリーム close → PUBLISH_DONE 書き込み → FIN の順序である
-  assert.deepEqual(ctx.events, ["write", "data-close", "write", "close"]);
+  // REQUEST_ERROR 書き込み → データストリーム RESET → PUBLISH_DONE 書き込み → FIN の順序である
+  assert.deepEqual(ctx.events, ["write", "data-abort", "write", "close"]);
   // データストリームの登録は掃除される
   assert.isFalse(ctx.session.publisherStreams.has(1n));
   assert.isUndefined(ctx.closedWithError);

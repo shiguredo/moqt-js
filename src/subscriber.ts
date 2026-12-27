@@ -479,8 +479,8 @@ export class SubscriberImpl implements Subscriber {
    * draft-ietf-moq-transport-23 §3.1:
    * 同一 Track の複数 subscription に対して、各 subscription の filter を再適用する。
    *
-   * 1 Group = 1 Subgroup = 1 Stream のため、QUIC がストリーム内の順序を保証する。
-   * Group 間の順序はキーフレーム単位なので、順序保証は不要。
+   * 同じ Subgroup の Object は同じストリームに載るため、QUIC が順序を保証する。
+   * 別の Subgroup や別の Group の Object との順序は保証しない。
    */
   handleObject(object: MoqtObject, copyForDelivery = false): void {
     this.deliverSubscriptionObject(object, this.objectCallback, copyForDelivery);

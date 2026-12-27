@@ -110,7 +110,11 @@ test("bidiReadRequestStreamMessages: 範囲を狭めた後の送信見送りで�
   await ctx.publisher.sendObject({ groupId: 0, objectId: 1, payload: new Uint8Array([2]) });
   await ctx.publisher.sendObject({ groupId: 0, objectId: 2, payload: new Uint8Array([3]) });
 
-  assert.isTrue(ctx.session.publisherStreams.get(trackAlias)?.subgroupOmissions?.has(0n));
+  const omissions = ctx.session.publisherStreams
+    .get(trackAlias)
+    ?.subgroupOmissions?.get(0n)
+    ?.get(0n);
+  assert.isTrue(omissions?.has(2n));
   assert.equal(await publishCloseSubgroupStream(ctx.session, trackAlias), "reset");
 });
 

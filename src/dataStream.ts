@@ -21,7 +21,11 @@
  */
 
 // Subgroup / Datagram / Fetch で共通の型と検証
-export { type MoqtObject, validatePublisherPriority } from "./dataStream/moqtObject";
+export {
+  type MoqtObject,
+  validateGroupAndObjectIdRange,
+  validatePublisherPriority,
+} from "./dataStream/moqtObject";
 
 // Subgroup (Section 11.3)
 export {

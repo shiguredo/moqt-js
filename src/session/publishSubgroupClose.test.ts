@@ -12,12 +12,17 @@
  */
 
 import { test, assert } from "vite-plus/test";
-import { PublisherImpl } from "../publisher";
+import { PublisherImpl, type SharedSubgroupState } from "../publisher";
 import { ObjectStatus } from "../message";
+import { decodeObjectFields, decodeSubgroupHeader, SubgroupHeaderType } from "../dataStream";
 import { ProtocolViolationError } from "../error";
 import type { SessionInternal } from "./types";
 import { SessionImpl } from "../session";
-import { asSessionInternal, createTestWebTransport } from "../testSupport/bidi";
+import {
+  asSessionInternal,
+  createTestWebTransport,
+  type SubgroupStreamRecord,
+} from "../testSupport/bidi";
 import {
   publishClosePublisherStream,
   publishCloseSubgroup,
@@ -25,33 +30,38 @@ import {
   publishMarkStreamOmitted,
   publishResetPublisherStream,
   publishSendObject,
+  publishSendObjectInternal,
 } from "./publish";
-
-/** 1 本の Subgroup ストリームで観測した終端操作 */
-interface StreamRecord {
-  closeCount: number;
-  abortCount: number;
-  abortReasons: unknown[];
-}
 
 /**
  * publishSendObject を公開経路 (PublisherImpl.sendObject) から駆動するハーネス
  *
  * `createUnidirectionalStream` は close / abort を記録する実 WritableStream を返す。
  */
-function createHarness(): {
+function createHarness(
+  options: {
+    /**
+     * 実 sink の write 完了を待たせるフック。省略時は即座に完了する。
+     * record.writes へ現在のチャンクを積んだ後に呼ぶ。
+     */
+    write?: (record: SubgroupStreamRecord) => Promise<void> | void;
+  } = {},
+): {
   session: SessionInternal;
   publisher: PublisherImpl;
-  records: StreamRecord[];
+  records: SubgroupStreamRecord[];
   errors: Error[];
 } {
-  const records: StreamRecord[] = [];
+  const records: SubgroupStreamRecord[] = [];
   // Subgroup ストリームの終端操作を実 WritableStream の sink で記録する
   const testTransport = createTestWebTransport({
     unidirectionalStream: (record) => {
       records.push(record);
       return new WritableStream<Uint8Array>({
-        write() {},
+        write(chunk) {
+          record.writes.push(chunk);
+          return options.write?.(record);
+        },
         close() {
           record.closeCount += 1;
         },
@@ -113,13 +123,14 @@ test("publishSendObject: 省略した Subgroup は done() で RESET される", 
   assert.equal(records[0].abortReasons[0], "subgroup omitted objects");
 });
 
-test("publishSendObject: ストリーム作成前に一時停止で見送った Object が残ると RESET する", async () => {
+test("publishSendObject: ストリーム作成前に一時停止で見送った Object は次の Subgroup に数えず FIN する", async () => {
   const { publisher, records } = createHarness();
   publisher.setPaused(true);
   await publisher.sendObject({ groupId: 3, objectId: 0, payload: new Uint8Array([1]) });
   assert.isEmpty(records);
 
-  // 同じ Subgroup の後続 Object を送っても、先頭 Object は未送信のまま残る。
+  // Object 0 の見送りだけでは Subgroup は確定しない。Object 1 が Subgroup 1 を
+  // 新しく開き、その Subgroup の先頭 Object になる (FIRST_OBJECT=1)。
   publisher.setPaused(false);
   await publisher.sendObject({
     groupId: 3,
@@ -130,8 +141,15 @@ test("publishSendObject: ストリーム作成前に一時停止で見送った 
   await publisher.done();
 
   assert.lengthOf(records, 1);
-  assert.equal(records[0].abortCount, 1);
-  assert.equal(records[0].closeCount, 0);
+  const [header] = decodeSubgroupHeader(records[0].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(header.groupId, 3n);
+  assert.isTrue(header.firstObject);
+  // FIRST_OBJ_EXT では Subgroup ID は先頭 Object ID になる。
+  const [fields] = decodeObjectFields(records[0].writes[1] ?? new Uint8Array(), header.type);
+  assert.equal(fields.objectIdDelta, 1n);
+  assert.equal(records[0].abortCount, 0);
+  assert.equal(records[0].closeCount, 1);
 });
 
 test("publishSendObject: 見送った Object を再開後に送り終えれば FIN する", async () => {
@@ -146,8 +164,297 @@ test("publishSendObject: 見送った Object を再開後に送り終えれば F
 
   // §11.3.2: 必要な Object をすべて渡した Subgroup の終端は FIN。
   assert.lengthOf(records, 1);
+  const [header] = decodeSubgroupHeader(records[0].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(header.groupId, 3n);
+  assert.isTrue(header.firstObject);
+  const [fields] = decodeObjectFields(records[0].writes[1] ?? new Uint8Array(), header.type);
+  assert.equal(fields.objectIdDelta, 0n);
   assert.equal(records[0].closeCount, 1);
   assert.equal(records[0].abortCount, 0);
+});
+
+/**
+ * 送信を受け付けた時点で Subgroup は確定する。その Object がキュー内で paused に
+ * よって見送られても、確定済みの Subgroup の先頭不足として記録し、同じ Subgroup の
+ * 後続 Object から開くストリームは FIRST_OBJECT=0 で RESET する。
+ */
+test("publishSendObject: 受け付けた Object をキュー内で見送った場合は確定済み Subgroup の不足として RESET する", async () => {
+  const { publisher, records } = createHarness();
+
+  // sendObject は Object 0 の送信を受け付けてキューへ入れる。内部送信が始まる前に
+  // 一時停止すると、ストリームを作らずにキュー内で見送られる。
+  const accepted = publisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+  });
+  publisher.setPaused(true);
+  await accepted;
+  assert.isEmpty(records);
+
+  publisher.setPaused(false);
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    endOfSubgroup: true,
+  });
+  await publisher.done();
+
+  assert.lengthOf(records, 1);
+  const [header] = decodeSubgroupHeader(records[0].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(header.groupId, 0n);
+  assert.equal(header.subgroupId, 0n);
+  assert.isFalse(header.firstObject);
+  const [fields] = decodeObjectFields(records[0].writes[1] ?? new Uint8Array(), header.type);
+  assert.equal(fields.objectIdDelta, 1n);
+  assert.equal(records[0].abortCount, 1);
+  assert.equal(records[0].closeCount, 0);
+  assert.deepEqual(records[0].abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * 先頭 Object を受け付けた後にキュー内で見送っても、まだストリームを開いていない。
+ * その先頭 Object を再送して実際のストリーム先頭にする場合は、Subgroup で最初に
+ * 発行した Object なので FIRST_OBJECT=1 で開く (§2.2 / §11.3.1)。
+ */
+test("publishSendObject: キュー内で見送った先頭 Object を再送すると FIRST_OBJECT=1 で FIN する", async () => {
+  const { publisher, records } = createHarness();
+
+  const accepted = publisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+  });
+  publisher.setPaused(true);
+  await accepted;
+  assert.isEmpty(records);
+
+  publisher.setPaused(false);
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    endOfSubgroup: true,
+  });
+  await publisher.done();
+
+  assert.lengthOf(records, 1);
+  const [header] = decodeSubgroupHeader(records[0].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(header.groupId, 0n);
+  assert.isTrue(header.firstObject);
+  const [fields] = decodeObjectFields(records[0].writes[1] ?? new Uint8Array(), header.type);
+  assert.equal(fields.objectIdDelta, 0n);
+  assert.equal(records[0].closeCount, 1);
+  assert.equal(records[0].abortCount, 0);
+});
+
+/**
+ * RESET 後に同じ Subgroup の先頭 Object から新しいストリームを開く場合も、その Object は
+ * Subgroup で最初に発行した Object なので FIRST_OBJECT=1 にする (§2.2 / §11.3.1)。
+ * 同じ Subgroup の Object を別ストリームへ送れるのは、先行ストリームが RESET された
+ * 場合である (§2.2)。前のストリームで見送った Object は残るため、閉じ方は RESET になる。
+ */
+test("publishSendObject: RESET 後に先頭 Object を再送すると FIRST_OBJECT=1 で開く", async () => {
+  const { publisher, records } = createHarness();
+
+  await publisher.sendObject({ groupId: 0, objectId: 0, payload: new Uint8Array([0]) });
+  publisher.setPaused(true);
+  await publisher.sendObject({ groupId: 0, objectId: 1, payload: new Uint8Array([1]) });
+  publisher.setPaused(false);
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    endOfSubgroup: true,
+  });
+
+  // 公開 API のまま、RESET の完了を待って同じ Group の先頭 Object を再送する。
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    endOfSubgroup: true,
+  });
+  await publisher.done();
+
+  assert.lengthOf(records, 2);
+  assert.equal(records[0].abortCount, 1);
+  const [header] = decodeSubgroupHeader(records[1].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(header.groupId, 0n);
+  assert.isTrue(header.firstObject);
+  const [fields] = decodeObjectFields(records[1].writes[1] ?? new Uint8Array(), header.type);
+  assert.equal(fields.objectIdDelta, 0n);
+  assert.equal(records[1].abortCount, 1);
+  assert.equal(records[1].closeCount, 0);
+  assert.deepEqual(records[1].abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * Group 0 の Subgroup 0 で見送った Object の履歴は、Group 1 への切り替えで
+ * そのストリームを RESET する。その後、Group 0 の別の Object から新しい Subgroup を
+ * 開くときは、前の Subgroup の見送りを持ち越さず FIRST_OBJECT=1 で FIN する。
+ */
+test("publishSendObject: Group を挟んで新しい Subgroup を開くとき前の見送りを持ち越さない", async () => {
+  const { publisher, records } = createHarness();
+
+  await publisher.sendObject({ groupId: 0, objectId: 0, payload: new Uint8Array([1]) });
+  publisher.setPaused(true);
+  await publisher.sendObject({ groupId: 0, objectId: 1, payload: new Uint8Array([2]) });
+  publisher.setPaused(false);
+
+  // Group 1 の先頭を送ると、Group 0 の Subgroup 0 は見送りがあるため RESET する。
+  await publisher.sendObject({ groupId: 1, objectId: 0, payload: new Uint8Array([3]) });
+
+  // RESET の完了を待ってから、Group 0 の Object 2 だけを新たに送る。前の Subgroup 0
+  // ではなく、Object 2 を先頭とする Subgroup 2 を開くため、見送り履歴は一致せず FIN になる。
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([4]),
+    endOfSubgroup: true,
+  });
+  await publisher.done();
+
+  assert.lengthOf(records, 3);
+  assert.equal(records[0].abortCount, 1);
+  assert.equal(records[0].closeCount, 0);
+  assert.deepEqual(records[0].abortReasons, ["subgroup omitted objects"]);
+  const [header] = decodeSubgroupHeader(records[2].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(header.groupId, 0n);
+  assert.isTrue(header.firstObject);
+  const [fields] = decodeObjectFields(records[2].writes[1] ?? new Uint8Array(), header.type);
+  assert.equal(fields.objectIdDelta, 2n);
+  assert.equal(records[2].abortCount, 0);
+  assert.equal(records[2].closeCount, 1);
+});
+
+/**
+ * キュー内で Group 1 への送信を受け付けた後にその送信を見送っても、Group 0 Subgroup 0
+ * のストリームは開いたまま残る。その間に paused で見送った Group 0 の Object は、
+ * 候補 Subgroup ではなく開いている Subgroup 0 の不足として記録し、RESET で閉じる。
+ */
+test("publishSendObject: キュー内の Group 切替見送り後も開いている Subgroup の見送りとして RESET する", async () => {
+  let releaseWrite!: () => void;
+  let notifyWriteStarted!: () => void;
+  const writeStarted = new Promise<void>((resolve) => {
+    notifyWriteStarted = resolve;
+  });
+  const writeGate = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  // Header、Object 0、Object 1 の 3 回目の write を止め、その間に Group 1 の
+  // 送信を受け付けてから一時停止する。
+  const { publisher, records, errors } = createHarness({
+    write(record) {
+      if (record.writes.length === 3) {
+        notifyWriteStarted();
+        return writeGate;
+      }
+      return undefined;
+    },
+  });
+
+  await publisher.sendObject({ groupId: 0, objectId: 0, payload: new Uint8Array([0]) });
+  const objectOne = publisher.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+  });
+  await writeStarted;
+  // Object 1 の書き込み待ちの間に Group 1 の送信を受け付ける。受付時に current は
+  // Group 1 へ進むが、キュー内で一時停止するため Group 1 のストリームは開かない。
+  const groupOne = publisher.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([2]),
+  });
+  publisher.setPaused(true);
+  releaseWrite();
+  await objectOne;
+  await groupOne;
+  assert.lengthOf(records, 1);
+
+  // unpause 後に Group 0 の Object 2 を送ると、開いている Group 0 Subgroup 0 と同じ
+  // Subgroup になる。次の pause による見送りもその Subgroup 0 に記録される。
+  publisher.setPaused(false);
+  await publisher.sendObject({ groupId: 0, objectId: 2, payload: new Uint8Array([3]) });
+  publisher.setPaused(true);
+  await publisher.sendObject({ groupId: 0, objectId: 3, payload: new Uint8Array([4]) });
+  publisher.setPaused(false);
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 4,
+    payload: new Uint8Array([5]),
+    endOfSubgroup: true,
+  });
+  await publisher.done();
+
+  assert.equal(errors.length, 0);
+  assert.lengthOf(records, 1);
+  const [header] = decodeSubgroupHeader(records[0].writes[0] ?? new Uint8Array());
+  assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(header.groupId, 0n);
+  assert.isTrue(header.firstObject);
+  assert.equal(records[0].abortCount, 1);
+  assert.equal(records[0].closeCount, 0);
+  assert.deepEqual(records[0].abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * 受付から実行までの間に別 Group の送信が確定し、実行時の確定値が実際に開いている
+ * ストリームと食い違う場合、実行時点で開いているストリームの値へ合わせる。
+ * Range Filter は実際に開いている Subgroup 0 / Priority 7 で評価され、送信される。
+ */
+test("publishSendObjectInternal: 実行時の確定値が開いているストリームと違っても実際の値へ合わせる", async () => {
+  const { session, publisher, records, errors } = createHarness();
+  publisher.setRangeFilters([{ type: "subgroup", setId: 0, ranges: [{ start: 0n, end: 0n }] }]);
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  const shared: SharedSubgroupState = {
+    groupId: 0n,
+    subgroupId: 1n,
+    publisherPriority: 200,
+    firstObjectId: 1n,
+  };
+  publisher.setSharedSubgroupState(shared);
+
+  await publishSendObjectInternal(session, publisher, {
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 200,
+    resolvedSubgroup: {
+      groupId: 0n,
+      objectId: 1n,
+      subgroupId: 1n,
+      publisherPriority: 200,
+      firstObject: true,
+      firstObjectId: 1n,
+    },
+    providedAtMs: performance.now(),
+  });
+
+  assert.equal(errors.length, 0);
+  assert.lengthOf(records, 1);
+  assert.lengthOf(records[0].writes, 3);
+  assert.equal(records[0].abortCount, 0);
+  assert.equal(records[0].closeCount, 0);
+  assert.equal(shared.subgroups?.get(0n)?.subgroupId, 0n);
+  assert.equal(shared.subgroups?.get(0n)?.publisherPriority, 7);
+  assert.equal(shared.groupId, 0n);
+  assert.equal(shared.subgroupId, 0n);
+  assert.equal(shared.publisherPriority, 7);
+  assert.equal(shared.firstObjectId, 0n);
 });
 
 test("publishCloseSubgroupStream: 購読終了後も開いている Subgroup は見送りを見て RESET する", async () => {

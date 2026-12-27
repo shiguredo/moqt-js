@@ -198,8 +198,8 @@ export function publishedTracksRegisterPublisher(
       ...(expires === undefined ? {} : { expires }),
       // draft-ietf-moq-transport-23 §7.1 / §12.1:
       // 同じ Track の同じ (Group, Object) は、どの PUBLISH subscription へ送るときも
-      // 同じ Subgroup ID / Publisher Priority で送る。Track で最初に Subgroup を
-      // 開いた値を 1 つだけ持ち、全 subscription が同じオブジェクトを参照する。
+      // 同じ Subgroup ID / Publisher Priority で送る。Group ごとに受付で確定した値を
+      // 保持し、全 subscription が同じオブジェクトを参照する。
       sharedSubgroup: {
         groupId: null,
         subgroupId: null,
@@ -224,7 +224,7 @@ export function publishedTracksRegisterPublisher(
       copyAuthorizationToken(publishAuthorizationToken),
     );
   }
-  publisher.setPublishedTrackContext(key, "app");
+  publisher.setPublishedTrackContext(key, "app", track);
   publisher.setSharedSubgroupState(track.sharedSubgroup);
   publisher.setSharedLargestLocation(track.sharedLargestLocation);
   publisher.setTrackProperties(track.trackProperties);
@@ -514,7 +514,7 @@ function publishedTracksPublishTrackIfMatching(
         extraParameters,
         trackProperties,
         onCreated: (publisher) => {
-          publisher.setPublishedTrackContext(key, "subscribe-tracks");
+          publisher.setPublishedTrackContext(key, "subscribe-tracks", track);
           // 結果 PUBLISH の購読は、同じ Track の他の subscription と Subgroup ID /
           // Publisher Priority を共有する (§7.1 / §12.1)。Group の途中から
           // 確立した場合は、Track 共通の Subgroup ID を EXPLICIT で使う。
@@ -749,10 +749,11 @@ export function publishedTrackSendSkipped(
  *
  * draft-ietf-moq-transport-23 §7.1 / §12.1:
  * 同じ (Group, Object) を異なる Subgroup ID / Publisher Priority で送ってはならない。
- * そのため、Track 共通の Subgroup の値 (PublishedTrackState.sharedSubgroup) を
- * fan-out 元と各 subscription が共有する。fan-out 元がその Group で最初に送った
- * 値が Track 共通の値になり、Group の途中から確立した subscription は同じ値を
- * EXPLICIT で使う (PublisherImpl.resolveSubgroupForObject)。
+ * そのため、Track 共通の Group ごとの Subgroup の値 (PublishedTrackState.sharedSubgroup)
+ * を fan-out 元と各 subscription が共有する。その Group で最初に受け付けた値が
+ * Track 共通の値になり、Group の途中から確立した subscription は同じ値を
+ * EXPLICIT で使う (PublisherImpl.resolveSubgroupForObject)。確定値は、その Subgroup を
+ * 使う購読や受付済みの送信がいなくなった時点で解放する。
  */
 export function publishedTracksFanOutObject(
   session: BidiSessionInternal,
