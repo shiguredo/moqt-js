@@ -825,7 +825,7 @@ test("候補プールを使う設定と候補は再読み込みで復元され�
   await expect(uriField).toHaveValue("No candidate enabled");
 });
 
-test("fragment 付きの候補は起動時に URI Fragment と namespace を取り込み、c4m は接続ごとに使う", async ({
+test("fragment 付きの候補は起動時に URI Fragment と namespace を取り込み、C4M トークンは接続ごとに使う", async ({
   page,
 }) => {
   await openDevtoolsWithCleanOpfs(page);
@@ -842,7 +842,7 @@ test("fragment 付きの候補は起動時に URI Fragment と namespace を取�
   // msf fragment が namespace を決めるため、Namespace 欄は固定される
   await expect(page.getByTestId("namespace")).toHaveValue("15551-spam");
   await expect(page.getByTestId("namespace")).not.toBeEditable();
-  // c4m は接続ごとに候補の fragment から解決するため、Authorization Token 欄へは取り込まない
+  // C4M トークンは接続ごとに候補の fragment から解決するため、Authorization Token 欄へは取り込まない
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
 });

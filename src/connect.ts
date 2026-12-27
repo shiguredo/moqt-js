@@ -70,10 +70,10 @@ export async function connect(
   assertMsfConnectionSupported(fragment);
 
   // draft-ietf-moq-msf-02 §11.1.1 / §11.5.2 / §11.5.3:
-  // msf fragment の c4m は SETUP で提示する C4M のトークン (AUTHORIZATION TOKEN Setup Option)。
+  // msf fragment の `cat` は SETUP で提示する C4M のトークン (AUTHORIZATION TOKEN Setup Option)。
   // fragment はサーバーへ送信されないため、クライアントが取り出して SETUP に載せる。
   // 呼び出し元が options.authorizationToken を明示した場合はそちらを優先する
-  // (?? は左辺が undefined のときだけ右辺を評価するため、明示時は c4m を読まない)。
+  // (?? は左辺が undefined のときだけ右辺を評価するため、明示時は `cat` を読まない)。
   const authorizationToken = options?.authorizationToken ?? resolveMsfAuthorizationToken(fragment);
 
   // draft-ietf-moq-transport-23 §9.1.8:

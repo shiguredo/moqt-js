@@ -55,7 +55,7 @@ Please read <https://github.com/shiguredo/oss/blob/master/README.en.md> before u
   - MOQT の認可に使う CAT (Common Access Token) 形式のトークンのデコード / 検証 / 発行
   - CBOR / COSE のコーデック (署名 / 検証は Web Crypto API を使う)
   - ML-DSA-44 / ML-DSA-65 / ML-DSA-87 の署名 / 検証 (RFC 9964、Web Crypto API の ML-DSA 実装が必要。2026-12 時点では Chrome / Edge 155+ と Node 24.7 以降)
-  - MSF URI Fragment の `c4m` を `SETUP` の Authorization Token として送出
+  - MSF URI Fragment の `cat` を `SETUP` の Authorization Token として送出
 - 外部依存なし
 
 ## 再生 (playout)
@@ -320,12 +320,12 @@ moqt-js を利用した MOQT の動作確認ツールです。
 - 音声のビットレート / サンプルレート / チャンネル数の設定
 - MAX_CACHE_DURATION / targetLatency / renderGroup の設定
 - 自己署名証明書のハッシュ指定
-- Authorization Token の指定 (Token Type / Alias Type / Token Alias、MSF URL の c4m パラメータ対応)
-- MOQT URI の指定 (MOQT URI 欄に入力した値をそのまま接続先に使う。登録は要らない。`#msf:` fragment は URI Fragment 欄へ映して表示し、namespace の固定と c4m の取り込みを行う)
+- Authorization Token の指定 (Token Type / Alias Type / Token Alias、MSF URL の `cat` パラメータ対応)
+- MOQT URI の指定 (MOQT URI 欄に入力した値をそのまま接続先に使う。登録は要らない。`#msf:` fragment は URI Fragment 欄へ映して表示し、namespace の固定と `cat` パラメータの取り込みを行う)
 - MOQT URI の候補プール (欄の隣の Candidates ボタンで開くモーダルで複数登録し、スイッチを入れると、チェックした候補から Publisher と各 Subscriber が接続のたびに 1 つを自動で選ぶ。パネルごとに自動 / 固定を選べ、固定した選択は Copy URL でも共有する。選んだ URI はそれぞれのパネルに表示する。候補とスイッチは OPFS に保存する)
 - Namespace の指定 (draft-ietf-moq-transport-23 §8.8 の namespace-name 文字列。フィールドを `-` で並べ、literal で書けない byte は `.hh`。読めない値、予約 namespace、32 フィールド超では理由を出して配信 / 購読を拒否する)
-- c4m のトークンのデコード結果 (クレームと moqt スコープ) を Authorization Token の欄に表示する。`moqt` クレームの claim key は IANA 未割当のため、C4M 02 付録 A の例と異なる key のトークンでは、解釈しなかった claim から `moqt` クレームを見つけて表示する
-- c4m の取り込みを解除したときは、moqt-js が SETUP に載せる MOQT URI の c4m も取り除く
+- C4M トークンのデコード結果 (クレームと moqt スコープ) を Authorization Token の欄に表示する。`moqt` クレームの claim key は IANA 未割当のため、C4M 02 付録 A の例と異なる key のトークンでは、解釈しなかった claim から `moqt` クレームを見つけて表示する
+- `cat` パラメータの取り込みを解除したときは、moqt-js が SETUP に載せる MOQT URI の `cat` も取り除く
 - WebCodecs Dedicated Worker 対応 (音声 / 映像、エンコーダー / デコーダー)
 - 音声レベルメーター (peak / RMS / 波形)
 - 音声と映像の同期再生

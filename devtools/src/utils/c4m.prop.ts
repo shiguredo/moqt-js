@@ -1,10 +1,10 @@
 /**
- * c4m の伏せ字・URL fragment・トークンの性質
+ * C4M トークンの伏せ字・URL fragment・トークンの性質
  *
  * 伏せ字は「認可トークンを外部へ出さない」ための最後の砦である。任意の parameter 列に
  * ついて、値が残らないこと・他の parameter を壊さないことを確かめる。
  *
- * あわせて msf fragment の組み立てと c4m の取り出し / 取り除きが往復すること、Base64 の
+ * あわせて msf fragment の組み立てと `cat` パラメータの取り出し / 取り除きが往復すること、Base64 の
  * 復号が表現によらず同じバイト列へ戻ること、発行した実際のトークンからクレームが表示用の
  * 情報として取り出せることを確かめる。これらは画面が URL からトークンを取り込み、解除し、
  * 内容を表示する経路そのものである。
@@ -24,11 +24,11 @@ import {
 } from "./c4m";
 import { buildCatWithClaims, buildCatWithTrackNames } from "./c4mTestSupport";
 
-// 伏せ字にすると値が `<redacted>` になるため、c4m の値として妥当な Base64 を生成する
+// 伏せ字にすると値が `<redacted>` になるため、C4M トークンの値として妥当な Base64 を生成する
 const base64Arbitrary = fc.stringMatching(/^[A-Za-z0-9+/]{4,24}$/);
-// parameter 名は c4m (`c4m` で終わる名前) 以外とする。伏せ字は `cat=` の部分一致で潰すため
+// parameter 名は `cat` で終わる名前以外とする。伏せ字は `cat=` の部分一致で潰すため
 // (`maskC4mValue` の JSDoc)、`xcat=` のような別の parameter も伏せ字になる。これは
-// トークンを出さない側へ倒した意図した挙動であり、「c4m 以外は変えない」性質の前提から外す
+// トークンを出さない側へ倒した意図した挙動であり、「`cat` 以外は変えない」性質の前提から外す
 const parameterNameArbitrary = fc
   .stringMatching(/^[a-z][a-z0-9-]{0,9}$/)
   .filter((name) => !name.endsWith("cat"));
@@ -51,7 +51,7 @@ const fragmentArbitrary = fc
     return `msf:${trackIdentifier}&cat=${c4mValue}${others.length === 0 ? "" : `&${others.join("&")}`}`;
   });
 
-test("maskC4mValue: 伏せ字にした出力からは c4m を取り出せない", () => {
+test("maskC4mValue: 伏せ字にした出力からは C4M トークンを取り出せない", () => {
   // 値そのものが残っていれば extractC4mBase64 が取り出せてしまう
   fc.assert(
     fc.property(fragmentArbitrary, (fragment) => {
@@ -61,7 +61,7 @@ test("maskC4mValue: 伏せ字にした出力からは c4m を取り出せない"
   );
 });
 
-test("maskC4mValue: c4m 以外の parameter と track-identifier は変えない", () => {
+test("maskC4mValue: cat 以外の parameter と track-identifier は変えない", () => {
   fc.assert(
     fc.property(fragmentArbitrary, (fragment) => {
       const masked = maskC4mValue(fragment);
@@ -82,7 +82,7 @@ test("maskC4mValue: c4m 以外の parameter と track-identifier は変えない
   );
 });
 
-test("maskC4mValue: 複数行の本文へかけても、c4m の後ろの行を消さない", () => {
+test("maskC4mValue: 複数行の本文へかけても、cat の後ろの行を消さない", () => {
   // Copy for LLM の本文全体へかけるため、値の範囲が行をまたぐと後続の節が消える
   fc.assert(
     fc.property(
@@ -100,20 +100,20 @@ test("maskC4mValue: 複数行の本文へかけても、c4m の後ろの行を�
 // ===== msf fragment の組み立て (extractC4mBase64 / removeC4mParameter) =====
 
 /**
- * c4m の値として妥当な base64url (パディング無し)
+ * `cat` の値として妥当な base64url (パディング無し)
  *
- * `extractC4mBase64` は Base64 として復号できる値だけを c4m と認める。空バイト列の
- * エンコードは空文字になり c4m として認められないため、長さ 1 以上にする。
+ * `extractC4mBase64` は Base64 として復号できる値だけを `cat` の値と認める。空バイト列の
+ * エンコードは空文字になり `cat` として認められないため、長さ 1 以上にする。
  */
 const c4mValueArbitrary: fc.Arbitrary<string> = fc
   .uint8Array({ minLength: 1, maxLength: 24, size: "max" })
   .map((bytes) => C4M.encodeBase64Url(bytes));
 
 /**
- * c4m 以外の parameter 名
+ * `cat` 以外の parameter 名
  *
- * 値の解釈 (extractC4mBase64 / removeC4mParameter) は key が完全に `c4m` の parameter
- * だけを対象にするため、`c4m` 以外の名前を作る。`ac4m` のような紛らわしい名前は
+ * 値の解釈 (extractC4mBase64 / removeC4mParameter) は key が完全に `cat` の parameter
+ * だけを対象にするため、`cat` 以外の名前を作る。`xcat` のような紛らわしい名前は
  * 別の parameter として残る (伏せ字は逆に部分一致で潰すが、そちらは maskC4mValue の
  * 性質であり、ここで確かめる対象ではない)。
  */
@@ -122,10 +122,10 @@ const otherParameterNameArbitrary = fc
   .filter((name) => name !== "cat");
 
 /**
- * c4m の値として復号できない文字列
+ * `cat` の値として復号できない文字列
  *
  * Base64 のアルファベット (標準 / base64url) にもパディングにも無い `!` を必ず含める。
- * これで厳密な復号でも atob でも失敗する。値が無い c4m (空文字) も含める。
+ * これで厳密な復号でも atob でも失敗する。値が無い `cat` (空文字) も含める。
  */
 const invalidC4mValueArbitrary: fc.Arbitrary<string> = fc.oneof(
   fc.stringMatching(/^[A-Za-z0-9+/]{0,4}![A-Za-z0-9+/]{0,4}$/),
@@ -197,14 +197,14 @@ function buildInputText(spec: FragmentSpec): string {
   return spec.withUrlPrefix ? `${URL_PREFIX}${buildFragmentText(spec)}` : buildFragmentText(spec);
 }
 
-/** 材料に含まれる c4m の値 (parameter の順) */
+/** 材料に含まれる `cat` の値 (parameter の順) */
 function c4mValuesOf(spec: FragmentSpec): string[] {
   return spec.parameters.flatMap((parameter) =>
     parameter.kind === "c4m" ? [parameter.value] : [],
   );
 }
 
-/** 材料に含まれる c4m 以外の parameter (元の順) */
+/** 材料に含まれる `cat` 以外の parameter (元の順) */
 function otherParametersOf(spec: FragmentSpec): Array<{ name: string; value: string }> {
   return spec.parameters.flatMap((parameter) =>
     parameter.kind === "other" ? [{ name: parameter.name, value: parameter.value }] : [],
@@ -214,7 +214,7 @@ function otherParametersOf(spec: FragmentSpec): Array<{ name: string; value: str
 /**
  * `msf:` で始まらない fragment を持つ入力
  *
- * c4m の値自体は妥当な Base64 にして「値が読めること」ではなく「fragment type が
+ * `cat` の値自体は妥当な Base64 にして「値が読めること」ではなく「fragment type が
  * msf であること」を見ていることを確かめる。
  */
 const nonMsfInputArbitrary: fc.Arbitrary<string> = fc
@@ -228,7 +228,7 @@ const nonMsfInputArbitrary: fc.Arbitrary<string> = fc
  * msf fragment を持たない入力
  *
  * `#` が無い場合は入力全体を fragment とみなすため、`#` を含まない前置きと、`msf:` で
- * 始まらない fragment を組み合わせる。後半は `track:` fragment の形にして、c4m らしき
+ * 始まらない fragment を組み合わせる。後半は `track:` fragment の形にして、`cat` らしき
  * parameter を含んでいても取り除かれないことを確かめる。前置きに `#` を含めないことと
  * fragment が `msf:` で始まらないことは、入力の文法 (実装の JSDoc) から導く前提である。
  */
@@ -248,17 +248,17 @@ const noMsfFragmentInputArbitrary: fc.Arbitrary<string> = fc
     return !fragment.startsWith("msf:");
   });
 
-// 生成した材料から msf fragment を組み立て、c4m の値がそのまま取り出せることを確かめる。
-// c4m は parameter-list (track-identifier の後ろ) にだけ現れるため、値は必ず 2 番目以降の
-// parameter になる。c4m を複数置いた場合は最初の値を返す。
-test("extractC4mBase64: 組み立てた msf fragment から最初の c4m を取り出す", () => {
+// 生成した材料から msf fragment を組み立て、`cat` の値がそのまま取り出せることを確かめる。
+// `cat` は parameter-list (track-identifier の後ろ) にだけ現れるため、値は必ず 2 番目以降の
+// parameter になる。`cat` を複数置いた場合は最初の値を返す。
+test("extractC4mBase64: 組み立てた msf fragment から最初の cat の値を取り出す", () => {
   fc.assert(
     fc.property(fragmentSpecArbitrary, (spec) => {
       const values = c4mValuesOf(spec);
       const input = buildInputText(spec);
 
       if (values.length === 0) {
-        // c4m を持たない msf fragment では undefined
+        // `cat` を持たない msf fragment では undefined
         assert.equal(extractC4mBase64(input), undefined);
         return;
       }
@@ -267,9 +267,9 @@ test("extractC4mBase64: 組み立てた msf fragment から最初の c4m を取�
   );
 });
 
-// fragment type が msf でない場合、c4m は予約 parameter ではないため取り出さない。
-// 復号できない値と空の値も c4m として認めない (入力途中の値を渡しても例外を投げない)。
-test("extractC4mBase64: msf でない fragment と復号できない c4m の値では undefined を返す", () => {
+// fragment type が msf でない場合、`cat` は予約 parameter ではないため取り出さない。
+// 復号できない値と空の値も `cat` として認めない (入力途中の値を渡しても例外を投げない)。
+test("extractC4mBase64: msf でない fragment と復号できない cat の値では undefined を返す", () => {
   fc.assert(
     fc.property(nonMsfInputArbitrary, (input) => {
       assert.equal(extractC4mBase64(input), undefined);
@@ -286,10 +286,10 @@ test("extractC4mBase64: msf でない fragment と復号できない c4m の値�
   );
 });
 
-// c4m を取り除いても track-identifier と他の parameter は元の順で残り、取り除いた結果から
-// は c4m を取り出せない。c4m を複数含む入力や、c4m を 1 つも含まない入力も作る
+// `cat` を取り除いても track-identifier と他の parameter は元の順で残り、取り除いた結果から
+// は `cat` の値を取り出せない。`cat` を複数含む入力や、`cat` を 1 つも含まない入力も作る
 // (含まない場合は期待値が入力そのものになり、変更しないことを確かめる)。
-test("removeC4mParameter: c4m だけを取り除き、他の要素の順序を保つ", () => {
+test("removeC4mParameter: cat だけを取り除き、他の要素の順序を保つ", () => {
   fc.assert(
     fc.property(fragmentSpecArbitrary, (spec) => {
       const input = buildInputText(spec);
@@ -301,7 +301,7 @@ test("removeC4mParameter: c4m だけを取り除き、他の要素の順序を�
       const expected = spec.withUrlPrefix ? `${URL_PREFIX}${removedFragment}` : removedFragment;
 
       assert.equal(removed, expected);
-      // 取り除いた結果から c4m は取り出せない (解除した URL をそのまま接続に使える)
+      // 取り除いた結果から `cat` の値は取り出せない (解除した URL をそのまま接続に使える)
       assert.equal(extractC4mBase64(removed), undefined);
       // 2 回かけても結果は変わらない
       assert.equal(removeC4mParameter(removed), removed);
@@ -349,7 +349,7 @@ function flipLastCharacterLowestBit(text: string): string {
 /** Base64 のアルファベット外の文字を含む入力 (厳密な復号でも atob でも失敗する) */
 const undecodableTextArbitrary = fc.stringMatching(/^[A-Za-z0-9+/]{0,4}![A-Za-z0-9+/]{0,4}$/);
 
-// c4m は URL では標準 Base64 (draft-ietf-moq-msf-02 §11.1.1)、トークンでは base64url
+// `cat` の値は URL では標準 Base64 (draft-ietf-moq-msf-02 §11.1.1)、トークンでは base64url
 // (draft-ietf-moq-c4m-02 付録 A) で載る。パディングの有無を含め、どの表現でも同じ
 // バイト列へ戻ることを確かめる。
 test("decodeC4mBase64: base64url と標準 Base64 (パディング有無) は同じバイト列へ戻る", () => {
@@ -359,7 +359,7 @@ test("decodeC4mBase64: base64url と標準 Base64 (パディング有無) は同
       const standard = toStandardBase64(bytes);
 
       if (bytes.length === 0) {
-        // 空文字は c4m の値として認められない (トークンが空になる)
+        // 空文字は `cat` の値として認められない (トークンが空になる)
         assert.equal(decodeC4mBase64(base64Url), undefined);
         assert.equal(decodeC4mBase64(standard), undefined);
         return;
@@ -371,7 +371,7 @@ test("decodeC4mBase64: base64url と標準 Base64 (パディング有無) は同
   );
 });
 
-// MSF の仕様例 (§11.1.1 の c4m の値) は端数ビットが 0 でない。厳密な規則では拒否されるが、
+// MSF の仕様例 (§11.1.1 の `cat` の値) は端数ビットが 0 でない。厳密な規則では拒否されるが、
 // atob は端数ビットを捨てて受理するため、値としては同じバイト列になる。
 test("decodeC4mBase64: 端数ビットが 0 でない入力も同じバイト列へ復号する", () => {
   fc.assert(

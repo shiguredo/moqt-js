@@ -4211,7 +4211,7 @@ export function useSubscriber(
                   filter: fetchFilter,
                   // draft-ietf-moq-msf-02 §11.5.3: catalog に紐づくトークンは FETCH にも
                   // MUST 付与する。catalog の authInfo は catalog を受信するまで分からない
-                  // ため、SETUP に載せたトークン (MOQT URI の c4m を含む) をそのまま使う
+                  // ため、SETUP に載せたトークン (MOQT URI の `cat` を含む) をそのまま使う
                   ...(session.setupAuthorizationToken === undefined
                     ? {}
                     : { authorizationToken: session.setupAuthorizationToken }),
@@ -4272,7 +4272,7 @@ export function useSubscriber(
                 rendezvousTimeout: BigInt(settings.catalogSubscriptionTimeout.value),
                 // draft-ietf-moq-msf-02 §11.5.3: catalog に紐づくトークンは SUBSCRIBE にも
                 // MUST 付与する。catalog の authInfo は catalog を受信するまで分からないため、
-                // SETUP に載せたトークン (MOQT URI の msf fragment の c4m を含む) をそのまま使う
+                // SETUP に載せたトークン (MOQT URI の msf fragment の `cat` を含む) をそのまま使う
                 ...(session.setupAuthorizationToken === undefined
                   ? {}
                   : { authorizationToken: session.setupAuthorizationToken }),

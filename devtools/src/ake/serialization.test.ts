@@ -40,7 +40,7 @@ test("maskStorageValue: 循環参照を目印に置き換えて処理を止め�
   assert.deepEqual(value, { name: "root", self: "[Circular]" });
 });
 
-test("maskStorageValue: オブジェクトの文字列に含まれる c4m を伏せる", () => {
+test("maskStorageValue: オブジェクトの文字列に含まれる C4M トークンを伏せる", () => {
   // ログの data には接続先の URI などが入りうる。Copy for LLM と同じく、
   // 保存する JSON の文字列からも cat の値を消す
   const value = maskStorageValue({
@@ -54,7 +54,7 @@ test("maskStorageValue: オブジェクトの文字列に含まれる c4m を伏
   });
 });
 
-test("buildLogRow: 保存するログの本文と data の c4m を伏せ、payload を Base64 にする", () => {
+test("buildLogRow: 保存するログの本文と data の C4M トークンを伏せ、payload を Base64 にする", () => {
   addLog(
     "warn",
     "[publisher] failed cat=secret-token",

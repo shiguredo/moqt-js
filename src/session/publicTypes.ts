@@ -243,10 +243,10 @@ export interface ConnectOptions {
    *   DUPLICATE_AUTH_TOKEN_ALIAS になるため)
    * - 登録に失敗した Alias → USE_VALUE (値を持たないため §9.1.4 の purge MUST)
    *
-   * 省略した場合、MOQT URI の msf fragment に c4m があれば、その値を復号した
+   * 省略した場合、MOQT URI の msf fragment に `cat` があれば、その値を復号した
    * C4M のトークンを Token Type 0x01 (CAT) / USE_VALUE として送る
    * (draft-ietf-moq-msf-02 §11.1.1 / §11.5.3, draft-ietf-moq-c4m-02 §8.2 Table 4)。
-   * 指定した場合は URI の c4m より優先する。
+   * 指定した場合は URI の `cat` より優先する。
    */
   authorizationToken?: AuthorizationToken;
 

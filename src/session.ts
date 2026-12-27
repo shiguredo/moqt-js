@@ -213,7 +213,7 @@ export interface Session {
    * draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラックに関係する
    * AUTHORIZATION TOKEN パラメータを受け付けるすべての制御メッセージ (SUBSCRIBE /
    * FETCH / REQUEST_UPDATE など) へ MUST 付与する。SETUP に載せていても免除されない。
-   * `connect()` が MOQT URI の msf fragment の c4m から解決したトークンもここに含まれる。
+   * `connect()` が MOQT URI の msf fragment の `cat` から解決したトークンもここに含まれる。
    */
   readonly setupAuthorizationToken: AuthorizationToken | undefined;
   /**

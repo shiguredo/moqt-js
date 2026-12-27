@@ -238,7 +238,7 @@ function isBase64(value: string): boolean {
 }
 
 /**
- * c4m のトークン 1 つのスコープの表示用の情報
+ * C4M トークン 1 つのスコープの表示用の情報
  *
  * draft-ietf-moq-c4m-02 Section 2.1 の `moqt-scope` を画面に出すための文字列にする。
  */
@@ -252,7 +252,7 @@ export interface C4mTokenScopeInfo {
 }
 
 /**
- * c4m のトークンを画面表示用にデコードした情報
+ * C4M トークンを画面表示用にデコードした情報
  *
  * 署名の検証は行わない (送信するトークンは relay が検証する)。
  */
@@ -292,7 +292,7 @@ export interface C4mTokenInfo {
 }
 
 /**
- * c4m の値 (Base64 / base64url) を画面表示用にデコードする
+ * `cat` の値 (Base64 / base64url) を画面表示用にデコードする
  *
  * draft-ietf-moq-c4m-02 Section 2.1 の `moqt` クレームと、CWT の主要なクレーム
  * (iss / aud / exp / nbf / iat) を取り出す。署名の検証は行わない。
@@ -346,7 +346,7 @@ export function decodeC4mTokenInfo(base64: string): C4mTokenInfo | undefined {
 }
 
 /**
- * c4m の値 (Base64 / base64url) から、moqt クレームが許可する track name を取り出す
+ * `cat` の値 (Base64 / base64url) から、moqt クレームが許可する track name を取り出す
  *
  * `decodeC4mTokenInfo` が取り出す exact な track name と同じもので、デコードできない場合は
  * 空配列を返す。

@@ -10,7 +10,7 @@ import { AKE_APP_NAME } from "./schema";
  *
  * Ake は JSON テキストをワーカーで解釈するため、ここで JSON にできない値
  * (bigint、Uint8Array、循環参照) を残さない。また、デバッグログには認可トークンが
- * 含まれうるため、保存する前に c4m を伏せる。
+ * 含まれうるため、保存する前に C4M トークンを伏せる。
  */
 
 /** 統計スナップショットの 1 行 */
@@ -84,7 +84,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
 }
 
 /**
- * JSON に保存できる形へ変換し、文字列の中の c4m を伏せる
+ * JSON に保存できる形へ変換し、文字列の中の C4M トークンを伏せる
  *
  * 循環参照は `"[Circular]"` に置き換える。オブジェクトの getter が例外を投げる
  * ような値は呼び出し側で捕捉し、`data_text` に退避する。

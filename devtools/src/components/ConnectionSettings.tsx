@@ -149,7 +149,7 @@ function C4mHelpModal() {
             <ul class="list-disc list-inside space-y-1 text-slate-500">
               <li>SETUP - Sent on connect as AUTHORIZATION_TOKEN (0x03)</li>
               <li>AUTHORIZATION_TOKEN parameter - Sent with SUBSCRIBE, FETCH, etc.</li>
-              <li>URL - Base64 in the c4m parameter of the MSF fragment</li>
+              <li>URL - Base64 in the cat parameter of the MSF fragment</li>
             </ul>
           </div>
           <div>
@@ -162,7 +162,7 @@ function C4mHelpModal() {
           </div>
           <div>
             <p>
-              The c4m parameter in the URL is applied to the Authorization Token automatically. The
+              The cat parameter in the URL is applied to the Authorization Token automatically. The
               relay validates the token; the client sends it as is.
             </p>
           </div>
@@ -388,7 +388,7 @@ const MEDIA_TRACK_CONTROL_KEYS = ["name", "role", "codec"] as const;
 const EVENT_TRACK_CONTROL_KEYS = ["name", "role", "eventType"] as const;
 
 /**
- * c4m から取り込んだトークンのデコード結果
+ * `cat` パラメータから取り込んだ C4M トークンのデコード結果
  *
  * 署名の検証はしない (送信するトークンは relay が検証する)。デコードできない場合は
  * 何も描かない。
@@ -925,7 +925,7 @@ function MoqtUriField({ compact = false }: { compact?: boolean }) {
           value={settings.moqtUriDisplayValue.value}
           readOnly={moqtUriReadOnly}
           onInput={(e) => {
-            // MOQT URI の fragment を URI Fragment 欄へ映し、c4m の取り込みと
+            // MOQT URI の fragment を URI Fragment 欄へ映し、`cat` パラメータの取り込みと
             // msf fragment の namespace の固定もここで行う
             settings.applyRelayUriInput(e.currentTarget.value);
           }}
@@ -1153,11 +1153,11 @@ export function ConnectionSettings() {
                 data-testid="authorization-token-type"
                 onInput={(e) => {
                   settings.authorizationTokenType.value = e.currentTarget.value;
-                  // 手入力した場合は c4m から読み込んだ Base64 トークンを解除する
+                  // 手入力した場合は `cat` パラメータから読み込んだ Base64 トークンを解除する
                   // (解除しないと送信内容と UI の表示が食い違う)。
                   // 入力した Token Type はそのまま使う。
-                  // moqt-js の connect() が URL の c4m を SETUP に載せるため、
-                  // URL からも c4m を取り除く
+                  // moqt-js の connect() が URL の `cat` を SETUP に載せるため、
+                  // URL からも `cat` を取り除く
                   settings.discardImportedC4mToken();
                 }}
                 disabled={settings.settingsDisabled.value}
@@ -1178,10 +1178,10 @@ export function ConnectionSettings() {
                 value={settings.authorizationTokenValue.value}
                 onInput={(e) => {
                   settings.authorizationTokenValue.value = e.currentTarget.value;
-                  // c4m から読み込んだトークンがある場合だけ解除する
+                  // `cat` パラメータから読み込んだトークンがある場合だけ解除する
                   // (取り込んでいないときに手入力した Token Type を壊さない)。
-                  // moqt-js の connect() が URL の c4m を SETUP に載せるため、
-                  // URL からも c4m を取り除く
+                  // moqt-js の connect() が URL の `cat` を SETUP に載せるため、
+                  // URL からも `cat` を取り除く
                   if (settings.authorizationTokenBase64.value) {
                     settings.clearImportedC4mToken();
                   }
@@ -1192,7 +1192,7 @@ export function ConnectionSettings() {
               />
             </div>
           </div>
-          {/* c4m から取り込んだトークン。デコード結果をそのまま出し、画面で確認できるようにする。
+          {/* `cat` パラメータから取り込んだ C4M トークン。デコード結果をそのまま出し、画面で確認できるようにする。
               幅は内容に合わせる (接続設定の右端まで広げない) */}
           {settings.authorizationTokenBase64.value && (
             <div
@@ -1201,10 +1201,10 @@ export function ConnectionSettings() {
             >
               <div class="flex flex-wrap items-center gap-2 text-xs">
                 <span class="px-2 py-0.5 font-medium bg-amber-100 text-amber-700 rounded-full">
-                  c4m
+                  C4M
                 </span>
                 <span class="text-slate-600">
-                  Sends the token loaded from the c4m parameter in the URL with SETUP (Base64)
+                  Sends the token loaded from the cat parameter in the URL with SETUP (Base64)
                 </span>
                 {/* moqt クレームが exact で許可する track name。取り込みが画面で分かるように出す */}
                 {settings.c4mTrackNames.value.length > 0 && (
@@ -1318,7 +1318,7 @@ function TrackNameInput({
     <>
       <label for={id} class="block text-xs text-slate-500 mb-1">
         {selection && (audio ? "Audio " : "Video ")}Track Name
-        {locked && <span class="text-slate-400 ml-1">(fixed by c4m)</span>}
+        {locked && <span class="text-slate-400 ml-1">(fixed by C4M)</span>}
         {invalid && <span class="text-amber-700 ml-1">(not allowed by CAT)</span>}
       </label>
       {choices && !locked ? (

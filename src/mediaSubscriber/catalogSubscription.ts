@@ -221,7 +221,7 @@ export class CatalogSubscription {
    * draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラックに関係する
    * AUTHORIZATION TOKEN パラメータを受け付けるすべての制御メッセージへ MUST 付与する。
    * catalog の authInfo (§5.2.42) は catalog を受信するまで分からないため、SETUP に載せた
-   * トークン (MOQT URI の msf fragment の c4m、または `authorizationToken` オプション) を
+   * トークン (MOQT URI の msf fragment の `cat`、または `authorizationToken` オプション) を
    * catalog の SUBSCRIBE に付与する。fill fetch stream は購読のパラメータを継承するため
    * (§3.4)、fill 用の別リクエストでトークンを送る必要はない。
    *

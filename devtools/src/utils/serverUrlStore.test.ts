@@ -102,7 +102,7 @@ test("validateNewServerUrl: 接続時に失敗する msf fragment は登録で�
   );
 });
 
-// c4m が Base64 として復号できない候補は登録できない (接続時の検証と同じ)
+// `cat` が Base64 として復号できない候補は登録できない (接続時の検証と同じ)
 test("validateNewServerUrl: 復号できない cat は登録できない", () => {
   const result = validateNewServerUrl([], "moqt://example.test/#msf:room-123--catalog&cat=!!!");
   assert.equal(result.kind, "error");
@@ -311,7 +311,7 @@ test("parseServerUrlEntries: 接続に使えない MOQT URI の候補は捨て�
     ),
     [{ url: "moqt://ok.example/", enabled: false }],
   );
-  // c4m の Base64 が壊れている候補も捨てる
+  // `cat` の Base64 が壊れている候補も捨てる
   assert.deepEqual(
     parseServerUrlEntries(
       '{"urlEntries":[{"url":"moqt://example.test/#msf:a--b&cat=!!!","enabled":true}]}',

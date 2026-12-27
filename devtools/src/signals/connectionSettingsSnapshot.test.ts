@@ -171,8 +171,8 @@ test("buildConnectionSettingsSnapshot: 認可トークンの値は入れず、�
   }
 });
 
-test("buildConnectionSettingsSnapshot: c4m から取り込んだトークンも値は入れず、URL と fragment では伏せ字にする", () => {
-  // MOQT URI と URI Fragment のどちらにも c4m を書ける。取り込んだ後も signal には
+test("buildConnectionSettingsSnapshot: cat から取り込んだトークンも値は入れず、URL と fragment では伏せ字にする", () => {
+  // MOQT URI と URI Fragment のどちらにも `cat` パラメータの値を書ける。取り込んだ後も signal には
   // 残るため、テキストへ出す値 (スナップショット) の時点で伏せる
   resetSettingSignals();
   const c4mBase64 = "c2VudGluZWwtYzRtLXRva2Vu";
@@ -220,7 +220,7 @@ test("buildConnectionSettingsSnapshot: ClearKey の KID と鍵の値は入れな
 
 test("buildConnectionSettingsSnapshot: 候補の共通 fragment を画面と同じ URI Fragment として写す", () => {
   // URI Fragment 欄は共有リンクの値だけでなく、有効な候補の fragment がすべて同一の
-  // ときはその値を表示する。スナップショットも画面と同じ値にし、c4m は伏せる
+  // ときはその値を表示する。スナップショットも画面と同じ値にし、`cat` パラメータの値は伏せる
   resetSettingSignals();
   const c4mBase64 = "c2VudGluZWwtYzRtLXRva2Vu";
   const commonFragment = `msf:room-123--video&cat=${c4mBase64}`;

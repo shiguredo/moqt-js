@@ -205,9 +205,9 @@ test("logDebugMessage: すべてのメッセージ型が payload を残すか残
 });
 
 test("logDebugMessage: 手入力の認可トークン (Token Value) を載せた SETUP の payload も残さない", () => {
-  // c4m から取り込んだトークンだけでなく、Token Value 欄へ入力したトークンも
+  // `cat` パラメータから取り込んだトークンだけでなく、Token Value 欄へ入力したトークンも
   // SETUP の AUTHORIZATION TOKEN Setup Option として payload に入る。
-  // 本文全体の伏せ字は c4m しか対象にしないため、payload を残さないことが根拠になる
+  // 本文全体の伏せ字は `cat` パラメータの値しか対象にしないため、payload を残さないことが根拠になる
   const tokenValue = "sentinel-token-value-must-not-appear";
   const payload = new TextEncoder().encode(`AUTHORIZATION_TOKEN=${tokenValue}`);
   logDebugMessage("[publisher]", makeMessage(MessageType.SETUP, payload));

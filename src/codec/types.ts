@@ -468,7 +468,7 @@ export interface MediaPublisherOptions {
   // draft-ietf-moq-transport-23 Section 9.1.4 (AUTHORIZATION TOKEN Setup Option)
   // SETUP では Alias Type DELETE (0x0) / USE_ALIAS (0x2) は仕様上禁止 (Section 9.1.4)
   // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは PUBLISH へも MUST 付与する。
-  // 省略した場合、MOQT URI の msf fragment の c4m を SETUP に載せ、同じトークンを
+  // 省略した場合、MOQT URI の msf fragment の `cat` を SETUP に載せ、同じトークンを
   // catalog / 音声 / 映像の PUBLISH にも付与する。
   authorizationToken?: import("../message").AuthorizationToken;
   // Pending Subgroup Stream の buffer 設定 (低レベル API の ConnectOptions.pendingSubgroup)
@@ -564,7 +564,7 @@ export interface MediaSubscriberOptions {
   // draft-ietf-moq-transport-23 Section 9.1.4 (AUTHORIZATION TOKEN Setup Option)
   // SETUP では Alias Type DELETE (0x0) / USE_ALIAS (0x2) は仕様上禁止 (Section 9.1.4)
   // draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは SUBSCRIBE / FETCH へも
-  // MUST 付与する。省略した場合、MOQT URI の msf fragment の c4m を SETUP に載せ、
+  // MUST 付与する。省略した場合、MOQT URI の msf fragment の `cat` を SETUP に載せ、
   // catalog の SUBSCRIBE と authInfo を持つ track の SUBSCRIBE にも付与する
   // (catalog の fill fetch stream は購読の認可を継承する)。
   // getAuthorizationToken を指定した場合はそちらが優先される。

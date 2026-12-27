@@ -1285,7 +1285,7 @@ test("resolveAuthorizationToken: 非同期コールバックにも対応する",
 });
 
 // draft-ietf-moq-msf-02 §11.5.3: コールバックが無い場合は、SETUP Option (0x03) として
-// 送ったトークン (MOQT URI の msf fragment の c4m など) を既定のトークンとして使う
+// 送ったトークン (MOQT URI の msf fragment の `cat` など) を既定のトークンとして使う
 test("resolveAuthorizationToken: コールバックが無ければ SETUP のトークンを使う", async () => {
   const token = useValueToken();
   const resolved = await resolveAuthorizationToken({ cat: {} }, undefined, token);
