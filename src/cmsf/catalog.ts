@@ -171,10 +171,20 @@ function validateCmafRequiredFields(track: Record<string, unknown>, context: str
  * `locmaf` は packagingMetadata の version が 0.4 であること、`cmaf` と `locmaf` は
  * initRef を持つことを要求する (draft-einarsson-moq-locmaf-02 §5、
  * draft-ietf-moq-cmsf-02 §3.1)。`cmaf` の packagingMetadata にある streamMapping の値は
- * `group` か `object` でなければならない (§3.5 / §3.7.3)。MSF の track 検証を再利用する
- * ため、CMSF の track は packaging を `loc` に置き換えた複製を検証へ渡す。role に依存する
- * MSF の MUST (codec / bitrate / framerate / samplerate / channelConfig) もこの複製で
- * 検証される。
+ * `group` か `object` でなければならない (§3.5 / §3.7.3)。`cmaf` の role 別必須フィールドは
+ * validateCmafRequiredFields が §3.7.2 に従って検証する。
+ *
+ * MSF の track 検証を再利用するため、CMSF の track は packaging を `loc` に置き換えた複製を
+ * 検証へ渡す。検証した track の元の packaging も返し、呼び出し側が `locmaf` の role 条件を
+ * MSF 検証へ伝えられるようにする。`locmaf` は `loc` 専用の (packaging, role) 必須表を
+ * 適用しない (draft-ietf-moq-msf-02 §5.2.4.1)。代わりに MSF §5.2.19 の codec 要求を
+ * video / audio / audiodescription / signlanguage の 4 種で確認し、video / audio の bitrate
+ * (§5.2.23) と audio codec の samplerate / channelConfig (§5.2.29 / §5.2.30) は共通検証で
+ * 確認する。仕様の節番号と要件は将来の版で変わり得る。
+ *
+ * @param value - CMSF track の値
+ * @param context - エラーに表示する track の文脈
+ * @returns MSF 検証へ渡す track と元の packaging
  */
 function sanitizeCmsfTrack(
   value: unknown,
@@ -695,6 +705,9 @@ function validateCmsfProtectionSchemes(
  *
  * 検証は MSF の root / track / initDataList の共通検証に委譲する。MSF の検証へは
  * `cmaf` / `locmaf` を `loc` に置き換えた複製を渡すが、返すのは検証前の元の object である。
+ * `locmaf` に `loc` 専用の (packaging, role) 必須表を適用しないため、tracks / publishTracks
+ * の各 index の元の packaging も MSF 検証へ渡す (draft-einarsson-moq-locmaf-02 §5 /
+ * draft-ietf-moq-msf-02 §5.2.4.1)。仕様の節番号と要件は将来の版で変わり得る。
  * これにより decode の結果は CMSF の packaging と未知の root field を保持し、
  * 入力 object を変更しない。MSF の検証に加えて、root の contentProtections と track の
  * contentProtectionRefIDs を draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2 で検証する。
@@ -713,6 +726,7 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
   // contentProtectionRefIDs から参照できる refID の集合を得る。
   const contentProtections = validateCmsfContentProtections(obj);
   const sanitizedTracks: unknown[] = [];
+  const originalTrackPackaging: Array<string | undefined> = [];
   for (let index = 0; index < tracks.length; index++) {
     const track = tracks[index];
     const name =
@@ -722,7 +736,7 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
         ? String((track as Record<string, unknown>)["name"])
         : `tracks[${index}]`;
     const trackContext = `track '${name}'`;
-    const { sanitized } = sanitizeCmsfTrack(track, trackContext);
+    const { sanitized, packaging } = sanitizeCmsfTrack(track, trackContext);
     validateCmsfTrackFields(track, trackContext);
     // draft-ietf-moq-cmsf-02 §5.2.2: track の contentProtectionRefIDs を root の
     // contentProtections と照合する。track が object でない場合は MSF の検証が拒否する。
@@ -734,12 +748,15 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
       );
     }
     sanitizedTracks.push(sanitized);
+    originalTrackPackaging.push(packaging);
   }
 
   const publishTracks = obj["publishTracks"];
   let sanitizedPublishTracks: unknown[] | undefined;
+  let originalPublishTrackPackaging: Array<string | undefined> | undefined;
   if (Array.isArray(publishTracks)) {
     sanitizedPublishTracks = [];
+    originalPublishTrackPackaging = [];
     for (let index = 0; index < publishTracks.length; index++) {
       const track = publishTracks[index];
       const name =
@@ -749,7 +766,7 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
           ? String((track as Record<string, unknown>)["name"])
           : `publishTracks[${index}]`;
       const trackContext = `publish track '${name}'`;
-      const { sanitized } = sanitizeCmsfTrack(track, trackContext);
+      const { sanitized, packaging } = sanitizeCmsfTrack(track, trackContext);
       validateCmsfTrackFields(track, trackContext);
       // draft-ietf-moq-cmsf-02 §5.2.2: publishTracks の track も root の
       // contentProtections を参照する。
@@ -761,6 +778,7 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
         );
       }
       sanitizedPublishTracks.push(sanitized);
+      originalPublishTrackPackaging.push(packaging);
     }
   }
 
@@ -770,7 +788,15 @@ function validateCmsfCatalogObject(parsed: unknown): CmsfCatalog {
   }
   // MSF の root / track / initDataList 検証を再利用する。CMSF の track は packaging を
   // loc に置き換えて渡しているため、ここで initRef の解決や name の一意性も検証される。
-  const msfCatalog = validateCatalog(sanitized);
+  // 元の packaging も渡し、locmaf に loc 専用の必須項目表を適用しない
+  const msfCatalog = validateCatalog(sanitized, {
+    originalPackaging: {
+      tracks: originalTrackPackaging,
+      ...(originalPublishTrackPackaging === undefined
+        ? {}
+        : { publishTracks: originalPublishTrackPackaging }),
+    },
+  });
   // §3.1: cmaf track の initRef が指す initDataList の型と role の組み合わせを検証する
   validateCmafInitDataTypes(
     tracks,

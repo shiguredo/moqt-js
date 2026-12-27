@@ -33,6 +33,26 @@ import type {
 // =============================================================================
 
 /**
+ * catalog 検証の呼び出し側が指定する追加の文脈
+ */
+export interface ValidateCatalogOptions {
+  /**
+   * 検証へ渡す track の packaging と、呼び出し側が保持している元の packaging の対応
+   *
+   * 呼び出し側が packaging を別の値に置き換えて共通検証へ渡す場合に、配列の同じ index に
+   * 元の packaging を渡す。置き換えない track では同じ値または undefined を渡してよい。
+   * 例えば CMSF の locmaf を MSF の loc として検証するとき、locmaf の track の index に
+   * "locmaf" を渡す (draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1)。
+   * 省略した index は置き換え後の packaging をそのまま使う。仕様の節番号と要件は将来の版で
+   * 変わり得る。
+   */
+  originalPackaging?: {
+    tracks?: ReadonlyArray<string | undefined>;
+    publishTracks?: ReadonlyArray<string | undefined>;
+  };
+}
+
+/**
  * unknown 値を `Catalog` として検証して返す (draft-ietf-moq-msf-02 §5.1)
  *
  * §5: A parser MUST ignore fields it does not understand.
@@ -40,8 +60,11 @@ import type {
  *
  * MUST 違反、および initRef の参照切れ (§5.2.14 の厳格化) で throw する。
  * `Error` メッセージは「先頭小文字、末尾ピリオドなし、期待値と実際値を含む」方針に従う。
+ *
+ * @param value - 検証する JSON 値
+ * @param options - 検証のために packaging を置き換えたときの元の packaging
  */
-export function validateCatalog(value: unknown): Catalog {
+export function validateCatalog(value: unknown, options?: ValidateCatalogOptions): Catalog {
   if (typeof value !== "object" || value === null) {
     throw new Error(
       `invalid catalog: expected object at root, got ${value === null ? "null" : typeof value}`,
@@ -105,9 +128,14 @@ export function validateCatalog(value: unknown): Catalog {
   }
 
   // tracks 配列内の各エントリを検証
-  const tracks: CatalogTrack[] = tracksRaw.map((track) =>
-    validateCatalogTrack(track, { source: "root" }),
-  );
+  const originalTrackPackaging = options?.originalPackaging?.tracks;
+  const tracks: CatalogTrack[] = tracksRaw.map((track, index) => {
+    const originalPackaging = originalTrackPackaging?.[index];
+    return validateCatalogTrack(track, {
+      source: "root",
+      ...(originalPackaging === undefined ? {} : { originalPackaging }),
+    });
+  });
 
   // §5.1.5 publishTracks: optional Array
   let publishTracks: PublishTrack[] | undefined;
@@ -118,7 +146,14 @@ export function validateCatalog(value: unknown): Catalog {
         `invalid catalog: publishTracks must be an array per §5.1.5, got ${typeof value}`,
       );
     }
-    publishTracks = value.map((track) => validateCatalogTrack(track, { source: "publishTracks" }));
+    const originalPublishTrackPackaging = options?.originalPackaging?.publishTracks;
+    publishTracks = value.map((track, index) => {
+      const originalPackaging = originalPublishTrackPackaging?.[index];
+      return validateCatalogTrack(track, {
+        source: "publishTracks",
+        ...(originalPackaging === undefined ? {} : { originalPackaging }),
+      });
+    });
   }
 
   // 2 配列を揃えてから §5.2.3 の uniqueness を 1 回だけ検証する。
@@ -662,7 +697,10 @@ export function validateCatalogTrack(value: unknown, ctx: ValidationContext): Ca
   }
 
   // 共通 MUST / MUST NOT 検証
-  return buildValidatedCatalogTrack(obj, name, packaging, isLive, { source: ctx.source });
+  return buildValidatedCatalogTrack(obj, name, packaging, isLive, {
+    source: ctx.source,
+    ...(ctx.originalPackaging === undefined ? {} : { originalPackaging: ctx.originalPackaging }),
+  });
 }
 
 /**

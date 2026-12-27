@@ -2,11 +2,11 @@
  * Catalog track の検証 (draft-ietf-moq-msf-02 §5.2 / §7.2 / §8.3 / §9.4 / §10.4)
  *
  * 既知フィールドを pick しつつ §5.2 の MUST / MUST NOT を検証する。packaging 別の MUST は
- * validatePackagingSpecificRules、role が video / audio のときの Conditional MUST は
- * validateRoleSpecificRules、audio codec を持つ track の Conditional MUST (§5.2.29 / §5.2.30)
- * は validateAudioCodecRules が担う。
+ * validatePackagingSpecificRules、role が video / audio (locmaf では audiodescription /
+ * signlanguage も) のときの Conditional MUST は validateRoleSpecificRules、audio codec を
+ * 持つ track の Conditional MUST (§5.2.29 / §5.2.30) は validateAudioCodecRules が担う。
  *
- * 参照: draft-ietf-moq-msf-02
+ * 参照: draft-ietf-moq-msf-02 / draft-einarsson-moq-locmaf-02
  */
 
 import { normalizeMoqtUri } from "../moqtUri";
@@ -164,6 +164,12 @@ export function assertCatalogNamespace(value: string, context: string): void {
  * MUST 検証 (depends / eventType / mimeType="application/json") と Conditional MUST
  * (role が video / audio のときの §5.2.19 / §5.2.23、audio codec を持つときの
  * §5.2.29 / §5.2.30) をまとめて skip する (applyCatalogDelta が clone 合成後に再検証する)。
+ *
+ * `options.originalPackaging` は CMSF の `locmaf` を MSF の `loc` として検証するときに
+ * 元の packaging を伝える。`locmaf` では `loc` 専用の (packaging, role) 必須表を適用せず、
+ * role 条件の codec を video / audio / audiodescription / signlanguage に広げる
+ * (draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1 / §5.2.19)。
+ * 仕様の節番号と要件は将来の版で変わり得る。
  */
 export function buildValidatedCatalogTrack(
   obj: Record<string, unknown>,
@@ -173,6 +179,15 @@ export function buildValidatedCatalogTrack(
   options?: {
     skipPackagingRequiredFields?: boolean;
     source?: "root" | "publishTracks" | "add" | "clone";
+    /**
+     * 検証のために packaging を別の値に置き換えた場合の元の packaging
+     *
+     * `locmaf` を `loc` として渡す CMSF の検証で、`loc` 専用の (packaging, role)
+     * 必須表を適用しないことと、codec の role 条件を広げることに使う
+     * (draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1 / §5.2.19)。
+     * 仕様の節番号と要件は将来の版で変わり得る。
+     */
+    originalPackaging?: string;
   },
 ): CatalogTrack {
   const track: CatalogTrack = { name } as CatalogTrack;
@@ -196,11 +211,16 @@ export function buildValidatedCatalogTrack(
       validatePackagingSpecificRules(track, packaging, name, options?.source);
     }
     // §5.2.19 / §5.2.23: role 条件付き MUST (packaging 別 MUST の後)
-    validateRoleSpecificRules(track, name);
+    validateRoleSpecificRules(track, name, options?.originalPackaging);
     // §5.2.29 / §5.2.30: audio codec を持つ track の MUST (role に依存しない)
     validateAudioCodecRules(track, name);
     // §5.2.4.1: (packaging, role) ごとの必須フィールド (個別フィールドの条件付き MUST の後)
-    if (packaging !== undefined) {
+    // locmaf は loc 専用の表を適用しない。locmaf の codec 条件は
+    // validateRoleSpecificRules が元の packaging を見て確認する
+    if (
+      packaging !== undefined &&
+      !(packaging === "loc" && options?.originalPackaging === "locmaf")
+    ) {
       validateRequiredFieldsPerPackagingAndRole(track, packaging, name);
     }
   }
@@ -621,26 +641,45 @@ export function isAudioCodec(codec: string): boolean {
  *
  * - role='video': codec (§5.2.19) と bitrate (§5.2.23) が MUST
  * - role='audio': 同じく codec と bitrate が MUST
+ * - originalPackaging='locmaf' の audiodescription / signlanguage: codec (§5.2.19) が MUST
  *
- * role は optional であり custom role も許されるため、video / audio 以外には課さない。
+ * role は optional であり custom role も許されるため、video / audio (および locmaf の
+ * audiodescription / signlanguage) 以外には課さない。
  * §5.2.19 の仕様上の条件は「tracks which have an inherent codec associated with them」で
  * role ではないが、codec を持つ raw data track や event stream まで必須にしないため、本実装は
  * role を手掛かりにする (audio codec を持つ track への §5.2.29 / §5.2.30 は
- * `validateAudioCodecRules` が扱う)。
+ * `validateAudioCodecRules` が扱う)。locmaf は loc 専用の (packaging, role) 必須表を
+ * 適用しないため、audiodescription / signlanguage の codec 条件をここで確認する。
  *
  * packaging 別 MUST の検証を先に行い、本関数はその後に呼ぶ (エラー文言の順序を保つ)。
  * clone では packaging と同様に条件付き MUST を skip し、applyCatalogDelta が合成後に呼ぶ。
+ * locmaf の 4 種の role での codec 条件は draft-einarsson-moq-locmaf-02 §5 と
+ * draft-ietf-moq-msf-02 §5.2.4.1 / §5.2.19 に基づく。仕様の節番号と要件は将来の版で
+ * 変わり得る。
+ *
+ * @param track - 検証する track
+ * @param name - エラーに表示する track 名
+ * @param originalPackaging - packaging を検証用に置き換えた場合の元の packaging
  */
-export function validateRoleSpecificRules(track: CatalogTrack, name: string): void {
-  if (track.role !== "video" && track.role !== "audio") {
+export function validateRoleSpecificRules(
+  track: CatalogTrack,
+  name: string,
+  originalPackaging?: string,
+): void {
+  const role = track.role;
+  const locmaf = track.packaging === "loc" && originalPackaging === "locmaf";
+  if (
+    role !== "video" &&
+    role !== "audio" &&
+    !(locmaf && (role === "audiodescription" || role === "signlanguage"))
+  ) {
     return;
   }
-  const kind = track.role;
   if (track.codec === undefined) {
-    throw new Error(`invalid track '${name}': ${kind} track must include codec per §5.2.19`);
+    throw new Error(`invalid track '${name}': ${role} track must include codec per §5.2.19`);
   }
-  if (track.bitrate === undefined) {
-    throw new Error(`invalid track '${name}': ${kind} track must include bitrate per §5.2.23`);
+  if ((role === "video" || role === "audio") && track.bitrate === undefined) {
+    throw new Error(`invalid track '${name}': ${role} track must include bitrate per §5.2.23`);
   }
 }
 

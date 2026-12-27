@@ -1184,3 +1184,298 @@ test("decodeCmsfCatalog enforces cmaf role-specific required fields", () => {
     /cmaf track requires initRef per §3\.1/,
   );
 });
+
+/**
+ * draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1:
+ * locmaf は loc 専用の (packaging, role) 必須表を適用しない。video の framerate、
+ * audiodescription の lang、signlanguage の framerate を省いた状態で往復でき、省略が保たれる。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("decodeCmsfCatalog: locmaf は loc 専用の任意項目がなくても受理し、省略を保つ", () => {
+  const catalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [
+      {
+        name: "video",
+        packaging: "locmaf",
+        isLive: true,
+        role: "video",
+        codec: "vp09.00.10.08",
+        bitrate: 1_000_000,
+        packagingMetadata: "version=0.4",
+        initRef: "init-video",
+      },
+      {
+        name: "audio-description",
+        packaging: "locmaf",
+        isLive: true,
+        role: "audiodescription",
+        codec: "opus",
+        bitrate: 64_000,
+        samplerate: 48_000,
+        channelConfig: "2",
+        packagingMetadata: "version=0.4",
+        initRef: "init-audio",
+      },
+      {
+        name: "sign-language",
+        packaging: "locmaf",
+        isLive: true,
+        role: "signlanguage",
+        codec: "avc1.640028",
+        packagingMetadata: "version=0.4",
+        initRef: "init-video",
+      },
+    ],
+    initDataList: [
+      { id: "init-video", type: "inline", data: "AAAA" },
+      { id: "init-audio", type: "inline", data: "BBBB" },
+    ],
+  };
+  const decoded = decodeCmsfCatalog(encodeCmsfCatalog(catalog));
+  assert.deepStrictEqual(decoded, catalog);
+  assert.isUndefined(decoded.tracks[0]?.framerate);
+  assert.isUndefined(decoded.tracks[1]?.lang);
+  assert.isUndefined(decoded.tracks[2]?.framerate);
+
+  // publishTracks でも同じ規則で受理し、省略を保つ
+  const publishCatalog: CmsfCatalog = {
+    version: "draft-02",
+    tracks: [],
+    publishTracks: catalog.tracks,
+    initDataList: catalog.initDataList,
+  };
+  const decodedPublish = decodeCmsfCatalog(encodeCmsfCatalog(publishCatalog));
+  assert.deepStrictEqual(decodedPublish, publishCatalog);
+  assert.isUndefined(decodedPublish.publishTracks?.[0]?.framerate);
+  assert.isUndefined(decodedPublish.publishTracks?.[1]?.lang);
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.19 / §5.2.4.1:
+ * locmaf は loc 専用表を使わないが、codec は video / audio / audiodescription /
+ * signlanguage の 4 種で必須のままとする。tracks と publishTracks の両方で確認する。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("decodeCmsfCatalog: locmaf の 4 種の role で codec の欠落を tracks と publishTracks の両方で拒否する", () => {
+  const roles = ["video", "audio", "audiodescription", "signlanguage"] as const;
+  const initDataList = [{ id: "init-video", type: "inline", data: "AAAA" }];
+  for (const role of roles) {
+    const track = {
+      name: `missing-codec-${role}`,
+      packaging: "locmaf",
+      isLive: true,
+      role,
+      bitrate: 1_000_000,
+      packagingMetadata: "version=0.4",
+      initRef: "init-video",
+    };
+    const expected = new RegExp(`${role} track must include codec per §5\\.2\\.19`);
+    assert.throws(
+      () => decodeCmsfCatalog(rawJsonBytes({ version: "draft-02", tracks: [track], initDataList })),
+      expected,
+    );
+    assert.throws(
+      () =>
+        decodeCmsfCatalog(
+          rawJsonBytes({ version: "draft-02", tracks: [], publishTracks: [track], initDataList }),
+        ),
+      expected,
+    );
+  }
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.4.1 / §5.2.19 / §5.2.21 / §5.2.23 / §5.2.29 / §5.2.30 / §5.2.33:
+ * locmaf でも共通の role / audio codec / 型の検証を維持し、loc の必須項目表は緩めない。
+ * 仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("decodeCmsfCatalog: locmaf の共通必須条件と loc の必須項目表を維持する", () => {
+  const makeTrack = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+    name: "track",
+    packaging: "locmaf",
+    isLive: true,
+    packagingMetadata: "version=0.4",
+    initRef: "init-video",
+    ...overrides,
+  });
+
+  // video / audio の bitrate は role 条件の MUST のまま
+  assert.throws(
+    () => decodeCmsfCatalog(rawCmsfBytes([makeTrack({ role: "video", codec: "vp09.00.10.08" })])),
+    /video track must include bitrate per §5\.2\.23/,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "audio",
+            codec: "opus",
+            samplerate: 48_000,
+            channelConfig: "2",
+          }),
+        ]),
+      ),
+    /audio track must include bitrate per §5\.2\.23/,
+  );
+
+  // audio codec を持つ track の samplerate / channelConfig は MUST のまま
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "audio",
+            codec: "opus",
+            bitrate: 64_000,
+            channelConfig: "2",
+          }),
+        ]),
+      ),
+    /audio track must include samplerate per §5\.2\.29/,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "audio",
+            codec: "opus",
+            bitrate: 64_000,
+            samplerate: 48_000,
+          }),
+        ]),
+      ),
+    /audio track must include channelConfig per §5\.2\.30/,
+  );
+
+  // audiodescription も audio codec を持つなら samplerate / channelConfig が必須
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "audiodescription",
+            codec: "opus",
+            bitrate: 64_000,
+            channelConfig: "2",
+          }),
+        ]),
+      ),
+    /audio track must include samplerate per §5\.2\.29/,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "audiodescription",
+            codec: "opus",
+            bitrate: 64_000,
+            samplerate: 48_000,
+          }),
+        ]),
+      ),
+    /audio track must include channelConfig per §5\.2\.30/,
+  );
+
+  // loc 専用表で必要だった任意項目も、指定されたら型を検証する
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "video",
+            codec: "vp09.00.10.08",
+            bitrate: 1_000_000,
+            framerate: "30",
+          }),
+        ]),
+      ),
+    /framerate must be a number per §5\.2\.21/,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          makeTrack({
+            role: "audiodescription",
+            codec: "opus",
+            samplerate: 48_000,
+            channelConfig: "2",
+            lang: 1,
+          }),
+        ]),
+      ),
+    /lang must be a string per §5\.2\.33/,
+  );
+
+  // loc には従来どおり loc 専用の (packaging, role) 必須表を適用する
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawCmsfBytes([
+          {
+            name: "loc-video",
+            packaging: "loc",
+            isLive: true,
+            role: "video",
+            codec: "vp09.00.10.08",
+            bitrate: 1_000_000,
+          },
+        ]),
+      ),
+    /loc \+ role 'video' track must include framerate per §5\.2\.4\.1/,
+  );
+});
+
+/**
+ * draft-einarsson-moq-locmaf-02 §5 / draft-ietf-moq-msf-02 §5.2.4.1:
+ * 同じ catalog に locmaf と loc が混在するとき、index ごとの元の packaging を正しく
+ * 使い分ける。locmaf は framerate なしで受理され、loc は loc 専用表で拒否される。
+ * tracks と publishTracks の両方で確認する。仕様の節番号と要件は将来の版で変わり得る。
+ */
+test("decodeCmsfCatalog: locmaf と loc が混在する tracks / publishTracks で元の packaging を index ごとに使い分ける", () => {
+  const locmafVideo = {
+    name: "locmaf-video",
+    packaging: "locmaf",
+    isLive: true,
+    role: "video",
+    codec: "vp09.00.10.08",
+    bitrate: 1_000_000,
+    packagingMetadata: "version=0.4",
+    initRef: "init-video",
+  };
+  const locVideo = {
+    name: "loc-video",
+    packaging: "loc",
+    isLive: true,
+    role: "video",
+    codec: "vp09.00.10.08",
+    bitrate: 1_000_000,
+  };
+  const initDataList = [{ id: "init-video", type: "inline", data: "AAAA" }];
+  const expected =
+    /invalid track 'loc-video': loc \+ role 'video' track must include framerate per §5\.2\.4\.1/;
+
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({ version: "draft-02", tracks: [locmafVideo, locVideo], initDataList }),
+      ),
+    expected,
+  );
+  assert.throws(
+    () =>
+      decodeCmsfCatalog(
+        rawJsonBytes({
+          version: "draft-02",
+          tracks: [],
+          publishTracks: [locmafVideo, locVideo],
+          initDataList,
+        }),
+      ),
+    expected,
+  );
+});
