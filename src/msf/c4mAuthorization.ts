@@ -39,27 +39,27 @@ const C4M_TOKEN_TYPE = 1n;
  *
  * draft-ietf-moq-msf-02 §11.1.1 / draft-ietf-moq-c4m-02 §2:
  * cat の値は Base64 でエンコードされた C4M トークン。msf は base64 としか規定せず、
- * c4m の付録 A のテストベクタはパディング無しの base64url のため、標準 Base64
+ * C4M 02 の付録 A のテストベクタはパディング無しの base64url のため、標準 Base64
  * (RFC 4648 Section 4) と base64url (Section 5)、パディングの有無の両方を受ける。
  *
  * draft-ietf-moq-transport-23 §9.1.4: SETUP で Alias Type DELETE (0x0) / USE_ALIAS (0x2) を
  * 受信したサーバーは ROLE_VIOLATION でセッションを閉じる MUST。Alias を持たず
  * トークン値をそのまま使う USE_VALUE (0x3) で返す。
  *
- * @param c4mValue c4m パラメータの値
+ * @param catValue cat パラメータの値
  * @returns SETUP に載せる Authorization Token。値が空、または Base64 として復号できない
  *   場合は undefined
  */
 export function createC4mAuthorizationToken(
-  c4mValue: string,
+  catValue: string,
 ): AuthorizationTokenUseValue | undefined {
   // `cat=` (値が空) はトークンを運んでいない。空のバイト列を Token Value にすると
   // relay が MALFORMED_AUTH_TOKEN で拒否するため、値なしとして扱う
-  if (c4mValue.length === 0) {
+  if (catValue.length === 0) {
     return undefined;
   }
 
-  const tokenValue = tryDecodeBase64OrUrl(c4mValue);
+  const tokenValue = tryDecodeBase64OrUrl(catValue);
   if (tokenValue === undefined) {
     return undefined;
   }
@@ -93,14 +93,14 @@ export function resolveMsfAuthorizationToken(
     return undefined;
   }
 
-  const c4mValue = getCatParameter(parseMsfFragmentValue(fragment.value).parameters);
-  if (c4mValue === undefined) {
+  const catValue = getCatParameter(parseMsfFragmentValue(fragment.value).parameters);
+  if (catValue === undefined) {
     return undefined;
   }
 
-  const token = createC4mAuthorizationToken(c4mValue);
+  const token = createC4mAuthorizationToken(catValue);
   if (token === undefined) {
-    // c4m の値は認可トークンのため、エラーメッセージに値を含めない
+    // cat の値は認可トークンのため、エラーメッセージに値を含めない
     throw new Error(
       "msf fragment cat must be a Base64 encoded C4M token (draft-ietf-moq-msf-02 Section 11.1.1)",
     );

@@ -2030,7 +2030,7 @@ export class MediaPublisherImpl implements MediaPublisher {
 
     const namespace = this.options.namespace;
     // draft-ietf-moq-msf-02 §11.5.3: publisher は track に紐づくトークンを PUBLISH に MUST 付与する。
-    // SETUP に載せたトークン (MOQT URI の msf fragment の c4m を含む) をそのまま使う
+    // SETUP に載せたトークン (MOQT URI の msf fragment の `cat` を含む) をそのまま使う
     const authorizationTokenOptions: PublishOptions = this.setupAuthorizationTokenOptions();
 
     // Catalog パブリッシャー

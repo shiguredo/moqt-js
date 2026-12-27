@@ -34,7 +34,7 @@ export type ServerUrlValidation =
  * MOQT URI が接続に使えるかを確かめる
  *
  * `connect()` が URL から決める検証のうち、MOQT URI だけで決まるもの (スキームと
- * fragment の形、msf fragment の解析、`connection=q` の拒否、c4m の Base64 復号、
+ * fragment の形、msf fragment の解析、`connection=q` の拒否、C4M トークンの Base64 復号、
  * msf fragment の Track Namespace の送信検証) を、接続時と同じライブラリの関数で
  * 確かめる。ここを通らない URI は、ランダムに選ばれても必ず接続に失敗するため、登録や
  * 保存の時点で受け付けない。接続先の検証規則を devtools 側へ写すと、ライブラリの規則と
@@ -57,7 +57,7 @@ export function validateConnectableServerUrl(input: string): string | null {
   try {
     // msf fragment の解析と connection=q の拒否 (draft-ietf-moq-msf-02 §11.1.1)
     assertMsfConnectionSupported(normalized.fragment);
-    // c4m の Base64 復号 (draft-ietf-moq-msf-02 §11.1.1 / §11.5.3)
+    // C4M トークンの Base64 復号 (draft-ietf-moq-msf-02 §11.1.1 / §11.5.3)
     resolveMsfAuthorizationToken(normalized.fragment);
     // msf fragment の namespace は接続時に validateTrackNamespaceForSend で検証される。
     // 予約 namespace などを登録させない (ランダムに選ばれるたびに接続が失敗するため)

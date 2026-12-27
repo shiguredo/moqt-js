@@ -21,13 +21,14 @@ import * as settings from "./connectionSettings";
  * テキスト用の一覧はこの 1 箇所にまとめる。
  *
  * 認可トークンの値は入れない。コピーしたテキストは外部 (LLM など) へ渡す前提のため、
- * Token Value と c4m の Base64 は載せず、設定されているかどうかと種別だけを持つ。
- * MOQT URI と URI Fragment の中の c4m は伏せ字にする (`utils/c4m.ts` の `maskC4mValue`)。
+ * Token Value と `cat` パラメータの Base64 は載せず、設定されているかどうかと種別だけを持つ。
+ * MOQT URI と URI Fragment の中の `cat` パラメータの値は伏せ字にする
+ * (`utils/c4m.ts` の `maskC4mValue`)。
  */
 export interface ConnectionSettingsSnapshot {
-  /** MOQT URI。c4m (Base64 encoded C4M token) は伏せ字にして入る */
+  /** MOQT URI。`cat` パラメータの値 (Base64 encoded C4M token) は伏せ字にして入る */
   url: string;
-  /** URI Fragment (type:value)。画面の URI Fragment 欄と同じ値で、c4m は伏せ字にして入る */
+  /** URI Fragment (type:value)。画面の URI Fragment 欄と同じ値で、`cat` パラメータの値は伏せ字にして入る */
   fragment: string;
   /** 表示モード。既定は both */
   mode: DevtoolsMode;
@@ -87,7 +88,7 @@ export interface ConnectionSettingsSnapshot {
   authorizationTokenAliasType: AuthorizationTokenAliasTypeUi;
   /** REGISTER のときに使う Token Alias (10 進文字列) */
   authorizationTokenAlias: string;
-  /** c4m からトークンを取り込んだかどうか。値そのものは持たない */
+  /** `cat` パラメータからトークンを取り込んだかどうか。値そのものは持たない */
   authorizationTokenFromC4m: boolean;
   /** 符号化を Dedicated Worker で行うかどうか */
   useDedicatedWorker: boolean;
@@ -102,7 +103,7 @@ export interface ConnectionSettingsSnapshot {
 /** 現在の接続設定をスナップショットへ変換する */
 export function buildConnectionSettingsSnapshot(): ConnectionSettingsSnapshot {
   return {
-    // MOQT URI と URI Fragment のどちらにも c4m (認可トークン) を書けるため、
+    // MOQT URI と URI Fragment のどちらにも `cat` パラメータで認可トークンを書けるため、
     // テキストへ出す値の時点で伏せる。URI Fragment は画面と同じ表示値を使う
     // (候補の fragment がすべて同一のときは、その値が画面と接続の実効値になる)
     url: maskC4mValue(settings.url.value),

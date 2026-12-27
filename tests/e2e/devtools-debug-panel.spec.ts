@@ -273,8 +273,10 @@ test("上限で捨てたログの展開状態を残さない", async ({ page }) 
   await expect(rows.nth(0)).toContainText("filler-999");
 });
 
-test("Copy for LLM は MOQT URI と fragment の c4m (認可トークン) を伏せる", async ({ page }) => {
-  // c4m 付きの MOQT URI で開くと、トークンは authorizationTokenBase64 へ取り込まれる。
+test("Copy for LLM は MOQT URI と fragment の cat パラメータの値 (認可トークン) を伏せる", async ({
+  page,
+}) => {
+  // cat パラメータ付きの MOQT URI で開くと、トークンは authorizationTokenBase64 へ取り込まれる。
   // MOQT URI の行だけでなく、統計の節の serverUrl (配信中のページで出る) と
   // fragment の行にも値が出ないことを確かめる
   const c4mBase64 = "c2VudGluZWwtYzRtLXRva2Vu";

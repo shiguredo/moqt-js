@@ -3,7 +3,7 @@ import { C4M } from "moqt-js";
 import { DEVTOOLS_URL } from "./urls";
 
 // devtools の Authorization Token の UI テスト
-// 実リレーは起動しない。c4m の取り込みと Token Type 入力による解除を UI で観測する。
+// 実リレーは起動しない。cat パラメータの取り込みと Token Type 入力による解除を UI で観測する。
 // dev サーバーは playwright.config.ts の webServer で起動される (port 5173)
 
 // cat の Base64 トークン (draft-ietf-moq-msf-02 §11.1.1 / draft-ietf-moq-c4m-02 §2)
@@ -37,25 +37,25 @@ async function buildCatWithTrackNames(
   return C4M.encodeBase64Url(tokenBytes);
 }
 
-test("c4m の取り込みで表示が出て Token Type が 1 (CAT) になり、Token Type の編集で解除される", async ({
+test("cat の取り込みで表示が出て Token Type が 1 (CAT) になり、Token Type の編集で解除される", async ({
   page,
 }) => {
-  // MSF URL の c4m は fragment に含まれるため、URLSearchParams で組み立てる
-  // (素の文字列連結では # 以降が落ちて c4m が取り込まれない)
+  // MSF URL の cat は fragment に含まれるため、URLSearchParams で組み立てる
+  // (素の文字列連結では # 以降が落ちて cat が取り込まれない)
   const params = new URLSearchParams();
   params.set("url", `moqt://example.com/moqt#msf:room-123--catalog&cat=${C4M_BASE64}`);
 
   await page.goto(`${DEVTOOLS_URL}?${params.toString()}`);
 
-  // c4m から読み込んだトークンの表示が 1 つだけ出る
+  // cat パラメータから読み込んだ C4M トークンの表示が 1 つだけ出る
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(1);
   // draft-ietf-moq-c4m-02 §8.2 Table 4: Token Type 0x01 は CAT
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("1");
-  // c4m の取り込みでは Token Value をクリアする
+  // cat パラメータの取り込みでは Token Value をクリアする
   await expect(page.getByTestId("authorization-token-value")).toHaveValue("");
 
-  // Token Type を手入力すると c4m の取り込みが解除される (入力した値はそのまま使う)。
-  // moqt-js の connect() は URL の c4m を SETUP に載せるため、URL からも c4m が消える
+  // Token Type を手入力すると cat パラメータの取り込みが解除される (入力した値はそのまま使う)。
+  // moqt-js の connect() は URL の cat を SETUP に載せるため、URL からも cat が消える
   await page.getByTestId("authorization-token-type").fill("0");
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
@@ -65,11 +65,11 @@ test("c4m の取り込みで表示が出て Token Type が 1 (CAT) になり、T
   );
 });
 
-// Clear は取り込みの解除と Token Type のリセットに加え、MOQT URI からも c4m を取り除く。
-// moqt-js の connect() が URI の c4m を SETUP の Authorization Token として送るため、
+// Clear は取り込みの解除と Token Type のリセットに加え、MOQT URI からも cat を取り除く。
+// moqt-js の connect() が URI の cat を SETUP の Authorization Token として送るため、
 // URL に値が残っていると解除したつもりでも送信され続ける
 // (draft-ietf-moq-msf-02 §11.1.1 / §11.5.3)。
-test("c4m の Clear で取り込みが解除され MOQT URI からも c4m が消える", async ({ page }) => {
+test("C4M トークンの Clear で取り込みが解除され MOQT URI からも cat が消える", async ({ page }) => {
   const params = new URLSearchParams();
   params.set(
     "url",
@@ -84,14 +84,16 @@ test("c4m の Clear で取り込みが解除され MOQT URI からも c4m が消
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
-  // c4m 以外の parameter と track-identifier は残す
+  // cat 以外の parameter と track-identifier は残す
   await expect(page.getByTestId("moqt-uri")).toHaveValue(
     "moqt://example.com/moqt#msf:room-123--catalog&connection=wt",
   );
   await expect(page.getByTestId("uri-fragment")).toHaveValue("msf:room-123--catalog&connection=wt");
 });
 
-test("Token Value の編集で c4m が解除され Token Type が 0 に戻る", async ({ page }) => {
+test("Token Value の編集で cat パラメータの取り込みが解除され Token Type が 0 に戻る", async ({
+  page,
+}) => {
   const params = new URLSearchParams();
   params.set("url", `moqt://example.com/moqt#msf:room-123--catalog&cat=${C4M_BASE64}`);
 
@@ -99,25 +101,27 @@ test("Token Value の編集で c4m が解除され Token Type が 0 に戻る", 
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(1);
 
-  // 手入力の UTF-8 トークンは CAT ではないため、c4m 由来の Token Type 1 を残さない
+  // 手入力の UTF-8 トークンは CAT ではないため、cat パラメータ由来の Token Type 1 を残さない
   await page.getByTestId("authorization-token-value").fill("manual-token");
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
   await expect(page.getByTestId("authorization-token-value")).toHaveValue("manual-token");
-  // 手入力のトークンへ置き換えたため、URL の c4m も取り除く
+  // 手入力のトークンへ置き換えたため、URL の cat も取り除く
   await expect(page.getByTestId("moqt-uri")).toHaveValue(
     "moqt://example.com/moqt#msf:room-123--catalog",
   );
 });
 
-test("c4m が無い URL では既定の Token Type 0 のままで c4m の表示も出ない", async ({ page }) => {
+test("cat パラメータが無い URL では既定の Token Type 0 のままで C4M トークンの表示も出ない", async ({
+  page,
+}) => {
   await page.goto(DEVTOOLS_URL);
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
 
-  // c4m を取り込んでいないため、Token Value を編集しても手入力した Token Type は保持される
+  // cat パラメータを取り込んでいないため、Token Value を編集しても手入力した Token Type は保持される
   await page.getByTestId("authorization-token-type").fill("2");
   await page.getByTestId("authorization-token-value").fill("manual-token");
 
@@ -127,12 +131,14 @@ test("c4m が無い URL では既定の Token Type 0 のままで c4m の表示�
 // Sora の MSF URL を想定し、msf fragment の namespace が Namespace 欄へ反映されて
 // 編集できなくなることを確かめる。msf fragment が接続先の namespace を決めるため、
 // ユーザーの編集で認可された namespace から外れないようにする
-test("msf fragment の namespace を固定し、c4m の track name を反映する", async ({ page }) => {
+test("msf fragment の namespace を固定し、C4M トークンの track name を反映する", async ({
+  page,
+}) => {
   const c4m = await buildCatWithTrackNames(["catalog", "audio", "video", "events"]);
   const msfFragment = `msf:15551-spam--catalog&cat=${c4m}`;
   const params = new URLSearchParams();
   params.set("url", `moqt://sora-moq.example/#${msfFragment}`);
-  // 既定と違うトラック名を指定しておき、c4m の track name で上書きされることを確かめる
+  // 既定と違うトラック名を指定しておき、C4M トークンの track name で上書きされることを確かめる
   params.set("videoTrackName", "cam");
   params.set("audioTrackName", "mic");
 
@@ -153,7 +159,7 @@ test("msf fragment の namespace を固定し、c4m の track name を反映す�
   await expect(namespaceInput).toHaveValue("15551-spam");
   await expect(namespaceInput).toHaveAttribute("readonly", "");
 
-  // c4m の取り込みは従来どおり (Token Type は CAT を表す 1)
+  // cat パラメータの取り込みは従来どおり (Token Type は CAT を表す 1)
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(1);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("1");
   // 取り込んだトークンが許可する track name を画面に出す
@@ -162,7 +168,7 @@ test("msf fragment の namespace を固定し、c4m の track name を反映す�
   );
 
   // moqt クレームの exact な track name が audio / video の欄へ反映され、読み取り専用になる
-  // (URL の videoTrackName / audioTrackName より c4m を優先する)
+  // (URL の videoTrackName / audioTrackName より C4M トークンの track name を優先する)
   const audioTrackNameInput = page.getByTestId("audio-track-name");
   const videoTrackNameInput = page.getByTestId("video-track-name");
 
@@ -184,18 +190,18 @@ test("msf fragment の namespace を固定し、c4m の track name を反映す�
   await expect(firstScope.locator("td").nth(2)).toHaveText("catalog");
 });
 
-// MOQT URI 欄に貼り付けた値からも c4m を取り込む。欄への入力は 1 回だけ接続先を指定する
+// MOQT URI 欄に貼り付けた値からも cat パラメータを取り込む。欄への入力は 1 回だけ接続先を指定する
 // 最短の経路であり、貼り付けた時点で Authorization Token と namespace が揃う必要がある
-test("MOQT URI 欄に貼り付けた c4m 付きの URI を取り込む", async ({ page }) => {
+test("MOQT URI 欄に貼り付けた cat パラメータ付きの URI を取り込む", async ({ page }) => {
   const c4m = await buildCatWithTrackNames(["catalog", "video"]);
   const msfFragment = `msf:15551-spam--catalog&cat=${c4m}`;
   await page.goto(DEVTOOLS_URL);
 
-  // 貼り付ける前は c4m の表示が無く、Token Type は既定の 0
+  // 貼り付ける前は C4M トークンの表示が無く、Token Type は既定の 0
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
   await expect(page.getByTestId("authorization-token-type")).toHaveValue("0");
 
-  // MOQT URI 欄へ貼り付けると、その場で c4m を取り込む
+  // MOQT URI 欄へ貼り付けると、その場で cat パラメータを取り込む
   await page.getByTestId("moqt-uri").fill(`moqt://sora-moq.example/#${msfFragment}`);
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(1);
@@ -210,7 +216,7 @@ test("MOQT URI 欄に貼り付けた c4m 付きの URI を取り込む", async (
   await expect(page.getByTestId("namespace")).toHaveValue("15551-spam");
   await expect(page.getByTestId("namespace")).toHaveAttribute("readonly", "");
 
-  // 欄から c4m を消すと、取り込んだトークンも解除する (URL に無い値を送らない)
+  // 欄から cat パラメータを消すと、取り込んだトークンも解除する (URL に無い値を送らない)
   await page.getByTestId("moqt-uri").fill("moqt://sora-moq.example/#msf:15551-spam--catalog");
 
   await expect(page.getByTestId("authorization-token-c4m")).toHaveCount(0);
@@ -218,7 +224,7 @@ test("MOQT URI 欄に貼り付けた c4m 付きの URI を取り込む", async (
   await expect(page.getByTestId("uri-fragment")).toHaveValue("msf:15551-spam--catalog");
 });
 
-// c4m の `moqt` クレームの claim key は IANA 未割当で、peer ごとに異なる値を合意する。
+// C4M トークンの `moqt` クレームの claim key は IANA 未割当で、peer ごとに異なる値を合意する。
 // 付録 A の preset (-65537) と違う key のトークンでも、raw の claim から `moqt` クレームを
 // 見つけて Actions / Namespace / Track Name を表示する
 test("付録 A と異なる moqt claim key のトークンでもスコープを表示する", async ({ page }) => {

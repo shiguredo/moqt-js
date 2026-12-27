@@ -410,7 +410,8 @@ test("logTrackNamespace: 3 field の Track Namespace を返す", () => {
   assert.equal(formatFullTrackName(namespace, "6"), "logs.2emoq.2earpa-v1-8f2c4a1b0e9d7c63--6");
 });
 
-// moq-log-04 §6: publishTracks の namespace は §8.8 形式で %resourceId% を保持する。
+// MSF-02 §5.1.5 / §5.2.2: publishTracks の namespace は / 区切りの 1 文字列で、
+// %resourceId% を保持する。
 test("MOQLOG_NAMESPACE_TEMPLATE: %resourceId% を保持し 3 field に展開できる", () => {
   // draft-02 §5.2.2: catalog の namespace は '/' 区切り。MOQT の §8.8 表現とは別物である
   assert.equal(MOQLOG_NAMESPACE_TEMPLATE, "logs.moq.arpa/v1/%resourceId%");

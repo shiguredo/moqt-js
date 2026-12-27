@@ -3857,12 +3857,12 @@ test("resolveCatalogVariables: % リテラル単独は reject (§5.4.1)", () => 
   assert.throws(() => resolveCatalogVariables(catalog, {}), /literal %/);
 });
 
-// 未知フィールドの Variable Substitution（§5.4 / §5.6.14）
+// 未知フィールドの Variable Substitution（§5.4）
 // decodeCatalogMessage → validateCatalog → resolveCatalogVariables の end-to-end 経路で、
 // 未知 string field 内の %var% が置換されることを検証する。
 
-test("resolveCatalogVariables: 未知 track field の %var% を end-to-end で置換する (§5.6.14)", () => {
-  // §5.6.14 の例: 未知 field "c4m" の "%token%" が置換される
+test("resolveCatalogVariables: 未知 track field の %var% を end-to-end で置換する", () => {
+  // 未知 field "vendorField" の "%token%" が置換される
   const raw = {
     version: "draft-02",
     tracks: [
@@ -3873,19 +3873,25 @@ test("resolveCatalogVariables: 未知 track field の %var% を end-to-end で�
         isLive: true,
         eventType: "com.example.iab.vast",
         mimeType: "application/json",
-        c4m: "%token%",
+        vendorField: "%token%",
       },
     ],
   };
-  // decode 経路で未知 field c4m が保持される
+  // decode 経路で未知 field vendorField が保持される
   const decoded = decodeCatalogMessage(encodeRaw(raw)) as Catalog;
-  assert.strictEqual((decoded.tracks[0] as unknown as Record<string, unknown>).c4m, "%token%");
+  assert.strictEqual(
+    (decoded.tracks[0] as unknown as Record<string, unknown>).vendorField,
+    "%token%",
+  );
 
   // resolve 経路で既知 field と未知 field の両方が置換される
   const resolved = resolveCatalogVariables(decoded, { token: "1234", id: "bob", event: "xyz" });
   assert.strictEqual(resolved.tracks[0].name, "cmcdv2-bob");
   assert.strictEqual(resolved.tracks[0].namespace, "advertising-decisions/live-sports/xyz");
-  assert.strictEqual((resolved.tracks[0] as unknown as Record<string, unknown>).c4m, "1234");
+  assert.strictEqual(
+    (resolved.tracks[0] as unknown as Record<string, unknown>).vendorField,
+    "1234",
+  );
 });
 
 test("resolveCatalogVariables: 未知 root field の %var% を置換する", () => {
@@ -3928,13 +3934,16 @@ test("resolveCatalogVariables: ネスト object / array 内の未知 field 文�
 test("Catalog: 未知 track field は decode で保持され encode で再出力される", () => {
   const raw = {
     version: "draft-02",
-    tracks: [{ name: "v", packaging: "loc", isLive: true, c4m: "abc" }],
+    tracks: [{ name: "v", packaging: "loc", isLive: true, vendorField: "abc" }],
   };
   const decoded = decodeCatalogMessage(encodeRaw(raw)) as Catalog;
-  assert.strictEqual((decoded.tracks[0] as unknown as Record<string, unknown>).c4m, "abc");
+  assert.strictEqual((decoded.tracks[0] as unknown as Record<string, unknown>).vendorField, "abc");
   // encode → decode で未知 field が round-trip する
   const redecoded = decodeCatalogMessage(encodeCatalog(decoded)) as Catalog;
-  assert.strictEqual((redecoded.tracks[0] as unknown as Record<string, unknown>).c4m, "abc");
+  assert.strictEqual(
+    (redecoded.tracks[0] as unknown as Record<string, unknown>).vendorField,
+    "abc",
+  );
 });
 
 test("resolveCatalogVariables: 未知 publishTracks field の %var% を置換する", () => {
@@ -3942,14 +3951,14 @@ test("resolveCatalogVariables: 未知 publishTracks field の %var% を置換す
     version: "draft-02",
     tracks: [],
     publishTracks: [
-      { name: "log", packaging: "moqlog", role: "log", isLive: true, c4m: "%token%" },
+      { name: "log", packaging: "moqlog", role: "log", isLive: true, vendorField: "%token%" },
     ],
   };
   const decoded = decodeCatalogMessage(encodeRaw(raw)) as Catalog;
   const resolved = resolveCatalogVariables(decoded, { token: "abc" });
   const publishTrack = resolved.publishTracks?.[0];
   assert.isDefined(publishTrack);
-  assert.strictEqual((publishTrack as unknown as Record<string, unknown>).c4m, "abc");
+  assert.strictEqual((publishTrack as unknown as Record<string, unknown>).vendorField, "abc");
 });
 
 test("applyCatalogDelta: 未知 root field をベース catalog から引き継ぐ", () => {

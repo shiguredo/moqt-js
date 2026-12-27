@@ -124,9 +124,9 @@ function toBase64(bytes: number[]): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
-// MSF URL の c4m を読み込むと、Token Value をクリアして Base64 トークンと
+// MSF URL の `cat` を読み込むと、Token Value をクリアして Base64 トークンと
 // USE_VALUE / Token Type 0x01 (CAT, draft-ietf-moq-c4m-02 §8.2 Table 4) が設定される。
-test("applyC4mFromUrl: c4m から Base64 トークンと USE_VALUE / Token Type 0x01 を反映する", () => {
+test("applyC4mFromUrl: cat から Base64 トークンと USE_VALUE / Token Type 0x01 を反映する", () => {
   resetAuthorizationTokenSettings();
   authorizationTokenValue.value = "manual-token";
 
@@ -139,10 +139,10 @@ test("applyC4mFromUrl: c4m から Base64 トークンと USE_VALUE / Token Type 
   assert.equal(authorizationTokenType.value, "1");
 });
 
-// MOQT URI 欄に貼り付けた値から、fragment / c4m / msf fragment の namespace を取り出す。
+// MOQT URI 欄に貼り付けた値から、fragment / `cat` / msf fragment の namespace を取り出す。
 // 欄への入力は 1 回だけの接続先指定でも通る経路のため、貼り付けた時点で接続に必要な
 // 設定がすべて揃うようにする
-test("applyRelayUriInput: 貼り付けた MOQT URI から fragment / c4m / namespace を反映する", () => {
+test("applyRelayUriInput: 貼り付けた MOQT URI から fragment / cat / namespace を反映する", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
 
@@ -152,7 +152,7 @@ test("applyRelayUriInput: 貼り付けた MOQT URI から fragment / c4m / names
   assert.equal(url.value, "moqt://relay.example:4443/moqt#msf:15551-spam--catalog&cat=QUFB");
   // fragment は URI Fragment 欄へ映す
   assert.equal(fragment.value, "msf:15551-spam--catalog&cat=QUFB");
-  // c4m は Authorization Token へ取り込む (Token Type は CAT を表す 1)
+  // `cat` は Authorization Token へ取り込む (Token Type は CAT を表す 1)
   assert.equal(authorizationTokenBase64.value, "QUFB");
   assert.equal(authorizationTokenType.value, "1");
   // msf fragment の namespace を固定する
@@ -180,9 +180,9 @@ test("applyRelayUriInput: 入力から fragment が消えたら URI Fragment 欄
   resetMsfFragmentSettings();
 });
 
-// 入力欄から c4m が消えたら、欄から取り込んだトークンも解除する (URL に値が残っていない
+// 入力欄から `cat` が消えたら、欄から取り込んだトークンも解除する (URL に値が残っていない
 // のに送信し続けるのを避ける)
-test("applyRelayUriInput: 入力から c4m が消えたら取り込んだトークンを解除する", () => {
+test("applyRelayUriInput: 入力から cat が消えたら取り込んだトークンを解除する", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
 
@@ -197,8 +197,8 @@ test("applyRelayUriInput: 入力から c4m が消えたら取り込んだトー�
   resetMsfFragmentSettings();
 });
 
-// URI Fragment 欄への貼り付けを想定し、fragment 単体でも c4m を読み込める。
-test("applyC4mFromUrl: msf fragment 単体から c4m を読み込む", () => {
+// URI Fragment 欄への貼り付けを想定し、fragment 単体でも `cat` を読み込める。
+test("applyC4mFromUrl: msf fragment 単体から cat を読み込む", () => {
   resetAuthorizationTokenSettings();
 
   const applied = applyC4mFromUrl("msf:room-123--catalog&cat=QUFB");
@@ -207,8 +207,8 @@ test("applyC4mFromUrl: msf fragment 単体から c4m を読み込む", () => {
   assert.equal(authorizationTokenBase64.value, "QUFB");
 });
 
-// c4m が無い URL では false を返し、設定済みの Authorization Token を変更しない。
-test("applyC4mFromUrl: c4m が無い場合は false を返し設定を変更しない", () => {
+// `cat` が無い URL では false を返し、設定済みの Authorization Token を変更しない。
+test("applyC4mFromUrl: cat が無い場合は false を返し設定を変更しない", () => {
   resetAuthorizationTokenSettings();
   authorizationTokenValue.value = "manual-token";
 
@@ -219,8 +219,8 @@ test("applyC4mFromUrl: c4m が無い場合は false を返し設定を変更し�
   assert.equal(authorizationTokenValue.value, "manual-token");
 });
 
-// 不正な Base64 の c4m は反映せず、false を返す。
-test("applyC4mFromUrl: 不正な Base64 の c4m は反映しない", () => {
+// 不正な Base64 の `cat` は反映せず、false を返す。
+test("applyC4mFromUrl: 不正な Base64 の cat は反映しない", () => {
   resetAuthorizationTokenSettings();
 
   const applied = applyC4mFromUrl("msf:room-123--catalog&cat=not base64!!");
@@ -229,9 +229,9 @@ test("applyC4mFromUrl: 不正な Base64 の c4m は反映しない", () => {
   assert.equal(authorizationTokenBase64.value, "");
 });
 
-// c4m から読み込んだトークンは Base64 を復号した生バイト列として、Token Type 0x01 (CAT) で
+// `cat` から読み込んだトークンは Base64 を復号した生バイト列として、Token Type 0x01 (CAT) で
 // SETUP に載る (draft-ietf-moq-c4m-02 §8.2 Table 4 / §8.2.1)。
-test("buildAuthorizationToken: c4m の Base64 トークンを CAT (Token Type 0x01) として復号する", () => {
+test("buildAuthorizationToken: cat の Base64 トークンを CAT (Token Type 0x01) として復号する", () => {
   resetAuthorizationTokenSettings();
   const bytes = [0x83, 0x68, 0x61, 0x00, 0xff];
   applyC4mFromUrl(`moqt://example.com/moqt#msf:room-123--catalog&cat=${toBase64(bytes)}`);
@@ -257,9 +257,9 @@ test("buildAuthorizationToken: Token Type が空文字のときは 0n になる"
   }
 });
 
-// 手書きの共有 URL を想定し、c4m を持つ url パラメータと Authorization Token の
-// クエリパラメータを同時に持つ検索文字列では c4m を優先する。
-test("initFromUrl: c4m を持つ URL はクエリの Token Type / Token Value より優先する", () => {
+// 手書きの共有 URL を想定し、`cat` を持つ url パラメータと Authorization Token の
+// クエリパラメータを同時に持つ検索文字列では `cat` を優先する。
+test("initFromUrl: cat を持つ URL はクエリの Token Type / Token Value より優先する", () => {
   resetAuthorizationTokenSettings();
   const c4mBase64 = toBase64([0x01, 0x02, 0x03]);
   const params = new URLSearchParams();
@@ -269,7 +269,7 @@ test("initFromUrl: c4m を持つ URL はクエリの Token Type / Token Value �
 
   initFromUrl(params.toString());
 
-  // c4m の取り込みで Token Type は 0x01 (CAT)、Token Value は取り込んだトークンになる
+  // `cat` の取り込みで Token Type は 0x01 (CAT)、Token Value は取り込んだトークンになる
   assert.equal(authorizationTokenType.value, "1");
   assert.equal(authorizationTokenValue.value, "");
   const token = buildAuthorizationToken();
@@ -280,8 +280,8 @@ test("initFromUrl: c4m を持つ URL はクエリの Token Type / Token Value �
   }
 });
 
-// fragment の c4m は url の c4m より優先する。
-test("initFromUrl: fragment の c4m を url の c4m より優先する", () => {
+// fragment の `cat` は url の `cat` より優先する。
+test("initFromUrl: fragment の cat を url の cat より優先する", () => {
   resetAuthorizationTokenSettings();
   const urlC4m = toBase64([0x0a]);
   const fragmentC4m = toBase64([0x0b]);
@@ -295,13 +295,13 @@ test("initFromUrl: fragment の c4m を url の c4m より優先する", () => {
   assert.equal(authorizationTokenType.value, "1");
 });
 
-// fragment に c4m が無い場合でも url の c4m を取り込む (develop からの回帰の固定)。
-test("initFromUrl: fragment に c4m が無くても url の c4m を取り込む", () => {
+// fragment に `cat` が無い場合でも url の `cat` を取り込む (develop からの回帰の固定)。
+test("initFromUrl: fragment に cat が無くても url の cat を取り込む", () => {
   resetAuthorizationTokenSettings();
   const c4mBase64 = toBase64([0x01, 0x02]);
   const params = new URLSearchParams();
   params.set("url", `moqt://example.com/moqt#msf:room-123--catalog&cat=${c4mBase64}`);
-  // c4m を含まない fragment (Copy URL が url と fragment を同時に書き出す形)
+  // `cat` を含まない fragment (Copy URL が url と fragment を同時に書き出す形)
   params.set("fragment", "msf:room-123--catalog--track:video");
 
   initFromUrl(params.toString());
@@ -315,8 +315,8 @@ test("initFromUrl: fragment に c4m が無くても url の c4m を取り込む"
   }
 });
 
-// fragment の c4m が不正な場合は url の c4m を使う (不正な値で取り込みを壊さない)。
-test("initFromUrl: fragment の c4m が不正な場合は url の c4m を使う", () => {
+// fragment の `cat` が不正な場合は url の `cat` を使う (不正な値で取り込みを壊さない)。
+test("initFromUrl: fragment の cat が不正な場合は url の cat を使う", () => {
   resetAuthorizationTokenSettings();
   const urlC4m = toBase64([0x01, 0x02]);
   const params = new URLSearchParams();
@@ -329,8 +329,8 @@ test("initFromUrl: fragment の c4m が不正な場合は url の c4m を使う"
   assert.equal(authorizationTokenType.value, "1");
 });
 
-// c4m が無い検索文字列ではクエリの Authorization Token 設定をそのまま適用する。
-test("initFromUrl: c4m が無い場合はクエリの Token Type / Token Value を適用する", () => {
+// `cat` が無い検索文字列ではクエリの Authorization Token 設定をそのまま適用する。
+test("initFromUrl: cat が無い場合はクエリの Token Type / Token Value を適用する", () => {
   resetAuthorizationTokenSettings();
   const params = new URLSearchParams();
   params.set("url", "moqt://example.com/moqt");
@@ -356,7 +356,7 @@ test("buildAuthorizationToken: Base64 トークンが無い場合は Token Value
   }
 });
 
-// c4m 読み込み後に Token Value が残っていても、Base64 トークンを優先する。
+// `cat` 読み込み後に Token Value が残っていても、Base64 トークンを優先する。
 test("buildAuthorizationToken: Base64 トークンを Token Value より優先する", () => {
   resetAuthorizationTokenSettings();
   authorizationTokenBase64.value = toBase64([0x01, 0x02]);
@@ -369,8 +369,8 @@ test("buildAuthorizationToken: Base64 トークンを Token Value より優先�
   }
 });
 
-// REGISTER / Token Alias を選択した場合は c4m のバイト列をそのまま使い、Alias 設定を尊重する。
-test("buildAuthorizationToken: REGISTER の設定でも c4m のバイト列を使う", () => {
+// REGISTER / Token Alias を選択した場合は C4M トークンのバイト列をそのまま使い、Alias 設定を尊重する。
+test("buildAuthorizationToken: REGISTER の設定でも C4M トークンのバイト列を使う", () => {
   resetAuthorizationTokenSettings();
   authorizationTokenBase64.value = toBase64([0x10, 0x20]);
   authorizationTokenAliasType.value = "register";
@@ -1773,9 +1773,9 @@ test("buildQueryString / initFromUrl: namespace を URL で往復できる", () 
 });
 
 // クエリに url が無いときも、url の signal にある MOQT URI (共有リンクで復元した値) の
-// msf fragment と c4m を取り込む。namespace の固定だけが適用されて Authorization Token が
+// msf fragment と `cat` を取り込む。namespace の固定だけが適用されて Authorization Token が
 // 取り込まれない、という食い違いを作らない
-test("initFromUrl: クエリの url が無いときも url の msf fragment と c4m を取り込む", () => {
+test("initFromUrl: クエリの url が無いときも url の msf fragment と cat を取り込む", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
   url.value = "moqt://sora-moq.example/#msf:15551-spam--catalog&cat=QUFB";
@@ -1826,7 +1826,7 @@ test("initFromUrl: クエリの fragment を MOQT URI の fragment より優先�
   resetMsfFragmentSettings();
 });
 
-// --- c4m の track name ---
+// --- C4M トークンの track name ---
 
 // 取り込んだトークンの exact な track name を画面表示用に取り出せる。
 // トークンを解除すると空になる (取り込みの表示と送信内容が食い違わない)
@@ -1841,9 +1841,9 @@ test("c4mTrackNames: 取り込んだトークンの track name を返し、解�
   assert.deepEqual(c4mTrackNames.value, []);
 });
 
-// c4m の moqt クレームが exact で audio / video を許可しているときは、その名前を
+// C4M トークンの moqt クレームが exact で audio / video を許可しているときは、その名前を
 // それぞれのトラック名の欄へ反映する (署名検証はしない)
-test("applyC4mFromUrl: c4m の exact な track name を audio / video の欄へ反映する", async () => {
+test("applyC4mFromUrl: C4M トークンの exact な track name を audio / video の欄へ反映する", async () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
   videoTrackName.value = "camera";
@@ -1902,9 +1902,9 @@ test("applyC4mFromUrl: prefix の track match はトラック名の欄へ反映�
   resetMsfFragmentSettings();
 });
 
-// base64url (パディング省略) で発行された c4m でも、復号した生バイト列を CAT として送る。
+// base64url (パディング省略) で発行された `cat` の値でも、復号した生バイト列を CAT として送る。
 // 標準 Base64 の atob では復号できないため、C4M のデコーダと同じ規則を使う
-test("buildAuthorizationToken: base64url の c4m を復号して CAT として送る", async () => {
+test("buildAuthorizationToken: base64url の cat の値を復号して CAT として送る", async () => {
   resetAuthorizationTokenSettings();
   const base64Url = await buildCatWithTrackNames(["audio"]);
 
@@ -1925,13 +1925,13 @@ test("buildAuthorizationToken: base64url の c4m を復号して CAT として�
 });
 
 // --- clearImportedC4mToken / discardImportedC4mToken ---
-// moqt-js の connect() は MOQT URI の msf fragment の c4m を SETUP の Authorization Token として
+// moqt-js の connect() は MOQT URI の msf fragment の `cat` を SETUP の Authorization Token として
 // 送る (draft-ietf-moq-msf-02 §11.1.1 / §11.5.3)。画面で取り込みを解除しただけでは URL に
-// c4m が残って送信が止まらないため、解除では URL からも c4m を取り除く。
+// `cat` が残って送信が止まらないため、解除では URL からも `cat` を取り除く。
 
 // Clear (clearImportedC4mToken) で、取り込みの状態と Token Type が戻り、
-// MOQT URI からも c4m が消える。接続 URL に c4m が残らないことを固定する。
-test("clearImportedC4mToken: MOQT URI からも c4m を取り除き Token Type を 0 に戻す", () => {
+// MOQT URI からも `cat` が消える。接続 URL に `cat` が残らないことを固定する。
+test("clearImportedC4mToken: MOQT URI からも cat を取り除き Token Type を 0 に戻す", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
   url.value = "moqt://example.com/moqt#msf:room-123--catalog&cat=QUFB&connection=wt";
@@ -1943,15 +1943,15 @@ test("clearImportedC4mToken: MOQT URI からも c4m を取り除き Token Type �
 
   assert.equal(authorizationTokenBase64.value, "");
   assert.equal(authorizationTokenType.value, "0");
-  // c4m 以外の parameter と track-identifier は残す
+  // `cat` 以外の parameter と track-identifier は残す
   assert.equal(url.value, "moqt://example.com/moqt#msf:room-123--catalog&connection=wt");
   assert.equal(fragment.value, "msf:room-123--catalog&connection=wt");
   assert.equal(buildConnectUrl(), "moqt://example.com/moqt#msf:room-123--catalog&connection=wt");
   resetMsfFragmentSettings();
 });
 
-// URI Fragment 欄へ手入力した c4m も同じように取り除く (MOQT URI に fragment が無い場合)
-test("clearImportedC4mToken: URI Fragment 欄の c4m も取り除く", () => {
+// URI Fragment 欄へ手入力した `cat` も同じように取り除く (MOQT URI に fragment が無い場合)
+test("clearImportedC4mToken: URI Fragment 欄の cat も取り除く", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
   url.value = "moqt://example.com/moqt";
@@ -1965,9 +1965,9 @@ test("clearImportedC4mToken: URI Fragment 欄の c4m も取り除く", () => {
   resetMsfFragmentSettings();
 });
 
-// Token Type の編集では、入力した Token Type を残したまま c4m の取り込みだけを解除する。
-// URL に c4m が残っていると moqt-js が SETUP に載せてしまうため、取り除くことも固定する。
-test("discardImportedC4mToken: Token Type を残して c4m を取り除く", () => {
+// Token Type の編集では、入力した Token Type を残したまま `cat` の取り込みだけを解除する。
+// URL に `cat` が残っていると moqt-js が SETUP に載せてしまうため、取り除くことも固定する。
+test("discardImportedC4mToken: Token Type を残して cat を取り除く", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
   url.value = "moqt://example.com/moqt#msf:room-123--catalog&cat=QUFB";
@@ -1985,8 +1985,8 @@ test("discardImportedC4mToken: Token Type を残して c4m を取り除く", () 
   resetMsfFragmentSettings();
 });
 
-// c4m を持たない URL では何も変えない (取り込みを解除する経路で URL を壊さない)
-test("discardImportedC4mToken: c4m を持たない URL は変えない", () => {
+// `cat` を持たない URL では何も変えない (取り込みを解除する経路で URL を壊さない)
+test("discardImportedC4mToken: cat を持たない URL は変えない", () => {
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();
   url.value = "moqt://example.com/moqt#msf:room-123--catalog&connection=wt";
@@ -2089,10 +2089,10 @@ test("resolveConnectTarget: 候補の接続 URL / Namespace / Token を返し、
   });
   // 候補の msf fragment から決まる Namespace
   assert.deepEqual(resolveConnectNamespace(target), ["15551", "spam"]);
-  // 候補の c4m から決まる Authorization Token (Base64 の QUFB は "AAA")
+  // 候補の `cat` から決まる Authorization Token (Base64 の QUFB は "AAA")
   const token = resolveConnectAuthorizationToken(target);
   if (token === undefined || token.aliasType !== AuthorizationTokenAliasType.USE_VALUE) {
-    assert.fail("candidate の c4m から USE_VALUE の Authorization Token を作れていない");
+    assert.fail("candidate の cat から USE_VALUE の Authorization Token を作れていない");
   }
   assert.equal(token.tokenType, 1n);
   assert.equal(new TextDecoder().decode(token.tokenValue), "AAA");
@@ -2107,8 +2107,8 @@ test("resolveConnectTarget: 候補の接続 URL / Namespace / Token を返し、
   resetMsfFragmentSettings();
 });
 
-// 候補に c4m が無ければ、接続設定の Authorization Token の欄の値を使う
-test("resolveConnectAuthorizationToken: 候補の c4m が無ければ欄のトークンを使う", () => {
+// 候補に `cat` が無ければ、接続設定の Authorization Token の欄の値を使う
+test("resolveConnectAuthorizationToken: 候補の cat が無ければ欄のトークンを使う", () => {
   resetServerUrlCandidates();
   resetAuthorizationTokenSettings();
   resetMsfFragmentSettings();

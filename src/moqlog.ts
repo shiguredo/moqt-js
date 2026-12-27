@@ -2,20 +2,19 @@
  * MOQ Log (moqlog) track payload
  * draft-jennings-moq-log-04 ([MOQLOG]) / draft-ietf-moq-msf-02 §9 (Log track)
  *
- * msf-01 §9.1 は Log track の payload を旧 log-03 §4 の JSON 形式と定めている。
- * 本モジュールは log-04 §5.3 のバイナリ Log Record に従う。各 MOQT Object は
- * 1 つの Log Record を含み、1 秒を 1 Group とする。
+ * MSF-02 §9.1 は Log track の payload を JSON 形式と説明して [MOQLOG] Section 4 を
+ * 参照するが、参照先の log-04 §4 は Resource ID で、payload は §5.3 のバイナリ
+ * Log Record である。本モジュールは log-04 に従い、各 MOQT Object は 1 つの Log Record を
+ * 含み、1 秒を 1 Group とする。
  *
  * 注意（MSF-02 との不一致）:
- * - msf-01 §9.1 は旧 log-03 §4 の JSON 形式を参照している。
- * - msf-01 §9.3 はマイクロ秒 62-bit の Group ID を MSF 自身が定義している。
- * - log-04 §5.2 は Group ID を Unix epoch 秒、§5.3 は payload をバイナリ Log Record と定める。
- * 本モジュールは log-04 に従い、MSF-02 の旧契約とは一致しない。名前は最新の companion draft に
- * 移行済みである。log-04 は Internet-Draft であり、改版で節番号・規則が変わる可能性がある。
+ * - MSF-02 §9.3 はマイクロ秒 62-bit の Group ID を MSF 自身が定義している。
+ * - log-04 §5.2 は Group ID を Unix epoch 秒と定める。
+ * 本モジュールは log-04 に従い、MSF-02 §9.3 の記述とは一致しない。log-04 は Internet-Draft で
+ * あり、改版で節番号・規則が変わる可能性がある。
  *
- * 注意（track naming）:
- * namespace / track name は旧 log-03 §3 ではなく moq-log-04 §5.1 に従う。
- * MSF-02 §9.2 は旧 log-03 を参照しており "TODO: Finalize on track naming" のままである。
+ * namespace / track name は log-04 §5.1 に従う。MSF-02 §9.2 は Track Namespace を §5.2.2、
+ * Track Name を ASCII 数字の priority level と定めており、この実装と一致する。
  *
  * Group / Object の構成（§5.2）:
  * - 1 秒を 1 Group とし、Subgroup 0 の 1 本にまとめる。Datagram は使わない。
@@ -354,10 +353,11 @@ export function logTrackNamespace(resourceId: string): [string, string, string] 
 }
 
 /**
- * Log track の MSF publishTracks 用 namespace テンプレート（moq-log-04 §6）
+ * Log track の MSF publishTracks 用 namespace テンプレート（MSF-02 §5.1.5 / §5.2.2）
  *
- * `logs.moq.arpa/v1/%resourceId%` を返す。利用者は `%resourceId%` を
- * 16 桁の小文字 hexadecimal に置換する。
+ * `logs.moq.arpa/v1/%resourceId%` を返す。catalog の namespace は `/` 区切りの 1 文字列
+ * (MSF-02 §5.2.2) であり、companion draft の MOQT 直列化表現 (`-` 区切り) とは別の表現である。
+ * 利用者は `%resourceId%` を 16 桁の小文字 hexadecimal に置換する。
  */
 export const MOQLOG_NAMESPACE_TEMPLATE = observabilityNamespaceTemplate(MOQLOG_NAMESPACE_PREFIX);
 

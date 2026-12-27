@@ -5,7 +5,8 @@
  * 同じ 8 段階のレベル表、Track Namespace / Track Name の組み立て規約を共有する。
  * Track Namespace は moq-log-04 §5.1 / moq-metrics-03 §5.1 の 3 field、
  * Track Name はレベルを表す ASCII 数字とする。
- * MSF-02 §§9.2 / 10.2 は旧版を参照しており、本モジュールは最新 companion draft に従う。
+ * MSF-02 §9.2 / §10.2 は Track Namespace を §5.2.2、Track Name をレベルを表す ASCII 数字と
+ * 定めており、本モジュールの組み立て規約と一致する。
  * これらの draft は Internet-Draft であり、改版で節番号・規則が変わる可能性がある。
  * 両モジュールで同型の実装が並立すると片方だけ直す修正漏れが起きるため、
  * 共有部分をここに集約する。
@@ -123,22 +124,4 @@ export function observabilityTrackNamespace(
 export function observabilityNamespaceTemplate(prefix: readonly [string, string]): string {
   const fields = assertNamespacePrefix(prefix, "observability");
   return `${fields.join("/")}/%resourceId%`;
-}
-
-/**
- * catalog namespace のテンプレートから MOQT の Track Namespace フィールド列を作る
- *
- * `%resourceId%` を resourceId で置き換え、`/` で分割する。catalog のテンプレート
- * (§5.2.2) から SUBSCRIBE に渡す配列を作るときに使う。
- *
- * @param template - `observabilityNamespaceTemplate` が返す文字列
- * @param resourceId - 置換する resource ID
- * @returns 3 field の Track Namespace
- */
-export function observabilityTrackNamespaceFromTemplate(
-  template: string,
-  resourceId: string,
-): string[] {
-  const expanded = template.replaceAll("%resourceId%", resourceId);
-  return expanded.split("/");
 }

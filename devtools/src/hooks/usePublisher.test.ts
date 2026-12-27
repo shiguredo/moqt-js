@@ -1628,7 +1628,7 @@ test("recordAudioDatagramSent: 長さが分からなくても記録する", () =
 
 // 接続の設定から組み立てる SETUP のトークンが C4M のトークン (CAT、Token Type 1) のときだけ
 // authInfo を載せる (catalogAuthInfoForSetupToken)。トークンそのものではなく、fragment の
-// c4m を指す変数参照を載せる。CAT 以外の Token Type と、トークンが無い設定では載せない
+// `cat` を指す変数参照を載せる。CAT 以外の Token Type と、トークンが無い設定では載せない
 test("buildPublisherCatalogOptionsFromSettings: SETUP のトークンが CAT のときだけ authInfo を載せる", () => {
   resetCatalogSettings();
   try {

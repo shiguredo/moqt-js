@@ -15,20 +15,20 @@ import {
   buildCatWithoutMoqtClaim,
 } from "./c4mTestSupport";
 
-// draft-ietf-moq-msf-02 §11.1.1 の c4m 例 (パディング省略の Base64)
+// draft-ietf-moq-msf-02 §11.1.1 の `cat` の例 (パディング省略の Base64)
 const C4M_EXAMPLE = "gqhkYWxnIGVzaGFyqGR0eXBNhdZ9hdWQAY3VybGZlbWlzcwZleWV2aW5uZWlhdGVwQWNyZW5lY";
 
 const TEXT_ENCODER = new TextEncoder();
 
-// MSF URL 全体 (`#` 以降に msf fragment) から c4m を取り出せることを確認する。
-test("extractC4mBase64: MSF URL 全体から c4m を取り出す", () => {
+// MSF URL 全体 (`#` 以降に msf fragment) から `cat` の値を取り出せることを確認する。
+test("extractC4mBase64: MSF URL 全体から cat の値を取り出す", () => {
   const url = `moqt://example.com/moqt#msf:room-123--catalog&cat=${C4M_EXAMPLE}`;
 
   assert.equal(extractC4mBase64(url), C4M_EXAMPLE);
 });
 
 // URI Fragment 欄への貼り付けを想定し、`msf:` から始まる fragment 単体でも取り出せることを確認する。
-test("extractC4mBase64: msf fragment 単体から c4m を取り出す", () => {
+test("extractC4mBase64: msf fragment 単体から cat の値を取り出す", () => {
   const fragment = `msf:room-123--catalog&cat=${C4M_EXAMPLE}`;
 
   assert.equal(extractC4mBase64(fragment), C4M_EXAMPLE);
@@ -39,7 +39,7 @@ test("extractC4mBase64: fragment が無い入力では undefined を返す", () 
   assert.equal(extractC4mBase64("moqt://example.com/moqt"), undefined);
 });
 
-// msf 以外の fragment type では c4m は予約 parameter ではないため対象外になる。
+// msf 以外の fragment type では `cat` は予約 parameter ではないため対象外になる。
 test("extractC4mBase64: msf 以外の fragment では undefined を返す", () => {
   assert.equal(
     extractC4mBase64(`moqt://example.com/moqt#track:video&cat=${C4M_EXAMPLE}`),
@@ -47,28 +47,28 @@ test("extractC4mBase64: msf 以外の fragment では undefined を返す", () =
   );
 });
 
-// c4m を持たない msf fragment では undefined になる。
-test("extractC4mBase64: c4m が無い場合は undefined を返す", () => {
+// `cat` を持たない msf fragment では undefined になる。
+test("extractC4mBase64: cat が無い場合は undefined を返す", () => {
   assert.equal(
     extractC4mBase64("moqt://example.com/moqt#msf:room-123--catalog&connection=wt"),
     undefined,
   );
 });
 
-// c4m は parameter 部にのみ現れる。track-identifier 内の `cat=` は parameter ではないため無視する。
-test("extractC4mBase64: track-identifier 内の c4m= は parameter として扱わない", () => {
-  assert.equal(extractC4mBase64("msf:c4m=abc--catalog&connection=wt"), undefined);
+// `cat` は parameter 部にのみ現れる。track-identifier 内の `cat=` は parameter ではないため無視する。
+test("extractC4mBase64: track-identifier 内の cat= は parameter として扱わない", () => {
+  assert.equal(extractC4mBase64(`msf:cat=${C4M_EXAMPLE}--catalog&cat=QUFB`), "QUFB");
 });
 
-// 複数 parameter の中にある c4m を取り出せることを確認する。
-test("extractC4mBase64: 他の parameter と並んでいても c4m を取り出す", () => {
+// 複数 parameter の中にある `cat` を取り出せることを確認する。
+test("extractC4mBase64: 他の parameter と並んでいても cat を取り出す", () => {
   const fragment = `msf:room-123--catalog&connection=wt&cat=${C4M_EXAMPLE}&location-range=1.0`;
 
   assert.equal(extractC4mBase64(fragment), C4M_EXAMPLE);
 });
 
-// 同一 key が複数ある場合は最初の c4m を返す (仕様の union 解釈は range のみ)。
-test("extractC4mBase64: c4m が複数ある場合は最初の値を返す", () => {
+// 同一 key が複数ある場合は最初の `cat` を返す (仕様の union 解釈は range のみ)。
+test("extractC4mBase64: cat が複数ある場合は最初の値を返す", () => {
   const first = "QUFB";
   const second = "QkJC";
 
@@ -76,38 +76,38 @@ test("extractC4mBase64: c4m が複数ある場合は最初の値を返す", () =
 });
 
 // Base64 として復号できない値は cat として扱わない (入力途中で例外を投げない)。
-test("extractC4mBase64: 不正な Base64 の c4m は undefined を返す", () => {
+test("extractC4mBase64: 不正な Base64 の cat は undefined を返す", () => {
   assert.equal(extractC4mBase64("msf:room-123--catalog&cat=not base64!!"), undefined);
 });
 
 // atob は HTML の forgiving-base64 として ASCII 空白を取り除くため、空白だけの値や
-// 途中に空白を含む値も「復号できる」ように見える。c4m の値は Base64 の文字だけで
+// 途中に空白を含む値も「復号できる」ように見える。`cat` の値は Base64 の文字だけで
 // 書かれている必要があるため、これらは cat として扱わない。
-test("extractC4mBase64: 空白を含む c4m の値は undefined を返す", () => {
+test("extractC4mBase64: 空白を含む cat の値は undefined を返す", () => {
   assert.equal(extractC4mBase64("msf:room-123--catalog&cat= "), undefined);
   assert.equal(extractC4mBase64("msf:room-123--catalog&cat=QU FB"), undefined);
   assert.equal(extractC4mBase64(`msf:room-123--catalog&cat= ${C4M_EXAMPLE}`), undefined);
 });
 
-// 値が空の c4m はトークンとして扱わない。
-test("extractC4mBase64: c4m の値が空の場合は undefined を返す", () => {
+// 値が空の `cat` はトークンとして扱わない。
+test("extractC4mBase64: cat の値が空の場合は undefined を返す", () => {
   assert.equal(extractC4mBase64("msf:room-123--catalog&cat="), undefined);
 });
 
 // `=` を含まない parameter は key=value 形式ではないため読み飛ばす。
 test("extractC4mBase64: = を含まない parameter は読み飛ばす", () => {
-  assert.equal(extractC4mBase64(`msf:room-123--catalog&c4m&cat=${C4M_EXAMPLE}`), C4M_EXAMPLE);
+  assert.equal(extractC4mBase64(`msf:room-123--catalog&ignored&cat=${C4M_EXAMPLE}`), C4M_EXAMPLE);
 });
 
-// 伏せ字は URL 全体の c4m を潰す。接続に使う値 (signal) は変えず、テキストへ出すときだけ通す。
-test("maskC4mValue: URL 全体の c4m の値を伏せ字にする", () => {
+// 伏せ字は URL 全体の `cat` を潰す。接続に使う値 (signal) は変えず、テキストへ出すときだけ通す。
+test("maskC4mValue: URL 全体の cat の値を伏せ字にする", () => {
   const url = `moqt://example.com/moqt#msf:room-123--catalog&cat=${C4M_EXAMPLE}`;
 
   assert.equal(maskC4mValue(url), "moqt://example.com/moqt#msf:room-123--catalog&cat=<redacted>");
 });
 
 // fragment 欄への貼り付けも同じ関数で扱える。
-test("maskC4mValue: fragment 単体の c4m の値を伏せ字にする", () => {
+test("maskC4mValue: fragment 単体の cat の値を伏せ字にする", () => {
   assert.equal(
     maskC4mValue(`msf:room-123--catalog&cat=${C4M_EXAMPLE}`),
     "msf:room-123--catalog&cat=<redacted>",
@@ -116,7 +116,7 @@ test("maskC4mValue: fragment 単体の c4m の値を伏せ字にする", () => {
 
 // 伏せ字は `cat=` の部分一致で潰すため、`cat` で終わる名前の parameter も伏せ字になる
 // (トークンを出さない側へ倒す意図した挙動)。prop テストの parameter 名の生成はこの前提に
-// 合わせ、`c4m` で終わる名前を作らない。
+// 合わせ、`cat` で終わる名前を作らない。
 test("maskC4mValue: cat で終わる名前の parameter も伏せ字にする", () => {
   assert.equal(
     maskC4mValue(`msf:room-123--catalog&xcat=${C4M_EXAMPLE}&cat=${C4M_EXAMPLE}`),
@@ -142,15 +142,15 @@ test("maskC4mValue: cat が無い入力はそのまま返す", () => {
   assert.equal(maskC4mValue(""), "");
 });
 
-// 実際の URL に載る c4m は base64url (RFC 4648 Section 5、パディング省略) で発行される
+// 実際の URL に載る `cat` の値は base64url (RFC 4648 Section 5、パディング省略) で発行される
 // ことがある (draft-ietf-moq-c4m-02 付録 A のテストベクタも base64url)。
 // 標準 Base64 と同じく取り出せることを、base64url 固有の文字 (- と _) を含む値で固定する。
-test("extractC4mBase64: base64url の c4m を取り出す", () => {
+test("extractC4mBase64: base64url の cat の値を取り出す", () => {
   // 0xfb 0xff 0xbf の base64url は "-_-_"。atob では復号できない文字を含む
   assert.equal(extractC4mBase64("msf:room-123--catalog&cat=-_-_"), "-_-_");
 });
 
-// 発行した CAT を base64url にした c4m も取り出せる (URL に載る実際の形)。
+// 発行した CAT を base64url にした `cat` の値も取り出せる (URL に載る実際の形)。
 test("extractC4mBase64: 発行した CAT の base64url を取り出す", async () => {
   const base64Url = await buildCatWithTrackNames(["catalog"]);
 
@@ -312,11 +312,11 @@ test("decodeC4mTokenInfo: 復号できない値では undefined を返す", () =
 });
 
 // --- removeC4mParameter ---
-// moqt-js の connect() は MOQT URI の msf fragment の c4m を SETUP の Authorization Token として
-// 送るため、画面で取り込みを解除したら URL からも c4m を取り除く必要がある。
+// moqt-js の connect() は MOQT URI の msf fragment の `cat` を SETUP の Authorization Token として
+// 送るため、画面で取り込みを解除したら URL からも `cat` を取り除く必要がある。
 
-// URL 全体から c4m を取り除き、track-identifier と他の parameter は残す。
-test("removeC4mParameter: URL 全体から c4m を取り除く", () => {
+// URL 全体から `cat` を取り除き、track-identifier と他の parameter は残す。
+test("removeC4mParameter: URL 全体から cat を取り除く", () => {
   const url = `moqt://example.com/moqt#msf:room-123--catalog&connection=wt&cat=${C4M_EXAMPLE}&location-range=1.0`;
 
   assert.equal(
@@ -326,7 +326,7 @@ test("removeC4mParameter: URL 全体から c4m を取り除く", () => {
 });
 
 // URI Fragment 欄へ貼り付けた fragment 単体でも同じように取り除ける。
-test("removeC4mParameter: msf fragment 単体から c4m を取り除く", () => {
+test("removeC4mParameter: msf fragment 単体から cat を取り除く", () => {
   assert.equal(
     removeC4mParameter(`msf:room-123--catalog&cat=${C4M_EXAMPLE}`),
     "msf:room-123--catalog",
@@ -334,15 +334,15 @@ test("removeC4mParameter: msf fragment 単体から c4m を取り除く", () => 
 });
 
 // 同じ parameter が複数ある場合もすべて取り除く (1 つでも残ると URL から送信されてしまう)。
-test("removeC4mParameter: 複数の c4m をすべて取り除く", () => {
+test("removeC4mParameter: 複数の cat をすべて取り除く", () => {
   assert.equal(
     removeC4mParameter(`msf:room-123--catalog&cat=${C4M_EXAMPLE}&cat=QUFB`),
     "msf:room-123--catalog",
   );
 });
 
-// c4m を持たない入力は変更しない。fragment の無い URL、msf 以外の fragment、c4m の無い msf fragment。
-test("removeC4mParameter: c4m を持たない入力はそのまま返す", () => {
+// `cat` を持たない入力は変更しない。fragment の無い URL、msf 以外の fragment、`cat` の無い msf fragment。
+test("removeC4mParameter: cat を持たない入力はそのまま返す", () => {
   assert.equal(removeC4mParameter("moqt://example.com/moqt"), "moqt://example.com/moqt");
   assert.equal(
     removeC4mParameter(`moqt://example.com/moqt#track:video&cat=${C4M_EXAMPLE}`),
@@ -355,16 +355,16 @@ test("removeC4mParameter: c4m を持たない入力はそのまま返す", () =>
   assert.equal(removeC4mParameter(""), "");
 });
 
-// c4m は parameter 部にのみ現れる。track-identifier 内の `cat=` は取り除かない。
-test("removeC4mParameter: track-identifier 内の c4m= は取り除かない", () => {
+// `cat` は parameter 部にのみ現れる。track-identifier 内の `cat=` は取り除かない。
+test("removeC4mParameter: track-identifier 内の cat= は取り除かない", () => {
   assert.equal(
-    removeC4mParameter("msf:c4m=abc--catalog&connection=wt"),
-    "msf:c4m=abc--catalog&connection=wt",
+    removeC4mParameter(`msf:cat=${C4M_EXAMPLE}--catalog&cat=QUFB&connection=wt`),
+    `msf:cat=${C4M_EXAMPLE}--catalog&connection=wt`,
   );
 });
 
-// 取り除いた結果からも c4m を取り出せないことを確かめる (解除の往復)。
-test("removeC4mParameter: 取り除いた結果から c4m を取り出せない", () => {
+// 取り除いた結果からも `cat` の値を取り出せないことを確かめる (解除の往復)。
+test("removeC4mParameter: 取り除いた結果から cat の値を取り出せない", () => {
   const removed = removeC4mParameter(
     `moqt://example.com/moqt#msf:room-123--catalog&cat=${C4M_EXAMPLE}`,
   );

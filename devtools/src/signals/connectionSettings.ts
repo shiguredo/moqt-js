@@ -292,8 +292,8 @@ export function requireConnectNamespace(): string[] {
 /**
  * 音声トラックの役割を表す既定のトラック名
  *
- * c4m の moqt クレームから track name を取り込むとき、許可された名前がこの名前と一致する
- * ときだけ音声トラックの欄へ反映する (c4m のスコープは track の役割を持たないため、
+ * C4M トークンの moqt クレームから track name を取り込むとき、許可された名前がこの名前と一致する
+ * ときだけ音声トラックの欄へ反映する (C4M トークンのスコープは track の役割を持たないため、
  * 名前が一致するものだけを役割へ対応づける)。値は src/createMedia/settings.ts の
  * DEFAULT_AUDIO_TRACK_NAME と同じにする
  */
@@ -462,16 +462,16 @@ export const authorizationTokenAliasType = signal<AuthorizationTokenAliasTypeUi>
 // REGISTER 時のみ使用する Token Alias (10 進文字列で保持)
 export const authorizationTokenAlias = signal<string>("0");
 // Token Type (10 進文字列で保持、デフォルト 0 = out-of-band)
-// c4m から取り込んだときは CAT を表す "1" が入る (applyC4mFromUrl)
+// `cat` パラメータから取り込んだときは CAT を表す "1" が入る (applyC4mFromUrl)
 export const authorizationTokenType = signal<string>("0");
 // Token Value (UTF-8 テキスト)。空の場合は送出しない。
 export const authorizationTokenValue = signal<string>("");
-// MSF URL の c4m パラメータ (Base64 encoded C4M token) から読み込んだトークン。
+// MSF URL の `cat` パラメータ (Base64 encoded C4M token) から読み込んだトークン。
 // 空文字列以外の場合は Token Value より優先し、Base64 を復号した生バイト列を送る。
 // draft-ietf-moq-msf-02 §11.1.1 / draft-ietf-moq-c4m-02 §2
 export const authorizationTokenBase64 = signal<string>("");
 /**
- * c4m から取り込んだトークンのデコード結果 (画面表示用)
+ * `cat` パラメータから取り込んだ C4M トークンのデコード結果 (画面表示用)
  *
  * draft-ietf-moq-c4m-02 Section 2.1: moqt クレームと主要な CWT クレームを取り出す
  * (署名検証はしない)。トークンが無い場合とデコードできない場合は null
@@ -484,13 +484,14 @@ export const c4mTokenInfo = computed(() => {
   return decodeC4mTokenInfo(base64) ?? null;
 });
 /**
- * c4m から取り込んだトークンが許可する exact な track name (画面表示とトラック名の反映に使う)
+ * `cat` パラメータから取り込んだ C4M トークンが許可する exact な track name
+ * (画面表示とトラック名の反映に使う)
  *
  * トークンを解除すると空になる
  */
 export const c4mTrackNames = computed(() => c4mTokenInfo.value?.trackNames ?? []);
 /**
- * c4m のトークンで音声トラック名が固定されているかどうか
+ * C4M トークンで音声トラック名が固定されているかどうか
  *
  * トークンが exact で `audio` を許可している間は、ユーザーの編集で認可されていない名前に
  * 変えられないように Audio の Track Name 欄を読み取り専用にする。トークンを解除すると
@@ -499,7 +500,7 @@ export const c4mTrackNames = computed(() => c4mTokenInfo.value?.trackNames ?? []
 export const audioTrackNameLocked = computed(() =>
   c4mTrackNames.value.includes(DEFAULT_AUDIO_TRACK_NAME),
 );
-/** c4m のトークンで映像トラック名が固定されているかどうか (audioTrackNameLocked と同じ規則) */
+/** C4M トークンで映像トラック名が固定されているかどうか (audioTrackNameLocked と同じ規則) */
 export const videoTrackNameLocked = computed(() =>
   c4mTrackNames.value.includes(DEFAULT_VIDEO_TRACK_NAME),
 );
@@ -507,7 +508,7 @@ export const videoTrackNameLocked = computed(() =>
 /**
  * 設定値から `AuthorizationToken` を組み立てる。
  *
- * - c4m から読み込み済みの Base64 トークンがあれば、復号した生バイト列を使う。
+ * - `cat` パラメータから読み込み済みの Base64 トークンがあれば、復号した生バイト列を使う。
  * - 無ければ Token Value を UTF-8 として使う。空の場合は `undefined` を返し SETUP Option を送出しない。
  * - Token Alias / Token Type は 10 進文字列をパースする。パース失敗時は `undefined` を返す。
  *
@@ -517,7 +518,7 @@ export function buildAuthorizationToken(): AuthorizationToken | undefined {
   const base64Value = authorizationTokenBase64.value.trim();
   let tokenValueBytes: Uint8Array;
   if (base64Value.length > 0) {
-    // c4m は標準 Base64 と base64url のどちらでも URL に載る。復号できない場合は
+    // `cat` パラメータの値は標準 Base64 と base64url のどちらでも URL に載る。復号できない場合は
     // 送るトークンが無いものとして扱う (取り込み時に検証済みだが、signal は直接
     // 書き換えられるためここでも検証する)
     const decoded = decodeC4mBase64(base64Value);
@@ -560,9 +561,9 @@ export function buildAuthorizationToken(): AuthorizationToken | undefined {
 }
 
 /**
- * URL または URI Fragment の c4m パラメータを Authorization Token に反映する。
+ * URL または URI Fragment の `cat` パラメータを Authorization Token に反映する。
  *
- * draft-ietf-moq-msf-02 §11.1.1: c4m は Base64 encoded C4M token。
+ * draft-ietf-moq-msf-02 §11.1.1: `cat` は Base64 encoded C4M token。
  * draft-ietf-moq-c4m-02 §8.2 Table 4: Token Type 0x01 は CAT。
  * §8.2.1: 0x01 の Token Payload は CBOR エンコードされた CWT として直列化した CAT。
  * draft-ietf-moq-transport-23 §8.9: Token Type 0 は表に無い型であり out-of-band で
@@ -574,7 +575,7 @@ export function buildAuthorizationToken(): AuthorizationToken | undefined {
  * 反映する (applyTrackNamesFromC4m)。
  *
  * @param input MOQT URI もしくは URI Fragment の入力値
- * @returns c4m を反映した場合は true、c4m が無い / 不正な場合は false
+ * @returns `cat` パラメータを反映した場合は true、`cat` が無い / 不正な場合は false
  */
 export function applyC4mFromUrl(input: string): boolean {
   const base64 = extractC4mBase64(input);
@@ -582,7 +583,7 @@ export function applyC4mFromUrl(input: string): boolean {
     return false;
   }
   authorizationTokenBase64.value = base64;
-  // 取り込んだ c4m を優先するため、手入力の Token Value はクリアする
+  // 取り込んだ C4M トークンを優先するため、手入力の Token Value はクリアする
   authorizationTokenValue.value = "";
   authorizationTokenAliasType.value = "useValue";
   authorizationTokenType.value = "1";
@@ -591,12 +592,12 @@ export function applyC4mFromUrl(input: string): boolean {
 }
 
 /**
- * c4m から取り込んだトークンを解除する (Token Type は呼び出し側が決める)
+ * `cat` パラメータから取り込んだトークンを解除する (Token Type は呼び出し側が決める)
  *
- * moqt-js の `connect()` は MOQT URI の msf fragment の c4m を復号して SETUP の
+ * moqt-js の `connect()` は MOQT URI の msf fragment の `cat` を復号して SETUP の
  * Authorization Token として送る (draft-ietf-moq-msf-02 §11.1.1 / §11.5.3)。
- * 画面で取り込みを解除しても URL に c4m が残っていると送信が止まらないため、
- * MOQT URI と URI Fragment の両方から c4m パラメータを取り除く。
+ * 画面で取り込みを解除しても URL に `cat` が残っていると送信が止まらないため、
+ * MOQT URI と URI Fragment の両方から `cat` パラメータを取り除く。
  *
  * Token Type は触らない。手入力した Token Type を残す経路 (Token Type の編集) があるため、
  * 呼び出し側が決める。
@@ -610,9 +611,9 @@ export function discardImportedC4mToken(): void {
 }
 
 /**
- * c4m から取り込んだトークンを解除し、Token Type を既定の 0 に戻す
+ * `cat` パラメータから取り込んだトークンを解除し、Token Type を既定の 0 に戻す
  *
- * 取り込んだ c4m の Token Type は CAT (0x01) であり、手入力の UTF-8 トークンを
+ * 取り込んだ C4M トークンの Token Type は CAT (0x01) であり、手入力の UTF-8 トークンを
  * CAT として送らないようにする (draft-ietf-moq-c4m-02 §8.2.1: 0x01 の Payload は
  * CBOR エンコードされた CWT)。
  */
@@ -622,10 +623,10 @@ export function clearImportedC4mToken(): void {
 }
 
 /**
- * c4m の moqt クレームが許可する track name を配信のトラック名へ反映する
+ * C4M トークンの moqt クレームが許可する track name を配信のトラック名へ反映する
  *
  * 署名の検証は行わない (送信するトークンは relay が検証する。ここでは URL のパラメータから
- * 設定を埋めるだけ)。c4m のスコープは track の役割を持たないため、既定のトラック名
+ * 設定を埋めるだけ)。C4M トークンのスコープは track の役割を持たないため、既定のトラック名
  * (audio / video) と exact で一致するものだけを反映する。catalog と events の名前は
  * devtools の固定値であり、欄が無いため対象外にする。
  *
@@ -941,7 +942,7 @@ export function resolveConnectNamespace(target: ConnectTarget): string[] {
 /**
  * 接続に使う Authorization Token を決める
  *
- * 候補の msf fragment に c4m があればそのトークン (connect() が接続 URL から読むものと
+ * 候補の msf fragment に `cat` があればそのトークン (connect() が接続 URL から読むものと
  * 同じ)、無ければ接続設定の Authorization Token の欄の値を使う。接続設定の signal は
  * 変えない。
  */
@@ -1106,7 +1107,7 @@ function extractRelayUriFragment(input: string): string | null {
 /**
  * MOQT URI 欄への入力を接続設定へ反映する
  *
- * 入力欄に貼り付けた値から、fragment (draft-ietf-moq-transport-23 §6.1.1)、c4m
+ * 入力欄に貼り付けた値から、fragment (draft-ietf-moq-transport-23 §6.1.1)、`cat`
  * (draft-ietf-moq-msf-02 §11.1.1)、msf fragment の namespace を取り出す。入力のたびに
  * 呼ぶため、途中まで書いた値でも例外を投げない (各処理が読めない値を無視する)。
  *
@@ -1125,7 +1126,7 @@ export function applyRelayUriInput(input: string): void {
     fragment.value = "";
     fragmentFromRelayUri.value = false;
   }
-  // c4m があれば Authorization Token へ取り込む。入力から c4m が消えたときは、欄から
+  // `cat` があれば Authorization Token へ取り込む。入力から `cat` が消えたときは、欄から
   // 取り込んだトークンだけを解除する (クエリの fragment から取り込んだトークンは、欄の
   // 編集で消さない。それぞれの出所を守る)
   if (applyC4mFromUrl(input)) {
@@ -1143,7 +1144,7 @@ export function applyRelayUriInput(input: string): void {
 /**
  * URL クエリの url / fragment を url / fragment の signal へ反映する
  *
- * c4m の取り込みは Authorization Token のクエリパラメータより後で行うため、ここでは
+ * `cat` パラメータの取り込みは Authorization Token のクエリパラメータより後で行うため、ここでは
  * url / fragment の反映だけを行う。
  */
 function splitRelayUriParams(urlParam: string | null, fragmentParam: string | null): void {
@@ -1171,7 +1172,7 @@ function splitRelayUriParams(urlParam: string | null, fragmentParam: string | nu
 /**
  * `connect()` に渡すオプション群を現在の設定から構築する。
  *
- * Authorization Token は接続先ごとに決まる (候補の c4m が優先) ため、呼び出し側が
+ * Authorization Token は接続先ごとに決まる (候補の `cat` パラメータが優先) ため、呼び出し側が
  * `resolveConnectAuthorizationToken` で決めた値を渡す。certificateHash と
  * authorizationToken は未設定なら省略する。
  */
@@ -1332,7 +1333,7 @@ function buildQueryParams(targetMode: DevtoolsMode): URLSearchParams {
   // 渡したときに既定値へ戻らないようにする
   params.set("catalogSubscriptionTimeout", String(catalogSubscriptionTimeout.value));
   // Copy URL は設定をそのまま渡す共有リンクのため、認可トークンの値も載せる。
-  // デバッグパネルの「Copy for LLM」は外部へ貼る前提のため、この値と c4m を伏せる
+  // デバッグパネルの「Copy for LLM」は外部へ貼る前提のため、この値と `cat` パラメータの値を伏せる
   // (devtools/src/signals/debugExport.ts の maskC4mValue)
   if (authorizationTokenValue.value) {
     params.set("authorizationTokenAliasType", authorizationTokenAliasType.value);
@@ -1885,11 +1886,11 @@ function initCustomTracksFromUrl(params: URLSearchParams): void {
 /**
  * URL のクエリパラメータから設定を初期化する
  *
- * c4m の取り込みは Authorization Token のクエリパラメータより後に適用する。
- * c4m を持つ URL と Authorization Token のクエリパラメータを同時に持つ URL では
- * c4m を優先し、クエリの Token Type / Token Value / Token Alias Type を置き換える。
- * fragment に有効な c4m がある場合は url の c4m より優先し、fragment の c4m が不正な
- * 場合と c4m を持たない入力では何も変更しない (url の c4m が残る)。
+ * `cat` パラメータの取り込みは Authorization Token のクエリパラメータより後に適用する。
+ * `cat` を持つ URL と Authorization Token のクエリパラメータを同時に持つ URL では
+ * `cat` の値を優先し、クエリの Token Type / Token Value / Token Alias Type を置き換える。
+ * fragment に有効な `cat` がある場合は url の `cat` より優先し、fragment の `cat` が不正な
+ * 場合と `cat` を持たない入力では何も変更しない (url の `cat` が残る)。
  * url に fragment が含まれる場合は、url はそのままに fragment を URI Fragment 欄へ映して
  * 復元する (Copy URL も同じ 2 つの値として書き出せる)。
  *
@@ -1907,10 +1908,10 @@ export function initFromUrl(search: string): void {
     mode.value = modeParam;
   }
 
-  // url / fragment の c4m はクエリの Authorization Token より後に適用して優先させる。
-  // fragment に c4m が無い場合でも url の c4m を取り込むため、個別に順に適用する。
+  // url / fragment の `cat` はクエリの Authorization Token より後に適用して優先させる。
+  // fragment に `cat` が無い場合でも url の `cat` を取り込むため、個別に順に適用する。
   // URL に fragment が含まれる場合は、画面で確認できるよう URI Fragment 欄へ分ける
-  // (分割だけをここで行い、c4m の取り込みは本文の最後で行う)
+  // (分割だけをここで行い、`cat` パラメータの取り込みは本文の最後で行う)
   const urlParam = params.get("url");
   const fragmentParam = params.get("fragment");
   splitRelayUriParams(urlParam, fragmentParam);
@@ -2073,17 +2074,17 @@ function initTokenAndTrackNamesFromUrl(
     authorizationTokenValue.value = authValueParam;
   }
 
-  // c4m を持つ URL では取り込んだトークンを優先する
+  // `cat` を持つ URL では取り込んだトークンを優先する
   // (クエリの Token Type / Token Value / Token Alias Type を置き換える)。
-  // url → fragment の順に適用し、fragment の c4m を最優先にする。
-  // c4m が無い入力では何も変更しない (applyC4mFromUrl が false を返す)。
-  // MOQT URI は fragment を含んだまま復元するため、fragment パラメータの c4m も見る
+  // url → fragment の順に適用し、fragment の `cat` を最優先にする。
+  // `cat` が無い入力では何も変更しない (applyC4mFromUrl が false を返す)。
+  // MOQT URI は fragment を含んだまま復元するため、fragment パラメータの `cat` も見る
   if (urlParam) {
     applyC4mFromUrl(urlParam);
   } else {
     // クエリに url が無いときは、url の signal の値 (前回の Copy URL や共有リンクで
     // 復元した MOQT URI) も見る。
-    // その URL に msf fragment と c4m があれば namespace の固定 (initFromUrl の
+    // その URL に msf fragment と `cat` があれば namespace の固定 (initFromUrl の
     // refreshMsfFragmentSettings) と Authorization Token の取り込みをそろえる
     applyC4mFromUrl(url.value);
     applyC4mFromUrl(fragment.value);
