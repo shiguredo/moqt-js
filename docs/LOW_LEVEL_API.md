@@ -200,8 +200,10 @@ draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラ
 
 `sendObject()` の `endOfSubgroup` に `true` を渡すと、その Object の書き込み完了後に Subgroup を `FIN` で閉じる (draft-ietf-moq-transport-23 §11.3.2)。Subgroup に載せる Object が残っていないことを送信側が知っている場合に使う (catalog は 1 Group に 1 Object だけを載せるため常にこれに当たる)。
 
-- 送信が見送られた場合 (`paused` が `true`、または購読の `LOCATION_FILTER` の範囲外) は閉じない。その Group の Subgroup が既に開いていれば省略として記録され、後の Group 切り替えで `RESET` になる
+- 送信が見送られた場合 (`paused` が `true`、購読の `LOCATION_FILTER` の範囲外、または Range Filters の不通過) は閉じない。送信先の Subgroup が既に確定していればその省略として記録され、その Subgroup を閉じるときに `RESET` になる。確定していない見送りだけでは Subgroup を確定せず、全購読が先頭の候補を見送った場合は次の Object が新しい Subgroup を開く
 - 閉じた Group への後続の `sendObject()` は error 通知になる (返値の Promise は解決する)。`paused` が `true` の場合は送信前に見送られるため通知も出ない。`FIN` の完了がタイムアウトして `RESET` に切り替わった場合は、同じ Group へ再び送信できる
+- `FIN` で閉じた Group は Track 全体で完了する。同じ Track の他の購読も、その Group の Subgroup を継続したり新しい Subgroup を開いたりできない (Group の終了処理が始まる前に受け付けられた送信を配信するために開く場合は除く)。他の購読がその Group のストリームを開いている (または開こうとしている) 場合も、終了処理開始前に受け付けられた送信を配信し切ってから、その購読の省略履歴に従って `FIN` または `RESET` で閉じる
+- 同じ Track の同じ (Group, Object) を複数の購読へ送るときは、Subgroup ID と Publisher Priority を揃える。Track は Group ごとに確定した値を保持し、すべての購読が参照する
 - `SubgroupHeader` の `END_OF_GROUP` ビット (§11.3.1) は立てない。`FIN` の受信で相手側の `DATA_STREAM_TIMEOUT` は解除できるため、同ビットの「FIN から Group の最終 Object を推論する」経路は使わない
 - `sendDatagram()` の `endOfGroup` とは別のものである。あちらは Datagram の wire で Group の最後を示すビット (§11.2.1) を立てる。同じパラメータオブジェクトを使い回さないこと
 
@@ -210,9 +212,10 @@ draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラ
 - 開いている Subgroup が無い場合と、Publisher が既に `"closed"` の場合は何もしない (例外も投げない)
 - `FIN` と `RESET` は §11.3.2 の判定に従う。見送った Object がある Subgroup は `RESET` になる
 - 送信キューに載せ、キュー済みの送信が終わってから閉じる。`FIN` の完了は待たず、`done()` が完了を待つ
+- 閉じる処理は送信キューに載せてから始まる。同じ Track の他の購読から送信する場合は、競合を避けるため返値の Promise を await して閉じる処理の開始を待つ。開始より前に他の購読で受け付けられた送信は `FIN` 後も配信される
 - `writer.close()` が失敗・タイムアウトした場合は `RESET` に切り替わる (これは通知しない)
 - 返値の Promise は解決する。内部コールバックの失敗は error 通知になる
-- 閉じた後に同じ Group へ `sendObject()` すると error 通知になる。`FIN` の完了がタイムアウトして `RESET` に切り替わった場合は、`endOfSubgroup` と同じく同じ Group へ再び送信できる
+- 閉じた後に同じ Group へ `sendObject()` すると error 通知になる。`FIN` の完了がタイムアウトして `RESET` に切り替わった場合は、`endOfSubgroup` と同じく同じ Group へ再び送信できる。`FIN` で閉じた Group は Track 全体で完了するため、同じ Track の他の購読も同じ Group へ送信できない
 
 `notifyStateChange()` が通知に載せるパラメータは `LARGEST_OBJECT` / `PAUSED` / `LOCATION_FILTER` のみである。
 
@@ -621,9 +624,9 @@ Session の終了時は、送信待ち (ストリーム作成 / write の await)
 送信の実際の流れは以下のとおり。
 
 1. `trackAlias` ごとの現在ストリームを `publisherStreams` から探す
-2. 最初の Object または `groupId` 変更時は前のストリームを `FIN` で閉じる
+2. 最初の Object または `groupId` 変更時は前のストリームを §11.3.2 の判定で閉じる (省略があれば `RESET`)
 3. 新しい単方向ストリームを開く
-4. `SubgroupHeaderType.FIRST_OBJ_EXT` で Subgroup Header を書く
+4. Subgroup ID がストリームの先頭 Object ID と等しければ `FIRST_OBJ_EXT`、異なれば `EXPLICIT_EXT` で Subgroup Header を書く
 5. `objectIdDelta` を計算する
 6. Object fields と payload を書く
 7. `previousObjectId` を更新する
@@ -631,14 +634,20 @@ Session の終了時は、送信待ち (ストリーム作成 / write の await)
 
 #### 現在の送信モデル
 
-- `1 Group = 1 Subgroup = 1 Stream`
+- 1 Group に 1 つ以上の Subgroup を割り当てる。通常は 1 つの Subgroup だが、見送りで Subgroup を確定しなかった Object が新しい Subgroup を始める場合や、RESET の後に同じ Group を再訪する場合は複数になる
+- 同じ (Group, Object) を複数の購読へ送るときは、Track が Group ごとに確定した Subgroup ID と Publisher Priority を共有する
+- Group は FIN で Track 全体が完了する。完了した Group への Subgroup ストリームの送信は、どの購読も新たに行わない (RESET の場合は再び送信できる)。Group の終了処理が始まる前に他の購読で受け付けられた送信は配信し、そのために未オープンのストリームを開く場合はある。他の購読の Group ストリームも、終了処理開始前に受け付けられた送信を配信し切ってから省略の有無に応じて `FIN` または `RESET` で閉じる
+- Group の終了処理中に受け付けた送信は、その Group が FIN か RESET に確定するまで送信キューで待つ。待機中は同じ Publisher の後続送信も待ち、配送期限は待っている間も受付時刻から進む。FIN の完了待ちは実装で 5 秒打ち切る
+- Group の終了待ちの途中で Publisher が終了した場合、待機中の送信は error 通知を出さずに終わる
 - `publisherPriority` のデフォルトは `128`
 - `Stream Count` は実際に開いたデータストリーム数を `PUBLISH_DONE` に反映する
 - `FIN` を出す契機は、Group の切り替え、`endOfSubgroup` を付けた Object の送信、`ObjectStatus.END_OF_GROUP` の送信、`closeSubgroup()`、`done()`、セッション終了時の後始末である
 
-#### `FIRST_OBJ_EXT` を固定で使う理由
+#### Subgroup Header 種別の選び方
 
-Subgroup Header の `Properties Present` ビットはストリーム全体に効く。Object ごとに `properties` の有無が変わり得るため、実装では常に `FIRST_OBJ_EXT` を使い、`properties` がない Object には `Properties Length = 0` を書く。
+`FIRST_OBJ_EXT` は Subgroup ID をストリームの先頭 Object ID から導く形式であり、Group の途中から参加する購読や `RESET` 後の再訪など、Subgroup ID がストリームの先頭 Object ID と異なる場合は使えない。その場合は Subgroup ID を明示する `EXPLICIT_EXT` を使う。`FIRST_OBJECT` ビットは、そのストリームの先頭 Object が Subgroup で最初に発行された Object と等しいときだけ立てる。
+
+Subgroup Header の `Properties Present` ビットはストリーム全体に効く。Object ごとに `properties` の有無が変わり得るため、実装では `*_EXT` 形式を使い、`properties` がない Object には `Properties Length = 0` を書く。
 
 ### `sendDatagram()` の内部実装
 
@@ -657,6 +666,12 @@ Subgroup Header の `Properties Present` ビットはストリーム全体に効
 1. 現在の Subgroup stream を閉じる
 2. リクエスト双方向ストリーム上で `PUBLISH_DONE` を送る
 3. `Publisher` を `closed` にする
+
+`done(TRACK_ENDED)` が Subgroup stream を `FIN` で閉じた場合、その Group は Track 全体で完了する。返値の Promise は `FIN` と `PUBLISH_DONE` の完了で resolve するため、同じ Track の他の購読と競合する場合は完了を await する。Group の終了処理が始まる前に受け付けられた他の購読の送信は、後から `FIN` が完了しても配信される。
+
+`REQUEST_UPDATE` 拒否による購読終了 (`UPDATE_FAILED`) は購読単位の早期終了である。開いている Subgroup stream は `RESET` で閉じ、Track 全体の Group 完了としては扱わない。
+
+`done(EXPIRED_AUTH_TOKEN)` も購読単位の早期終了である。開いている Subgroup stream は `RESET` で閉じ、Track 全体の Group 完了としては扱わない。同じ Track の他の購読は同じ Group へ送信し続けられる。
 
 Safari 系の `WebTransport` では `writer.close()` が resolve しない場合があるため、現在の実装は `5 秒` の timeout をかけて FIN 完了待ちを打ち切る。
 
@@ -895,8 +910,9 @@ Datagram 受信時は `decodeObjectDatagram()` で decode し、`trackAlias` か
 
 - `moqt-js` はクライアント専用実装であり、サーバー側の振る舞いは持たない
 - 実装の中心は `SessionImpl` で、公開ハンドルは状態と callback の薄いラッパーである
-- 現在の送信モデルは `1 Group = 1 Subgroup = 1 Stream` を前提にしている
-- `Closed Subgroup Tracking` は `closedSubgroups` Set で実装されており、`STOP_SENDING` 等で閉じた Subgroup への送信は `ClosedSubgroupError` で拒否される (送信時・write 失敗時・done 時・セッション close 時に登録・クリアされる)
+- 現在の送信モデルは、1 Group に 1 つ以上の Subgroup を割り当て、同じ (Group, Object) を複数の購読へ送るときは Group ごとの確定値を共有する
+- Group の FIN は Track 全体で共有し、FIN 済みの Group は再訪しない。Group の終了処理が始まる前に他の購読で受け付けられた送信を配信するために未オープンのストリームが開くことはある。RESET の場合だけ同じ Group に新しい Subgroup を開ける。FIN 完了時には、他の購読が開いている Group ストリームも省略履歴に従って閉じる
+- `Closed Subgroup Tracking` は、購読ごとの `closedSubgroups` (Group ID を 64 個ずつビット集合で保持する Map) と Track 共通の FIN 済み Group で管理し、`STOP_SENDING` 等で閉じた Subgroup や Group への Subgroup ストリーム送信は `ClosedSubgroupError` で拒否される (送信時・write 失敗時・done 時・セッション close 時に登録・クリアされる)。Datagram はこの追跡の対象外である
 - `close()` は主にローカル状態と pending Promise の cleanup を担当し、protocol error 時の `transport.close()` は `closeWithError()` 側で行う
 
 低レベル API はあくまで「MOQT のワイヤ表現をほぼそのまま扱う層」であり、LOC / MSF / WebCodecs を組み合わせるかどうかは利用側の責務になる。

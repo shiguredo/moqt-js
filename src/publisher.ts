@@ -26,7 +26,12 @@ import {
   type Property,
 } from "./properties";
 import { MAX_VARINT } from "./varint";
-import { validateObjectStatus } from "./dataStream/moqtObject";
+import {
+  validateGroupAndObjectIdRange,
+  validateObjectStatus,
+  validatePublisherPriority,
+} from "./dataStream/moqtObject";
+import { ClosedGroupIds } from "./session/closedSubgroups";
 
 /**
  * publisher 層が error コールバックで通知した error の印
@@ -98,13 +103,13 @@ export interface SendObjectParams {
    *
    * draft-ietf-moq-transport-23 §5.1.1:
    * "A single subgroup or datagram has a single publisher priority."
-   * Subgroup では、この値は新しい Subgroup (moqt-js の実装では新しい Group) を
-   * 開く最初の sendObject で Subgroup Header に固定される。その値は Track 全体で
+   * Subgroup では、この値は新しい Subgroup を開く最初の sendObject で Subgroup
+   * Header に固定される。その値は Track 全体で
    * 共有され、同じ Track の他の PUBLISH subscription へ fan-out されるときも
    * 同じ Priority を使う (§7.1 / §12.1 の Malformed Track 条件)。同一 Subgroup の
    * 2 件目以降で指定した値は wire に載らず無視される。Object ごとに優先度を
-   * 変える場合は sendDatagram を使うか、Group を切り替えて新しい Subgroup を
-   * 開くこと。Range Filter の PRIORITY_FILTER も wire と同じく、2 件目以降は
+   * 変える場合は sendDatagram を使うか、新しい Subgroup を開くこと。
+   * Range Filter の PRIORITY_FILTER も wire と同じく、2 件目以降は
    * Subgroup を開いた最初の値で評価する。
    */
   priority?: number;
@@ -152,8 +157,14 @@ export interface SendObjectParams {
    * 切り替わった場合は「渡し切っていない」ため、同じ Group へ再び送信できる (§11.3.2)。
    *
    * 送信が見送られた場合 (paused 中、または購読の Location Filter / Range Filter の
-   * 範囲外) は閉じない。その Group の Subgroup が既に開いていれば省略として記録され、
-   * 後の Group 切り替えで RESET になる (§11.3.2)。
+   * 範囲外) は閉じない。見送りは送信先の Subgroup ごとに記録され、その Subgroup を
+   * 閉じるときに RESET の判定へ使う (§11.3.2)。見送りだけでは Subgroup を確定せず、
+   * 全購読が先頭の候補を見送った場合は、次の Object から新しい Subgroup を開く。
+   *
+   * FIN で完了した Group は Track 全体で完了する。同じ Track の他の PUBLISH
+   * subscription も、その Group の Subgroup を継続したり新しい Subgroup を
+   * 開いたりできない。Group の終了処理が始まる前に受け付けられた他の購読の送信は、
+   * 後から FIN が完了しても配信する。
    *
    * `sendDatagram()` の `endOfGroup` とは別のものである。あちらは Datagram の wire で
    * Group の最後を示すビット (§11.2.1)、こちらは Subgroup の終端を FIN で示す
@@ -221,27 +232,68 @@ export interface SendDatagramParams {
  * Subgroup ID・Publisher Priority・Delivery Mode が subscription 間で食い違うと、
  * 受信側はその Track を Malformed として扱う。
  * Subgroup ID と Publisher Priority は Subgroup Header で固定される (§11.3.1)。
- * そのため、Track で最初に Subgroup を開いた subscription の値を 1 つだけ保持し、
+ * そのため、Track の各 Group で最初に受け付けた Subgroup の値を保持し、
  * 同じ Track の全 subscription が参照する。値が確定するのは、いずれかの
- * subscription がその Group の Object を実際に送信した時点である
- * (全 subscription のフィルタで見送られた Object は Subgroup を開かない)。
+ * subscription がその Group の Object の送信を受け付けた時点である
+ * (全 subscription のフィルタで見送られた Object は Subgroup を確定しない)。
+ * キュー内で見送られた場合も、受け付け時に確定した値をその Object の送信先とする。
+ * Group ごとの値はストリームが閉じられるまで保持し、別 Group の受付で上書きしない。
+ * ストリームが閉じられた Group の値は、その Subgroup を使う購読がいなくなった時点で
+ * 破棄する。同じ Group に新しい Subgroup を割り当てられるようにするためである。
  *
  * セッションの公開済み Track registry (PublishedTrackState) が 1 つ持ち、
  * その Track に属する PublisherImpl は同じオブジェクトを参照する。
  * registry を使わない低レベルな PublisherImpl は null のまま、自分だけの
- * 状態 (currentSubgroupGroupId 等) で従来どおり動く。
+ * 状態 (currentSubgroupGroupId と openSubgroup) で従来どおり動く。
  */
 export interface SharedSubgroupState {
-  /** 最後に Subgroup を開いた Group ID (まだ 1 件も送っていない場合は null) */
+  /** 最後に受け付けた Subgroup の Group ID (まだ 1 件も受け付けていない場合は null) */
   groupId: bigint | null;
   /** その Group の Subgroup ID (まだ 1 件も送っていない場合は null) */
   subgroupId: bigint | null;
   /** その Subgroup の Publisher Priority (まだ 1 件も送っていない場合は null) */
   publisherPriority: number | null;
-  /** その Subgroup で最初に送った Object ID (まだ 1 件も送っていない場合は null) */
+  /** その Subgroup で最初に発行した Object ID (まだ 1 件も送っていない場合は null) */
   firstObjectId: bigint | null;
   /** §10.1 / §10.2: Track の最初の Object が指定した、その Subgroup の上書き値。 */
   deliveryTimeouts?: DeliveryTimeoutProperties | undefined;
+  /**
+   * Group ID -> その Group で確定した Subgroup の値
+   *
+   * 別 Group の受付で最新の 1 件が上書きされても、受付済みでストリームを開いていない
+   * Group や、別購読がストリームを開いている Group の値を保持する。
+   */
+  subgroups?: Map<bigint, SharedSubgroupValue>;
+  /**
+   * FIN で完了した Group ID。同じ Track の全購読で再訪しない。
+   *
+   * 1 Group = 1 Object の Track では Group が増え続けるため、64 Group ごとの
+   * ビット集合に格納して Set より領域を抑える。Track の終了時に参照ごと破棄する。
+   */
+  closedGroups?: ClosedGroupIds;
+  /** 完了処理中の Group ID -> 処理中のストリーム数。完了するまで送信を拒否する。 */
+  closingGroups?: Map<bigint, number>;
+  /** Group の完了処理待ち。完了処理が終わった時点で待機者を解放する。 */
+  closingGroupWaiters?: Map<bigint, Set<() => void>>;
+}
+
+/** 1 つの Group で確定した Subgroup の値 */
+export interface SharedSubgroupValue {
+  subgroupId: bigint;
+  publisherPriority: number;
+  firstObjectId: bigint;
+  deliveryTimeouts?: DeliveryTimeoutProperties | undefined;
+}
+
+/**
+ * Internal: PublisherImpl が属する公開済み Track の購読一覧
+ *
+ * 同じ Full Track Name の Track が終了して再 publish されても、終了処理中の
+ * PublisherImpl が新しい Track の状態を参照しないよう、キーではなく Track state
+ * そのものを保持するための最小のビューである。
+ */
+export interface PublishedTrackMembership {
+  readonly subscriptions: ReadonlySet<PublisherImpl>;
 }
 
 /** §3.1.4: 同じ Track の購読で共有する、公開済み Object の最大位置。 */
@@ -265,8 +317,24 @@ export interface ResolvedSubgroup {
   subgroupId: bigint;
   publisherPriority: number;
   firstObject: boolean;
+  /** この Subgroup で最初に発行した Object ID (FIRST_OBJECT の判定基準) */
+  firstObjectId: bigint;
   deliveryTimeouts?: DeliveryTimeoutProperties | undefined;
 }
+
+/**
+ * §11.3.2: 購読内で送信しなかった Object の履歴
+ *
+ * Group ID → Subgroup ID → Object ID の順に保持する。同じ Group でも Subgroup が
+ * 異なれば別のストリームであり、別の Subgroup の見送りを理由にそのストリームを
+ * RESET してはならない。見送りだけでは Subgroup を確定しないため、未確定の
+ * 見送りは送信先の候補 Subgroup に記録し、別の Object から始まる Subgroup とは
+ * 一致させない。
+ */
+type OmittedSubgroupObjects = Map<bigint, Map<bigint, Set<bigint>>>;
+
+/** 購読が保持する見送り履歴の読み取りビュー (Group ID → Subgroup ID → Object ID) */
+export type SubgroupOmissions = ReadonlyMap<bigint, ReadonlyMap<bigint, ReadonlySet<bigint>>>;
 
 /**
  * Internal: 送信経路の内部で Subgroup の確定値を載せる SendObjectParams
@@ -284,6 +352,14 @@ export type SendObjectParamsInternal = SendObjectParams & {
    * 従来どおりその Object を先頭にした Subgroup を開く。
    */
   resolvedSubgroup?: ResolvedSubgroup;
+  /**
+   * Internal: 受付時点で Track 共通の Group が閉じていなかったか
+   *
+   * Group の終了処理が始まる前に受け付けた配信を、キュー実行時の Group 完了で
+   * 落とさないために使う。省略時は受付時の判定がない低レベル経路として、実行時に
+   * Group の完了を確認する。
+   */
+  acceptedBeforeSharedGroupClose?: boolean;
   /** 型付き Timeout を合成済みの Object Properties。フィルタ判定と送信で共有する。 */
   preparedProperties?: Uint8Array;
   /** 送信キューへ入れる時点で検証した購読フィルタの世代。 */
@@ -383,6 +459,12 @@ export interface Publisher {
    * 購読の Range Filters (§3.3.2) を通過しない Object も同じ扱いになる
    * (§3.3.3 の「The publisher MUST forward only objects that pass all filters」)。
    *
+   * Group の終了処理中に受け付けた送信は、その Group が FIN か RESET に確定するまで
+   * 送信キューで待つ。待機中は同じ Publisher の後続送信も待ち、FIN の完了待ちは
+   * 実装のタイムアウトで打ち切る。待機中も配送期限は受付時刻から進むため、期限を
+   * 超えた Object は送信されない。待機中に Publisher が終了した場合は、error 通知を
+   * 出さずに終了する。
+   *
    * sendObject() で最初に送った Object の Delivery Mode は Subgroup になる
    * (draft-ietf-moq-transport-23 §2.1.1: Original Publisher が最初の送信方法で
    * 決める)。送信していない Object の Delivery Mode は確立しない。
@@ -442,6 +524,12 @@ export interface Publisher {
    * 切り替わる (これは通知しない。§11.3.2 の MUST を満たす側へ倒すだけである)。
    * 返値の Promise は reject せず、内部コールバックの失敗は error 通知になる。
    * 閉じた後に同じ Group へ `sendObject()` すると error 通知になる。
+   *
+   * FIN で完了した Group は Track 全体で完了する。同じ Track の他の購読も、その
+   * Group の Subgroup を継続したり新しい Subgroup を開いたりできない。閉じる処理は
+   * 送信キューに載せてから始まるため、他の購読からの送信と競合する場合は返値の
+   * Promise を await して閉じる処理の開始を待つこと。開始より前に他の購読で
+   * 受け付けられた送信は、FIN 後も配信される。
    */
   closeSubgroup(): Promise<void>;
   /**
@@ -481,6 +569,15 @@ export interface Publisher {
    * 並行して呼ばれた場合も PUBLISH_DONE は 1 回だけ送信され、
    * 2 回目の呼び出しは 1 回目の完了まで待つ。
    * セッションが閉じられた後は PUBLISH_DONE を送信せず即 resolve する。
+   *
+   * 開いている Subgroup を FIN で閉じる場合、その Group は Track 全体で完了する。
+   * 同じ Track の他の購読も、FIN の完了後はその Group の Subgroup を継続できない。
+   * 返値の Promise は FIN と PUBLISH_DONE の完了で resolve するため、他の購読と
+   * 競合する場合は完了を await すること。Group の終了処理が始まる前に受け付けられた
+   * 他の購読の送信は、後から FIN が完了しても配信される。
+   * これは TRACK_ENDED を指定した場合の挙動である。EXPIRED_AUTH_TOKEN は購読単位の
+   * 早期終了であり、開いている Subgroup を RESET で閉じる。Track 全体の Group 完了と
+   * して扱わず、同じ Track の他の購読は同じ Group へ送信し続けられる。
    */
   done(status?: PublishDoneStatusCode): Promise<void>;
 }
@@ -536,13 +633,14 @@ export class PublisherImpl implements Publisher {
   // 未登録の Publisher (テストが直接組み立てたもの等) は null のままにする。
   private publishedTrackKey: FullTrackNameKey | null = null;
   private publishedTrackOrigin: "app" | "subscribe-tracks" | null = null;
+  private publishedTrackMembership: PublishedTrackMembership | null = null;
 
   // draft-ietf-moq-transport-23 Section 9.9 (PUBLISH_DONE):
   // PUBLISH_DONE の Stream Count 用カウンター
   private dataStreamCount = 0n;
 
-  // §11.3.2: 購読内で未送信のまま残った Object を Group ごとに保持する。
-  private omittedSubgroupObjects: Map<bigint, Set<bigint>> | undefined;
+  // §11.3.2: 購読内で未送信のまま残った Object を Group / Subgroup ごとに保持する。
+  private omittedSubgroupObjects: OmittedSubgroupObjects | undefined;
 
   // draft-ietf-moq-transport-23 §11.1.1:
   // END_OF_TRACK 送信済みか。sendObject / sendDatagram で共有し、
@@ -589,16 +687,34 @@ export class PublisherImpl implements Publisher {
   private sendFilterRevision = 0;
 
   // draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header):
-  // 送信中の Subgroup の識別値。Subgroup ID と Publisher Priority は Subgroup Header
-  // で固定され、Range Filter の SUBGROUP_FILTER / PRIORITY_FILTER を 2 件目以降の
-  // Object でも wire と同じ値で評価するために保持する。
+  // 送信を受け付けた Subgroup の識別値。Subgroup ID と Publisher Priority は
+  // Subgroup Header で固定され、Range Filter の SUBGROUP_FILTER / PRIORITY_FILTER を
+  // 2 件目以降の Object でも wire と同じ値で評価するために保持する。
   // 同じ Track の他の subscription へ fan-out されるときは、Track 共通の値
-  // (sharedSubgroupState) を使うため、この値は「この subscription が開いている
-  // ストリームの値」を表す。Subgroup を開いていない間は null。
+  // (sharedSubgroupState) を使うため、この値は「この subscription が現在使う
+  // Subgroup の値」を表す。キュー内の別 Group 送信の受付で先行することがあるため、
+  // 実際に開いているストリームの値は openSubgroup に別に保持する。
+  // Subgroup をまだ受け付けていない間は null。
   private currentSubgroupGroupId: bigint | null = null;
   private currentSubgroupId: bigint | null = null;
   private currentSubgroupPublisherPriority: number | null = null;
   private currentSubgroupDeliveryTimeouts: DeliveryTimeoutProperties | undefined;
+  // §2.2 / §11.3.1: この購読が現在の Subgroup で受け付けた先頭 Object。
+  // 同じ先頭 Object を再送して新しいストリームの先頭にする場合、RESET 後でも
+  // FIRST_OBJECT を立てられるように保持する。
+  private currentSubgroupFirstObjectId: bigint | null = null;
+
+  // この subscription が実際に開いている Subgroup ストリームの値。
+  // 受付時に別 Group の送信が先行して currentSubgroup* が進んでも、開いている
+  // ストリームの Group へ送る Object と見送りは、この値へ合わせる。
+  // ストリームを開くときに記録し、detach で消す。
+  private openSubgroup: ResolvedSubgroup | null = null;
+
+  // 送信キューへ入れたが、まだ実行が終わっていない送信の Group / Subgroup ごとの件数。
+  // 確定値の解放時に、受け付け済みの送信がある Group の値を消さないために使う。
+  private pendingSendSubgroups: Map<bigint, Map<bigint, number>> | undefined;
+  // closed への遷移を待つ処理 (セッション内部)。待機中の送信を速やかに終わらせる。
+  private closedWaiters: Set<() => void> | undefined;
 
   // draft-ietf-moq-transport-23 §7.1 / §12.1:
   // 同じ Track の同じ (Group, Object) を複数の subscription へ送るとき、
@@ -653,9 +769,16 @@ export class PublisherImpl implements Publisher {
    * 持たないため、購読ごとの Range Filter 評価はセッション側が行う。
    */
   onSendDatagramFanOut?: (params: SendDatagramParams, providedAtMs: number) => void;
-  /** 終了通知を受けた時刻を使って Subgroup の配送期限を開始し、データストリームを閉じる。 */
-  onDrainSubgroupStreams?: (publishedAtMs: number) => Promise<void>;
+  /**
+   * 終了通知を受けた時刻を使って Subgroup の配送期限を開始し、データストリームを閉じる。
+   *
+   * status は PUBLISH_DONE の理由。購読単位の早期終了 (UPDATE_FAILED) では
+   * Track 全体の Group 完了にせず RESET で閉じるために使う。
+   */
+  onDrainSubgroupStreams?: (publishedAtMs: number, status: PublishDoneStatusCode) => Promise<void>;
   onDoneInternal?: (status: PublishDoneStatusCode) => Promise<void>;
+  /** Internal: closed へ遷移した後に呼ぶ (セッション内部) */
+  onClosed?: (() => void) | undefined;
   /**
    * 開いている Subgroup を閉じる (セッション内部コールバック)
    *
@@ -732,9 +855,14 @@ export class PublisherImpl implements Publisher {
    * アプリの Session.publish 由来か、受信 SUBSCRIBE_TRACKS への結果 PUBLISH 由来かを
    * 表し、終了時の後始末 (最後のアプリ Publisher かの判定) に使う。
    */
-  setPublishedTrackContext(key: FullTrackNameKey, origin: "app" | "subscribe-tracks"): void {
+  setPublishedTrackContext(
+    key: FullTrackNameKey,
+    origin: "app" | "subscribe-tracks",
+    track: PublishedTrackMembership,
+  ): void {
     this.publishedTrackKey = key;
     this.publishedTrackOrigin = origin;
+    this.publishedTrackMembership = track;
   }
 
   /**
@@ -765,6 +893,16 @@ export class PublisherImpl implements Publisher {
    */
   getPublishedTrackKey(): FullTrackNameKey | null {
     return this.publishedTrackKey;
+  }
+
+  /**
+   * Internal: この Publisher が属する Track の購読一覧を返す (セッションからのみ呼ぶ)
+   *
+   * 終了処理中に同じ Full Track Name が再 publish されても、新しい Track ではなく
+   * この Publisher が登録時に属していた Track の購読を返す。
+   */
+  getPublishedTrackSubscriptions(): ReadonlySet<PublisherImpl> | null {
+    return this.publishedTrackMembership?.subscriptions ?? null;
   }
 
   /**
@@ -938,11 +1076,13 @@ export class PublisherImpl implements Publisher {
    *
    * draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header):
    * Subgroup ID と Publisher Priority は Subgroup Header で固定される。
-   * そのため 2 件目以降の Object の評価値は、この subscription が開いている
-   * Subgroup の値になる。途中から購読を始めた subscription の値は、Track 共通の
-   * Subgroup ID に追従する (EXPLICIT_EXT で明示した値)。
+   * そのため 2 件目以降の Object の評価値は、そのストリームを開いた Subgroup の
+   * 値になる。このメソッドは、この subscription が最後に受け付けた Subgroup の
+   * 値を返す。開いているストリームの評価値は呼び出し側がストリームの値を優先する。
+   * 途中から購読を始めた subscription の値は、Track 共通の Subgroup ID に
+   * 追従する (EXPLICIT_EXT で明示した値)。
    * §11.3.2 の RESET 判定で「次に送る Object」の評価に使う。
-   * まだ Subgroup を開いていない場合は undefined。
+   * まだ Subgroup を受け付けていない場合は undefined。
    */
   getCurrentSubgroupRangeFilterValues():
     | { groupId: bigint; subgroupId: bigint; publisherPriority: number }
@@ -1072,10 +1212,10 @@ export class PublisherImpl implements Publisher {
    *
    * draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header):
    * Subgroup ID と Publisher Priority は、Subgroup を開くときに Header へ固定する。
-   * 同じ Group の続きはこの subscription が開いている Subgroup の値を使い、
-   * まだその Group で送っていなければ Track 共通の値を使う。Track でもまだ
-   * その Group の Subgroup を開いていなければ、この Object を先頭にして
-   * Subgroup ID = Object ID、Publisher Priority = 指定値または 128 で開く。
+   * Track でその Group の Subgroup が確定していれば、購読を問わずその値を使う。
+   * 確定していなければ、この subscription が受け付けた最新の Subgroup、Track 共通の
+   * 最新値の順に参照し、どれもなければこの Object を先頭にして Subgroup ID = Object ID、
+   * Publisher Priority = 指定値または 128 で開く。
    *
    * draft-ietf-moq-transport-23 §2.2 (Subgroups) / §11.3.1:
    * FIRST_OBJECT ビットは「その Subgroup のストリームの先頭 Object が、その
@@ -1095,19 +1235,42 @@ export class PublisherImpl implements Publisher {
     const groupId = BigInt(params.groupId);
     const objectId = BigInt(params.objectId);
 
-    // この subscription が既に同じ Group の Subgroup を開いている場合は、
+    const shared = this.sharedSubgroupState;
+    const confirmed = shared?.subgroups?.get(groupId);
+    if (confirmed !== undefined) {
+      return {
+        groupId,
+        objectId,
+        subgroupId: confirmed.subgroupId,
+        publisherPriority: confirmed.publisherPriority,
+        // このストリームの先頭 Object が Subgroup で最初に publish された Object と
+        // 同じときだけ FIRST_OBJECT ビットを立てられる (§2.2)。
+        firstObject: confirmed.firstObjectId === objectId,
+        firstObjectId: confirmed.firstObjectId,
+        deliveryTimeouts: confirmed.deliveryTimeouts,
+      };
+    }
+
+    // この subscription がその Group のストリームを開いている場合は、
+    // その Header で固定済みの値を変えられない。
+    const open = this.resolveOpenSubgroup(groupId, objectId);
+    if (open !== null) return open;
+
+    // この subscription が同じ Group の Subgroup を最後に受け付けている場合は、
     // そのストリームの Header で固定済みの値を変えられない。
     if (
       this.currentSubgroupGroupId === groupId &&
       this.currentSubgroupId !== null &&
       this.currentSubgroupPublisherPriority !== null
     ) {
+      const firstObjectId = this.currentSubgroupFirstObjectId ?? objectId;
       return {
         groupId,
         objectId,
         subgroupId: this.currentSubgroupId,
         publisherPriority: this.currentSubgroupPublisherPriority,
-        firstObject: false,
+        firstObject: firstObjectId === objectId,
+        firstObjectId,
         deliveryTimeouts: this.currentSubgroupDeliveryTimeouts,
       };
     }
@@ -1116,7 +1279,6 @@ export class PublisherImpl implements Publisher {
     // §11.3.1 の SUBGROUP_ID_MODE 0b01 (Subgroup ID = 先頭 Object ID) は
     // 「そのストリームの先頭 Object」の ID になるため、先頭 Object が Subgroup を
     // 開いた Object と違う場合は使えない。その場合は 0b10 (明示) で送る。
-    const shared = this.sharedSubgroupState;
     if (
       shared !== null &&
       shared.groupId === groupId &&
@@ -1132,6 +1294,7 @@ export class PublisherImpl implements Publisher {
         // このストリームの先頭 Object が Subgroup で最初に publish された Object と
         // 同じときだけ FIRST_OBJECT ビットを立てられる (§2.2)。
         firstObject: shared.firstObjectId === objectId,
+        firstObjectId: shared.firstObjectId,
         deliveryTimeouts: shared.deliveryTimeouts,
       };
     }
@@ -1148,6 +1311,7 @@ export class PublisherImpl implements Publisher {
       subgroupId: objectId,
       publisherPriority,
       firstObject: true,
+      firstObjectId: objectId,
     };
   }
 
@@ -1224,25 +1388,195 @@ export class PublisherImpl implements Publisher {
    *
    * この subscription の状態 (currentSubgroup*) には、実際に送る Subgroup の値を
    * そのまま記録する (Range Filter の評価と §11.3.2 の RESET 判定が使う)。
-   * Track 共通の状態 (sharedSubgroupState) は、まだその Group の Subgroup を
-   * 開いていなければ、この Object を先頭として記録する。既に同じ Group の値が
-   * ある場合は、同じ Subgroup に参加するだけなので変えない。
+   * Track 共通の状態 (sharedSubgroupState) には、最新の Group の値と Group ごとの
+   * 確定値を記録する。
    *
-   * フィルタで見送った Object は Subgroup を開かないため呼ばない。
+   * フィルタで見送った Object はサブスクリプション間で確定させないため呼ばない。
    */
   private recordCurrentSubgroup(subgroup: ResolvedSubgroup): void {
     this.currentSubgroupGroupId = subgroup.groupId;
     this.currentSubgroupId = subgroup.subgroupId;
     this.currentSubgroupPublisherPriority = subgroup.publisherPriority;
     this.currentSubgroupDeliveryTimeouts = subgroup.deliveryTimeouts;
+    this.currentSubgroupFirstObjectId = subgroup.firstObjectId;
+    this.recordSharedSubgroup(subgroup);
+  }
 
+  /**
+   * Track 共通の Subgroup の値を最新値と Group ごとの確定値の両方へ記録する
+   *
+   * 最新値は従来の参照用に残し、Group ごとの確定値は別 Group の受付で上書きされても
+   * 購読間の Subgroup ID を一致させるために使う。
+   */
+  private recordSharedSubgroup(subgroup: ResolvedSubgroup): void {
     const shared = this.sharedSubgroupState;
-    if (shared !== null && shared.groupId !== subgroup.groupId) {
-      shared.groupId = subgroup.groupId;
-      shared.subgroupId = subgroup.subgroupId;
-      shared.publisherPriority = subgroup.publisherPriority;
-      shared.firstObjectId = subgroup.objectId;
-      shared.deliveryTimeouts = subgroup.deliveryTimeouts;
+    if (shared === null) return;
+    const value: SharedSubgroupValue = {
+      subgroupId: subgroup.subgroupId,
+      publisherPriority: subgroup.publisherPriority,
+      firstObjectId: subgroup.firstObjectId,
+      deliveryTimeouts: subgroup.deliveryTimeouts,
+    };
+    shared.groupId = subgroup.groupId;
+    shared.subgroupId = subgroup.subgroupId;
+    shared.publisherPriority = subgroup.publisherPriority;
+    shared.firstObjectId = subgroup.firstObjectId;
+    shared.deliveryTimeouts = subgroup.deliveryTimeouts;
+    shared.subgroups ??= new Map();
+    shared.subgroups.set(subgroup.groupId, value);
+  }
+
+  /**
+   * Internal: Group の Subgroup ストリームが閉じ始めたことを記録する
+   *
+   * FIN か RESET かが確定するまで、同じ Track の他購読も含めてこの Group への新しい
+   * 送信を受け付けない。RESET で終わった場合は呼び出し側が endSharedGroupClose で
+   * 解除するため、同じ Group に新しい Subgroup を開けるようになる。
+   */
+  beginSharedGroupClose(groupId: bigint): void {
+    const shared = this.sharedSubgroupState;
+    if (shared === null) return;
+    shared.closingGroups ??= new Map();
+    shared.closingGroups.set(groupId, (shared.closingGroups.get(groupId) ?? 0) + 1);
+  }
+
+  /** Internal: 閉じ始めた Group の処理結果を記録する (completed は FIN の場合だけ true)。 */
+  endSharedGroupClose(groupId: bigint, completed: boolean): void {
+    const shared = this.sharedSubgroupState;
+    if (shared === null) return;
+    const closing = shared.closingGroups;
+    let remaining = 0;
+    if (closing !== undefined) {
+      remaining = (closing.get(groupId) ?? 0) - 1;
+      if (remaining > 0) closing.set(groupId, remaining);
+      else closing.delete(groupId);
+    }
+    if (completed) {
+      shared.closedGroups ??= new ClosedGroupIds();
+      shared.closedGroups.add(groupId);
+    }
+    if (completed || remaining === 0) {
+      const waiters = shared.closingGroupWaiters?.get(groupId);
+      if (waiters !== undefined) {
+        for (const resolve of waiters) resolve();
+        shared.closingGroupWaiters?.delete(groupId);
+      }
+    }
+  }
+
+  /** Internal: Group が FIN 済み、または終了処理中かどうかを返す。 */
+  isSharedGroupClosed(groupId: bigint): boolean {
+    const shared = this.sharedSubgroupState;
+    if (shared === null) return false;
+    return (
+      shared.closedGroups?.has(groupId) === true || (shared.closingGroups?.get(groupId) ?? 0) > 0
+    );
+  }
+
+  /** Internal: Group の FIN が完了しているかどうかを返す。 */
+  isSharedGroupFinClosed(groupId: bigint): boolean {
+    return this.sharedSubgroupState?.closedGroups?.has(groupId) === true;
+  }
+
+  /** Internal: Group の終了処理が進行中かどうかを返す。 */
+  isSharedGroupClosing(groupId: bigint): boolean {
+    return (this.sharedSubgroupState?.closingGroups?.get(groupId) ?? 0) > 0;
+  }
+
+  /** Internal: Group の終了処理が終わるまで待つ。FIN 済みなら待たずに戻る。 */
+  waitForSharedGroupClose(groupId: bigint): Promise<void> {
+    const shared = this.sharedSubgroupState;
+    if (
+      shared === null ||
+      shared.closedGroups?.has(groupId) === true ||
+      (shared.closingGroups?.get(groupId) ?? 0) === 0
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      shared.closingGroupWaiters ??= new Map();
+      let waiters = shared.closingGroupWaiters.get(groupId);
+      if (waiters === undefined) {
+        waiters = new Set();
+        shared.closingGroupWaiters.set(groupId, waiters);
+      }
+      waiters.add(resolve);
+    });
+  }
+
+  /**
+   * Internal: 指定した Subgroup が現在値なら、そのストリームが閉じた時点で破棄する
+   *
+   * 閉じた Subgroup を現在値として残すと、別購読が閉じたときにまだ使われていると
+   * 誤認したり、Group 再訪で新しい Subgroup を割り当てられなくなる。
+   */
+  clearCurrentSubgroup(groupId: bigint, subgroupId: bigint): void {
+    if (this.currentSubgroupGroupId !== groupId || this.currentSubgroupId !== subgroupId) {
+      return;
+    }
+    this.clearCurrentSubgroupValues();
+  }
+
+  /** Internal: 指定した Group のストリームが閉じたので、その Group の現在値を消す。 */
+  clearCurrentSubgroupForGroup(groupId: bigint): void {
+    if (this.currentSubgroupGroupId !== groupId) return;
+    this.clearCurrentSubgroupValues();
+  }
+
+  private clearCurrentSubgroupValues(): void {
+    this.currentSubgroupGroupId = null;
+    this.currentSubgroupId = null;
+    this.currentSubgroupPublisherPriority = null;
+    this.currentSubgroupDeliveryTimeouts = undefined;
+    this.currentSubgroupFirstObjectId = null;
+  }
+
+  /** Internal: 指定した Group / Subgroup がこの購読の現在値かどうかを返す。 */
+  usesCurrentSubgroup(groupId: bigint, subgroupId: bigint): boolean {
+    return this.currentSubgroupGroupId === groupId && this.currentSubgroupId === subgroupId;
+  }
+
+  /**
+   * Internal: 閉じたストリームの Group の確定値を、他の購読が使っていなければ破棄する
+   *
+   * 次に同じ Group へ送るとき、残っている購読の現在値から再確定できる。購読が
+   * いなくなった Group の値を残すと、新しい Subgroup を割り当てられなくなる。
+   */
+  releaseConfirmedSubgroup(groupId: bigint, subgroupId: bigint): void {
+    const shared = this.sharedSubgroupState;
+    if (shared === null) return;
+    const confirmed = shared.subgroups?.get(groupId);
+    if (confirmed !== undefined && confirmed.subgroupId === subgroupId) {
+      shared.subgroups?.delete(groupId);
+    }
+    if (shared.groupId === groupId && shared.subgroupId === subgroupId) {
+      shared.groupId = null;
+      shared.subgroupId = null;
+      shared.publisherPriority = null;
+      shared.firstObjectId = null;
+      shared.deliveryTimeouts = undefined;
+    }
+  }
+
+  /** Internal: 指定した Group で確定した Subgroup の値を返す。 */
+  getConfirmedSubgroup(groupId: bigint): SharedSubgroupValue | undefined {
+    return this.sharedSubgroupState?.subgroups?.get(groupId);
+  }
+
+  /**
+   * Internal: 使われなくなった Group ごとの確定値をまとめて破棄する
+   *
+   * 購読が closed になった後に、その購読が受け付けたがストリームを開かなかった
+   * Group の値を残さないために使う。使われているかの判定は呼び出し側が行う。
+   */
+  releaseUnusedConfirmedSubgroups(isUsed: (groupId: bigint, subgroupId: bigint) => boolean): void {
+    const subgroups = this.sharedSubgroupState?.subgroups;
+    if (subgroups === undefined) return;
+    // Map の反復中に現在の要素を削除しても、残りの要素は順に走査される。
+    for (const [groupId, value] of subgroups) {
+      if (!isUsed(groupId, value.subgroupId)) {
+        this.releaseConfirmedSubgroup(groupId, value.subgroupId);
+      }
     }
   }
 
@@ -1257,11 +1591,16 @@ export class PublisherImpl implements Publisher {
   /**
    * §11.3.2: ストリームを開く前の見送りも購読に記録する。
    * 購読の Start Location より前の Object は、FIN の判断に必要な配信対象から除外される。
+   *
+   * 送信先として解決した Subgroup がある場合は `subgroup` を渡す。省略した場合は、
+   * この購読が同じ Group で使っている Subgroup、Track 共通の Subgroup、Object ID の
+   * 順で候補の Subgroup ID を決める。見送りだけでは Track 共通の Subgroup を
+   * 確定しないため、別の Object から始まる Subgroup の不足には数えない。
    */
-  recordOmittedSubgroupObject({
-    groupId,
-    objectId,
-  }: Pick<SendObjectParams, "groupId" | "objectId">): void {
+  recordOmittedSubgroupObject(
+    { groupId, objectId }: Pick<SendObjectParams, "groupId" | "objectId">,
+    subgroup?: Pick<ResolvedSubgroup, "groupId" | "subgroupId">,
+  ): void {
     if (!Number.isInteger(groupId) || !Number.isInteger(objectId) || groupId < 0 || objectId < 0) {
       return;
     }
@@ -1271,29 +1610,189 @@ export class PublisherImpl implements Publisher {
     const start = this.subscriptionLocationFilter?.start;
     if (start !== undefined && compareLocations({ group, object }, start) < 0) return;
 
+    const subgroupId =
+      subgroup !== undefined && subgroup.groupId === group
+        ? subgroup.subgroupId
+        : this.resolveOmittedSubgroupId(group, object);
     const groups = this.getOmittedSubgroupObjects();
-    let objects = groups.get(group);
+    let subgroups = groups.get(group);
+    if (subgroups === undefined) {
+      subgroups = new Map();
+      groups.set(group, subgroups);
+    }
+    let objects = subgroups.get(subgroupId);
     if (objects === undefined) {
       objects = new Set();
-      groups.set(group, objects);
+      subgroups.set(subgroupId, objects);
     }
     objects.add(object);
   }
 
-  /** 再開後に同じ Object の書き込みを完了した時点で、見送りの記録を解消する。 */
-  recordWrittenSubgroupObject(groupId: bigint, objectId: bigint): void {
+  /** 同じ Subgroup の同じ Object の書き込みを完了した時点で、見送りの記録を解消する。 */
+  recordWrittenSubgroupObject(groupId: bigint, subgroupId: bigint, objectId: bigint): void {
     const groups = this.omittedSubgroupObjects;
     if (groups === undefined) return;
-    const objects = groups.get(groupId);
-    if (objects?.delete(objectId) && objects.size === 0) groups.delete(groupId);
+    const subgroups = groups.get(groupId);
+    if (subgroups === undefined) return;
+    const objects = subgroups.get(subgroupId);
+    if (objects === undefined) return;
+    if (objects.delete(objectId) && objects.size === 0) {
+      subgroups.delete(subgroupId);
+      if (subgroups.size === 0) groups.delete(groupId);
+    }
   }
 
   /** 開いているストリームは、購読の終了後も閉じるまで見送り履歴を参照する。 */
-  getSubgroupOmissions(): ReadonlyMap<bigint, ReadonlySet<bigint>> {
+  getSubgroupOmissions(): SubgroupOmissions {
     return this.getOmittedSubgroupObjects();
   }
 
-  private getOmittedSubgroupObjects(): Map<bigint, Set<bigint>> {
+  /**
+   * 送信先がまだ確定していない Object の見送りを記録する Subgroup ID を返す
+   *
+   * resolveSubgroupForObject と同じく、Group ごとに確定した Subgroup、この購読が
+   * 既に使っている Subgroup、Track 共通の最新値、Object ID の順に候補とする。
+   * Publisher Priority は見送りの記録に影響しないため検証しない。
+   */
+  private resolveOmittedSubgroupId(groupId: bigint, objectId: bigint): bigint {
+    const shared = this.sharedSubgroupState;
+    const confirmed = shared?.subgroups?.get(groupId);
+    if (confirmed !== undefined) {
+      return confirmed.subgroupId;
+    }
+    if (this.openSubgroup !== null && this.openSubgroup.groupId === groupId) {
+      return this.openSubgroup.subgroupId;
+    }
+    if (this.currentSubgroupGroupId === groupId && this.currentSubgroupId !== null) {
+      return this.currentSubgroupId;
+    }
+    if (shared !== null && shared.groupId === groupId && shared.subgroupId !== null) {
+      return shared.subgroupId;
+    }
+    return objectId;
+  }
+
+  /** 開いているストリームの Group なら、その Header の値で送信先を組み立てる。 */
+  private resolveOpenSubgroup(groupId: bigint, objectId: bigint): ResolvedSubgroup | null {
+    const open = this.openSubgroup;
+    if (open === null || open.groupId !== groupId) return null;
+    return {
+      groupId,
+      objectId,
+      subgroupId: open.subgroupId,
+      publisherPriority: open.publisherPriority,
+      firstObject: open.firstObjectId === objectId,
+      firstObjectId: open.firstObjectId,
+      deliveryTimeouts: open.deliveryTimeouts,
+    };
+  }
+
+  /** Internal: ストリームを開いた Subgroup の値を記録する。 */
+  setOpenSubgroup(subgroup: ResolvedSubgroup): void {
+    this.openSubgroup = subgroup;
+  }
+
+  /** Internal: 指定した Subgroup のストリームが閉じたので、開いている記録を消す。 */
+  clearOpenSubgroup(groupId: bigint, subgroupId: bigint): void {
+    if (this.openSubgroup?.groupId !== groupId || this.openSubgroup.subgroupId !== subgroupId) {
+      return;
+    }
+    this.openSubgroup = null;
+  }
+
+  /** Internal: 送信キューへ入れた送信の件数を増やす。 */
+  beginPendingSubgroupSend(groupId: bigint, subgroupId: bigint): void {
+    this.pendingSendSubgroups ??= new Map();
+    let subgroups = this.pendingSendSubgroups.get(groupId);
+    if (subgroups === undefined) {
+      subgroups = new Map();
+      this.pendingSendSubgroups.set(groupId, subgroups);
+    }
+    subgroups.set(subgroupId, (subgroups.get(subgroupId) ?? 0) + 1);
+  }
+
+  /** Internal: 送信キューへ入れた送信の件数を減らす。 */
+  endPendingSubgroupSend(groupId: bigint, subgroupId: bigint): void {
+    const subgroups = this.pendingSendSubgroups?.get(groupId);
+    const remaining = (subgroups?.get(subgroupId) ?? 0) - 1;
+    if (subgroups === undefined || remaining > 0) {
+      if (subgroups !== undefined) subgroups.set(subgroupId, remaining);
+      return;
+    }
+    subgroups.delete(subgroupId);
+    if (subgroups.size === 0) this.pendingSendSubgroups?.delete(groupId);
+    if (this.pendingSendSubgroups?.size === 0) this.pendingSendSubgroups = undefined;
+  }
+
+  /** Internal: 指定した Group / Subgroup に受付済みで未実行の送信があるかを返す。 */
+  hasPendingSubgroupSend(groupId: bigint, subgroupId: bigint): boolean {
+    return (this.pendingSendSubgroups?.get(groupId)?.get(subgroupId) ?? 0) > 0;
+  }
+
+  /** Internal: 指定した Group に受付済みで未実行の送信があるかを返す。 */
+  hasPendingSubgroupSendInGroup(groupId: bigint): boolean {
+    return (this.pendingSendSubgroups?.get(groupId)?.size ?? 0) > 0;
+  }
+
+  /**
+   * Internal: この購読が closed になるまで待つ。既に closed ならすぐに戻る。
+   *
+   * 待機をやめる場合は返された cancel を呼ぶ。共有 close の完了など別の理由で
+   * 待機が終わったときに、resolver が購読終了まで残らないようにするためである。
+   */
+  waitForClosed(): { promise: Promise<void>; cancel: () => void } {
+    if (this.publisherState === "closed") {
+      return { promise: Promise.resolve(), cancel: () => {} };
+    }
+    let resolve!: () => void;
+    const promise = new Promise<void>((resolvePromise) => {
+      resolve = resolvePromise;
+    });
+    this.closedWaiters ??= new Set();
+    this.closedWaiters.add(resolve);
+    return {
+      promise,
+      cancel: () => {
+        this.closedWaiters?.delete(resolve);
+        if (this.closedWaiters?.size === 0) this.closedWaiters = undefined;
+      },
+    };
+  }
+
+  /**
+   * Internal: 実行時に開いているストリームの値へ送信先を合わせ、購読の状態を更新する
+   *
+   * 受付後に別 Group の送信が確定して currentSubgroup* と共有の最新値が進んでいても、
+   * 既に開いているストリームの Header の値は変えられない。実行時に合わせた場合は、
+   * この subscription の現在値と Group ごとの確定値を実際のストリームへ戻す。
+   * 最新値が別 Group の受付結果を表す場合は維持し、同じ Group を指す場合は
+   * 実際のストリームへ合わせる。
+   */
+  adoptOpenSubgroup(subgroup: ResolvedSubgroup): void {
+    this.currentSubgroupGroupId = subgroup.groupId;
+    this.currentSubgroupId = subgroup.subgroupId;
+    this.currentSubgroupPublisherPriority = subgroup.publisherPriority;
+    this.currentSubgroupDeliveryTimeouts = subgroup.deliveryTimeouts;
+    this.currentSubgroupFirstObjectId = subgroup.firstObjectId;
+    const shared = this.sharedSubgroupState;
+    if (shared !== null) {
+      shared.subgroups ??= new Map();
+      shared.subgroups.set(subgroup.groupId, {
+        subgroupId: subgroup.subgroupId,
+        publisherPriority: subgroup.publisherPriority,
+        firstObjectId: subgroup.firstObjectId,
+        deliveryTimeouts: subgroup.deliveryTimeouts,
+      });
+      if (shared.groupId === subgroup.groupId) {
+        shared.subgroupId = subgroup.subgroupId;
+        shared.publisherPriority = subgroup.publisherPriority;
+        shared.firstObjectId = subgroup.firstObjectId;
+        shared.deliveryTimeouts = subgroup.deliveryTimeouts;
+      }
+    }
+  }
+
+  private getOmittedSubgroupObjects(): OmittedSubgroupObjects {
     this.omittedSubgroupObjects ??= new Map();
     return this.omittedSubgroupObjects;
   }
@@ -1431,6 +1930,19 @@ export class PublisherImpl implements Publisher {
       return Promise.reject(rejection);
     }
 
+    // draft-ietf-moq-transport-23 §11.3.1 / §11.2:
+    // ID と Publisher Priority はフィルタ評価や Subgroup の確定より前に検証する。
+    // 不正値を Track 共通の確定値に記録すると、後続の正当な送信まで失敗させる。
+    try {
+      validateGroupAndObjectIdRange("group id", params.groupId);
+      validateGroupAndObjectIdRange("object id", params.objectId);
+      validatePublisherPriority(params.priority ?? 128);
+    } catch (error) {
+      const rejection = error instanceof Error ? error : new Error(String(error));
+      this.handleError(rejection);
+      return Promise.reject(rejection);
+    }
+
     // draft-ietf-moq-transport-23 §3.3.1:
     // 購読の Location Filter の範囲外 Object は送信しない (paused と
     // 同様に送信も LARGEST_OBJECT の記録もしない。範囲外は正常なフィルタ動作であり
@@ -1463,12 +1975,17 @@ export class PublisherImpl implements Publisher {
       }
     }
     if (!this.matchesSubgroupRangeFilters(preparedProperties ?? params.properties, subgroup)) {
-      this.recordOmittedSubgroupObject(params);
+      this.recordOmittedSubgroupObject(params, subgroup ?? undefined);
       return Promise.resolve();
     }
     // 送信を受け付けた Object で Subgroup Header の識別値を確定する。
-    // フィルタで見送った Object は Subgroup を開かないため、ここでは更新しない。
-    if (subgroup !== null) {
+    // フィルタで見送った Object や FIN 完了済み Group への送信は Subgroup を
+    // 確定しないため、ここでは更新しない。
+    const closeCheckGroupId =
+      Number.isInteger(params.groupId) && params.groupId >= 0 ? BigInt(params.groupId) : undefined;
+    const sharedFinClosed =
+      closeCheckGroupId !== undefined && this.isSharedGroupFinClosed(closeCheckGroupId);
+    if (subgroup !== null && !sharedFinClosed) {
       const properties = preparedProperties ?? params.properties;
       if (
         subgroup.firstObject &&
@@ -1479,6 +1996,8 @@ export class PublisherImpl implements Publisher {
       }
       this.recordCurrentSubgroup(subgroup);
     }
+    const acceptedBeforeSharedGroupClose =
+      closeCheckGroupId === undefined || !this.isSharedGroupClosed(closeCheckGroupId);
     // Subgroup の確定値をセッションの送信処理へ渡す。Header の種別
     // (FIRST_OBJ_EXT / EXPLICIT_EXT) と Publisher Priority はこの値で決まる。
     const internalParams: SendObjectParamsInternal = {
@@ -1486,6 +2005,7 @@ export class PublisherImpl implements Publisher {
       ...(subgroup === null ? {} : { resolvedSubgroup: subgroup }),
       sendFilterRevision: this.sendFilterRevision,
       providedAtMs,
+      acceptedBeforeSharedGroupClose,
     };
     if (preparedProperties !== undefined) internalParams.preparedProperties = preparedProperties;
 
@@ -1811,7 +2331,7 @@ export class PublisherImpl implements Publisher {
     // §9.9: 受理済みの変更とデータストリームを処理してから PUBLISH_DONE を送る。
     const pendingChanges = this.stateChangeTail;
     const pendingSubgroups = new Promise<void>((resolve) => {
-      resolve(this.onDrainSubgroupStreams?.(publishedAtMs));
+      resolve(this.onDrainSubgroupStreams?.(publishedAtMs, status));
     });
     const drained = await Promise.race([
       Promise.allSettled([pendingChanges, pendingSubgroups]),
@@ -1866,5 +2386,14 @@ export class PublisherImpl implements Publisher {
     this.currentSubgroupId = null;
     this.currentSubgroupPublisherPriority = null;
     this.currentSubgroupDeliveryTimeouts = undefined;
+    this.currentSubgroupFirstObjectId = null;
+    this.openSubgroup = null;
+    this.pendingSendSubgroups = undefined;
+    const closedWaiters = this.closedWaiters;
+    this.closedWaiters = undefined;
+    if (closedWaiters !== undefined) {
+      for (const resolve of closedWaiters) resolve();
+    }
+    this.onClosed?.();
   }
 }

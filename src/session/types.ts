@@ -21,6 +21,7 @@ import type {
   ResolvedSubgroup,
   SharedLargestLocation,
   SharedSubgroupState,
+  SubgroupOmissions,
 } from "../publisher";
 import type {
   ConnectCallbacks,
@@ -172,8 +173,11 @@ export interface PublisherStreamState {
   deliveryTimeouts?: DeliveryTimeoutProperties | undefined;
   /** 既に送信した Header の Subgroup ID と Publisher Priority。 */
   subgroup?: ResolvedSubgroup;
-  /** 購読と共有する見送り履歴。終了処理ではストリームを閉じてから破棄する。 */
-  subgroupOmissions?: ReadonlyMap<bigint, ReadonlySet<bigint>>;
+  /**
+   * 購読と共有する見送り履歴 (Group ID → Subgroup ID → Object ID)。
+   * 終了処理は閉じるストリームの Subgroup の履歴だけを参照する。
+   */
+  subgroupOmissions?: SubgroupOmissions;
   /**
    * §11.3.2: フィルタ変更によって配信を途中で打ち切ったストリームを RESET する。
    * 実際に見送った Object ID は購読側で別途追跡する。
@@ -215,9 +219,10 @@ export interface PublishedTrackState {
    * draft-ietf-moq-transport-23 §7.1 / §12.1:
    * 同じ Track の同じ (Group, Object) を複数の PUBLISH subscription へ送るとき、
    * Subgroup ID と Publisher Priority が subscription 間で食い違うと受信側は
-   * その Track を Malformed として扱う。Track で最初に Subgroup を開いた値を
-   * ここに 1 つだけ保持し、この Track の全 PublisherImpl が同じオブジェクトを
-   * 参照する (PublisherImpl.setSharedSubgroupState)。
+   * その Track を Malformed として扱う。Group ごとに確定した Subgroup の値と
+   * FIN で完了した Group の状態をここに保持し、この Track の全 PublisherImpl が
+   * 同じオブジェクトを参照する (PublisherImpl.setSharedSubgroupState)。
+   * FIN で完了した Group は Track 全体で再訪しない。
    */
   readonly sharedSubgroup: SharedSubgroupState;
   /** §3.1.4: 同じ Track の全購読が更新・参照する最大位置。 */

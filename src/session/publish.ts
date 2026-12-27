@@ -15,11 +15,12 @@ import {
   SubgroupHeaderType,
   encodeObjectDatagram,
   encodeObjectFields,
+  validateGroupAndObjectIdRange,
   validatePublisherPriority,
 } from "../dataStream";
 import { ClosedSubgroupError, DataStreamErrorCode, SessionError, SessionErrorCode } from "../error";
 import { MessageType, PublishDoneStatusCode, ObjectStatus } from "../message";
-import { encodeVarint, MAX_VARINT } from "../varint";
+import { encodeVarint } from "../varint";
 import {
   type PublisherImpl,
   type SendObjectParamsInternal,
@@ -113,7 +114,8 @@ export function publishSendObject(
     // 送信を見送った Object がある Subgroup は、閉じる時に FIN ではなく RESET が
     // 必要になる。公開経路 (PublisherImpl.sendObject) は guardSend で止まるため
     // ここへは到達しないが、内部送信関数を直接呼ぶ経路の防御として記録する。
-    recordQueuedObjectOmission(publisher, params);
+    const streamState = session.publisherStreams.get(publisher.getTrackAlias());
+    recordQueuedObjectOmission(publisher, params, queuedOmissionSubgroup(params, streamState));
     return Promise.resolve();
   }
 
@@ -136,13 +138,35 @@ export function publishSendObject(
     return Promise.reject(rejection);
   }
   const previousPromise = session.publisherSendQueues.get(trackAlias) ?? Promise.resolve();
+  const pendingSubgroup = params.resolvedSubgroup;
+  let pendingReleased = pendingSubgroup === undefined;
+  const releasePendingSend = () => {
+    if (pendingReleased || pendingSubgroup === undefined) return;
+    pendingReleased = true;
+    publisher.endPendingSubgroupSend(pendingSubgroup.groupId, pendingSubgroup.subgroupId);
+  };
+  if (pendingSubgroup !== undefined) {
+    publisher.beginPendingSubgroupSend(pendingSubgroup.groupId, pendingSubgroup.subgroupId);
+  }
+  let closedGroupRejected = false;
   const currentPromise = previousPromise
     .catch(() => {})
-    .then(() => {
+    .then(async () => {
       // 閉じた Subgroup への送信を拒否する
       // draft-ietf-moq-transport-23 §11.3.2
-      if (session.closedSubgroups.get(trackAlias)?.has(groupId)) {
+      // Group の終了処理が始まる前に受け付けた送信は、後から FIN で閉じても配信を続ける。
+      const checkSharedClose = params.acceptedBeforeSharedGroupClose !== true;
+      if (isGroupClosedForPublisher(session, publisher, trackAlias, groupId, checkSharedClose)) {
+        // RESET の完了までは Group が一時的に閉じている。完了後に再判定し、RESET で
+        // あれば同じ Group への送信を続けられるようにする。FIN の場合は閉じたまま。
+        await waitForGroupCloseDecision(session, publisher, trackAlias, groupId, checkSharedClose);
+        // 待機中に購読が終了した場合は、閉じた Group への送信として error 通知せず、
+        // 通常の終了済み購読と同じく送信を行わない。
+        if (isPublisherClosed(publisher)) return;
+      }
+      if (isGroupClosedForPublisher(session, publisher, trackAlias, groupId, checkSharedClose)) {
         params.onOmitted?.();
+        closedGroupRejected = true;
         throw new ClosedSubgroupError(
           `subgroup is closed: trackAlias=${trackAlias} groupId=${groupId}`,
           trackAlias,
@@ -150,34 +174,29 @@ export function publishSendObject(
         );
       }
     })
-    .then(() => publishSendObjectInternal(session, publisher, params, providedAtMs))
+    .then(() =>
+      publishSendObjectInternal(session, publisher, params, providedAtMs, releasePendingSend),
+    )
     .catch((err: unknown) => {
+      if (closedGroupRejected && pendingSubgroup !== undefined) {
+        // 通知先が状態を参照する前に、拒否した送信の受付状態を片付ける。
+        releasePendingSend();
+        publisher.clearCurrentSubgroup(pendingSubgroup.groupId, pendingSubgroup.subgroupId);
+        releaseSharedSubgroupIfUnused(
+          session,
+          publisher,
+          pendingSubgroup.groupId,
+          pendingSubgroup.subgroupId,
+        );
+      }
       publisher.handleError(err instanceof Error ? err : new Error(String(err)));
+    })
+    .finally(() => {
+      releasePendingSend();
+      clearFinishedGroupSendState(session, publisher, trackAlias, pendingSubgroup);
     });
   session.publisherSendQueues.set(trackAlias, currentPromise);
   return currentPromise;
-}
-
-/**
- * Group ID / Object ID の値域を検証して bigint で返す
- *
- * draft-ietf-moq-transport-23 §11.3.1 / §11.2:
- * Group ID / Object ID は 0 以上 2^64-1 以下の整数である
- * (varint 上限と一致し、単一出所化のため MAX_VARINT を使う)。
- * 不正値はローカル API 誤用のため throw で呼び出し元へ返す
- * (セッションは閉じない)。
- *
- * @throws Error 非整数・範囲外の場合 (期待値と実際値を含む)
- */
-function validateGroupAndObjectIdRange(kind: "group id" | "object id", value: number): bigint {
-  if (!Number.isInteger(value)) {
-    throw new Error(`invalid ${kind}: ${value}, expected integer 0 to ${MAX_VARINT}`);
-  }
-  const id = BigInt(value);
-  if (id < 0n || id > MAX_VARINT) {
-    throw new Error(`invalid ${kind}: ${value}, expected 0 to ${MAX_VARINT}`);
-  }
-  return id;
 }
 
 /**
@@ -191,12 +210,269 @@ function isPublisherClosed(publisher: PublisherImpl): boolean {
   return publisher.state === "closed";
 }
 
+/**
+ * この購読または Track 全体で、Group が閉じているかを返す
+ *
+ * 購読ごとの closedSubgroups に加え、Track 共通の FIN 済み Group と終了処理中の
+ * Group も閉じているものとして扱う。別購読が先に FIN で Group を完了した場合に、
+ * 残りの購読が同じ Subgroup を継続できないようにするためである。
+ */
+function isGroupClosedForPublisher(
+  session: SessionInternal,
+  publisher: PublisherImpl,
+  trackAlias: bigint,
+  groupId: bigint,
+  checkSharedClose: boolean,
+): boolean {
+  return (
+    session.closedSubgroups.get(trackAlias)?.has(groupId) === true ||
+    (checkSharedClose && publisher.isSharedGroupClosed(groupId))
+  );
+}
+
+/** この購読の終了処理が完了するまで待つ。キャンセルされた場合はすぐに戻る。 */
+async function waitForPendingPublisherCloses(
+  session: SessionInternal,
+  trackAlias: bigint,
+): Promise<void> {
+  const pending = session.publisherPendingCloses.get(trackAlias);
+  if (pending === undefined) return;
+  await Promise.race([Promise.all(pending.completions), pending.cancelled]);
+}
+
+/**
+ * Group の終了処理が FIN か RESET に確定するまで待つ
+ *
+ * 待っている間に別の購読が終了処理を始めることがあるため、終了処理中の間は
+ * 再び待つ。FIN が完了した Group は待たずに戻る (送信側で拒否する)。
+ */
+async function waitForGroupCloseDecision(
+  session: SessionInternal,
+  publisher: PublisherImpl,
+  trackAlias: bigint,
+  groupId: bigint,
+  checkSharedClose: boolean,
+): Promise<void> {
+  for (;;) {
+    if (isPublisherClosed(publisher)) return;
+    if (checkSharedClose) {
+      if (publisher.isSharedGroupFinClosed(groupId)) return;
+      if (publisher.isSharedGroupClosing(groupId)) {
+        const closedWaiter = publisher.waitForClosed();
+        try {
+          await Promise.race([publisher.waitForSharedGroupClose(groupId), closedWaiter.promise]);
+        } finally {
+          closedWaiter.cancel();
+        }
+        continue;
+      }
+    }
+    if (session.closedSubgroups.get(trackAlias)?.has(groupId) === true) {
+      if (session.publisherPendingCloses.has(trackAlias)) {
+        await waitForPendingPublisherCloses(session, trackAlias);
+        continue;
+      }
+      return;
+    }
+    return;
+  }
+}
+
+/**
+ * Group の確定値が他の購読または受付済みの送信に使われているかを返す
+ *
+ * 他の購読が開いている場合はそのストリームが正本として残る。送信キューに入った
+ * ままの送信も、受け付け時に確定した値を使うため使用中として扱う。
+ */
+function isSharedSubgroupUsed(
+  session: BidiSessionInternal,
+  publisher: PublisherImpl,
+  groupId: bigint,
+  subgroupId: bigint,
+): boolean {
+  if (publisher.hasPendingSubgroupSend(groupId, subgroupId)) return true;
+  const subscriptions = publisher.getPublishedTrackSubscriptions();
+  if (subscriptions !== null) {
+    for (const subscription of subscriptions) {
+      if (subscription === publisher) continue;
+      if (subscription.hasPendingSubgroupSend(groupId, subgroupId)) return true;
+      if (subscription.usesCurrentSubgroup(groupId, subgroupId)) return true;
+      const stream = session.publisherStreams.get(subscription.getTrackAlias());
+      if (
+        stream?.subgroup !== undefined &&
+        stream.groupId === groupId &&
+        stream.subgroup.subgroupId === subgroupId
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 閉じたストリームの Group の確定値を、他の購読が同じ Subgroup のストリームを持つ間だけ残す
+ *
+ * 他の購読が開いている場合はそのストリームが正本として残る。すべて閉じた後は確定値を
+ * 破棄し、次に同じ Group へ送るときに新しい Subgroup を割り当てられるようにする。
+ */
+function releaseSharedSubgroupIfUnused(
+  session: BidiSessionInternal,
+  publisher: PublisherImpl,
+  groupId: bigint,
+  subgroupId: bigint,
+): void {
+  if (isSharedSubgroupUsed(session, publisher, groupId, subgroupId)) return;
+  publisher.releaseConfirmedSubgroup(groupId, subgroupId);
+}
+
+/**
+ * FIN で完了した Group への送信がストリームを開かずに終わったとき、受付状態を片付ける
+ *
+ * 配送中に一時停止やフィルタ変更で見送られた送信は、受付時に記録した現在値と
+ * 確定値を残す。Group が FIN で完了してストリームも無ければ、その値はもう使われない。
+ */
+function clearFinishedGroupSendState(
+  session: BidiSessionInternal,
+  publisher: PublisherImpl,
+  trackAlias: bigint,
+  pendingSubgroup: ResolvedSubgroup | undefined,
+): void {
+  if (pendingSubgroup === undefined || !publisher.isSharedGroupFinClosed(pendingSubgroup.groupId)) {
+    return;
+  }
+  const stream = session.publisherStreams.get(trackAlias);
+  if (stream?.groupId === pendingSubgroup.groupId) return;
+  publisher.clearCurrentSubgroup(pendingSubgroup.groupId, pendingSubgroup.subgroupId);
+  releaseSharedSubgroupIfUnused(
+    session,
+    publisher,
+    pendingSubgroup.groupId,
+    pendingSubgroup.subgroupId,
+  );
+}
+
+/**
+ * 購読が closed になった後、使われていない Group の確定値を破棄する
+ *
+ * ストリームを一度も開かずに受け付けた Group の値は、ストリーム終了時の解放では
+ * 消えないため、購読の終了時にまとめて解放する。
+ */
+export function publishReleaseSharedSubgroupsForClosedPublisher(
+  session: BidiSessionInternal,
+  publisher: PublisherImpl,
+): void {
+  publisher.releaseUnusedConfirmedSubgroups((groupId, subgroupId) =>
+    isSharedSubgroupUsed(session, publisher, groupId, subgroupId),
+  );
+}
+
+/**
+ * FIN で完了した Group のストリームを、同じ Track の他の購読でも閉じる
+ *
+ * 他の購読が同じ Group のストリームを開いたままにすると、その購読の相手は Group の
+ * 完了を受け取れない。閉じる処理は各購読の送信キューに載せるため、Group の終了処理が
+ * 始まる前に受け付けられた送信を配信し切ってから、省略の有無に応じた FIN / RESET で
+ * 閉じる。
+ */
+function closeOtherSubgroupStreamsForFinishedGroup(
+  session: BidiSessionInternal,
+  publisher: PublisherImpl,
+  groupId: bigint,
+): void {
+  clearFinishedGroupSubscriptionState(session, publisher, groupId);
+  const subscriptions = publisher.getPublishedTrackSubscriptions();
+  if (subscriptions === null) return;
+  for (const subscription of subscriptions) {
+    if (subscription === publisher || subscription.state === "closed") continue;
+    const trackAlias = subscription.getTrackAlias();
+    const stream = session.publisherStreams.get(trackAlias);
+    const hasGroupStream = stream?.groupId === groupId;
+    if (!hasGroupStream && !subscription.hasPendingSubgroupSendInGroup(groupId)) continue;
+    enqueueCloseFinishedGroupSubgroup(session, trackAlias, groupId);
+  }
+}
+
+/**
+ * FIN で完了した Group の現在値を、ストリームも pending 送信も無い購読から消す
+ *
+ * 終了処理開始前に受け付けた送信が、ストリームを開かずに見送られて先に完了した
+ * 場合、その送信の完了時点ではまだ Group が FIN 完了していない。FIN 完了時に
+ * 改めて掃除し、使われなくなった確定値も解放する。
+ */
+function clearFinishedGroupSubscriptionState(
+  session: BidiSessionInternal,
+  publisher: PublisherImpl,
+  groupId: bigint,
+): void {
+  const subscriptions = publisher.getPublishedTrackSubscriptions();
+  if (subscriptions === null) return;
+  for (const subscription of subscriptions) {
+    const trackAlias = subscription.getTrackAlias();
+    const stream = session.publisherStreams.get(trackAlias);
+    if (stream?.groupId === groupId) continue;
+    if (subscription.hasPendingSubgroupSendInGroup(groupId)) continue;
+    subscription.clearCurrentSubgroupForGroup(groupId);
+  }
+  const confirmed = publisher.getConfirmedSubgroup(groupId);
+  if (confirmed !== undefined) {
+    releaseSharedSubgroupIfUnused(session, publisher, groupId, confirmed.subgroupId);
+  }
+}
+
+/**
+ * FIN で完了した Group のストリームを、キュー済みの送信の後に閉じる
+ *
+ * 対象の購読がまだその Group のストリームを開いていない場合 (ストリーム生成待ち) も
+ * あるため、送信キューに載せた時点では Group ID だけを確認し、実行時に同じ Group の
+ * ストリームが開いていれば閉じる。別の Group のストリームは閉じない。
+ */
+function enqueueCloseFinishedGroupSubgroup(
+  session: BidiSessionInternal,
+  trackAlias: bigint,
+  groupId: bigint,
+): void {
+  const previous = session.publisherSendQueues.get(trackAlias) ?? Promise.resolve();
+  const currentPromise = previous
+    .catch(() => {})
+    .then(() => {
+      const stream = session.publisherStreams.get(trackAlias);
+      if (stream?.groupId !== groupId) return;
+      closeSubgroupStreamWithoutWaiting(session, trackAlias, performance.now());
+    });
+  session.publisherSendQueues.set(trackAlias, currentPromise);
+}
+
 function recordQueuedObjectOmission(
   publisher: PublisherImpl,
   params: SendObjectParamsInternal,
+  subgroup?: ResolvedSubgroup,
 ): void {
-  publisher.recordOmittedSubgroupObject(params);
+  publisher.recordOmittedSubgroupObject(params, subgroup);
   params.onOmitted?.();
+}
+
+/**
+ * キュー内で見送る Object の送信先 Subgroup を返す
+ *
+ * 開いているストリームが同じ Group なら、実際の送信先はそのストリームの
+ * Subgroup に補正されるため、その値を優先する。開いていない場合は受け付け時に
+ * 確定した resolvedSubgroup を使う。どちらも無ければ PublisherImpl が
+ * 候補の Subgroup を決める。
+ */
+function queuedOmissionSubgroup(
+  params: SendObjectParamsInternal,
+  streamState: PublisherStreamState | undefined,
+): ResolvedSubgroup | undefined {
+  if (
+    streamState?.subgroup !== undefined &&
+    Number.isInteger(params.groupId) &&
+    params.groupId >= 0 &&
+    streamState.groupId === BigInt(params.groupId)
+  ) {
+    return streamState.subgroup;
+  }
+  return params.resolvedSubgroup;
 }
 
 /** ストリーム生成や Header の書き込みの待ちから戻った時点の購読状態で判定する。 */
@@ -215,8 +491,58 @@ function subgroupSendBlockReason(
   ) {
     return undefined;
   }
-  recordQueuedObjectOmission(publisher, params);
+  recordQueuedObjectOmission(publisher, params, subgroup);
   return paused ? "subscription paused" : "subscription filter changed";
+}
+
+/**
+ * 実行時に開いているストリームの値へ送信先を合わせる
+ *
+ * 受付から実行までの間に別 Group の送信が確定して currentSubgroup* が進んだ場合など、
+ * 受付時の解決では開いているストリームを参照できなかった経路が残る。Header の値と
+ * 送信先が食い違う場合は、実際に開いているストリームの値へ合わせ、購読と Track 共通の
+ * 確定値もそのストリームへ戻す。
+ */
+function correctSubgroupForOpenStream(
+  publisher: PublisherImpl,
+  subgroup: ResolvedSubgroup,
+  activeSubgroup: ResolvedSubgroup | undefined,
+  objectId: bigint,
+): { subgroup: ResolvedSubgroup; changed: boolean } {
+  if (
+    activeSubgroup === undefined ||
+    (subgroup.subgroupId === activeSubgroup.subgroupId &&
+      subgroup.publisherPriority === activeSubgroup.publisherPriority &&
+      subgroup.firstObjectId === activeSubgroup.firstObjectId)
+  ) {
+    return { subgroup, changed: false };
+  }
+  const corrected: ResolvedSubgroup = {
+    ...subgroup,
+    subgroupId: activeSubgroup.subgroupId,
+    publisherPriority: activeSubgroup.publisherPriority,
+    firstObject: activeSubgroup.firstObjectId === objectId,
+    firstObjectId: activeSubgroup.firstObjectId,
+    deliveryTimeouts: activeSubgroup.deliveryTimeouts,
+  };
+  publisher.adoptOpenSubgroup(corrected);
+  return { subgroup: corrected, changed: true };
+}
+
+/**
+ * 同じ Group のストリームが既に開いている場合、受付の待機数を減らす
+ *
+ * ストリームが存在すれば、その Group / Subgroup の確定値は開いているストリームが
+ * 使用中として保護する。FIN / RESET の開始前に待機数を減らしておく。
+ */
+function releasePendingForOpenStream(
+  streamState: PublisherStreamState | undefined,
+  groupId: bigint,
+  releasePendingSend?: () => void,
+): void {
+  if (streamState?.groupId === groupId) {
+    releasePendingSend?.();
+  }
 }
 
 /**
@@ -229,6 +555,7 @@ export async function publishSendObjectInternal(
   publisher: PublisherImpl,
   params: SendObjectParamsInternal,
   providedAtMs = params.providedAtMs ?? performance.now(),
+  releasePendingSend?: () => void,
 ): Promise<void> {
   // draft-ietf-moq-transport-23 §3.1.2 (Subscription State Management):
   // peer のキャンセル後は新しい Subgroup ストリームを開かない。キュー済みの
@@ -242,11 +569,12 @@ export async function publishSendObjectInternal(
   // キュー投入時には unpaused でも、待機中に paused (PAUSED=1) へ変わることがある。
   // その場合は送信せず、§11.3.2 の省略として記録する (新しい Subgroup のストリームを
   // paused 中に開かない点でも §3.1.1 と整合する)。
+  const trackAlias = publisher.getTrackAlias();
+  let streamState = session.publisherStreams.get(trackAlias);
   if (publisher.paused) {
-    recordQueuedObjectOmission(publisher, params);
+    recordQueuedObjectOmission(publisher, params, queuedOmissionSubgroup(params, streamState));
     return;
   }
-  const trackAlias = publisher.getTrackAlias();
   // ID・priority 範囲検証は lookup・FIN より前に行う。公開経路では publishSendObject の
   // fail-fast が先に拒否するため、この throw が公開経路の handleError と
   // 二重通知になることはない。
@@ -264,30 +592,21 @@ export async function publishSendObjectInternal(
   // 送るときと同じ値になる (PublisherImpl.resolveSubgroupForObject)。
   // resolvedSubgroup が無い場合は、低レベル API から内部送信関数を直接呼んだ経路で
   // あり、この Object を先頭にした Subgroup を開く (従来の挙動)。
-  let streamState = session.publisherStreams.get(trackAlias);
   let subgroup = params.resolvedSubgroup ?? {
     groupId,
     objectId,
     subgroupId: objectId,
     publisherPriority: params.priority ?? 128,
     firstObject: true,
+    firstObjectId: objectId,
   };
-  let enqueuedFilterRevision = params.sendFilterRevision;
+  // 受付後に開いたストリームの Header と送信先が食い違う場合は、実行時点で
+  // 実際に開いているストリームの値へ合わせる。
   const activeSubgroup = streamState?.groupId === groupId ? streamState.subgroup : undefined;
-  if (
-    activeSubgroup !== undefined &&
-    (subgroup.subgroupId !== activeSubgroup.subgroupId ||
-      subgroup.publisherPriority !== activeSubgroup.publisherPriority)
-  ) {
-    // キューに入った Group 切替を見送ると元の Header を引き続き使う。
-    // フィルタが同じ世代でも、Header の値が想定と違うときは再評価する。
-    subgroup = {
-      ...subgroup,
-      subgroupId: activeSubgroup.subgroupId,
-      publisherPriority: activeSubgroup.publisherPriority,
-    };
-    enqueuedFilterRevision = undefined;
-  }
+  const corrected = correctSubgroupForOpenStream(publisher, subgroup, activeSubgroup, objectId);
+  subgroup = corrected.subgroup;
+  const enqueuedFilterRevision = corrected.changed ? undefined : params.sendFilterRevision;
+  releasePendingForOpenStream(streamState, groupId, releasePendingSend);
   let checkedFilterRevision = publisher.getSendFilterRevision();
   const hasDeliveryTimeout =
     params.deliveryTimeout !== undefined || params.subgroupDeliveryTimeout !== undefined;
@@ -303,7 +622,7 @@ export async function publishSendObjectInternal(
   }
   // §3.3.1〜3.3.3: キュー待機中に変わったフィルタを、ストリームを開く前に適用する。
   if (!publisher.matchesSubgroupSendFilters(objectProperties, subgroup, enqueuedFilterRevision)) {
-    recordQueuedObjectOmission(publisher, params);
+    recordQueuedObjectOmission(publisher, params, subgroup);
     return;
   }
   const { subgroupId, publisherPriority, firstObject } = subgroup;
@@ -365,6 +684,9 @@ export async function publishSendObjectInternal(
       omittedObjects: false,
     };
     session.publisherStreams.set(trackAlias, streamState);
+    publisher.setOpenSubgroup(subgroup);
+    // ストリームを登録した時点で、以後は openSubgroup とストリームが使用中を表す。
+    releasePendingSend?.();
     if (!(await writePublisherSubgroupHeader(session, publisher, streamState, header, params)))
       return;
 
@@ -459,12 +781,17 @@ export async function publishSendObjectInternal(
   // 状態を更新
   publisher.recordPublishedLocation(groupId, objectId);
   streamState.previousObjectId = objectId;
-  publisher.recordWrittenSubgroupObject(groupId, objectId);
+  publisher.recordWrittenSubgroupObject(
+    streamState.groupId,
+    writtenSubgroupId(streamState, subgroup),
+    objectId,
+  );
 
   // draft-ietf-moq-transport-23 §11.1.1 (Object Status) / §11.3.2 (Closing Subgroup Streams):
   // END_OF_GROUP は Group の最終 Object を宣言する status であり、Subgroup の終端は FIN で
-  // 通知する。省略 (paused 中、Location Filter の範囲外、Range Filters の不通過に
-  // よる見送り) がある場合は FIN ではなく RESET で閉じる (§11.3.2 の MUST)。
+  // 通知する。その Subgroup に省略 (paused 中、Location Filter の範囲外、
+  // Range Filters の不通過による見送り) がある場合は FIN ではなく RESET で閉じる
+  // (§11.3.2 の MUST)。
   // endOfSubgroup は「この Object が Subgroup の最後である」ことを status ではなく送信側の
   // 申告で伝える経路である。catalog のように payload を持つ Object が Subgroup の最後に
   // なる場合、payload を持てない END_OF_GROUP status (§11.1.1) は使えない。
@@ -513,8 +840,12 @@ function detachPublisherStream(
 ): void {
   stream.queuedCloseDeadline?.cancel();
   stream.queuedCloseDeadline = undefined;
-  if (session.publisherStreams.get(trackAlias) === stream)
+  if (session.publisherStreams.get(trackAlias) === stream) {
     session.publisherStreams.delete(trackAlias);
+    if (stream.publisher !== undefined && stream.subgroup !== undefined) {
+      stream.publisher.clearOpenSubgroup(stream.groupId, stream.subgroup.subgroupId);
+    }
+  }
 }
 
 /** STOP_SENDING で終了した writer を次の Group 切替から除く。 */
@@ -529,6 +860,15 @@ function retireFailedSubgroupWrite(
     streamState.writer.releaseLock();
   } catch {
     // releaseLock の失敗は無視し、元の write エラーを優先する。
+  }
+  if (streamState.subgroup !== undefined) {
+    publisher.clearCurrentSubgroup(streamState.groupId, streamState.subgroup.subgroupId);
+    releaseSharedSubgroupIfUnused(
+      session,
+      publisher,
+      streamState.groupId,
+      streamState.subgroup.subgroupId,
+    );
   }
   // 購読の終了処理で破棄した記録は復活させない。
   if (!isPublisherClosed(publisher)) {
@@ -593,9 +933,16 @@ function scheduleSubgroupDeadline(
 }
 
 function requiresSubgroupReset(streamState: PublisherStreamState): boolean {
-  return (
-    streamState.omittedObjects || streamState.subgroupOmissions?.has(streamState.groupId) === true
-  );
+  if (streamState.omittedObjects) return true;
+  const subgroupId = streamState.subgroup?.subgroupId;
+  if (subgroupId === undefined) return false;
+  const objects = streamState.subgroupOmissions?.get(streamState.groupId)?.get(subgroupId);
+  return objects !== undefined && objects.size > 0;
+}
+
+/** 書き込みを完了したストリームの Subgroup ID を返す。 */
+function writtenSubgroupId(streamState: PublisherStreamState, fallback: ResolvedSubgroup): bigint {
+  return streamState.subgroup?.subgroupId ?? fallback.subgroupId;
 }
 
 /** §10.2: 途中から始まる購読でも Track で確定した先頭 Object の値を使う。 */
@@ -645,6 +992,15 @@ function resetSubgroupForDeliveryTimeout(
   if (session.publisherStreams.get(trackAlias) !== streamState) return;
   streamState.deliveryTimedOut = true;
   detachPublisherStream(session, trackAlias, streamState);
+  if (streamState.subgroup !== undefined) {
+    publisher.clearCurrentSubgroup(streamState.groupId, streamState.subgroup.subgroupId);
+    releaseSharedSubgroupIfUnused(
+      session,
+      publisher,
+      streamState.groupId,
+      streamState.subgroup.subgroupId,
+    );
+  }
   rememberClosedSubgroup(session.closedSubgroups, trackAlias, streamState.groupId);
   onOmitted?.();
   const { writer } = streamState;
@@ -748,6 +1104,8 @@ function trackPublisherStreamClose(
  * 終了処理を始める時点で Subgroup を closedSubgroups に追加し、結果が分かるまでは
  * 同じ Group を開かない。省略や終了処理の失敗による RESET では登録を取り消す。
  * FIN、ピアの STOP_SENDING、配送期限超過では閉じた Group として保持する (§5.2 / §11.3.2)。
+ * Track 共通の状態でも Group の完了処理を始め、FIN で終わった場合だけ全購読で
+ * Group を閉じる。
  * publishCloseSubgroupStream は reject しないため、未処理の reject は出ない。
  */
 function closeSubgroupStreamWithoutWaiting(
@@ -759,6 +1117,7 @@ function closeSubgroupStreamWithoutWaiting(
   if (!streamState) {
     return;
   }
+  streamState.publisher?.beginSharedGroupClose(streamState.groupId);
   const closedGroups = rememberClosedSubgroup(
     session.closedSubgroups,
     trackAlias,
@@ -770,12 +1129,25 @@ function closeSubgroupStreamWithoutWaiting(
     trackAlias,
     undefined,
     allObjectsPublishedAtMs,
-  ).then((outcome) => {
-    if (outcome === "reset" && session.closedSubgroups.get(trackAlias) === closedGroups) {
-      closedGroups.delete(streamState.groupId);
-      if (closedGroups.isEmpty) session.closedSubgroups.delete(trackAlias);
-    }
-  });
+  ).then(
+    (outcome) => {
+      streamState.publisher?.endSharedGroupClose(streamState.groupId, outcome === "fin");
+      if (outcome === "fin" && streamState.publisher !== undefined) {
+        closeOtherSubgroupStreamsForFinishedGroup(
+          session,
+          streamState.publisher,
+          streamState.groupId,
+        );
+      }
+      if (outcome === "reset" && session.closedSubgroups.get(trackAlias) === closedGroups) {
+        closedGroups.delete(streamState.groupId);
+        if (closedGroups.isEmpty) session.closedSubgroups.delete(trackAlias);
+      }
+    },
+    () => {
+      streamState.publisher?.endSharedGroupClose(streamState.groupId, false);
+    },
+  );
   trackPublisherStreamClose(session, trackAlias, completion);
 }
 
@@ -870,12 +1242,19 @@ export function publishClosePublisherStream(
   trackAlias: bigint,
   timeoutMs = PUBLISHER_STREAM_CLOSE_TIMEOUT_MS,
   publishedAtMs?: number,
+  options?: { forceResetReason?: string },
 ): Promise<void> {
   const currentPromise = enqueuePublisherClose(
     session,
     trackAlias,
     (publishedAtMs) =>
-      publishClosePublisherStreamInternal(session, trackAlias, timeoutMs, publishedAtMs),
+      publishClosePublisherStreamInternal(
+        session,
+        trackAlias,
+        timeoutMs,
+        publishedAtMs,
+        options?.forceResetReason,
+      ),
     publishedAtMs,
   ).finally(() => {
     // 終了した購読の末尾を破棄する。既に別の処理が末尾を更新していれば残す。
@@ -905,6 +1284,18 @@ export function publishResetPublisherStream(
   const streamState = session.publisherStreams.get(trackAlias);
   if (streamState) {
     detachPublisherStream(session, trackAlias, streamState);
+    if (streamState.publisher !== undefined && streamState.subgroup !== undefined) {
+      streamState.publisher.clearCurrentSubgroup(
+        streamState.groupId,
+        streamState.subgroup.subgroupId,
+      );
+      releaseSharedSubgroupIfUnused(
+        session,
+        streamState.publisher,
+        streamState.groupId,
+        streamState.subgroup.subgroupId,
+      );
+    }
     try {
       // peer キャンセル後の後始末であり abort の完了は待たない。失敗は黙殺する。
       void startPublisherStreamReset(streamState.writer, "peer cancelled subscription");
@@ -933,14 +1324,29 @@ async function publishClosePublisherStreamInternal(
   trackAlias: bigint,
   timeoutMs: number,
   allObjectsPublishedAtMs: number,
+  forceResetReason?: string,
 ): Promise<void> {
-  if (session.publisherStreams.has(trackAlias)) {
+  const streamState = session.publisherStreams.get(trackAlias);
+  if (streamState !== undefined) {
+    const publisher = streamState.publisher;
+    publisher?.beginSharedGroupClose(streamState.groupId);
     const completion = publishCloseSubgroupStream(
       session,
       trackAlias,
       timeoutMs,
       allObjectsPublishedAtMs,
-    ).then(() => {});
+      forceResetReason,
+    ).then(
+      (outcome) => {
+        publisher?.endSharedGroupClose(streamState.groupId, outcome === "fin");
+        if (outcome === "fin" && publisher !== undefined) {
+          closeOtherSubgroupStreamsForFinishedGroup(session, publisher, streamState.groupId);
+        }
+      },
+      () => {
+        publisher?.endSharedGroupClose(streamState.groupId, false);
+      },
+    );
     trackPublisherStreamClose(session, trackAlias, completion);
   }
   // §9.9: 送信中のストリームと、切り替えや送信見送りで既に閉じ始めたものを待つ。
@@ -1021,7 +1427,8 @@ function convertGroupIdNumber(groupId: number): bigint | undefined {
  * "If a sender closes the stream before delivering all such objects to the QUIC
  *  stream, it MUST reset the stream.  This includes, but is not limited to:
  *  ... Omitting a Subgroup Object because the subscription is paused"
- * フィルタ変更で配信を打ち切った場合、または購読に未送信の Object が残る場合は RESET する。
+ * フィルタ変更で配信を打ち切った場合、またはその Subgroup に未送信の Object が
+ * 残る場合は RESET する。
  * FIN の打ち切り (timeoutMs)
  * が発生した場合は graceful な FIN を諦めて RESET で後始末する (この場合は省略の有無に
  * よらず reset)。
@@ -1037,6 +1444,7 @@ export async function publishCloseSubgroupStream(
   trackAlias: bigint,
   timeoutMs = PUBLISHER_STREAM_CLOSE_TIMEOUT_MS,
   allObjectsPublishedAtMs = performance.now(),
+  forceResetReason?: string,
 ): Promise<SubgroupCloseOutcome> {
   const streamState = session.publisherStreams.get(trackAlias);
   if (!streamState) {
@@ -1049,6 +1457,18 @@ export async function publishCloseSubgroupStream(
   const deliveryTimeout =
     streamState.queuedCloseDeadline?.timeout ?? getSubgroupDeliveryTimeout(streamState);
   detachPublisherStream(session, trackAlias, streamState);
+  if (streamState.publisher !== undefined && streamState.subgroup !== undefined) {
+    streamState.publisher.clearCurrentSubgroup(
+      streamState.groupId,
+      streamState.subgroup.subgroupId,
+    );
+    releaseSharedSubgroupIfUnused(
+      session,
+      streamState.publisher,
+      streamState.groupId,
+      streamState.subgroup.subgroupId,
+    );
+  }
 
   const { writer } = streamState;
   let peerStopped = false;
@@ -1056,6 +1476,12 @@ export async function publishCloseSubgroupStream(
   void writer.closed.catch((error: unknown) => {
     peerStopped = isPeerStreamError(error);
   });
+  // §11.3.2: 購読単位の早期終了は、Object を渡し切っていなくても
+  // 購読の完了として FIN にしない。UPDATE_FAILED などで RESET に固定する。
+  if (forceResetReason !== undefined) {
+    await startPublisherStreamReset(writer, forceResetReason);
+    return peerStopped ? "peer-stop" : "reset";
+  }
   // §11.3.2: 全 Object を渡し切る前に閉じる場合は RESET する。
   if (requiresSubgroupReset(streamState)) {
     await startPublisherStreamReset(writer, "subgroup omitted objects");

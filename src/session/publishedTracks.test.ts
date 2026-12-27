@@ -13,6 +13,7 @@
 
 import { test, assert } from "vite-plus/test";
 import { SessionImpl, type ConnectCallbacks } from "../session";
+import { ObjectStatus } from "../message";
 import { ControlStreamReader, ControlStreamWriter } from "../controlStream";
 import { MessageParameterType, MessageType, PublishDoneStatusCode } from "../message/types";
 import { decodePublishPayload } from "../message/publish";
@@ -33,7 +34,7 @@ import {
   type RangeFilterSpec,
 } from "../message/parameter";
 import { decodeVarint } from "../varint";
-import { RequestError, RequestErrorCode } from "../error";
+import { ClosedSubgroupError, RequestError, RequestErrorCode } from "../error";
 import {
   AuthorizationTokenAliasType,
   decodeAuthorizationToken,
@@ -43,7 +44,12 @@ import {
 } from "../message/authorizationToken";
 import { fullTrackNameKey } from "../fullTrackName";
 import { PublisherImpl } from "../publisher";
-import { decodeObjectDatagram, decodeSubgroupHeader, SubgroupHeaderType } from "../dataStream";
+import {
+  decodeObjectDatagram,
+  decodeObjectFields,
+  decodeSubgroupHeader,
+  SubgroupHeaderType,
+} from "../dataStream";
 import { buildSubscribeTracksParameters } from "./params";
 import {
   asBidiSessionInternal,
@@ -52,6 +58,7 @@ import {
   createTestWebTransport,
   waitForCondition,
   waitForMacrotask,
+  type SubgroupStreamRecord,
   type TestBidirectionalStream,
 } from "../testSupport/bidi";
 import type { BidiSessionInternal } from "./bidi";
@@ -62,6 +69,7 @@ import {
   publishedTracksOnSubscriptionAccepted,
 } from "./publishedTracks";
 import { incomingPublishHandleBidirectionalStream } from "./incomingPublish";
+import { publishResetPublisherStream } from "./publish";
 
 /**
  * テスト用セッションの構成
@@ -83,8 +91,13 @@ interface PublishedTracksTestContext {
  */
 function createPublishedTracksTestContext(
   callbacks: ConnectCallbacks = {},
+  unidirectionalStream?: (
+    record: SubgroupStreamRecord,
+  ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>,
 ): PublishedTracksTestContext {
-  const testTransport = createTestWebTransport();
+  const testTransport = createTestWebTransport(
+    unidirectionalStream === undefined ? {} : { unidirectionalStream },
+  );
   const impl = new SessionImpl(testTransport.transport, callbacks);
   impl.controlWriter = new ControlStreamWriter();
   return {
@@ -275,12 +288,13 @@ async function publishTestTrack(
   namespace: string[],
   trackName: string,
   options?: Parameters<SessionImpl["publish"]>[3],
+  callbacks?: Parameters<SessionImpl["publish"]>[2],
 ): Promise<PublisherImpl> {
   const streamCountBefore = context.testTransport.bidirectionalStreams.length;
   // requestsPublish は同期部で Request ID を採番する。呼び出し直後の nextRequestId を
   // 読むことで、アプリ自身の PUBLISH を結果 PUBLISH と取り違えない。
   const requestId = context.impl.nextRequestId;
-  const promise = context.impl.publish(namespace, trackName, undefined, options);
+  const promise = context.impl.publish(namespace, trackName, callbacks, options);
   const publishStream = await waitForPublishStream(context, requestId, streamCountBefore);
   feedPublishOk(publishStream);
   const publisher = await promise;
@@ -1544,6 +1558,2259 @@ test("publishedTracks: Group の途中から確立した subscription は同じ 
     (chunk) => decodeObjectDatagram(chunk)[0].publisherPriority,
   );
   assert.deepEqual(datagramPriorities, [9, 9], "Datagram の Priority も subscription 間で一致する");
+});
+
+/** 送信済みの単方向ストリームとその Subgroup Header */
+interface PublishedDataStream {
+  header: ReturnType<typeof decodeSubgroupHeader>[0];
+  record: SubgroupStreamRecord;
+}
+
+/**
+ * 同じ Track を 2 つのアプリ購読で公開する
+ *
+ * 同じ Full Track Name の PublisherImpl は 1 つの PublishedTrackState を共有し、
+ * どちらの sendObject からでも他の購読へ fan-out する。
+ */
+async function publishSameTrackTwice(
+  context: PublishedTracksTestContext,
+): Promise<[PublisherImpl, PublisherImpl]> {
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha");
+  return [first, second];
+}
+
+/**
+ * 送信済みの単方向ストリームを Track Alias ごとに Header と記録へ対応付ける
+ *
+ * このヘルパーを使うテストでは 1 つの Track Alias につき 1 本の Subgroup ストリームだけを送る。
+ */
+function publishedDataStreamsByTrackAlias(
+  context: PublishedTracksTestContext,
+): Map<bigint, PublishedDataStream> {
+  const streams = new Map<bigint, PublishedDataStream>();
+  for (const record of context.testTransport.unidirectionalStreams) {
+    const firstWrite = record.writes[0];
+    if (firstWrite === undefined) {
+      continue;
+    }
+    const [header] = decodeSubgroupHeader(firstWrite);
+    streams.set(header.trackAlias, { header, record });
+  }
+  return streams;
+}
+
+/**
+ * 指定した Track Alias と Group の単方向ストリームを取り出す
+ *
+ * 同じ Track Alias が複数の Group のストリームを開くテストで使う。
+ */
+function publishedDataStreamForGroup(
+  context: PublishedTracksTestContext,
+  trackAlias: bigint,
+  groupId: bigint,
+): PublishedDataStream | undefined {
+  for (const record of context.testTransport.unidirectionalStreams) {
+    const firstWrite = record.writes[0];
+    if (firstWrite === undefined) {
+      continue;
+    }
+    const [header] = decodeSubgroupHeader(firstWrite);
+    if (header.trackAlias === trackAlias && header.groupId === groupId) {
+      return { header, record };
+    }
+  }
+  return undefined;
+}
+
+/** 単方向ストリームが期待本数だけ終了するまで待つ。 */
+async function waitForDataStreamTerminations(
+  context: PublishedTracksTestContext,
+  expectedCount: number,
+): Promise<void> {
+  await waitForCondition(() => {
+    const streams = context.testTransport.unidirectionalStreams;
+    return (
+      streams.length === expectedCount &&
+      streams.every((stream) => stream.closeCount + stream.abortCount > 0)
+    );
+  }, `単方向ストリーム ${expectedCount} 本が終了する`);
+}
+
+/**
+ * 一方の購読が Group 0 を FIN で完了させた後、別の購読が同じ Group へ送れないことを
+ * 確かめる。もう一方の購読は一時停止して FIN を受け取らないため、Track 共通の完了
+ * 状態だけが後続送信を拒否する。
+ *
+ * @param useEndOfGroupStatus true なら ObjectStatus.END_OF_GROUP、false なら
+ *   endOfSubgroup で FIN を出す
+ */
+async function assertGroupFinRejectsOtherSubscription(useEndOfGroupStatus: boolean): Promise<void> {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: useEndOfGroupStatus ? new Uint8Array() : new Uint8Array([1]),
+    priority: 7,
+    ...(useEndOfGroupStatus ? { status: ObjectStatus.END_OF_GROUP } : { endOfSubgroup: true }),
+  });
+  await waitForCondition(
+    () => firstStream.record.closeCount === 1,
+    "1 つ目の購読の Group 0 が FIN で閉じる",
+  );
+  second.setPaused(false);
+  await second.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  await waitForCondition(
+    () => secondStream.record.closeCount + secondStream.record.abortCount > 0,
+    "2 つ目の購読の Group 0 が閉じる",
+  );
+
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.closeCount, 0);
+  assert.equal(secondStream.record.abortCount, 1);
+  assert.deepEqual(secondStream.record.abortReasons, ["subgroup omitted objects"]);
+  await second.done();
+}
+
+/**
+ * draft-ietf-moq-transport-23 §2.2 / §11.3.2:
+ * 全購読が Object 0 を見送った場合は Subgroup を確定しない。Object 1 が Subgroup 1 を
+ * 新しく開き、元の Publisher がその Subgroup で最初に発行した Object なので
+ * FIRST_OBJECT=1、見送りは別 Subgroup のものなので FIN になる。
+ */
+test("publishedTracks: 全購読が先頭 Object を見送ると次の Object が新しい Subgroup を FIRST_OBJECT=1 で開き FIN する", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  first.setPaused(true);
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  assert.isEmpty(context.testTransport.unidirectionalStreams);
+
+  first.setPaused(false);
+  second.setPaused(false);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 200,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 2);
+
+  const streams = publishedDataStreamsByTrackAlias(context);
+  assert.equal(streams.size, 2);
+  for (const trackAlias of [first.getTrackAlias(), second.getTrackAlias()]) {
+    const stream = streams.get(trackAlias);
+    if (stream === undefined) {
+      throw new Error(`Track Alias ${trackAlias} の Subgroup ストリームが無い`);
+    }
+    assert.equal(stream.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+    assert.equal(stream.header.groupId, 0n);
+    assert.isTrue(stream.header.firstObject);
+    // Object 0 の見送りだけでは Priority を確定しない。Object 1 の受付で 200 になる。
+    assert.equal(stream.header.publisherPriority, 200);
+    // FIRST_OBJ_EXT では Subgroup ID は先頭 Object ID になる。
+    const [fields] = decodeObjectFields(
+      stream.record.writes[1] ?? new Uint8Array(),
+      stream.header.type,
+    );
+    assert.equal(fields.objectIdDelta, 1n);
+    assert.equal(stream.record.closeCount, 1);
+    assert.equal(stream.record.abortCount, 0);
+  }
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.2 / §7.1 / §11.3.2:
+ * 同じ sendObject で片方だけが Object 0 を受け付け、両方が Object 1 を送る場合は、
+ * どちらが呼び出し元でも Track 共通の Subgroup ID 0 と Publisher Priority を共有する。
+ * 先頭から送った購読は FIRST_OBJECT=1 のストリームを FIN し、先頭を見送った購読は
+ * FIRST_OBJECT=0 で同じ Subgroup に途中参加して RESET する。
+ */
+async function assertSharedSubgroupWithFirstObjectOmission(
+  pausedPublisherIndex: 0 | 1,
+  secondObjectCallerIndex: 0 | 1,
+): Promise<void> {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  const pausedPublisher = pausedPublisherIndex === 0 ? first : second;
+  const acceptingPublisher = pausedPublisherIndex === 0 ? second : first;
+
+  pausedPublisher.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  pausedPublisher.setPaused(false);
+  await (secondObjectCallerIndex === 0 ? first : second).sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 200,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 2);
+
+  const streams = publishedDataStreamsByTrackAlias(context);
+  assert.equal(streams.size, 2);
+  const acceptingStream = streams.get(acceptingPublisher.getTrackAlias());
+  const omittingStream = streams.get(pausedPublisher.getTrackAlias());
+  if (acceptingStream === undefined || omittingStream === undefined) {
+    throw new Error("2 つの購読の Subgroup ストリームが揃っていない");
+  }
+
+  assert.equal(acceptingStream.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(acceptingStream.header.groupId, 0n);
+  assert.isTrue(acceptingStream.header.firstObject);
+  assert.equal(acceptingStream.header.publisherPriority, 7);
+  const [acceptingFields] = decodeObjectFields(
+    acceptingStream.record.writes[1] ?? new Uint8Array(),
+    acceptingStream.header.type,
+  );
+  assert.equal(acceptingFields.objectIdDelta, 0n);
+  assert.equal(acceptingStream.record.closeCount, 1);
+  assert.equal(acceptingStream.record.abortCount, 0);
+
+  assert.equal(omittingStream.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(omittingStream.header.groupId, 0n);
+  assert.equal(omittingStream.header.subgroupId, 0n);
+  assert.isFalse(omittingStream.header.firstObject);
+  assert.equal(omittingStream.header.publisherPriority, 7);
+  const [omittingFields] = decodeObjectFields(
+    omittingStream.record.writes[1] ?? new Uint8Array(),
+    omittingStream.header.type,
+  );
+  assert.equal(omittingFields.objectIdDelta, 1n);
+  assert.equal(omittingStream.record.closeCount, 0);
+  assert.equal(omittingStream.record.abortCount, 1);
+  assert.deepEqual(omittingStream.record.abortReasons, ["subgroup omitted objects"]);
+}
+
+test("publishedTracks: 先頭を見送った購読が呼び出しても共有 Subgroup に途中参加して RESET する", async () => {
+  await assertSharedSubgroupWithFirstObjectOmission(0, 0);
+});
+
+test("publishedTracks: 先頭を見送った購読が別の呼び出しで加わっても共有 Subgroup に途中参加して RESET する", async () => {
+  await assertSharedSubgroupWithFirstObjectOmission(1, 1);
+});
+
+test("publishedTracks: 1 つ目の購読が先頭を見送り 2 つ目が Object 1 を送る場合も共有 Subgroup に途中参加して RESET する", async () => {
+  await assertSharedSubgroupWithFirstObjectOmission(0, 1);
+});
+
+test("publishedTracks: 2 つ目の購読が先頭を見送り 1 つ目が Object 1 を送る場合も共有 Subgroup に途中参加して RESET する", async () => {
+  await assertSharedSubgroupWithFirstObjectOmission(1, 0);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2:
+ * 別 Group の送信をキュー内で見送った後も、同じ Group のストリームが開いている間は、
+ * そのストリームの Subgroup を見送り先として記録する。paused 中の見送りがあるのに
+ * FIN で閉じると、購読者は欠落を検出できない。
+ */
+test("publishedTracks: 別 Group のキュー内見送り後も開いている Subgroup の見送りとして RESET する", async () => {
+  const context = createPublishedTracksTestContext();
+  const publisher = await publishTestTrack(context, ["ns"], "alpha");
+  await publisher.sendObject({ groupId: 0, objectId: 0, payload: new Uint8Array([0]) });
+
+  // Group 1 の送信を受け付けた直後に一時停止し、キュー内で見送らせる。
+  const groupOne = publisher.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+  });
+  publisher.setPaused(true);
+  await groupOne;
+  // paused のまま、開いている Group 0 Subgroup 0 の Object 1 を見送る。
+  await publisher.sendObject({ groupId: 0, objectId: 1, payload: new Uint8Array([2]) });
+  publisher.setPaused(false);
+  await publisher.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([3]),
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 1);
+
+  const stream = publishedDataStreamsByTrackAlias(context).get(publisher.getTrackAlias());
+  if (stream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが無い");
+  }
+  assert.equal(stream.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(stream.header.groupId, 0n);
+  assert.isTrue(stream.header.firstObject);
+  assert.equal(stream.record.abortCount, 1);
+  assert.equal(stream.record.closeCount, 0);
+  assert.deepEqual(stream.record.abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §7.1:
+ * 同じ Track の同じ (Group, Object) を購読間で異なる Subgroup へ送ってはならない。
+ * 片方のキュー内 Group 切替見送りで current/shared が進んだ後に元 Group へ戻っても、
+ * fan-out 先は同じ Subgroup 0 を使う。先頭を一時停止で見送った購読は RESET する。
+ */
+test("publishedTracks: キュー内の Group 切替見送り後も fan-out 先と共有 Subgroup を一致させる", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+
+  // first の Group 1 送信を受け付けた直後に一時停止し、キュー内で見送らせる。
+  // この間、first の Group 0 Subgroup 0 のストリームは開いたままである。
+  const groupOne = first.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  first.setPaused(true);
+  await groupOne;
+  first.setPaused(false);
+  second.setPaused(false);
+
+  await first.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 2);
+
+  const streams = publishedDataStreamsByTrackAlias(context);
+  const firstStream = streams.get(first.getTrackAlias());
+  const secondStream = streams.get(second.getTrackAlias());
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("2 つの購読の Subgroup ストリームが揃っていない");
+  }
+  assert.equal(firstStream.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(firstStream.header.groupId, 0n);
+  assert.isTrue(firstStream.header.firstObject);
+  assert.equal(firstStream.header.publisherPriority, 7);
+  assert.equal(firstStream.record.closeCount, 1);
+  assert.equal(firstStream.record.abortCount, 0);
+
+  assert.equal(secondStream.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(secondStream.header.groupId, 0n);
+  assert.equal(secondStream.header.subgroupId, 0n);
+  assert.isFalse(secondStream.header.firstObject);
+  assert.equal(secondStream.header.publisherPriority, 7);
+  const [secondFields] = decodeObjectFields(
+    secondStream.record.writes[1] ?? new Uint8Array(),
+    secondStream.header.type,
+  );
+  assert.equal(secondFields.objectIdDelta, 2n);
+  assert.equal(secondStream.record.closeCount, 0);
+  assert.equal(secondStream.record.abortCount, 1);
+  assert.deepEqual(secondStream.record.abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2:
+ * 送信元がまだその Group のストリームを持たなくても、別の購読が同じ Group の
+ * Subgroup 0 を開いていれば、paused で見送った Object はその Subgroup 0 の不足になる。
+ * 送信元自身のストリームだけを見て候補 Subgroup に記録すると、後に Subgroup 0 へ
+ * 参加して FIN で閉じてしまう。
+ */
+test("publishedTracks: 別購読が開いている Subgroup を送信元の見送り先にする", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  second.setLocationFilter({ startGroup: 0n, startObject: 1n });
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+
+  // first の Group 1 送信は paused で見送り、second が Group 1 Subgroup 0 を開く。
+  first.setPaused(true);
+  await first.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  second.setPaused(true);
+  first.setPaused(false);
+  // second は Group 0 のストリームを持たないが、first が Group 0 Subgroup 0 を
+  // 開いているため、paused で見送った Object 1 はその Subgroup 0 に記録される。
+  await second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  second.setPaused(false);
+  await second.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([3]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 3);
+
+  const firstGroupZero = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondGroupZero = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstGroupZero === undefined || secondGroupZero === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  assert.equal(firstGroupZero.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(firstGroupZero.header.groupId, 0n);
+  assert.isTrue(firstGroupZero.header.firstObject);
+  assert.equal(firstGroupZero.record.closeCount, 1);
+  assert.equal(firstGroupZero.record.abortCount, 0);
+
+  assert.equal(secondGroupZero.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(secondGroupZero.header.groupId, 0n);
+  assert.equal(secondGroupZero.header.subgroupId, 0n);
+  assert.isFalse(secondGroupZero.header.firstObject);
+  assert.equal(secondGroupZero.header.publisherPriority, 7);
+  const [secondFields] = decodeObjectFields(
+    secondGroupZero.record.writes[1] ?? new Uint8Array(),
+    secondGroupZero.header.type,
+  );
+  assert.equal(secondFields.objectIdDelta, 2n);
+  assert.equal(secondGroupZero.record.closeCount, 0);
+  assert.equal(secondGroupZero.record.abortCount, 1);
+  assert.deepEqual(secondGroupZero.record.abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §7.1:
+ * 同じ Track で Group 0 と Group 1 のストリームが同時に開いていても、送信先 Group の
+ * 開いている Subgroup を基準にする。別 Group の見送りで shared が動いた後に Group 1 へ
+ * 送っても、既存の Group 1 Subgroup 0 を無視して新しい Subgroup 2 を開かない。
+ */
+test("publishedTracks: 複数 Group のストリームが開いていても送信先 Group の既存 Subgroup へ揃える", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+
+  // first を paused にして Group 1 の先頭を送ると、second が Group 1 Subgroup 0 を開く。
+  first.setPaused(true);
+  await first.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => publishedDataStreamForGroup(context, second.getTrackAlias(), 1n) !== undefined,
+    "2 つ目の購読が Group 1 のストリームを開く",
+  );
+  second.setPaused(true);
+  // paused のまま Group 0 の Object 1 を見送ると、first の Group 0 Subgroup 0 に記録される。
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  first.setPaused(false);
+
+  // first は Group 1 のストリームを持たないが、second が Group 1 Subgroup 0 を開いている。
+  await first.sendObject({
+    groupId: 1,
+    objectId: 2,
+    payload: new Uint8Array([3]),
+    priority: 7,
+  });
+  second.setPaused(false);
+  await first.sendObject({
+    groupId: 1,
+    objectId: 3,
+    payload: new Uint8Array([4]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 4);
+
+  const firstGroupOne = publishedDataStreamForGroup(context, first.getTrackAlias(), 1n);
+  const secondGroupOne = publishedDataStreamForGroup(context, second.getTrackAlias(), 1n);
+  if (firstGroupOne === undefined || secondGroupOne === undefined) {
+    throw new Error("Group 1 の Subgroup ストリームが揃っていない");
+  }
+  assert.equal(firstGroupOne.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(firstGroupOne.header.groupId, 1n);
+  assert.equal(firstGroupOne.header.subgroupId, 0n);
+  assert.isFalse(firstGroupOne.header.firstObject);
+  assert.equal(firstGroupOne.header.publisherPriority, 7);
+  const [firstFields] = decodeObjectFields(
+    firstGroupOne.record.writes[1] ?? new Uint8Array(),
+    firstGroupOne.header.type,
+  );
+  assert.equal(firstFields.objectIdDelta, 2n);
+  assert.equal(firstGroupOne.record.closeCount, 0);
+  assert.equal(firstGroupOne.record.abortCount, 1);
+  assert.deepEqual(firstGroupOne.record.abortReasons, ["subgroup omitted objects"]);
+
+  assert.equal(secondGroupOne.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(secondGroupOne.header.groupId, 1n);
+  assert.isTrue(secondGroupOne.header.firstObject);
+  assert.equal(secondGroupOne.header.publisherPriority, 7);
+  assert.equal(secondGroupOne.record.closeCount, 0);
+  assert.equal(secondGroupOne.record.abortCount, 1);
+  assert.deepEqual(secondGroupOne.record.abortReasons, ["subgroup omitted objects"]);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.2 / §7.1:
+ * 両購読が Group 0 の先頭 Object を受け付けた後にキュー内で見送られ、ストリームを
+ * 開いていなくても、受付で確定した Subgroup 0 は別 Group の受付で失わない。
+ * 後から Group 0 の Object 1 を送ると、両購読とも Subgroup 0 で送る。
+ */
+test("publishedTracks: 受付済みで未オープンの Subgroup を別 Group の受付後も共有する", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+
+  // 両購読が Group 0 Object 0 を受け付けてから、内部送信が始まる前に一時停止する。
+  const accepted = first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  first.setPaused(true);
+  second.setPaused(true);
+  await accepted;
+  await waitForMacrotask();
+  assert.isEmpty(context.testTransport.unidirectionalStreams);
+
+  // second だけ再開して Group 1 の先頭を送る。first は paused のままで Group 0 の
+  // 受付だけが残る。別 Group の受付で Group 0 の確定値が失われないことを確かめる。
+  second.setPaused(false);
+  await second.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  first.setPaused(false);
+  await second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  await second.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([3]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 3);
+
+  const firstGroupZero = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondGroupZero = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  const secondGroupOne = publishedDataStreamForGroup(context, second.getTrackAlias(), 1n);
+  if (
+    firstGroupZero === undefined ||
+    secondGroupZero === undefined ||
+    secondGroupOne === undefined
+  ) {
+    throw new Error("Group 0 と Group 1 の Subgroup ストリームが揃っていない");
+  }
+  assert.equal(secondGroupOne.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(secondGroupOne.header.groupId, 1n);
+  assert.equal(secondGroupOne.record.closeCount, 1);
+  assert.equal(secondGroupOne.record.abortCount, 0);
+
+  for (const stream of [firstGroupZero, secondGroupZero]) {
+    assert.equal(stream.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+    assert.equal(stream.header.groupId, 0n);
+    assert.equal(stream.header.subgroupId, 0n);
+    assert.isFalse(stream.header.firstObject);
+    assert.equal(stream.header.publisherPriority, 7);
+    const [fields] = decodeObjectFields(
+      stream.record.writes[1] ?? new Uint8Array(),
+      stream.header.type,
+    );
+    assert.equal(fields.objectIdDelta, 1n);
+    assert.equal(stream.record.closeCount, 0);
+    assert.equal(stream.record.abortCount, 1);
+    assert.deepEqual(stream.record.abortReasons, ["subgroup omitted objects"]);
+  }
+});
+
+/**
+ * draft-ietf-moq-transport-23 §3.1 / §9.9:
+ * 購読 A が Group 0 を FIN で閉じても、その前に受け付けられていた購読 B の
+ * Object は配信しなければならない。B の送信を書き込み途中で止め、A の FIN の
+ * 完了後に再開させても、B のストリームに最終 Object が届いて両ストリームの
+ * 最終 Object が一致することを確かめる。
+ */
+test("publishedTracks: Group の FIN 前に受け付けた別購読の Object は FIN 後も配信する", async () => {
+  let targetTrackAlias: bigint | undefined;
+  let releaseWrite!: () => void;
+  let notifyHeld!: () => void;
+  const writeGate = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    notifyHeld = resolve;
+  });
+  let holdOnce = true;
+  const context = createPublishedTracksTestContext({}, (record) => {
+    return new WritableStream<Uint8Array>({
+      async write(chunk) {
+        record.writes.push(chunk);
+        if (holdOnce && targetTrackAlias !== undefined && record.writes.length === 1) {
+          const [header] = decodeSubgroupHeader(chunk);
+          if (header.trackAlias === targetTrackAlias) {
+            holdOnce = false;
+            notifyHeld();
+            await writeGate;
+          }
+        }
+      },
+      close() {
+        record.closeCount += 1;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const [first, second] = await publishSameTrackTwice(context);
+  targetTrackAlias = second.getTrackAlias();
+
+  // 1 つ目の購読の Object 0 は 2 つ目の購読にも fan-out され、2 つ目の購読の
+  // ストリームは Header の書き込みで止まる。
+  const firstObjectZero = first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await held;
+
+  // 2 つ目の購読が止まっている間に、1 つ目の購読が Group 0 の最終 Object を送って
+  // FIN を完了する。2 つ目の購読の Object 1 は、この FIN より前に fan-out で
+  // 受け付けられている。
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1, 2]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await firstObjectZero;
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstStream === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => firstStream.record.closeCount === 1,
+    "1 つ目の購読の Group 0 が FIN で閉じる",
+  );
+
+  // 2 つ目の購読を再開する。受付済みの Object 0 と Object 1 は、Group 全体が
+  // FIN で閉じた後も自分のストリームへ配信される。
+  releaseWrite();
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (secondStream === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 3 && secondStream.record.closeCount === 1,
+    "2 つ目の購読が Group 0 の Object 0 と Object 1 を書いて FIN で閉じる",
+  );
+
+  assert.equal(secondStream.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(secondStream.header.groupId, 0n);
+  assert.isTrue(secondStream.header.firstObject);
+  assert.equal(secondStream.record.abortCount, 0);
+  const [firstLast] = decodeObjectFields(
+    firstStream.record.writes[2] ?? new Uint8Array(),
+    firstStream.header.type,
+  );
+  const [secondLast] = decodeObjectFields(
+    secondStream.record.writes[2] ?? new Uint8Array(),
+    secondStream.header.type,
+  );
+  assert.equal(secondLast.objectIdDelta, firstLast.objectIdDelta);
+  assert.equal(firstLast.objectIdDelta, 0n);
+  assert.equal(firstLast.payloadLength, 2n);
+  assert.equal(secondLast.payloadLength, 2n);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * closeSubgroup が FIN で閉じた Group は Track 全体で完了する。別の購読が同じ
+ * Group の Subgroup を継続して Object を送らず、新しいストリームも開かない。
+ */
+test("publishedTracks: closeSubgroup の FIN 後は別購読も同じ Group へ送らない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (secondStream === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstStream === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  await first.closeSubgroup();
+  await waitForCondition(
+    () => firstStream.record.closeCount === 1,
+    "1 つ目の購読の Group 0 が FIN で閉じる",
+  );
+  await second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  await waitForCondition(
+    () => secondStream.record.closeCount === 1,
+    "2 つ目の購読の Group 0 が FIN で閉じる",
+  );
+
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.closeCount, 1);
+  assert.equal(secondStream.record.abortCount, 0);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §9.9 / §11.3.2 / §12.1:
+ * done が開いている Subgroup を FIN で閉じた場合も、Track 全体でその Group が
+ * 完了する。残った購読から同じ Group の Subgroup へ送信しない。
+ */
+test("publishedTracks: done の FIN 後は別購読も同じ Group へ送らない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (secondStream === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstStream === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  await first.done();
+  assert.equal(firstStream.record.closeCount, 1);
+  await second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  await waitForCondition(
+    () => secondStream.record.closeCount === 1,
+    "2 つ目の購読の Group 0 が FIN で閉じる",
+  );
+
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.closeCount, 1);
+  assert.equal(secondStream.record.abortCount, 0);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §9.5.1 / §11.3.2:
+ * REQUEST_UPDATE 拒否による購読終了 (UPDATE_FAILED) は購読単位の早期終了であり、
+ * 開いている Subgroup を RESET で閉じる。Track 全体の Group 完了にしないため、
+ * 同じ Track の他の購読は同じ Group へ送信し続けられる。
+ */
+test("publishedTracks: UPDATE_FAILED の購読終了は他購読の Group を閉じず RESET する", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 2 つ目の購読を UPDATE_FAILED で早期終了する。
+  await second.terminate(PublishDoneStatusCode.UPDATE_FAILED);
+  await waitForCondition(
+    () => secondStream.record.abortCount === 1,
+    "2 つ目の購読の Group 0 が RESET で閉じる",
+  );
+  assert.equal(secondStream.record.closeCount, 0);
+  assert.deepEqual(secondStream.record.abortReasons, ["subscription update failed"]);
+  assert.equal(firstStream.record.closeCount, 0);
+  assert.equal(firstStream.record.abortCount, 0);
+
+  // 1 つ目の購読は同じ Group 0 へ送信し続けられる。
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => firstStream.record.writes.length === 3,
+    "1 つ目の購読が Group 0 の Object 1 を書く",
+  );
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  await first.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §9.9 / §11.3.2 / §12.4:
+ * done(EXPIRED_AUTH_TOKEN) は認可トークン期限切れによる購読単位の早期終了であり、
+ * 開いている Subgroup を RESET で閉じる。Track 全体の Group 完了にしないため、
+ * 同じ Track の他の購読は同じ Group へ送信し続けられる。
+ */
+test("publishedTracks: EXPIRED_AUTH_TOKEN の done は他購読の Group を閉じず RESET する", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 2 つ目の購読を EXPIRED_AUTH_TOKEN の done で早期終了する。
+  await second.done(PublishDoneStatusCode.EXPIRED_AUTH_TOKEN);
+  await waitForCondition(
+    () => secondStream.record.abortCount === 1,
+    "2 つ目の購読の Group 0 が RESET で閉じる",
+  );
+  assert.equal(secondStream.record.closeCount, 0);
+  assert.deepEqual(secondStream.record.abortReasons, ["authorization token expired"]);
+  assert.equal(firstStream.record.closeCount, 0);
+  assert.equal(firstStream.record.abortCount, 0);
+
+  // 1 つ目の購読は同じ Group 0 へ送信し続けられる。
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => firstStream.record.writes.length === 3,
+    "1 つ目の購読が Group 0 の Object 1 を書く",
+  );
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  await first.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.1 / §11.2:
+ * 不正な Object ID / Publisher Priority は、Track 共通の Subgroup の確定値や
+ * ストリームを残さずに拒否される。後続の正当な送信がその値に影響されない。
+ */
+test("publishedTracks: 不正な送信パラメータは Track 共通の確定値を残さない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+
+  for (const params of [
+    { groupId: 0, objectId: 2 ** 64, payload: new Uint8Array([0]), priority: 7 },
+    { groupId: 0, objectId: 0, payload: new Uint8Array([0]), priority: 256 },
+  ]) {
+    let rejection: Error | undefined;
+    try {
+      await first.sendObject(params);
+    } catch (error) {
+      rejection = error instanceof Error ? error : new Error(String(error));
+    }
+    assert.isDefined(rejection);
+    assert.isTrue(rejection!.message.startsWith("invalid "));
+  }
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n) ?? false);
+  assert.isNull(track.sharedSubgroup.groupId);
+  assert.isNull(track.sharedSubgroup.subgroupId);
+  assert.isNull(track.sharedSubgroup.publisherPriority);
+  assert.isNull(track.sharedSubgroup.firstObjectId);
+  assert.isEmpty(context.testTransport.unidirectionalStreams);
+
+  // 正当な送信は両方の購読へ配信され、Group 0 の確定値は Object 0 で始まる。
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  assert.isTrue(track.sharedSubgroup.subgroups?.has(0n) ?? false);
+  assert.equal(track.sharedSubgroup.subgroupId, 0n);
+  assert.equal(track.sharedSubgroup.publisherPriority, 7);
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * endOfSubgroup の FIN で完了した Group は Track 全体で閉じる。同時に閉じなかった
+ * 別購読も、後から同じ Group の Subgroup を継続しない。
+ */
+test("publishedTracks: endOfSubgroup の FIN 後は別購読も同じ Group へ送らない", async () => {
+  await assertGroupFinRejectsOtherSubscription(false);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §11.3.2 / §12.1:
+ * ObjectStatus.END_OF_GROUP で FIN を出した場合も、Group の完了は Track 全体に及ぶ。
+ * 同時に閉じなかった別購読が同じ Group へ後続 Object を送らない。
+ */
+test("publishedTracks: END_OF_GROUP の FIN 後は別購読も同じ Group へ送らない", async () => {
+  await assertGroupFinRejectsOtherSubscription(true);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * 1 つの購読の FIN が完了するまでの間、同じ Group へ受け付けた別購読の送信は
+ * 待機する。FIN が完了したら閉じた Group への送信として拒否し、FIN の前に
+ * 書き込みを始めない。
+ */
+test("publishedTracks: Group の FIN 完了まで同じ Group への後続送信を待つ", async () => {
+  let targetTrackAlias: bigint | undefined;
+  let releaseClose!: () => void;
+  let notifyCloseHeld!: () => void;
+  const closeGate = new Promise<void>((resolve) => {
+    releaseClose = resolve;
+  });
+  const closeHeld = new Promise<void>((resolve) => {
+    notifyCloseHeld = resolve;
+  });
+  let holdOnce = true;
+  const context = createPublishedTracksTestContext({}, (record) => {
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      async close() {
+        record.closeCount += 1;
+        if (!holdOnce || targetTrackAlias === undefined) return;
+        const firstWrite = record.writes[0];
+        if (firstWrite === undefined) return;
+        const [header] = decodeSubgroupHeader(firstWrite);
+        if (header.trackAlias !== targetTrackAlias) return;
+        holdOnce = false;
+        notifyCloseHeld();
+        await closeGate;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const errors: Error[] = [];
+  const callbacks = {
+    error: (error: Error) => {
+      errors.push(error);
+    },
+  };
+  const first = await publishTestTrack(context, ["ns"], "alpha");
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, callbacks);
+  targetTrackAlias = first.getTrackAlias();
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 2 つ目の購読は止めたまま、1 つ目の購読が Group 0 の FIN を始める。
+  // 1 つ目のストリームの close はゲートで止め、FIN を完了させない。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await closeHeld;
+
+  // FIN の完了を待っている間に、close を実行中の購読がピアキャンセルで終了する。
+  // この場合も close の完了時に Group の終了結果が共有状態へ届く。
+  publishResetPublisherStream(context.session, first.getTrackAlias());
+  first.markClosed();
+  assert.equal(first.state, "closed");
+
+  // 2 つ目の購読が同じ Group へ送ると、FIN の完了を待つため書き込まない。
+  second.setPaused(false);
+  const retry = second.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  let retrySettled = false;
+  void retry.then(() => {
+    retrySettled = true;
+  });
+  await waitForMacrotask();
+  assert.isFalse(retrySettled, "FIN の完了前は待機したままである");
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.abortCount, 0);
+
+  // FIN を完了させると、待っていた送信は閉じた Group への送信として処理を終える。
+  releaseClose();
+  await retry;
+  await waitForMacrotask();
+  assert.lengthOf(errors, 1, "閉じた Group への送信は error 通知になる");
+  assert.instanceOf(errors[0], ClosedSubgroupError);
+  await waitForCondition(
+    () => secondStream.record.abortCount === 1,
+    "2 つ目の購読の Group 0 が RESET で閉じる",
+  );
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.abortCount, 1);
+  assert.equal(secondStream.record.closeCount, 0);
+  assert.equal(firstStream.record.closeCount, 1);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * 別購読が Group の終了処理中に受け付けた送信は、終了方法が RESET に確定した後に
+ * 送信を続ける。同じ Group へ再び送れるよう、RESET は Group を閉じたままにしない。
+ */
+test("publishedTracks: 終了処理中に受け付けた送信は RESET の完了後に送信する", async () => {
+  let targetTrackAlias: bigint | undefined;
+  let releaseAbort!: () => void;
+  let notifyAbortHeld!: () => void;
+  const abortGate = new Promise<void>((resolve) => {
+    releaseAbort = resolve;
+  });
+  const abortHeld = new Promise<void>((resolve) => {
+    notifyAbortHeld = resolve;
+  });
+  let holdOnce = true;
+  const context = createPublishedTracksTestContext({}, (record) => {
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      close() {
+        record.closeCount += 1;
+      },
+      async abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+        if (!holdOnce || targetTrackAlias === undefined) return;
+        const firstWrite = record.writes[0];
+        if (firstWrite === undefined) return;
+        const [header] = decodeSubgroupHeader(firstWrite);
+        if (header.trackAlias !== targetTrackAlias) return;
+        holdOnce = false;
+        notifyAbortHeld();
+        await abortGate;
+      },
+    });
+  });
+  const [first, second] = await publishSameTrackTwice(context);
+  targetTrackAlias = first.getTrackAlias();
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 1 つ目の購読は Object 1 を見送って省略を残し、Group 0 を RESET で閉じる。
+  first.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => secondStream.record.writes.length === 3,
+    "2 つ目の購読が Group 0 の Object 1 を書く",
+  );
+  await first.closeSubgroup();
+  await abortHeld;
+
+  // 2 つ目の購読が Group 0 へ送ると、RESET の完了まで待つ。
+  const retry = second.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  let retrySettled = false;
+  void retry.then(() => {
+    retrySettled = true;
+  });
+  await waitForMacrotask();
+  assert.isFalse(retrySettled, "RESET の完了前は待機したままである");
+  assert.lengthOf(secondStream.record.writes, 3);
+
+  releaseAbort();
+  await retry;
+  await waitForCondition(
+    () => secondStream.record.writes.length === 4,
+    "2 つ目の購読が Group 0 の Object 2 を書く",
+  );
+  assert.equal(firstStream.record.abortCount, 1);
+  assert.equal(firstStream.record.closeCount, 0);
+  assert.equal(secondStream.record.abortCount, 0);
+  assert.equal(secondStream.record.closeCount, 0);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * Group の終了処理中に受け付けた送信が FIN で拒否された場合、その受付で記録した
+ * 現在値と Track 共通の確定値を残さない。残すと、終了処理中の受付のたびに
+ * Subgroup の記録が蓄積する。
+ */
+test("publishedTracks: 終了処理中に受け付けて FIN で拒否した送信は状態を残さない", async () => {
+  const context = createPublishedTracksTestContext();
+  const errors: Error[] = [];
+  const callbacks = {
+    error: (error: Error) => {
+      errors.push(error);
+    },
+  };
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, callbacks);
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, callbacks);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+
+  // 1 つ目の購読の Group 0 が終了処理中である状態を作る。2 つ目の購読が Group 0 へ
+  // 送ると、受付で確定値と現在値を記録してから終了結果を待つ。
+  first.setPaused(true);
+  first.beginSharedGroupClose(0n);
+  const pending = second.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  assert.isTrue(track.sharedSubgroup.subgroups?.has(0n));
+
+  // FIN で完了すると送信は拒否され、受付で記録した状態は残らない。
+  first.endSharedGroupClose(0n, true);
+  await pending;
+  await waitForMacrotask();
+  assert.lengthOf(errors, 1);
+  assert.instanceOf(errors[0], ClosedSubgroupError);
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+  assert.isNull(track.sharedSubgroup.groupId);
+  assert.isNull(track.sharedSubgroup.subgroupId);
+  assert.isNull(track.sharedSubgroup.publisherPriority);
+  assert.isNull(track.sharedSubgroup.firstObjectId);
+  assert.isFalse(second.usesCurrentSubgroup(0n, 0n));
+  first.setPaused(false);
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * Group の FIN 完了中に一時停止で見送られた送信も、受付時に記録した現在値と確定値を
+ * 残さない。ストリームが開いていないため、送信の完了時に片付ける。
+ */
+test("publishedTracks: FIN 完了中に見送られた送信も受付状態を残さない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+
+  // 2 つ目の購読が Group 0 の Object 0 を受け付けてから、キュー実行前に一時停止する。
+  // 1 つ目の購読は paused にして fan-out を受けない。
+  first.setPaused(true);
+  const pending = second.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  second.setPaused(true);
+  first.beginSharedGroupClose(0n);
+  first.endSharedGroupClose(0n, true);
+  await pending;
+  await waitForMacrotask();
+
+  assert.isEmpty(context.testTransport.unidirectionalStreams);
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+  assert.isNull(track.sharedSubgroup.groupId);
+  assert.isNull(track.sharedSubgroup.subgroupId);
+  assert.isFalse(second.usesCurrentSubgroup(0n, 0n));
+  first.setPaused(false);
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * 終了処理開始前に受け付けた送信がストリームを開かずに見送られ、その完了後に
+ * 別購読の FIN が完了する順序でも、FIN 完了時に現在値と確定値を解放する。
+ */
+test("publishedTracks: 見送りが先に完了して後から FIN が完了しても状態を解放する", async () => {
+  let targetTrackAlias: bigint | undefined;
+  let releaseClose!: () => void;
+  let notifyCloseHeld!: () => void;
+  const closeGate = new Promise<void>((resolve) => {
+    releaseClose = resolve;
+  });
+  const closeHeld = new Promise<void>((resolve) => {
+    notifyCloseHeld = resolve;
+  });
+  let holdOnce = true;
+  const context = createPublishedTracksTestContext({}, (record) => {
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      async close() {
+        record.closeCount += 1;
+        if (!holdOnce || targetTrackAlias === undefined) return;
+        const firstWrite = record.writes[0];
+        if (firstWrite === undefined) return;
+        const [header] = decodeSubgroupHeader(firstWrite);
+        if (header.trackAlias !== targetTrackAlias) return;
+        holdOnce = false;
+        notifyCloseHeld();
+        await closeGate;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const [first, second] = await publishSameTrackTwice(context);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+  targetTrackAlias = first.getTrackAlias();
+
+  // 2 つ目の購読を止めたまま、1 つ目の購読が Group 0 の Object 0 を送る。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstStream === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => firstStream.record.writes.length === 2,
+    "1 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 2 つ目の購読を一時的に再開して Object 1 を受け付けさせ、キュー実行前に
+  // 一時停止する。2 つ目の購読はストリームを開かずに見送りを完了する。
+  second.setPaused(false);
+  const firstObjectOne = first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  second.setPaused(true);
+  await firstObjectOne;
+  await waitForCondition(
+    () => !second.hasPendingSubgroupSendInGroup(0n),
+    "2 つ目の購読の見送り送信が完了する",
+  );
+  assert.isTrue(track.sharedSubgroup.subgroups?.has(0n));
+  assert.isTrue(second.usesCurrentSubgroup(0n, 0n));
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 1);
+
+  // 1 つ目の購読は省略のない Group 0 を FIN で閉じる。FIN の完了はゲートで止める。
+  await first.closeSubgroup();
+  await closeHeld;
+  releaseClose();
+  await waitForCondition(
+    () => !context.session.publisherPendingCloses.has(first.getTrackAlias()),
+    "1 つ目の購読の FIN が完了する",
+  );
+  await waitForMacrotask();
+
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+  assert.isNull(track.sharedSubgroup.groupId);
+  assert.isNull(track.sharedSubgroup.subgroupId);
+  assert.isFalse(second.usesCurrentSubgroup(0n, 0n));
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 1);
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §3.1.2 / §11.3.2:
+ * 他の Group の FIN 完了を待っている間に、購読がピアキャンセルで終了した場合は、
+ * 待機をすぐに終わらせ、終了済みの購読へ遅れて error 通知を送らない。
+ */
+test("publishedTracks: Group の終了待ち中に購読が終了したら通知せず終わる", async () => {
+  const context = createPublishedTracksTestContext();
+  const errors: Error[] = [];
+  const callbacks = {
+    error: (error: Error) => {
+      errors.push(error);
+    },
+  };
+  const first = await publishTestTrack(context, ["ns"], "alpha", undefined, callbacks);
+  const second = await publishTestTrack(context, ["ns"], "alpha", undefined, callbacks);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (secondStream === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 1 つ目の購読の Group 0 が終了処理中である状態を作る。2 つ目の購読が
+  // Group 0 へ送ると、その終了結果を待つ。
+  first.setPaused(true);
+  first.beginSharedGroupClose(0n);
+  const pendingSend = second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+
+  // 2 つ目の購読のピアキャンセルを再現する。開いているストリームを RESET し、
+  // Publisher を closed にして、待機中の送信が終了することを確かめる。
+  publishResetPublisherStream(context.session, second.getTrackAlias());
+  second.markClosed();
+  await pendingSend;
+  await waitForMacrotask();
+
+  assert.deepEqual(errors, [], "終了済みの購読へ遅れて error 通知しない");
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.abortCount, 1);
+  first.endSharedGroupClose(0n, false);
+  first.setPaused(false);
+  await first.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §7.1 / §12.1:
+ * ストリームを開かないまま終了した購読が確定させた Group の値を残さない。
+ * 残すと、残った購読が同じ Group へ送るときに、実際には使われなかった
+ * Subgroup の値を引き継いでしまう。
+ */
+test("publishedTracks: ストリームを開かずに終了した購読の確定値を解放する", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+
+  // 2 つ目の購読は止めておき、1 つ目の購読だけが Group 0 の Object 0 を受け付けてから
+  // 送信前に一時停止する。ストリームは開かず、確定値だけが Track に残る。
+  second.setPaused(true);
+  const accepted = first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  first.setPaused(true);
+  await accepted;
+  await waitForMacrotask();
+  assert.isEmpty(context.testTransport.unidirectionalStreams);
+  assert.isTrue(track.sharedSubgroup.subgroups?.has(0n));
+
+  // 1 つ目の購読が終了すると、2 つ目の購読が使っていない Group 0 の確定値は解放される。
+  await first.done();
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+
+  // 2 つ目の購読が同じ Group 0 の Object 5 を送ると、使われなかった Subgroup 0 ではなく
+  // Object 5 を先頭とする新しい Subgroup 5 を開く。
+  second.setPaused(false);
+  await second.sendObject({
+    groupId: 0,
+    objectId: 5,
+    payload: new Uint8Array([5]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  const stream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (stream === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+  assert.equal(stream.header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+  assert.equal(stream.header.groupId, 0n);
+  assert.isTrue(stream.header.firstObject);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * FIN で完了した Group への後続送信を拒否するとき、確定値や最新値を記録し直さない。
+ * 拒否される送信が Group の状態を作り直すと、解放済みの確定値が再び残ってしまう。
+ */
+test("publishedTracks: FIN 済み Group への送信は確定値を作り直さない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => secondStream.record.writes.length === 2,
+    "2 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 2 つ目の購読を止めたまま 1 つ目の購読が FIN を完了し、その後 2 つ目の
+  // ストリームも省略を含むため RESET で閉じる。これで確定値は解放される。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForCondition(
+    () => firstStream.record.closeCount === 1,
+    "1 つ目の購読の Group 0 が FIN で閉じる",
+  );
+  second.setPaused(false);
+  await second.closeSubgroup();
+  await waitForCondition(
+    () => secondStream.record.abortCount === 1,
+    "2 つ目の購読の Group 0 が RESET で閉じる",
+  );
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+
+  // FIN 済みの Group 0 へ送ると拒否され、確定値は再登録されない。
+  await second.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.2 / §7.1 / §11.3.2:
+ * 確定 Subgroup を使う送信がストリーム生成を待っている間に別購読が RESET を完了しても、
+ * その送信が使う確定値を解放しない。待機中の送信がストリームを開いた後、別購読が
+ * 同じ Group を再訪しても、同じ Object を異なる Subgroup ID で送らない。
+ */
+test("publishedTracks: ストリーム生成待ちの送信がある間は確定 Subgroup を解放しない", async () => {
+  let holdNextStream = false;
+  let releaseStream!: () => void;
+  let notifyStreamHeld!: () => void;
+  const streamGate = new Promise<void>((resolve) => {
+    releaseStream = resolve;
+  });
+  const streamHeld = new Promise<void>((resolve) => {
+    notifyStreamHeld = resolve;
+  });
+  const context = createPublishedTracksTestContext({}, async (record) => {
+    if (holdNextStream) {
+      holdNextStream = false;
+      notifyStreamHeld();
+      await streamGate;
+    }
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      close() {
+        record.closeCount += 1;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const [first, second] = await publishSameTrackTwice(context);
+
+  // 2 つ目の購読を止めたまま、1 つ目の購読が Group 0 の先頭 Object を送る。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  const firstGroupZero = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstGroupZero === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => firstGroupZero.record.writes.length === 2,
+    "1 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 1 つ目の購読は Object 1 を見送り、Group 0 のストリームに省略を残す。
+  first.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+
+  // 2 つ目の購読は Group 0 の Object 1 を先に受け付け、続けて Group 1 の
+  // Object 0 を受け付ける。Group 0 のストリーム生成は次のストリームで止める。
+  holdNextStream = true;
+  second.setPaused(false);
+  const secondGroupZeroSend = second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  const secondGroupOneSend = second.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([3]),
+    priority: 7,
+  });
+  await streamHeld;
+  // Group 1 の Object は実行時に絞り込まれて見送られ、Group 0 のストリームを
+  // 切り替えないようにする。
+  second.setLocationFilter({ startGroup: 0n, startObject: 0n, endGroupDelta: 0n });
+
+  // 1 つ目の購読は Group 0 を RESET で閉じる。この時点で 2 つ目の購読の Group 0
+  // 送信は受付済みで、ストリーム生成待ちである。
+  await first.closeSubgroup();
+  await waitForCondition(
+    () => firstGroupZero.record.abortCount === 1,
+    "1 つ目の購読の Group 0 が RESET で閉じる",
+  );
+
+  // 1 つ目の購読が Group 0 の Object 2 を再送する。Group 0 の確定値が残っていれば
+  // Subgroup 0 を再利用し、消えていれば新しい Subgroup を開く。
+  first.setPaused(false);
+  const firstRevisit = first.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([4]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await firstRevisit;
+  releaseStream();
+  await Promise.all([secondGroupZeroSend, secondGroupOneSend]);
+  await waitForDataStreamTerminations(context, 3);
+
+  const firstGroupZeroStreams = context.testTransport.unidirectionalStreams.filter((record) => {
+    const firstWrite = record.writes[0];
+    if (firstWrite === undefined) return false;
+    const [header] = decodeSubgroupHeader(firstWrite);
+    return header.groupId === 0n && header.trackAlias === first.getTrackAlias();
+  });
+  assert.lengthOf(firstGroupZeroStreams, 2, "1 つ目の購読は Group 0 のストリームを 2 本開く");
+  const revisited = firstGroupZeroStreams[1];
+  const secondGroupZero = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (revisited === undefined || secondGroupZero === undefined) {
+    throw new Error("再訪後の Group 0 ストリームが揃っていない");
+  }
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 3);
+  assert.lengthOf(revisited.writes, 2, "再訪したストリームには Object 2 だけが載る");
+  assert.lengthOf(
+    secondGroupZero.record.writes,
+    3,
+    "2 つ目の購読のストリームには Object 1 と Object 2 が載る",
+  );
+  const [revisitedHeader] = decodeSubgroupHeader(revisited.writes[0] ?? new Uint8Array());
+  assert.equal(revisitedHeader.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(revisitedHeader.groupId, 0n);
+  assert.equal(revisitedHeader.subgroupId, 0n);
+  assert.isFalse(revisitedHeader.firstObject);
+  assert.equal(secondGroupZero.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(secondGroupZero.header.groupId, 0n);
+  assert.equal(secondGroupZero.header.subgroupId, 0n);
+  assert.isFalse(secondGroupZero.header.firstObject);
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * 一方の購読が Group を FIN で完了した時点で、別の購読の Group ストリームがまだ
+ * 生成待ちでも、終了処理開始前に受け付けられた送信を配信した後にそのストリームを閉じる。別の Group の
+ * ストリームは閉じない。
+ */
+test("publishedTracks: FIN 完了時点で未オープンの他購読ストリームも後から閉じる", async () => {
+  let holdNextStream = false;
+  let releaseStream!: () => void;
+  let notifyStreamHeld!: () => void;
+  const streamGate = new Promise<void>((resolve) => {
+    releaseStream = resolve;
+  });
+  const streamHeld = new Promise<void>((resolve) => {
+    notifyStreamHeld = resolve;
+  });
+  const context = createPublishedTracksTestContext({}, async (record) => {
+    if (holdNextStream) {
+      holdNextStream = false;
+      notifyStreamHeld();
+      await streamGate;
+    }
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      close() {
+        record.closeCount += 1;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const [first, second] = await publishSameTrackTwice(context);
+
+  // 2 つ目の購読を止めたまま、1 つ目の購読が Group 0 の Object 0 を送る。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  const firstStream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstStream === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => firstStream.record.writes.length === 2,
+    "1 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 2 つ目の購読を再開し、1 つ目の購読が Object 1 を送る。2 つ目の購読への fan-out で
+  // Group 0 のストリーム生成を止め、受付だけを先に進める。
+  holdNextStream = true;
+  second.setPaused(false);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await streamHeld;
+
+  // 1 つ目の購読は省略のない Group 0 を FIN で閉じる。この時点で 2 つ目の購読の
+  // Group 0 ストリームはまだ開いていない。
+  await first.closeSubgroup();
+  await waitForCondition(
+    () => firstStream.record.closeCount === 1,
+    "1 つ目の購読の Group 0 が FIN で閉じる",
+  );
+  await waitForMacrotask();
+
+  releaseStream();
+  const secondRecord = context.testTransport.unidirectionalStreams[1];
+  if (secondRecord === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームの記録が無い");
+  }
+  await waitForCondition(
+    () => secondRecord.writes.length === 2 && secondRecord.abortCount === 1,
+    "2 つ目の購読が受付済みの Object 1 を書いて RESET で閉じる",
+  );
+  const secondStream = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (secondStream === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  assert.lengthOf(secondStream.record.writes, 2);
+  assert.equal(secondStream.record.closeCount, 0);
+  assert.equal(secondStream.record.abortCount, 1);
+  assert.deepEqual(secondStream.record.abortReasons, ["subgroup omitted objects"]);
+  const [secondHeader] = decodeSubgroupHeader(secondStream.record.writes[0] ?? new Uint8Array());
+  assert.equal(secondHeader.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(secondHeader.groupId, 0n);
+  assert.equal(secondHeader.subgroupId, 0n);
+  assert.isFalse(secondHeader.firstObject);
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * FIN で完了した Group の終了処理を別の Group のストリームを開いている購読の
+ * 送信キューへ載せても、その購読の現在ストリームが別 Group なら閉じない。
+ */
+test("publishedTracks: FIN 時の他購読クローズは別 Group のストリームを閉じない", async () => {
+  let targetTrackAlias: bigint | undefined;
+  let releaseClose!: () => void;
+  let notifyCloseHeld!: () => void;
+  const closeGate = new Promise<void>((resolve) => {
+    releaseClose = resolve;
+  });
+  const closeHeld = new Promise<void>((resolve) => {
+    notifyCloseHeld = resolve;
+  });
+  let holdOnce = true;
+  const context = createPublishedTracksTestContext({}, (record) => {
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      async close() {
+        record.closeCount += 1;
+        if (!holdOnce || targetTrackAlias === undefined) return;
+        const firstWrite = record.writes[0];
+        if (firstWrite === undefined) return;
+        const [header] = decodeSubgroupHeader(firstWrite);
+        if (header.trackAlias !== targetTrackAlias) return;
+        holdOnce = false;
+        notifyCloseHeld();
+        await closeGate;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const [first, second] = await publishSameTrackTwice(context);
+  const track = context.session.publishedTracks.get(fullTrackNameKey(["ns"], "alpha"));
+  if (track === undefined) {
+    throw new Error("公開済み Track が registry に無い");
+  }
+  targetTrackAlias = first.getTrackAlias();
+
+  // 2 つ目の購読を止めたまま、1 つ目の購読が Group 0 のストリームを開く。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  const firstGroupZero = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  if (firstGroupZero === undefined) {
+    throw new Error("1 つ目の購読の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => firstGroupZero.record.writes.length === 2,
+    "1 つ目の購読が Group 0 の Object 0 を書く",
+  );
+
+  // 1 つ目の購読を止めたまま、2 つ目の購読に Group 1 のストリームを開かせる。
+  first.setPaused(true);
+  second.setPaused(false);
+  await second.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  const secondGroupOne = publishedDataStreamForGroup(context, second.getTrackAlias(), 1n);
+  if (secondGroupOne === undefined) {
+    throw new Error("2 つ目の購読の Group 1 ストリームが無い");
+  }
+  await waitForCondition(
+    () => secondGroupOne.record.writes.length === 2,
+    "2 つ目の購読が Group 1 の Object 0 を書く",
+  );
+
+  // 1 つ目の購読が Group 0 の FIN を開始し、完了をゲートで止める。
+  await first.closeSubgroup();
+  await closeHeld;
+
+  // 2 つ目の購読が Group 0 の Object 1 を受け付ける。2 つ目の現在ストリームは
+  // Group 1 のままで、送信は FIN 完了を待つ。
+  const secondGroupZeroSend = second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  await waitForMacrotask();
+  assert.lengthOf(secondGroupOne.record.writes, 2);
+
+  releaseClose();
+  await waitForCondition(
+    () => !context.session.publisherPendingCloses.has(first.getTrackAlias()),
+    "1 つ目の購読の Group 0 の FIN が完了する",
+  );
+  await secondGroupZeroSend;
+  await waitForCondition(
+    () => !second.hasPendingSubgroupSendInGroup(0n),
+    "2 つ目の購読の Group 0 送信が終わる",
+  );
+  await waitForMacrotask();
+  await waitForMacrotask();
+
+  assert.equal(secondGroupOne.record.closeCount, 0, "別 Group のストリームは閉じない");
+  assert.equal(secondGroupOne.record.abortCount, 0, "別 Group のストリームは RESET しない");
+  assert.lengthOf(secondGroupOne.record.writes, 2);
+  assert.isFalse(track.sharedSubgroup.subgroups?.has(0n));
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 2);
+  await second.done();
+  first.setPaused(false);
+  await first.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §7.1 / §12.1:
+ * 同じ Full Track Name の旧 Track の終了処理中に新しい Track が publish されても、
+ * 旧 Track の FIN 完了が新しい Track の同じ Group のストリームを閉じない。
+ * 終了処理は登録時に属していた Track state だけを対象にする。
+ */
+test("publishedTracks: 旧 Track の FIN 完了が再 publish した Track のストリームを閉じない", async () => {
+  let targetTrackAlias: bigint | undefined;
+  let releaseClose!: () => void;
+  let notifyCloseHeld!: () => void;
+  const closeGate = new Promise<void>((resolve) => {
+    releaseClose = resolve;
+  });
+  const closeHeld = new Promise<void>((resolve) => {
+    notifyCloseHeld = resolve;
+  });
+  let holdOnce = true;
+  const context = createPublishedTracksTestContext({}, (record) => {
+    return new WritableStream<Uint8Array>({
+      write(chunk) {
+        record.writes.push(chunk);
+      },
+      async close() {
+        record.closeCount += 1;
+        if (!holdOnce || targetTrackAlias === undefined) return;
+        const firstWrite = record.writes[0];
+        if (firstWrite === undefined) return;
+        const [header] = decodeSubgroupHeader(firstWrite);
+        if (header.trackAlias !== targetTrackAlias) return;
+        holdOnce = false;
+        notifyCloseHeld();
+        await closeGate;
+      },
+      abort(reason) {
+        record.abortCount += 1;
+        record.abortReasons.push(reason);
+      },
+    });
+  });
+  const oldPublisher = await publishTestTrack(context, ["ns"], "alpha");
+  targetTrackAlias = oldPublisher.getTrackAlias();
+  await oldPublisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  const oldStream = publishedDataStreamForGroup(context, oldPublisher.getTrackAlias(), 0n);
+  if (oldStream === undefined) {
+    throw new Error("旧 Track の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => oldStream.record.writes.length === 2,
+    "旧 Track が Group 0 の Object 0 を書く",
+  );
+
+  await oldPublisher.closeSubgroup();
+  await closeHeld;
+
+  // 旧 Track を registry から外して同じ名前を publish し直し、新しい Track で
+  // Group 0 のストリームを開く。
+  const key = fullTrackNameKey(["ns"], "alpha");
+  assert.isTrue(context.session.publishedTracks.delete(key));
+  const freshPublisher = await publishTestTrack(context, ["ns"], "alpha");
+  await freshPublisher.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  const freshStream = publishedDataStreamForGroup(context, freshPublisher.getTrackAlias(), 0n);
+  if (freshStream === undefined) {
+    throw new Error("新しい Track の Group 0 ストリームが無い");
+  }
+  await waitForCondition(
+    () => freshStream.record.writes.length === 2,
+    "新しい Track が Group 0 の Object 0 を書く",
+  );
+
+  releaseClose();
+  await waitForCondition(
+    () => !context.session.publisherPendingCloses.has(oldPublisher.getTrackAlias()),
+    "旧 Track の FIN が完了する",
+  );
+  await waitForMacrotask();
+  await waitForMacrotask();
+
+  assert.equal(oldStream.record.closeCount, 1);
+  assert.equal(freshStream.record.closeCount, 0, "新しい Track のストリームは閉じない");
+  assert.equal(freshStream.record.abortCount, 0, "新しい Track のストリームは RESET しない");
+  await freshPublisher.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * すべての購読が省略を含む Group 0 のストリームを RESET で閉じたら、Group 0 の
+ * 確定値も解放する。同じ Group を再訪するときは、前の Subgroup を引き継がず
+ * 新しい Object を先頭とする Subgroup を開く。
+ */
+test("publishedTracks: 全購読の RESET 後に同じ Group を再訪すると確定値を使わない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+  const firstGroupZero = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+  const secondGroupZero = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (firstGroupZero === undefined || secondGroupZero === undefined) {
+    throw new Error("Group 0 の Subgroup ストリームが揃っていない");
+  }
+  await waitForCondition(
+    () => firstGroupZero.record.writes.length === 2 && secondGroupZero.record.writes.length === 2,
+    "2 つの購読が Group 0 の Object 0 を書く",
+  );
+
+  // 両購読が一時停止した状態で Object 1 を見送り、その後に Object 2 で閉じる。
+  // 省略が残るため、両方の Subgroup ストリームが RESET になる。
+  first.setPaused(true);
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  first.setPaused(false);
+  second.setPaused(false);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 2,
+    payload: new Uint8Array([2]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForCondition(
+    () => firstGroupZero.record.abortCount === 1 && secondGroupZero.record.abortCount === 1,
+    "2 つの購読が Group 0 の Subgroup 0 を RESET する",
+  );
+
+  // Group 0 を再訪する。前の Subgroup 0 ではなく、Object 5 を先頭とする
+  // Subgroup 5 を開く。
+  await first.sendObject({
+    groupId: 0,
+    objectId: 5,
+    payload: new Uint8Array([5]),
+    priority: 7,
+    endOfSubgroup: true,
+  });
+  await waitForCondition(
+    () =>
+      context.testTransport.unidirectionalStreams.filter((record) => {
+        const firstWrite = record.writes[0];
+        return firstWrite !== undefined && decodeSubgroupHeader(firstWrite)[0].groupId === 0n;
+      }).length === 4,
+    "2 つの購読が Group 0 の新しいストリームを開く",
+  );
+
+  const revisited = context.testTransport.unidirectionalStreams.filter((record) => {
+    const firstWrite = record.writes[0];
+    return firstWrite !== undefined && decodeSubgroupHeader(firstWrite)[0].groupId === 0n;
+  });
+  for (const record of revisited) {
+    const [header] = decodeSubgroupHeader(record.writes[0] ?? new Uint8Array());
+    assert.equal(header.type, SubgroupHeaderType.FIRST_OBJ_EXT_FIRST);
+    assert.equal(header.groupId, 0n);
+    assert.equal(header.subgroupId, undefined);
+    assert.isTrue(header.firstObject);
+  }
+  await first.done();
+  await second.done();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2 / §12.1:
+ * 一方の購読が Group 0 Subgroup 0 を FIN で完了した後、遅れて再開した別購読が同じ
+ * Group の Subgroup 0 を継続して Object を送ってはならない。Track 共通の Group 完了を
+ * 共有し、同じ Group への後続送信を拒否する。
+ */
+test("publishedTracks: 別購読の FIN 後は同じ Group の Subgroup を継続しない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  await waitForCondition(
+    () => context.testTransport.unidirectionalStreams.length === 2,
+    "2 つの購読が Group 0 のストリームを開く",
+  );
+
+  // second を paused にしてから first が Group 1 へ進む。first の Group 0 Subgroup 0 は
+  // 省略がないため FIN で閉じる。
+  second.setPaused(true);
+  await first.sendObject({
+    groupId: 1,
+    objectId: 0,
+    payload: new Uint8Array([1]),
+    priority: 7,
+  });
+  await waitForCondition(() => {
+    const stream = publishedDataStreamForGroup(context, first.getTrackAlias(), 0n);
+    return stream?.record.closeCount === 1;
+  }, "1 つ目の購読の Group 0 ストリームが FIN で閉じる");
+
+  // second は Group 0 のストリームを開いたまま再開するが、Track 全体で Group 0 が
+  // FIN 済みのため、同じ Subgroup を継続する Object は送られない。
+  second.setPaused(false);
+  await second.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([2]),
+    priority: 7,
+  });
+  const secondGroupZero = publishedDataStreamForGroup(context, second.getTrackAlias(), 0n);
+  if (secondGroupZero === undefined) {
+    throw new Error("2 つ目の購読の Group 0 ストリームが無い");
+  }
+  assert.lengthOf(secondGroupZero.record.writes, 2);
+  assert.lengthOf(context.testTransport.unidirectionalStreams, 3);
+
+  await first.done();
+  await second.done();
+  await waitForDataStreamTerminations(context, 3);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.3.2:
+ * 先頭を見送った購読の Start Location が Group 0 の Object 1 なら、見送った Object 0 は
+ * FIN の判断対象から除外される。その購読は同じ Subgroup に途中参加し、FIRST_OBJECT=0 の
+ * ストリームを FIN で閉じる。
+ */
+test("publishedTracks: Start Location より前の見送りは FIN の判定に数えない", async () => {
+  const context = createPublishedTracksTestContext();
+  const [first, second] = await publishSameTrackTwice(context);
+  second.setLocationFilter({ startGroup: 0n, startObject: 1n });
+  second.setPaused(true);
+
+  await first.sendObject({
+    groupId: 0,
+    objectId: 0,
+    payload: new Uint8Array([0]),
+    priority: 7,
+  });
+  second.setPaused(false);
+  await first.sendObject({
+    groupId: 0,
+    objectId: 1,
+    payload: new Uint8Array([1]),
+    priority: 200,
+    endOfSubgroup: true,
+  });
+  await waitForDataStreamTerminations(context, 2);
+
+  const streams = publishedDataStreamsByTrackAlias(context);
+  const firstStream = streams.get(first.getTrackAlias());
+  const secondStream = streams.get(second.getTrackAlias());
+  if (firstStream === undefined || secondStream === undefined) {
+    throw new Error("2 つの購読の Subgroup ストリームが揃っていない");
+  }
+  assert.equal(secondStream.header.type, SubgroupHeaderType.EXPLICIT_EXT);
+  assert.equal(secondStream.header.groupId, 0n);
+  assert.equal(secondStream.header.subgroupId, 0n);
+  assert.isFalse(secondStream.header.firstObject);
+  assert.equal(secondStream.header.publisherPriority, 7);
+  const [secondFields] = decodeObjectFields(
+    secondStream.record.writes[1] ?? new Uint8Array(),
+    secondStream.header.type,
+  );
+  assert.equal(secondFields.objectIdDelta, 1n);
+  assert.equal(secondStream.record.closeCount, 1);
+  assert.equal(secondStream.record.abortCount, 0);
+  assert.equal(firstStream.record.closeCount, 1);
+  assert.equal(firstStream.record.abortCount, 0);
 });
 
 /**

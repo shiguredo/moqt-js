@@ -23,6 +23,8 @@
  *   END_OF_GROUP ビットでラウンドトリップする
  * - publishSendObject の公開経路が、任意の paused 切替と Group 送信の列に
  *   対して省略の有無どおりに FIN / RESET を選ぶ
+ * - 2 つの PUBLISH subscription が Track 共通の Group / Subgroup の状態を共有し、
+ *   任意の Object 列で Subgroup ID / Publisher Priority / FIRST_OBJECT が一致する
  *
  * 対応する単体テスト (src/session/publish.test.ts /
  * src/session/publishSubgroupClose.test.ts) から削除した固定値ケース:
@@ -52,7 +54,12 @@ import {
 } from "../dataStream";
 import { ObjectStatus } from "../message";
 import { MAX_VARINT } from "../varint";
-import { PublisherImpl, type SendDatagramParams, type SendObjectParams } from "../publisher";
+import {
+  PublisherImpl,
+  type SendDatagramParams,
+  type SendObjectParams,
+  type SharedSubgroupState,
+} from "../publisher";
 import { SubscriberImpl } from "../subscriber";
 import { readDeliveryTimeoutObjectProperties } from "../properties";
 import { concatChunks, processSubgroupObjects } from "./stream";
@@ -447,7 +454,7 @@ test("publishSendObjectInternal: 書き出した Subgroup が受信側の実装�
         await publishSendObjectInternal(session, publisher, sendParams);
       }
 
-      // 1 Group = 1 Subgroup = 1 ストリームであり、統計も 1 本分だけ進む
+      // このケースは 1 Group の Subgroup を 1 本だけ送るため、統計も 1 本分だけ進む
       assert.equal(streams.length, 1);
       assert.equal(session.statsUnidirectionalStreamsOpened, 1);
       assert.equal(publisher.getDataStreamCount(), 1n);
@@ -1190,9 +1197,10 @@ const publisherOperationArb = fc.oneof(
 /**
  * draft-ietf-moq-transport-23 §3.1.1 / §11.3.2:
  * 任意の paused 切替と Group 送信の列に対して、閉じる Subgroup が
- * 「paused (PAUSED=1) による見送り (省略) が同じ Group の Subgroup に記録されているなら
- * RESET、なければ FIN」に従うことを検証する。ストリーム作成前の見送りも同じ Group の
- * 終端に反映される。endOfSubgroup を
+ * 「paused (PAUSED=1) による見送り (省略) がその Subgroup に記録されているなら
+ * RESET、なければ FIN」に従うことを検証する。見送りだけで Subgroup は確定しないため、
+ * 開いているストリームが無い間に見送った Object は、後に別の Object から始まる
+ * Subgroup の不足には数えない。endOfSubgroup を
  * 付けた送信も同じ判定でその場で閉じ、done() も同じ判定で開いている Subgroup を閉じ、
  * 当該 track の closedSubgroups を掃除する。
  */
@@ -1204,11 +1212,10 @@ test("publishSendObject: 任意の操作列で省略の有無に応じて FIN / 
         const { session, publisher, streams, errors } = createPublisherHarness();
         const trackAlias = publisher.getTrackAlias();
 
-        // 期待する Subgroup ストリームのモデル。omitted は同じ Group での
-        // paused (PAUSED=1) 中の見送りを表し、
+        // 期待する Subgroup ストリームのモデル。omitted は、そのストリームが
+        // 開いている間に同じ Group で paused (PAUSED=1) 中の見送りがあったことを表し、
         // closed は後続の Group 送信または endOfSubgroup で閉じられた事実を表す。
         const expected: { groupId: number; omitted: boolean; closed: boolean }[] = [];
-        const groupsWithOmissions = new Set<number>();
         let currentGroupId = -1;
         let nextObjectId = 0;
         // 直前の送信で Group が閉じたか。閉じた Group への再送は生成しない
@@ -1247,10 +1254,11 @@ test("publishSendObject: 任意の操作列で省略の有無に応じて FIN / 
               if (opened !== undefined) {
                 opened.closed = true;
               }
-              expected.push({ groupId, omitted: groupsWithOmissions.has(groupId), closed: false });
+              expected.push({ groupId, omitted: false, closed: false });
             }
           } else {
-            groupsWithOmissions.add(groupId);
+            // ストリームを開いていない Group の見送りは候補の Subgroup に記録され、
+            // 後に別の Object から始まる Subgroup の判定には影響しない。
             if (opened?.groupId === groupId && !opened.closed) opened.omitted = true;
           }
 
@@ -1320,6 +1328,173 @@ test("publishSendObject: 任意の操作列で省略の有無に応じて FIN / 
         }
         assert.isFalse(session.closedSubgroups.has(trackAlias));
         assert.equal(publisher.state, "closed");
+      },
+    ),
+  );
+});
+
+// ============================================================================
+// PBT 12: 2 つの PUBLISH subscription が共有する Group / Subgroup
+// ============================================================================
+
+/**
+ * 2 つの購読で共有する 1 Group の任意構築
+ *
+ * objects は連続する Object ID、firstStart は先に受け付ける購読の開始位置、
+ * secondStart はもう一方の開始位置 (firstStart 以降) である。firstPublisher は
+ * どちらの購読が先に受け付けるかを表す。priority はその Group の Publisher Priority。
+ */
+const sharedGroupCaseArb = fc
+  .record({
+    base: fc.integer({ min: 0, max: 32 }),
+    count: fc.integer({ min: 1, max: 5 }),
+    firstStart: fc.integer({ min: 0, max: 4 }),
+    secondStart: fc.integer({ min: 0, max: 4 }),
+    firstPublisher: fc.integer({ min: 0, max: 1 }),
+    priority: fc.integer({ min: 0, max: 255 }),
+  })
+  .map(({ base, count, firstStart, secondStart, firstPublisher, priority }) => {
+    const objects = Array.from({ length: count }, (_, index) => base + index);
+    const first = Math.min(firstStart, count - 1);
+    const second = Math.max(first, Math.min(secondStart, count - 1));
+    return {
+      objects,
+      firstStart: first,
+      secondStart: second,
+      firstPublisher: firstPublisher === 0 ? 0 : 1,
+      priority,
+    };
+  });
+
+/**
+ * draft-ietf-moq-transport-23 §2.2 / §7.1 / §11.3.1:
+ * 同じ Track の 2 つの PUBLISH subscription が任意の Group と Object の列を送る。
+ * 各 Group で先に受け付けた購読の値が Track 共通の Subgroup ID / Publisher Priority に
+ * なり、もう一方の購読も同じ Subgroup ID / Priority を使う。FIRST_OBJECT は
+ * 各ストリームの先頭 Object がその Subgroup の最初に発行された Object と等しいときだけ
+ * 真になる。最後に両方の購読が同じ最終 Object を endOfSubgroup 付きで送り、FIN する。
+ */
+test("publishSendObject: 2 つの購読が共有する Group の Subgroup と FIRST_OBJECT が一致する", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(sharedGroupCaseArb, { minLength: 1, maxLength: 4 }),
+      async (groups) => {
+        const { session, streams } = createStreamRecordingSession();
+        const errors: Error[] = [];
+        const shared: SharedSubgroupState = {
+          groupId: null,
+          subgroupId: null,
+          publisherPriority: null,
+          firstObjectId: null,
+        };
+        const publishers = [1n, 2n].map((trackAlias, index) => {
+          const publisher = new PublisherImpl(
+            ["live"],
+            "track",
+            BigInt(index),
+            trackAlias,
+            (error) => {
+              errors.push(error);
+            },
+          );
+          publisher.setSharedSubgroupState(shared);
+          publisher.onSendObject = (params) => publishSendObject(session, publisher, params);
+          return publisher;
+        });
+
+        for (const [groupId, group] of groups.entries()) {
+          const firstPublisher = elementAt(publishers, group.firstPublisher);
+          const secondPublisher = elementAt(publishers, 1 - group.firstPublisher);
+          const lastObjectId = elementAt(group.objects, group.objects.length - 1);
+          for (let index = group.firstStart; index < group.objects.length; index += 1) {
+            await firstPublisher.sendObject({
+              groupId,
+              objectId: elementAt(group.objects, index),
+              payload: new Uint8Array([1]),
+              priority: group.priority,
+            });
+          }
+          for (let index = group.secondStart; index < group.objects.length; index += 1) {
+            await secondPublisher.sendObject({
+              groupId,
+              objectId: elementAt(group.objects, index),
+              payload: new Uint8Array([2]),
+              // 後から参加する購読が別の Priority を指定しても、Track 共通の
+              // 確定値を使うことを確かめる。
+              priority: (group.priority + 1) % 256,
+            });
+          }
+          // 最終 Object は両方の購読で同じ値を使い、片方の FIN が完了する前に
+          // もう片方が受け付けられるように同期で開始する。
+          const finalObjectId = lastObjectId + 1;
+          const finalFirst = elementAt(publishers, 0).sendObject({
+            groupId,
+            objectId: finalObjectId,
+            payload: new Uint8Array([3]),
+            priority: group.priority,
+            endOfSubgroup: true,
+          });
+          const finalSecond = elementAt(publishers, 1).sendObject({
+            groupId,
+            objectId: finalObjectId,
+            payload: new Uint8Array([4]),
+            priority: group.priority,
+            endOfSubgroup: true,
+          });
+          await Promise.all([finalFirst, finalSecond]);
+        }
+        await Promise.all(streams.map((stream) => stream.termination));
+
+        assert.equal(errors.length, 0);
+        assert.lengthOf(streams, groups.length * 2);
+        const streamsByGroup = new Map<
+          bigint,
+          { header: SubgroupHeader; stream: StreamRecord }[]
+        >();
+        for (const stream of streams) {
+          const { header } = splitSubgroupChunks(stream);
+          const entries = streamsByGroup.get(header.groupId) ?? [];
+          entries.push({ header, stream });
+          streamsByGroup.set(header.groupId, entries);
+        }
+
+        for (const [groupId, group] of groups.entries()) {
+          const entries = streamsByGroup.get(BigInt(groupId));
+          if (entries === undefined) {
+            throw new Error(`Group ${groupId} のストリームが無い`);
+          }
+          assert.lengthOf(entries, 2);
+          const expectedSubgroupId = BigInt(elementAt(group.objects, group.firstStart));
+          assert.deepEqual(
+            entries
+              .map(({ header }) => header.trackAlias)
+              .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
+            [1n, 2n],
+            "同じ Group のストリームが 2 つの購読ごとに 1 本ずつある",
+          );
+          for (const { header, stream } of entries) {
+            const { objectChunks } = splitSubgroupChunks(stream);
+            assert.equal(header.groupId, BigInt(groupId));
+            assert.equal(header.publisherPriority, group.priority);
+            const [firstFields] = decodeObjectFields(elementAt(objectChunks, 0), header.type);
+            const firstObjectId = firstFields.objectIdDelta;
+            const subgroupId = header.firstObject ? firstObjectId : header.subgroupId;
+            assert.equal(subgroupId, expectedSubgroupId);
+            assert.equal(header.firstObject, firstObjectId === expectedSubgroupId);
+            assert.equal(stream.closeCount, 1);
+            assert.equal(stream.abortCount, 0);
+
+            const startIndex =
+              header.trackAlias === BigInt(group.firstPublisher + 1)
+                ? group.firstStart
+                : group.secondStart;
+            assert.equal(
+              objectChunks.length,
+              group.objects.length - startIndex + 1,
+              "送った Object と最終 Object のすべてがストリームにある",
+            );
+          }
+        }
       },
     ),
   );

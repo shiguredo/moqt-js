@@ -60,6 +60,7 @@ import {
   publishCloseSubgroup,
   publishSendDatagram,
   publishSendPublishDone,
+  publishReleaseSharedSubgroupsForClosedPublisher,
 } from "./publish";
 import {
   publishedTracksFanOutDatagram,
@@ -403,12 +404,17 @@ function requestsPublishInternal(
   // PUBLISH_STATE_NOTIFY 送信コールバックを設定
   impl.onNotifyStateChange = (options) => requestsSendPublishStateNotify(session, impl, options);
 
-  impl.onDrainSubgroupStreams = (publishedAtMs) =>
+  impl.onDrainSubgroupStreams = (publishedAtMs, status) =>
     publishClosePublisherStream(
       session as unknown as SessionInternal,
       impl.getTrackAlias(),
       undefined,
       publishedAtMs,
+      status === PublishDoneStatusCode.UPDATE_FAILED
+        ? { forceResetReason: "subscription update failed" }
+        : status === PublishDoneStatusCode.EXPIRED_AUTH_TOKEN
+          ? { forceResetReason: "authorization token expired" }
+          : undefined,
     );
   impl.onDoneInternal = async (status) => {
     // §9.9: リクエストストリームに PUBLISH_DONE と FIN を送る。
@@ -421,6 +427,12 @@ function requestsPublishInternal(
     // draft-ietf-moq-transport-23 §6.6.1:
     // GOAWAY 受信後に Established 購読が無くなった時点で NO_ERROR で閉じる。
     session.onRequestDrained();
+  };
+  impl.onClosed = () => {
+    publishReleaseSharedSubgroupsForClosedPublisher(
+      session as unknown as bidi.BidiSessionInternal,
+      impl,
+    );
   };
 
   // PUBLISH メッセージを構築する。

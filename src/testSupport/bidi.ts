@@ -24,7 +24,7 @@
 
 import { encodeRequestOkPayload } from "../message/session";
 import { encodeLocation } from "../message";
-import { MessageType, MessageParameterType } from "../message/types";
+import { MessageType, MessageParameterType, PublishDoneStatusCode } from "../message/types";
 import { AuthTokenCache } from "../session/authTokenCache";
 import { SessionError } from "../error";
 import { FetcherImpl } from "../fetcher";
@@ -436,8 +436,18 @@ function createWiredPublisher(
   publisher.onSendObject = (params) => publishSendObject(internalSession, publisher, params);
   publisher.onSendDatagram = (params) => publishSendDatagram(internalSession, publisher, params);
   publisher.onCloseSubgroup = () => publishCloseSubgroup(bidiSession, publisher.getTrackAlias());
-  publisher.onDrainSubgroupStreams = (publishedAtMs) =>
-    publishClosePublisherStream(bidiSession, publisher.getTrackAlias(), undefined, publishedAtMs);
+  publisher.onDrainSubgroupStreams = (publishedAtMs, status) =>
+    publishClosePublisherStream(
+      bidiSession,
+      publisher.getTrackAlias(),
+      undefined,
+      publishedAtMs,
+      status === PublishDoneStatusCode.UPDATE_FAILED
+        ? { forceResetReason: "subscription update failed" }
+        : status === PublishDoneStatusCode.EXPIRED_AUTH_TOKEN
+          ? { forceResetReason: "authorization token expired" }
+          : undefined,
+    );
   publisher.onDoneInternal = (status) => publishSendPublishDone(bidiSession, publisher, status);
   publisher.onNotifyStateChange = (options) =>
     bidiSendPublishStateNotify(bidiSession, publisher, options);
