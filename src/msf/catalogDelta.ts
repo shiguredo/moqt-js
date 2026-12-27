@@ -55,7 +55,9 @@ import type { Catalog, CatalogDelta, CatalogTrack } from "./types";
  * 未解決の `%` が残る。置換は呼び出し元の責務であり、置換後の再検証は
  * `resolveCatalogVariables` が行う (`validateCatalog` を置換前後で通す)。本関数の
  * `assertInitRefResolvable` は `%` を含む値を対象外にするため、購読側が delta を適用する
- * だけでは参照切れを検出できない点に注意する。
+ * だけでは参照切れを検出できない点に注意する。購読側で変数を指定する場合は、
+ * remove の照合キー、update / clone の親、追加・変更する値を先に置換してから
+ * 本関数へ渡す。高レベルの購読処理は、置換専用の内部処理を適用前に行う。
  */
 export function applyCatalogDelta(
   current: Catalog,
@@ -110,7 +112,7 @@ export function applyCatalogDelta(
         // §5.3: adding a track that has already been declared is an illogical operation。
         // 操作を逐次適用するため、delta 全体の適用後ではなく追加のたびに判定する
         assertFullTrackNameAbsent(
-          tracks,
+          [...tracks, ...(current.publishTracks ?? [])],
           addTrack,
           catalogNamespace,
           `add track '${addTrack.name}'`,
@@ -149,7 +151,12 @@ export function applyCatalogDelta(
           );
         }
         // §5.3: cloning to a name that has already been declared is an illogical operation
-        assertFullTrackNameAbsent(tracks, cloned, catalogNamespace, `clone track '${cloned.name}'`);
+        assertFullTrackNameAbsent(
+          [...tracks, ...(current.publishTracks ?? [])],
+          cloned,
+          catalogNamespace,
+          `clone track '${cloned.name}'`,
+        );
         // §5.2.9 / §5.2.10: targetLatency と buffers の併存禁止。
         // clone で base から継承した一方を override せず他方を追加すると併存する。
         if (cloned.targetLatency !== undefined && cloned.buffers !== undefined) {
@@ -179,6 +186,15 @@ export function applyCatalogDelta(
         // parentName / parentNamespace は更新対象の識別に使うので、結果の track には含めない。
         const { parentName: _pn, parentNamespace: _pns, ...overrides } = updateTrack;
         const updated: CatalogTrack = { ...baseTrack, ...overrides };
+        // §5.2.3 / §5.3: 改名や namespace 変更で既存の Full Track Name と重複する update は
+        // 操作時点で拒否する。後続の remove で重複が消える場合も、この操作自体が
+        // illogical operation である。更新対象自身は比較から除き、publishTracks も含める
+        assertFullTrackNameAbsent(
+          [...tracks.filter((_, i) => i !== index), ...(current.publishTracks ?? [])],
+          updated,
+          catalogNamespace,
+          `update track '${updated.name}'`,
+        );
         // §5.2.9 / §5.2.10: update で一方を上書きして他方が残ると併存する
         if (updated.targetLatency !== undefined && updated.buffers !== undefined) {
           throw new Error(
@@ -201,6 +217,8 @@ export function applyCatalogDelta(
   // §5.2.3: 全 operation 適用後の tracks と (引き継いだ) publishTracks をまとめて
   // (name, namespace) uniqueness を再検証する。delta 経由でも配列をまたぐ重複を
   // 残さないため、publishTracks は下で合成する result ではなく current から渡す。
+  // 通常の重複は操作単位の検査で拒否しているため、不正な current を受け取った場合への
+  // 防御として最終値も確かめる。
   assertTrackNameUnique(tracks, current.publishTracks, catalogNamespace);
 
   // §5.2.15: depends の参照先の解決も合成後に検証する (delta が参照を壊す場合がある)
@@ -248,7 +266,8 @@ export function applyCatalogDelta(
  *
  * draft-02 §5.3 は「adding an existing name」「cloning to an existing name」を illogical
  * operation として catalog の拒否を MUST とする。操作は逐次適用するため、delta 全体の
- * 適用後ではなく各操作の適用時に判定する。
+ * 適用後ではなく各操作の適用時に判定する。update の改名・namespace 変更で既存の
+ * Full Track Name と同じになる場合も、§5.2.3 / §5.3 により操作時点で拒否する。
  *
  * @throws Error 同じ Full Track Name が既に登録されているとき
  */

@@ -1,7 +1,7 @@
 # MSF の delta で変数を解決してからトラックを照合する
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-msf-delta-variable-resolution
 - Polished: 2026-12-27
 
@@ -27,3 +27,11 @@ draft-ietf-moq-msf-02 §5.1.6 / §5.2.2 / §5.2.3 / §5.3 / §5.4.1 / §13.5 に
 - 上記の add は `kind: "error"` で現カタログを保ち、remove は変数名でも解決済みの名前でも成功する。update と clone の親の照合にも同じ規則が働く。
 - `next: "w"` を指定し、update で `v` を `%next%` に改名した後、同じ delta 内で `w` を remove できる。逆に、上記の重複する add の後に `v` の remove があっても delta 全体を拒否する。これらを `processCatalogPayload` のテストで確認する。
 - 変数を指定しない場合は変数参照を置換しない。`decodeCatalogMessage` が明示された新しい名前を保持し、`processCatalogPayload` で `v` から `w` への改名が反映され、`name` の指定がない update では改名しないことをテストで確認する。
+
+## 解決方法
+
+- `validateUpdateCatalogTrack` が update の明示 `name` を親名で上書きしていたため、宣言された `name` を変数参照も含めて保持し、省略時だけ親から継承するようにした。
+- `resolveCatalogDeltaVariables` を追加し、購読側で変数が指定された場合に、delta の remove の `name` / `namespace`、update と clone の `parentName` / `parentNamespace`、追加・変更する値に full catalog と同じ置換規則を適用してから `applyCatalogDelta` へ渡すようにした。低レベルの `applyCatalogDelta` には変数取得・置換を持ち込んでいない。
+- add / clone の既存名検査と update の改名・名前空間変更の検査を操作単位で行い、`tracks` と引き継いだ `publishTracks` をまとめて一意性を確認するようにした。後続の remove で重複が解消される場合も拒否する。
+- delta 合成後にカタログ全体を検証し、変数指定時は置換後のカタログに対して `catalogNamespace` を継承した Full Track Name の一意性も再確認する。失敗時は現在のカタログを変更しない。
+- 明示 `name` の保持、変数を使った remove / update / clone の照合、逐次適用と重複拒否、変数を指定しない場合の非置換、decode の結果、依存関係と accessibility の置換を単体テストで確認した。`vp test run`（6510 件）、`vp check`、`vp exec tsc --noEmit`、`prek run` が成功した。

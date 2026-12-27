@@ -1899,7 +1899,7 @@ test("Catalog: encodeCatalog 時に template Location が precision loss する�
   );
 });
 
-test("applyCatalogDelta: 合成後の tracks と引き継いだ publishTracks をまたぐ重複は reject (§5.2.3)", () => {
+test("applyCatalogDelta: 引き継いだ publishTracks と重複する add は操作時点で reject (§5.2.3 / §5.3)", () => {
   const current: Catalog = {
     version: "draft-02",
     tracks: [],
@@ -1915,10 +1915,10 @@ test("applyCatalogDelta: 合成後の tracks と引き継いだ publishTracks �
       },
     ],
   };
-  // tracks を先に走査するため、重複として報告されるのは publishTracks 側の track
+  // publishTracks も catalog に含まれるため、add の時点で既存名として拒否する
   assert.throws(
     () => applyCatalogDelta(current, delta),
-    /duplicate track name 'v' under namespace 'room1' in publishTracks per §5\.2\.3/,
+    /add track 'v' already exists in the catalog per §5\.3/,
   );
 });
 
@@ -2025,7 +2025,7 @@ test("applyCatalogDelta: 引き継いだ publishTracks の initRef 参照切れ�
   );
 });
 
-test("applyCatalogDelta: catalogNamespace 解決後の配列またぎ重複は reject される (§5.2.2/§5.2.3)", () => {
+test("applyCatalogDelta: catalogNamespace 解決後に publishTracks と重複する add は操作時点で reject される (§5.2.2 / §5.2.3 / §5.3)", () => {
   // publishTracks の track は namespace 未指定で options.catalogNamespace="room1" に解決され、
   // delta で追加する tracks の namespace="room1" と同一になる
   const current: Catalog = {
@@ -2042,7 +2042,7 @@ test("applyCatalogDelta: catalogNamespace 解決後の配列またぎ重複は r
   };
   assert.throws(
     () => applyCatalogDelta(current, delta, { catalogNamespace: "room1" }),
-    /duplicate track name 'v' under namespace 'room1' in publishTracks per §5\.2\.3/,
+    /add track 'v' already exists in the catalog per §5\.3/,
   );
 });
 
@@ -2192,7 +2192,10 @@ test("applyCatalogDelta: isLive の false → true 遷移を拒否する (§5.2.
 test("applyCatalogDelta: add 既存名 / clone 既存名 / update 未知 track を拒否する (§5.3)", () => {
   const current: Catalog = {
     version: "draft-02",
-    tracks: [{ name: "a", packaging: "loc", isLive: true }],
+    tracks: [
+      { name: "a", packaging: "loc", isLive: true },
+      { name: "b", packaging: "loc", isLive: true },
+    ],
   };
   const cases: { delta: CatalogDelta; pattern: RegExp }[] = [
     {
@@ -2208,11 +2211,11 @@ test("applyCatalogDelta: add 既存名 / clone 既存名 / update 未知 track �
         deltaUpdate: true,
         generatedAt: 1,
         operations: [
-          { type: "clone", tracks: [{ name: "a", parentName: "a" } as unknown as CatalogTrack] },
+          { type: "clone", tracks: [{ name: "a", parentName: "b" } as unknown as CatalogTrack] },
         ],
       },
-      // 親と同じ名前の clone は §5.1.6 の検査が先に拒否する
-      pattern: /clone track name 'a' must differ from parent name per §5\.1\.6/,
+      // 親とは異なる名前でも、既存 track と同じ名前の clone は §5.3 の検査で拒否する
+      pattern: /clone track 'a' already exists in the catalog per §5\.3/,
     },
     {
       delta: {
@@ -2226,6 +2229,87 @@ test("applyCatalogDelta: add 既存名 / clone 既存名 / update 未知 track �
   for (const testCase of cases) {
     assert.throws(() => applyCatalogDelta(current, testCase.delta), testCase.pattern);
   }
+});
+
+test("applyCatalogDelta: 親と同じ Full Track Name への clone を拒否する (§5.1.6)", () => {
+  const current: Catalog = {
+    version: "draft-02",
+    tracks: [{ name: "a", packaging: "loc", isLive: true }],
+  };
+  const delta: CatalogDelta = {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [
+      { type: "clone", tracks: [{ name: "a", parentName: "a" } as unknown as CatalogTrack] },
+    ],
+  };
+  // §5.3 の既存名検査より先に、§5.1.6 の親と同じ名前の clone を拒否する
+  assert.throws(
+    () => applyCatalogDelta(current, delta),
+    /clone track name 'a' must differ from parent name per §5\.1\.6/,
+  );
+});
+
+test("applyCatalogDelta: clone と update の publishTracks 衝突を操作時点で拒否する (§5.2.3 / §5.3)", () => {
+  const cloneCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [{ name: "parent", packaging: "loc", isLive: true }],
+    publishTracks: [{ name: "copy", packaging: "loc", isLive: true }],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(cloneCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [
+          {
+            type: "clone",
+            tracks: [{ name: "copy", parentName: "parent" } as unknown as CatalogTrack],
+          },
+        ],
+      }),
+    /clone track 'copy' already exists in the catalog per §5\.3/,
+  );
+
+  const renameCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "ns" }],
+    publishTracks: [{ name: "w", packaging: "loc", isLive: true, namespace: "ns" }],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(renameCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [
+          {
+            type: "update",
+            tracks: [{ parentName: "v", parentNamespace: "ns", name: "w" }],
+          },
+        ],
+      }),
+    /update track 'w' already exists in the catalog per §5\.3/,
+  );
+
+  const namespaceCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "room1" }],
+    publishTracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "room2" }],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(namespaceCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [
+          {
+            type: "update",
+            tracks: [{ parentName: "v", parentNamespace: "room1", namespace: "room2" }],
+          },
+        ],
+      }),
+    /update track 'v' already exists in the catalog per §5\.3/,
+  );
 });
 
 test("applyCatalogDelta: update は宣言したフィールドだけを上書きし name を改名する (§5.1.6)", () => {
@@ -2243,6 +2327,39 @@ test("applyCatalogDelta: update は宣言したフィールドだけを上書き
     applied.tracks.map((track) => [track.name, track.bitrate]),
     [["b", 2000]],
   );
+});
+
+test("decodeCatalogMessage: update の明示 name を保持し、省略時は name を持たない", () => {
+  // update の name は親の名前ではなく、宣言した値 (変数参照を含む) をそのまま保持する
+  for (const name of ["%next%", "w"]) {
+    const decoded = decodeCatalogMessage(
+      encodeCatalogDelta({
+        deltaUpdate: true,
+        generatedAt: 1720367991000,
+        operations: [{ type: "update", tracks: [{ parentName: "v", name }] }],
+      }),
+    ) as CatalogDelta;
+    const operation = decoded.operations[0];
+    if (operation?.type !== "update") {
+      throw new Error("update operation が decode されなかった");
+    }
+    assert.equal(operation.tracks[0]?.name, name);
+    assert.equal(operation.tracks[0]?.parentName, "v");
+  }
+
+  // name を省略した update は親から継承するため、decode 結果に name を持たせない
+  const omitted = decodeCatalogMessage(
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [{ type: "update", tracks: [{ parentName: "v", bitrate: 2000 }] }],
+    }),
+  ) as CatalogDelta;
+  const operation = omitted.operations[0];
+  if (operation?.type !== "update") {
+    throw new Error("update operation が decode されなかった");
+  }
+  assert.isFalse("name" in (operation.tracks[0] ?? {}));
 });
 
 test("applyCatalogDelta: isComplete=true 確定後の add operation は reject (§5.1.3)", () => {
