@@ -892,10 +892,16 @@ test("applyCatalogDelta: add で track 数が増加する性質", () => {
         (t) => t.name === added.name && t.namespace === added.namespace,
       );
       if (collision) return;
-      const current = { version: "draft-02", tracks: initial } as Catalog;
+      // §5.2.9 / §5.2.10: add 後も同じ renderGroup / altGroup の targetLatency と
+      // buffers が一致するよう、既存トラックと追加トラックを合同で揃える。
+      const unified = unifyGroupFields([...initial, added]);
+      const currentTracks = unified.slice(0, initial.length);
+      const addedTrack = unified[initial.length];
+      if (addedTrack === undefined) return;
+      const current = { version: "draft-02", tracks: currentTracks } as Catalog;
       const delta = {
         deltaUpdate: true,
-        operations: [{ type: "add", tracks: [added] }],
+        operations: [{ type: "add", tracks: [addedTrack] }],
       } as CatalogDelta;
       const result = applyCatalogDelta(current, delta);
       assert.strictEqual(result.tracks.length, initial.length + 1);

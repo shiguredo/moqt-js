@@ -1,7 +1,7 @@
 # MSF の delta 適用後にグループ内の遅延とバッファ設定を検証する
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-msf-delta-group-consistency
 - Polished: 2026-12-27
 
@@ -23,3 +23,10 @@ draft-ietf-moq-msf-02 §5.2.9 / §5.2.10 に従い、同じ renderGroup また�
 
 - 上記の不整合が適用時にエラーになる。購読側の `processCatalogPayload` でも変数指定なしで拒否し、直前のカタログを保つ。
 - `publishTracks` を含む衝突、両トラックの一括変更による整合、別グループ、非 live、片方の設定省略をテストして full と同じ判定を確認する。
+
+## 解決方法
+
+- `applyCatalogDelta` の全操作適用後に `assertGroupFieldsConsistent(tracks, current.publishTracks)` を呼び、full の `validateCatalog` と同じ順序と関数で、renderGroup / altGroup 内の live トラックの targetLatency と buffers の一致を最終結果に対して検証するようにした。途中操作の一時的な不一致は許容する。
+- 既存の add の PBT が新しい最終検証と衝突して確率失敗しないよう、既存 tracks と追加トラックを `unifyGroupFields` で合同に揃えてから適用する入力に修正した。`encodeCatalogDelta` の JSDoc に、グループ整合は `applyCatalogDelta` が合成後に検証し、delta 単体の符号化と復号では判定しないことを明記した。
+- テストで、renderGroup / altGroup の targetLatency / buffers の不一致 (target / min / max と任意キーの省略)、publishTracks をまたぐ衝突、別操作での一時的な不一致からの最終整合、別グループ、非 live、フィールド省略、buffers の任意キー省略、delta 単体の符号化と復号を確認した。購読側の `processCatalogPayload` で変数指定なしに拒否し、直前のカタログを保つことも確認した。
+- `vp test run` (6578 件)、`vp check`、`vp exec tsc --noEmit`、`prek run` が成功し、対象 PBT を 30 回、`src/msf.prop.ts` を 5 回反復しても失敗がなく、差分レビュー 2 周で致命的・重要 0 件を確認した。
