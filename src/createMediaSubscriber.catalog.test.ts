@@ -159,6 +159,55 @@ test("processCatalogPayload: delta を applyCatalogDelta で適用する", () =>
   });
 });
 
+/**
+ * draft-ietf-moq-msf-02 §5.2.9 / §5.2.10:
+ * delta 適用後のグループ内の targetLatency / buffers の不一致を、変数指定なしの
+ * 購読側でも拒否し、直前のカタログを保つ。
+ */
+test("processCatalogPayload: グループ内の遅延 / バッファ不一致の delta を拒否し current を保つ", () => {
+  interface GroupConflictCase {
+    current: MediaSubscriberCatalog;
+    delta: CatalogDelta;
+    pattern: RegExp;
+  }
+  const cases: GroupConflictCase[] = [
+    {
+      current: makeCatalog([
+        { name: "v1", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+        { name: "v2", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+      ]),
+      delta: {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [{ type: "update", tracks: [{ parentName: "v1", targetLatency: 200 }] }],
+      },
+      pattern: /tracks in renderGroup 1 must have identical targetLatency per §5\.2\.9/,
+    },
+    {
+      current: makeCatalog([
+        { name: "a1", packaging: "loc", isLive: true, altGroup: 2, buffers: { target: 100 } },
+        { name: "a2", packaging: "loc", isLive: true, altGroup: 2, buffers: { target: 100 } },
+      ]),
+      delta: {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [{ type: "update", tracks: [{ parentName: "a1", buffers: { target: 200 } }] }],
+      },
+      pattern: /tracks in altGroup 2 must have identical buffers per §5\.2\.10/,
+    },
+  ];
+  for (const { current, delta, pattern } of cases) {
+    const result = processCatalogPayload(current, encodeCatalogDelta(delta));
+
+    assert.equal(result.kind, "error");
+    assert.strictEqual(result.catalog, current, "直前のカタログを保つ");
+    assert.isTrue(result.kind === "error" && result.error instanceof Error);
+    if (result.kind === "error") {
+      assert.match(result.error.message, pattern);
+    }
+  }
+});
+
 test("processCatalogPayload: current=null の delta は ignored になる", () => {
   // フル未受信時の delta はサイレント無視（error にしない）
   const delta: CatalogDelta = {

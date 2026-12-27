@@ -2189,6 +2189,273 @@ test("applyCatalogDelta: isLive の false → true 遷移を拒否する (§5.2.
   assert.doesNotThrow(() => applyCatalogDelta(current, same));
 });
 
+/**
+ * draft-ietf-moq-msf-02 §5.2.9 / §5.2.10:
+ * 同じ renderGroup / altGroup に属する live トラックの targetLatency と buffers の
+ * 一致を、delta 適用後の最終結果でも検証する。
+ */
+test("applyCatalogDelta: グループ内の targetLatency と buffers の不一致を拒否する (§5.2.9 / §5.2.10)", () => {
+  const latencyCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [
+      { name: "v1", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+      { name: "v2", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+    ],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(latencyCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [{ type: "update", tracks: [{ parentName: "v1", targetLatency: 200 }] }],
+      }),
+    /tracks in renderGroup 1 must have identical targetLatency per §5\.2\.9/,
+  );
+
+  // buffers の target / min / max のいずれの違いも、任意キーの省略との違いも拒否する
+  for (const changed of [
+    { target: 200, min: 10, max: 20 },
+    { target: 100, min: 11, max: 20 },
+    { target: 100, min: 10, max: 21 },
+    { target: 100, max: 20 },
+  ]) {
+    const buffersCurrent: Catalog = {
+      version: "draft-02",
+      tracks: [
+        {
+          name: "v1",
+          packaging: "loc",
+          isLive: true,
+          altGroup: 2,
+          buffers: { target: 100, min: 10, max: 20 },
+        },
+        {
+          name: "v2",
+          packaging: "loc",
+          isLive: true,
+          altGroup: 2,
+          buffers: { target: 100, min: 10, max: 20 },
+        },
+      ],
+    };
+    assert.throws(
+      () =>
+        applyCatalogDelta(buffersCurrent, {
+          deltaUpdate: true,
+          generatedAt: 1,
+          operations: [{ type: "update", tracks: [{ parentName: "v1", buffers: changed }] }],
+        }),
+      /tracks in altGroup 2 must have identical buffers per §5\.2\.10/,
+    );
+  }
+
+  // renderGroup の buffers と altGroup の targetLatency も同じく検証する
+  const renderBuffersCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [
+      { name: "v1", packaging: "loc", isLive: true, renderGroup: 5, buffers: { target: 100 } },
+      { name: "v2", packaging: "loc", isLive: true, renderGroup: 5, buffers: { target: 100 } },
+    ],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(renderBuffersCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [{ type: "update", tracks: [{ parentName: "v1", buffers: { target: 200 } }] }],
+      }),
+    /tracks in renderGroup 5 must have identical buffers per §5\.2\.10/,
+  );
+  const altLatencyCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [
+      { name: "v1", packaging: "loc", isLive: true, altGroup: 6, targetLatency: 100 },
+      { name: "v2", packaging: "loc", isLive: true, altGroup: 6, targetLatency: 100 },
+    ],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(altLatencyCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [{ type: "update", tracks: [{ parentName: "v1", targetLatency: 200 }] }],
+      }),
+    /tracks in altGroup 6 must have identical targetLatency per §5\.2\.9/,
+  );
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.9 / §5.2.10:
+ * delta は publishTracks を維持するため、合成した tracks だけでなく
+ * publishTracks との間のグループ整合性も検証する。
+ */
+test("applyCatalogDelta: publishTracks を含むグループの不一致も拒否する (§5.2.9 / §5.2.10)", () => {
+  const latencyCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [],
+    publishTracks: [
+      { name: "pub", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+    ],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(latencyCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [
+          {
+            type: "add",
+            tracks: [
+              { name: "v", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 200 },
+            ],
+          },
+        ],
+      }),
+    /tracks in renderGroup 1 must have identical targetLatency per §5\.2\.9/,
+  );
+
+  const buffersCurrent: Catalog = {
+    version: "draft-02",
+    tracks: [],
+    publishTracks: [
+      { name: "pub", packaging: "loc", isLive: true, altGroup: 2, buffers: { target: 100 } },
+    ],
+  };
+  assert.throws(
+    () =>
+      applyCatalogDelta(buffersCurrent, {
+        deltaUpdate: true,
+        generatedAt: 1,
+        operations: [
+          {
+            type: "add",
+            tracks: [
+              { name: "v", packaging: "loc", isLive: true, altGroup: 2, buffers: { target: 200 } },
+            ],
+          },
+        ],
+      }),
+    /tracks in altGroup 2 must have identical buffers per §5\.2\.10/,
+  );
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.9 / §5.2.10:
+ * 途中の操作で一時的に不一致になっても、全操作を適用した最終結果がそろっていれば
+ * 受理する。別グループ、非 live、targetLatency / buffers フィールドの省略は
+ * full と同じく判定の対象外とする。
+ */
+test("applyCatalogDelta: グループ整合は最終結果で判定し、別グループ・非 live・省略を拒否しない", () => {
+  const current: Catalog = {
+    version: "draft-02",
+    tracks: [
+      { name: "a1", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+      { name: "a2", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+      {
+        name: "b1",
+        packaging: "loc",
+        isLive: true,
+        altGroup: 2,
+        buffers: { target: 100, min: 10, max: 20 },
+      },
+      {
+        name: "b2",
+        packaging: "loc",
+        isLive: true,
+        altGroup: 2,
+        buffers: { target: 100, min: 10, max: 20 },
+      },
+      { name: "g2", packaging: "loc", isLive: true, renderGroup: 3, targetLatency: 300 },
+      { name: "nonlive", packaging: "loc", isLive: false, renderGroup: 1, targetLatency: 300 },
+      { name: "omitted", packaging: "loc", isLive: true, renderGroup: 1 },
+      { name: "altOmitted", packaging: "loc", isLive: true, altGroup: 2 },
+      {
+        name: "altNonlive",
+        packaging: "loc",
+        isLive: false,
+        altGroup: 2,
+        buffers: { target: 999 },
+      },
+      { name: "altMin", packaging: "loc", isLive: true, altGroup: 4, buffers: { target: 100 } },
+      { name: "altMin2", packaging: "loc", isLive: true, altGroup: 4, buffers: { target: 100 } },
+    ],
+  };
+  const result = applyCatalogDelta(current, {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [
+      { type: "update", tracks: [{ parentName: "a1", targetLatency: 200 }] },
+      { type: "update", tracks: [{ parentName: "a2", targetLatency: 200 }] },
+      {
+        type: "update",
+        tracks: [
+          { parentName: "b1", buffers: { target: 200, min: 10, max: 20 } },
+          { parentName: "b2", buffers: { target: 200, min: 10, max: 20 } },
+        ],
+      },
+    ],
+  });
+  assert.deepStrictEqual(
+    result.tracks.map((track) => [
+      track.name,
+      track.targetLatency,
+      track.buffers?.target,
+      track.buffers?.min,
+      track.buffers?.max,
+    ]),
+    [
+      ["a1", 200, undefined, undefined, undefined],
+      ["a2", 200, undefined, undefined, undefined],
+      ["b1", undefined, 200, 10, 20],
+      ["b2", undefined, 200, 10, 20],
+      ["g2", 300, undefined, undefined, undefined],
+      ["nonlive", 300, undefined, undefined, undefined],
+      ["omitted", undefined, undefined, undefined, undefined],
+      ["altOmitted", undefined, undefined, undefined, undefined],
+      ["altNonlive", undefined, 999, undefined, undefined],
+      ["altMin", undefined, 100, undefined, undefined],
+      ["altMin2", undefined, 100, undefined, undefined],
+    ],
+  );
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.9 / §5.2.10:
+ * グループ整合は同じカタログ内の tracks / publishTracks を比較する検査であり、
+ * 現カタログを持たない delta 単体の符号化と復号では判定しない。
+ */
+test("Catalog delta: 現カタログ無しの符号化と復号ではグループを判定しない", () => {
+  const delta: CatalogDelta = {
+    deltaUpdate: true,
+    generatedAt: 1,
+    operations: [
+      {
+        type: "add",
+        tracks: [
+          { name: "v1", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 100 },
+          { name: "v2", packaging: "loc", isLive: true, renderGroup: 1, targetLatency: 200 },
+        ],
+      },
+    ],
+  };
+  const encoded = encodeCatalogDelta(delta);
+  const decoded = decodeCatalogMessage(encoded);
+  assert.isTrue("deltaUpdate" in decoded);
+  if ("deltaUpdate" in decoded) {
+    const operation = decoded.operations[0];
+    assert.equal(operation?.type, "add");
+    if (operation?.type === "add") {
+      assert.deepStrictEqual(
+        operation.tracks.map((track) => [track.name, track.renderGroup, track.targetLatency]),
+        [
+          ["v1", 1, 100],
+          ["v2", 1, 200],
+        ],
+      );
+    }
+  }
+});
+
 test("applyCatalogDelta: add 既存名 / clone 既存名 / update 未知 track を拒否する (§5.3)", () => {
   const current: Catalog = {
     version: "draft-02",

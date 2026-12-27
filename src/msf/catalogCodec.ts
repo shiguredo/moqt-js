@@ -294,7 +294,8 @@ function serializeTrackForJson(track: CatalogTrack): Record<string, unknown> {
  * 時点で何を検証すべきか (delta 単体か合成後か) の判断は `encodeCatalog` とは別になるため、
  * 本関数では対象外とする。decode した delta は `decodeCatalogMessage` が op ごとに検証し、
  * 合成後の packaging / role の MUST と (name, namespace) の uniqueness、initRef の参照切れは
- * `applyCatalogDelta` が検証する。
+ * `applyCatalogDelta` が検証する。renderGroup / altGroup 内の targetLatency と buffers の
+ * 一致も合成後に `applyCatalogDelta` が検証するため、delta 単体の encode では判定しない。
  *
  * root の `generatedAt` は delta update で必須 (§5.3)。型と有限数 (§5.1.2) を検証する。JSON は
  * 非有限数を null にし、送った delta を自分で decode できなくなるためである (encodeCatalog の

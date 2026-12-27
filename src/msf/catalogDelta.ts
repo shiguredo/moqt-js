@@ -8,6 +8,7 @@ import {
   KNOWN_CATALOG_ROOT_FIELDS,
   assertAccessibleWindowConsistent,
   assertDependsResolvable,
+  assertGroupFieldsConsistent,
   assertInitRefResolvable,
   assertTrackNameUnique,
 } from "./catalogValidation";
@@ -47,6 +48,10 @@ import type { Catalog, CatalogDelta, CatalogTrack } from "./types";
  *
  * §5.1.3: isComplete は一度設定したら削除禁止 (MUST NOT) のため引き継ぐ。
  * isComplete 確定後の add / clone は track を増やすため拒否する。
+ *
+ * §5.2.9 / §5.2.10: 同じ renderGroup / altGroup に属する live トラックの
+ * targetLatency と buffers の一致は、全操作を適用した最終結果で判定する。
+ * 途中操作で一時的に異なっても、最終結果がそろえば受理する。
  *
  * delta 側の未知ルートフィールドは §5.3 が MUST NOT とするため結果にマージしない
  * (ベース catalog 側の未知のみ引き継ぐ)。
@@ -226,6 +231,10 @@ export function applyCatalogDelta(
 
   // §5.2.45: altGroup 内の accessibleWindowTime の一致も合成後に検証する
   assertAccessibleWindowConsistent(tracks, current.publishTracks);
+
+  // §5.2.9 / §5.2.10: renderGroup / altGroup 内の targetLatency と buffers の一致も
+  // 合成後に検証する。途中操作の一時的な不整合は許容し、最終結果だけを見る。
+  assertGroupFieldsConsistent(tracks, current.publishTracks);
 
   // §5.1.7 / §5.2.14: initRef の参照切れも合成後に検証する (delta の add / clone が
   // initDataList に無い参照を持ち込むと、validateCatalog の拒否する Catalog になる)
