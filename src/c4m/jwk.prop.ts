@@ -12,7 +12,7 @@
 
 import { test, assert } from "vite-plus/test";
 import * as fc from "fast-check";
-import { encodeBase64Url } from "./base64url";
+import { decodeBase64Url, encodeBase64Url } from "./base64url";
 import type { MlDsaAlgorithm } from "./cose";
 import {
   type CoseKey,
@@ -96,7 +96,7 @@ function padBase64Url(value: string): string {
 /**
  * JWK の base64url のメンバーだけを変換する
  *
- * `kty` / `crv` は base64url ではないため変換しない。
+ * `kty` / `crv` / `alg` は base64url ではないため変換しない。
  */
 function mapBase64UrlFields(jwk: Jwk, transform: (value: string) => string): Jwk {
   switch (jwk.kty) {
@@ -127,6 +127,15 @@ function mapBase64UrlFields(jwk: Jwk, transform: (value: string) => string): Jwk
     default:
       return unreachableValue(jwk);
   }
+}
+
+/**
+ * base64url のメンバーをパディングなしに正規化した JWK を返す
+ *
+ * `encodeJwk` が出力する JWK と同じ表現を作り、往復テストの期待値に使う。
+ */
+function normalizeJwkBase64Url(jwk: Jwk): Jwk {
+  return mapBase64UrlFields(jwk, (value) => encodeBase64Url(decodeBase64Url(value)));
 }
 
 /**
@@ -346,37 +355,82 @@ const textArbitrary = fc.oneof(
   fc.constantFrom("", "=", "==", "====", "\u0000", "\n", "\t", "\u001F", "\u007F", '"', "\\"),
 );
 
-/** kty ごとの任意の JWK (秘密鍵のメンバーを持たない場合も含む) */
-const arbitraryJwkArbitrary: fc.Arbitrary<Jwk> = fc.oneof(
-  fc.record({
-    kty: fc.constant("EC" as const),
-    crv: textArbitrary,
-    x: textArbitrary,
-    y: textArbitrary,
-    d: fc.option(textArbitrary, { nil: undefined }),
-  }),
-  fc.record({
-    kty: fc.constant("OKP" as const),
-    crv: textArbitrary,
-    x: textArbitrary,
-    d: fc.option(textArbitrary, { nil: undefined }),
-  }),
-  fc.record({
-    kty: fc.constant("AKP" as const),
-    alg: textArbitrary,
-    pub: textArbitrary,
-    priv: fc.option(textArbitrary, { nil: undefined }),
-  }),
-  fc.record({ kty: fc.constant("oct" as const), k: textArbitrary }),
+/**
+ * base64url として復号できる任意の文字列
+ *
+ * パディングの有無の両方を生成し、`encodeJwk` の正規化を往復で確認できるようにする。
+ */
+const base64UrlArbitrary = fc.oneof(
+  bytesArbitrary.map((bytes) => encodeBase64Url(bytes)),
+  bytesArbitrary.map((bytes) => padBase64Url(encodeBase64Url(bytes))),
 );
 
-test("encodeJwk と decodeJwk は任意の JWK で往復する", () => {
+/**
+ * kty ごとの JWK を作る
+ *
+ * `memberArbitrary` は base64url のメンバー (x / y / d / pub / priv / k) に使う文字列
+ * の生成器であり、crv / alg には任意の文字列を使う。
+ */
+function jwkArbitraryWithMember(memberArbitrary: fc.Arbitrary<string>): fc.Arbitrary<Jwk> {
+  return fc.oneof(
+    fc.record({
+      kty: fc.constant("EC" as const),
+      crv: textArbitrary,
+      x: memberArbitrary,
+      y: memberArbitrary,
+      d: fc.option(memberArbitrary, { nil: undefined }),
+    }),
+    fc.record({
+      kty: fc.constant("OKP" as const),
+      crv: textArbitrary,
+      x: memberArbitrary,
+      d: fc.option(memberArbitrary, { nil: undefined }),
+    }),
+    fc.record({
+      kty: fc.constant("AKP" as const),
+      alg: textArbitrary,
+      pub: memberArbitrary,
+      priv: fc.option(memberArbitrary, { nil: undefined }),
+    }),
+    fc.record({ kty: fc.constant("oct" as const), k: memberArbitrary }),
+  );
+}
+
+/**
+ * 符号化できる任意の JWK (秘密鍵のメンバーを持たない場合も含む)
+ *
+ * base64url のメンバーは復号可能な文字列だけを生成する。`encodeJwk` が正規化して
+ * 出力するため、往復の期待値は正規化後の JWK と比較する。
+ */
+const arbitraryJwkArbitrary = jwkArbitraryWithMember(base64UrlArbitrary);
+
+/**
+ * base64url のメンバーに任意の文字列を持つ JWK
+ *
+ * `decodeJwk` が base64url メンバーの文字列をそのまま保持することを確認するために使う。
+ */
+const arbitraryTextJwkArbitrary = jwkArbitraryWithMember(textArbitrary);
+
+test("encodeJwk と decodeJwk は base64url として復号できる任意の JWK で往復する", () => {
   fc.assert(
     fc.property(arbitraryJwkArbitrary, (jwk) => {
       const encoded = encodeJwk(jwk);
-      // decodeJwk は base64url を検証しないため、任意の文字列で往復する。
-      // 検証は jwkToCoseKey が行う
-      assert.deepEqual(decodeJwk(encoded), jwk, `JWK の往復に失敗した: ${encoded}`);
+      // RFC 7515 Section 2 の base64url はパディングを付けない。crv / alg には任意の
+      // 文字列が入るため、パディングの有無は base64url メンバーだけで確認する
+      const encodedMembers = JSON.parse(encoded) as Record<string, string>;
+      for (const name of ["x", "y", "d", "pub", "priv", "k"]) {
+        const value = encodedMembers[name];
+        if (value !== undefined) {
+          assert.equal(value.includes("="), false, `${name} にパディングが含まれる: ${value}`);
+        }
+      }
+      // encodeJwk は base64url のメンバーをパディングなしに正規化し、decodeJwk は
+      // その出力をそのまま読み戻す。パディング付きの入力でも正規化後の値で往復する
+      assert.deepEqual(
+        decodeJwk(encoded),
+        normalizeJwkBase64Url(jwk),
+        `JWK の往復に失敗した: ${encoded}`,
+      );
 
       const privateMember = jwk.kty === "AKP" ? "priv" : "d";
       const hasPrivateKey =
@@ -391,6 +445,19 @@ test("encodeJwk と decodeJwk は任意の JWK で往復する", () => {
           `秘密鍵が無いのに ${privateMember} を出力した: ${encoded}`,
         );
       }
+    }),
+  );
+});
+
+test("decodeJwk は任意の文字列の base64url メンバーをそのまま保持する", () => {
+  fc.assert(
+    fc.property(arbitraryTextJwkArbitrary, (jwk) => {
+      // 入力の受理範囲を狭めず、base64url の検証と正規化は encodeJwk と変換側で行う
+      assert.deepEqual(
+        decodeJwk(JSON.stringify(jwk)),
+        jwk,
+        `JWK のデコードに失敗した: ${JSON.stringify(jwk)}`,
+      );
     }),
   );
 });
@@ -485,7 +552,16 @@ const invalidBase64UrlArbitrary = fc
 const VALID_BASE64_URL = encodeBase64Url(new Uint8Array(32));
 
 /** 不正な base64url を入れるメンバー */
-const INVALID_MEMBER_POSITIONS = ["EC.x", "EC.y", "EC.d", "OKP.x", "OKP.d", "oct.k"] as const;
+const INVALID_MEMBER_POSITIONS = [
+  "EC.x",
+  "EC.y",
+  "EC.d",
+  "OKP.x",
+  "OKP.d",
+  "AKP.pub",
+  "AKP.priv",
+  "oct.k",
+] as const;
 
 type InvalidMemberPosition = (typeof INVALID_MEMBER_POSITIONS)[number];
 
@@ -506,6 +582,10 @@ function jwkWithInvalidMember(position: InvalidMemberPosition, invalid: string):
       return { kty: "OKP", crv: "Ed25519", x: invalid, d: undefined };
     case "OKP.d":
       return { kty: "OKP", crv: "Ed25519", x: VALID_BASE64_URL, d: invalid };
+    case "AKP.pub":
+      return { kty: "AKP", alg: "ML-DSA-65", pub: invalid, priv: undefined };
+    case "AKP.priv":
+      return { kty: "AKP", alg: "ML-DSA-65", pub: VALID_BASE64_URL, priv: invalid };
     case "oct.k":
       return { kty: "oct", k: invalid };
     default:
@@ -520,11 +600,19 @@ test("base64url として不正なメンバーを持つ JWK を拒否する", ()
       invalidBase64UrlArbitrary,
       (position, invalid) => {
         const jwk = jwkWithInvalidMember(position, invalid);
+        const memberName = position.slice(position.indexOf(".") + 1);
         // 不正なメンバーは CoseKey への変換時に検出する
         assertJwkError(() => jwkToCoseKey(jwk), "invalidBase64");
-        // decodeJwk は base64url を検証しないため、エンコードを経由しても
-        // 変換時に同じエラーになる
-        assertJwkError(() => jwkToCoseKey(decodeJwk(encodeJwk(jwk))), "invalidBase64");
+        // encodeJwk は符号化時に拒否し、detail にメンバー名を含める
+        const encodeError = assertJwkError(() => encodeJwk(jwk), "invalidBase64");
+        assert.ok(
+          encodeError.detail?.startsWith(`${memberName}: `) ?? false,
+          `detail にメンバー名が含まれない: ${position} ${String(encodeError.detail)}`,
+        );
+        // decodeJwk は入力を保持し、jwkToCoseKey が変換時に拒否する
+        const decoded = decodeJwk(JSON.stringify(jwk));
+        assert.deepEqual(decoded, jwk);
+        assertJwkError(() => jwkToCoseKey(decoded), "invalidBase64");
       },
     ),
   );
