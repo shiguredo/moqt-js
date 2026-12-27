@@ -2,10 +2,10 @@
  * MOQ Metrics (moqmetrics) track payload
  * draft-jennings-moq-metrics-03 ([MOQMETRICS]) / draft-ietf-moq-msf-02 §10 (Metrics track)
  *
- * msf-01 §10.1 は Metrics track の payload を [MOQMETRICS] Section 3 の形式と定めている（MUST）が、
- * これは旧版を参照している。本モジュールは metrics-03 §5.3 の catalog と §5.4 のバイナリ
- * Capture Info / Metric Value に従う。msf-01 §10.1 が参照する旧版の JSON 形式と §10.3 の
- * Object 0 の timestamp / attributes は旧契約であり、本実装とは一致しない。
+ * MSF-02 §10.1 は Metrics track の payload を [MOQMETRICS] Section 3 の形式と定めている（MUST）が、
+ * metrics-03 §3 はアーキテクチャの概要で、payload は §5.3 の catalog と §5.4 のバイナリ
+ * Capture Info / Metric Value である。本モジュールは metrics-03 §5.3 / §5.4 に従う。
+ * MSF-02 §10.3 の Object 0 の timestamp / attributes は metrics-03 §5.4 と一致しない。
  *
  * catalog:
  * - catalog track は Resource Attributes と Metric Description を保持し、Subgroup delivery を使う（MUST）。
@@ -733,10 +733,11 @@ export function metricsTrackNamespace(resourceId: string): [string, string, stri
 }
 
 /**
- * Metrics track の MSF publishTracks 用 namespace テンプレート（moq-metrics-03 §6）
+ * Metrics track の MSF publishTracks 用 namespace テンプレート（MSF-02 §5.1.5 / §5.2.2）
  *
- * `metrics.moq.arpa/v1/%resourceId%` を返す。利用者は `%resourceId%` を
- * 16 桁の小文字 hexadecimal に置換する。
+ * `metrics.moq.arpa/v1/%resourceId%` を返す。catalog の namespace は `/` 区切りの 1 文字列
+ * (MSF-02 §5.2.2) であり、companion draft の MOQT 直列化表現 (`-` 区切り) とは別の表現である。
+ * 利用者は `%resourceId%` を 16 桁の小文字 hexadecimal に置換する。
  */
 export const MOQMETRICS_NAMESPACE_TEMPLATE = observabilityNamespaceTemplate(
   MOQMETRICS_NAMESPACE_PREFIX,

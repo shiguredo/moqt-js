@@ -372,7 +372,7 @@ function substituteTrack(
       substituteString(connectionURI, variables, "tracks[].connectionURI"),
     );
   }
-  // 未知フィールド（KNOWN_TRACK_FIELDS 以外）にも %var% 置換を適用する（§5.4、§5.6.14）。
+  // 未知フィールド（KNOWN_TRACK_FIELDS 以外）にも %var% 置換を適用する（§5.4）。
   // §5.4 にネスト再帰規則は無いが、本実装ではネスト object / array 内の string も走査する
   // （再帰方針は本実装で定義しテストで固定する）。
   // result は spread 済みのため setOwnField に揃えても挙動は変わらない

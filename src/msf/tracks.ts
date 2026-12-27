@@ -547,17 +547,18 @@ export function getPublishTracks(catalog: Catalog, role?: TrackRole): CatalogTra
 }
 
 /**
- * track を購読する MOQT endpoint を決める (draft-02 §5.2.37)
+ * track の接続先 MOQT endpoint を決める (draft-02 §5.2.37)
  *
- * §5.2.37: if a track object includes a connectionURI, the subscriber MUST establish a new
- * MOQT connection to the given endpoint before subscribing.
+ * §5.2.37: `connectionURI` が指定された publish track では、購読者がその URI へ新しい
+ * MOQT 接続を確立する MUST がある。これは publish track のデータ送信のための接続であり、
+ * 通常の購読に `connectionURI` の使用を強制する規則ではない。指定が無い track では、
+ * catalog を受信した既存の MOQT 接続を再利用する SHOULD がある。
  *
- * 高レベル購読は 1 接続を前提にしているため、`connectionURI` がある track は
- * 利用者がこの関数で endpoint を解決し、その URI に対して別の購読を立てる。
+ * この関数は `connectionURI` があればその URI を、無ければ `defaultUri` を返す。
  *
- * @param track - 購読する track
+ * @param track - 対象の track
  * @param defaultUri - `connectionURI` が無いときに使う URI
- * @returns 購読先の URI
+ * @returns 対象の track の接続先 URI
  */
 export function resolveSubscribeEndpoint(
   track: Pick<CatalogTrack, "connectionURI">,

@@ -186,16 +186,16 @@ MSF-02 §5 は catalog の取得に Joining FETCH を MUST としているが、
 
 ### MOQ Log / MOQ Metrics
 
-MSF-02 §9.2 / §10.2 は旧版を参照しており、payload の §9.1 / §10.1 も旧版を参照している。Log は log-04 のバイナリ Log Record / 秒 Group、Metrics の catalog は metrics-03 §5.3、data Object は metrics-03 §5.4 のバイナリ Capture Info / Metric Value である。
+MSF-02 §9.1 / §10.1 は payload の形式を companion draft に委ねているが、§9.1 の JSON 形式、§10.1 の参照節番号、§9.3 の Group と Object、§10.3 の Object 0 の契約は companion draft と一致しない。moqt-js は companion draft を正とし、Log は log-04 のバイナリ Log Record / 秒 Group、Metrics の catalog は metrics-03 §5.3、data Object は metrics-03 §5.4 のバイナリ Capture Info / Metric Value に従う。MSF-02 §9.2 / §10.2 の Track Namespace の field 構成と Track Name は companion draft と整合する。log-04 §6 / metrics-03 §6 は publishTracks の namespace を MOQT の `-` 区切り表現で示すが、moqt-js は MSF-02 §5.2.2 の `/` 区切りを使う。
 
 - `MOQLOG` 名前空間として Log track の payload を公開する
-  - 名前は [draft-jennings-moq-log-04](https://datatracker.ietf.org/doc/html/draft-jennings-moq-log-04) §4 / §5.1、publishTracks template は §6
-  - payload は log-04 §5.3 のバイナリ Log Record、Group は §5.2 の秒単位。MSF-02 §9.1 は旧 log-03 §4 の JSON を参照し、§9.3 は 62-bit マイクロ秒の旧契約を定義している
+  - 名前は [draft-jennings-moq-log-04](https://datatracker.ietf.org/doc/html/draft-jennings-moq-log-04) §4 / §5.1、publishTracks template は MSF-02 §5.1.5 / §5.2.2 の `/` 区切り
+  - payload は log-04 §5.3 のバイナリ Log Record、Group は §5.2 の秒単位。MSF-02 §9.1 の JSON 形式と参照節は log-04 と一致せず、§9.3 は 62-bit マイクロ秒の Group ID を定めている
   - `LogRecord` / `LogAttribute` のエンコード / デコード (`encodeLogRecord` / `decodeLogRecord`) と、Group ID / Object ID / Prior Group ID Gap / 3 field の namespace / ASCII 数字の track name / publishTracks template の算出
 - `MOQMETRICS` 名前空間として Metrics track の payload を公開する
-  - 名前は [draft-jennings-moq-metrics-03](https://datatracker.ietf.org/doc/html/draft-jennings-moq-metrics-03) §4.1 / §5.1 / §5.2、publishTracks template は §6
+  - 名前は [draft-jennings-moq-metrics-03](https://datatracker.ietf.org/doc/html/draft-jennings-moq-metrics-03) §4.1 / §5.1 / §5.2、publishTracks template は MSF-02 §5.1.5 / §5.2.2 の `/` 区切り
   - catalog は metrics-03 §5.3 の Header / Metric Description、data Object は metrics-03 §5.4 のバイナリ Capture Info / Metric Value。catalog の Group ID は catalog version、data の Group ID は Unix epoch ミリ秒で、Header の format Version とは別
-  - MSF-02 §10.1 が参照する旧版の JSON 形式と §10.3 の Object 0 の timestamp / attributes は旧契約であり、本実装とは一致しない
+  - MSF-02 §10.1 の参照節番号と §10.3 の Object 0 の timestamp / attributes は metrics-03 §5.3 / §5.4 と一致しない
   - `MetricsCatalogHeader` / `MetricDescription` と `MetricsCaptureInfo` / `MetricValue` のエンコード / デコード、`metricsGroupId` / `metricsCatalogGroupId` / `metricObjectId` / `metricsPriorGroupIdGap` / `metricsPriorObjectIdGap` / `metricsEndOfGroupObjectId` の算出
   - 利用者が Object 0 を先頭に Subgroup 0 の 1 本で送り、Datagram を使わない前提の helper を提供する。End of Group は最大の Metric Object ID + 1 を空 payload・properties なしで送る。3 field の namespace / ASCII 数字の track name / catalog Track Name / publishTracks template も算出する
   - Metric Index は 1 つの catalog version 内で resource 全体に一意で、data track ごとに振り直さない。新しい version では再割当できるが、Object ID filter を保つため可能な限り維持する
