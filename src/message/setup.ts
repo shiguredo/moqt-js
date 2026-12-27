@@ -364,16 +364,36 @@ export function assertMaxControlMessageSize(maxControlMessageSize: number): void
  * JS の配列長は Number.MAX_SAFE_INTEGER 未満なので、それを超える広告値は
  * Number.MAX_SAFE_INTEGER に丸める (実質的に上限なしとして扱う)。
  *
+ * draft-ietf-moq-transport-23 §9.1 の重複禁止は送信側の規則であり、受信側に
+ * MUST として求められているのは未知の Setup Option の重複許容だけである。
+ * 本実装では同じ Option が複数あること自体では拒否しない。すべての Value を検証し、
+ * すべて正常なら先頭の値を採用する。後続の不正値も単独の場合と同じく
+ * MALFORMED_KEY_VALUE として扱う。
+ *
  * @throws SessionError - 値が最小値未満、または vi64 として読めない場合
  *   (MALFORMED_KEY_VALUE)
  */
 export function getSetupMaxControlMessageSize(msg: Setup): number {
-  const param = getSetupParameter(msg, SetupOptionType.MAX_CONTROL_MESSAGE_SIZE);
-  if (!param) return DEFAULT_MAX_CONTROL_MESSAGE_SIZE;
+  let result: number | undefined;
+  for (const param of msg.parameters) {
+    if (param.type !== SetupOptionType.MAX_CONTROL_MESSAGE_SIZE) continue;
+    const value = decodeSetupMaxControlMessageSizeValue(param.value);
+    result ??= value;
+  }
+  return result ?? DEFAULT_MAX_CONTROL_MESSAGE_SIZE;
+}
+
+/**
+ * MAX_CONTROL_MESSAGE_SIZE の Option Value を検証して数値に変換する
+ *
+ * @throws SessionError - 値が最小値未満、または vi64 として読めない場合
+ *   (MALFORMED_KEY_VALUE)
+ */
+function decodeSetupMaxControlMessageSizeValue(valueBytes: Uint8Array): number {
   let value: bigint;
   let consumed: number;
   try {
-    [value, consumed] = decodeVarint(param.value);
+    [value, consumed] = decodeVarint(valueBytes);
   } catch (error) {
     // 空の値や途中で切れた vi64 は §8.3 の serialization 不一致として扱う
     if (error instanceof IncompleteDataError) {
@@ -384,9 +404,9 @@ export function getSetupMaxControlMessageSize(msg: Setup): number {
     }
     throw error;
   }
-  if (consumed !== param.value.length) {
+  if (consumed !== valueBytes.length) {
     throw new SessionError(
-      `MAX_CONTROL_MESSAGE_SIZE length ${param.value.length} does not match vi64 length ${consumed}`,
+      `MAX_CONTROL_MESSAGE_SIZE length ${valueBytes.length} does not match vi64 length ${consumed}`,
       SessionErrorCode.MALFORMED_KEY_VALUE,
     );
   }
