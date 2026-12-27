@@ -50,7 +50,7 @@ import {
   VideoInitialFill,
   type ReceivedVideoObject,
 } from "./mediaSubscriber/videoInitialFill";
-import { fullTrackNameKey } from "./fullTrackName";
+import { type FullTrackNameKey, fullTrackNameKey } from "./fullTrackName";
 import { compareLocations } from "./session/params";
 import type {
   Session,
@@ -456,6 +456,58 @@ export function resolvePublishDoneError(publishDone: PublishDoneInfo): Error | n
 }
 
 /**
+ * full カタログ更新で同じ Full Track Name の isLive が false から true に戻ることを拒否する
+ *
+ * draft-ietf-moq-msf-02 §5.2.8: A True value MUST NOT follow a False value in a
+ * catalog update. draft-ietf-moq-cmsf-02 §2 により、CMSF のカタログにもこの制約が
+ * 適用される。仕様の節番号と要件は将来の版で変わり得る。
+ * 受信時の拒否方法自体を仕様の MUST とはしない。直前のカタログの tracks / publishTracks
+ * と今回の tracks / publishTracks だけを比較し、より前のカタログの履歴はさかのぼらない。
+ * namespace の継承 (§5.2.2) を反映した Full Track Name で比較し、初回受信、
+ * 直前に同じ Full Track Name がない場合、異なる namespace の同名トラックは拒否しない。
+ *
+ * @param current - 直前のカタログ。未受信なら null
+ * @param next - 今回の full カタログ
+ * @param catalogNamespace - track が namespace を省略したときに継承する catalog の namespace
+ * @throws Error 同じ Full Track Name が false から true に変化するとき
+ */
+function assertFullCatalogLiveTransitionAllowed(
+  current: MediaSubscriberCatalog | null,
+  next: MediaSubscriberCatalog,
+  catalogNamespace: string | undefined,
+): void {
+  if (current === null) return;
+  const nonLiveFullTrackNames = new Set<FullTrackNameKey>();
+  const keyOf = (track: {
+    readonly name: string;
+    readonly namespace?: string;
+  }): FullTrackNameKey => {
+    const namespace = track.namespace ?? catalogNamespace;
+    return fullTrackNameKey(namespace === undefined ? [] : namespace.split("/"), track.name);
+  };
+  for (const track of current.tracks) {
+    if (!track.isLive) nonLiveFullTrackNames.add(keyOf(track));
+  }
+  for (const track of current.publishTracks ?? []) {
+    if (!track.isLive) nonLiveFullTrackNames.add(keyOf(track));
+  }
+  const checkTransition = (track: {
+    readonly name: string;
+    readonly namespace?: string;
+    readonly isLive: boolean;
+  }): void => {
+    if (!track.isLive) return;
+    if (nonLiveFullTrackNames.has(keyOf(track))) {
+      throw new Error(
+        `invalid catalog: track '${track.name}' must not change isLive from false to true per §5.2.8`,
+      );
+    }
+  };
+  for (const track of next.tracks) checkTransition(track);
+  for (const track of next.publishTracks ?? []) checkTransition(track);
+}
+
+/**
  * Catalog Object の payload を純関数で適用する
  *
  * `handleCatalogObject` から切り出した配線用ヘルパー。
@@ -471,6 +523,10 @@ export function resolvePublishDoneError(publishDone: PublishDoneInfo): Error | n
  * full catalog は CMSF の目印があれば decodeCmsfCatalog で読み、そうでなければ MSF として読む。
  * CMSF の delta update と CMSF catalog の変数置換は現在扱わない。CMSF の delta は明示的な
  * エラーにし、CMSF catalog に variables が渡された場合も静かに未置換のまま扱わずエラーにする。
+ * full 更新 (MSF / CMSF の両方) では、直前と今回の tracks / publishTracks を名前空間の
+ * 継承を反映した Full Track Name で比較し、同じトラックの isLive が false から true に
+ * 戻る更新を拒否する (§5.2.8。仕様の節番号と要件は将来の版で変わり得る)。
+ * 拒否時は current を維持する。
  *
  * @param current 現在の catalog (未受信なら null)。変数指定時は同じ変数で置換済みの値を渡す
  * @param payload Catalog Object の payload
@@ -515,6 +571,7 @@ export function processCatalogPayload(
       if (current?.isComplete === true && cmsfCatalog.isComplete !== true) {
         throw new Error("invalid catalog: isComplete must be retained once declared per §5.1.3");
       }
+      assertFullCatalogLiveTransitionAllowed(current, cmsfCatalog, options?.catalogNamespace);
       return { kind: "full", catalog: cmsfCatalog };
     }
     const message = decodeCatalogMessage(payload);
@@ -566,6 +623,7 @@ export function processCatalogPayload(
     if (current?.isComplete === true && catalog.isComplete !== true) {
       throw new Error("invalid catalog: isComplete must be retained once declared per §5.1.3");
     }
+    assertFullCatalogLiveTransitionAllowed(current, catalog, options?.catalogNamespace);
     return { kind: "full", catalog };
   } catch (cause) {
     return {

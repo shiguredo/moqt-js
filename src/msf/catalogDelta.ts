@@ -298,7 +298,8 @@ function assertFullTrackNameAbsent(
 /**
  * §5.2.8 の isLive 遷移を検証する
  *
- * §5.2.8: A True value MUST never follow a False value.
+ * §5.2.8: A True value MUST NOT follow a False value in a catalog update.
+ * 仕様の節番号と要件は将来の版で変わり得る。
  * clone / update で親の isLive を false から true に変える delta を拒否する。
  * 新規 add は比較対象の base が無いため、この関数の対象外である。
  *

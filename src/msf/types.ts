@@ -111,7 +111,8 @@ export interface CatalogTrack {
   /**
    * ライブ配信かどうか (必須, §5.2.8)
    *
-   * §5.2.8: A True value MUST never follow a False value.
+   * §5.2.8: A True value MUST NOT follow a False value in a catalog update.
+   * 仕様の節番号と要件は将来の版で変わり得る。
    * 一度 false に遷移した track が再度 true に戻ることは禁止されている。型では enforce
    * できないため、publisher / subscriber 側の利用箇所で状態遷移を守る責務がある。
    */
