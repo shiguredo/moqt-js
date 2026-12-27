@@ -52,6 +52,8 @@ import {
   DEFAULT_COSE_ENCODING_OPTIONS,
   algorithmIdentifier,
   algorithmIsMac,
+  coseKeyIdAsBytes,
+  coseKeyIdBytes,
   coseMessageHeader,
   coseMessagePayload,
   coseMessageSigningInput,
@@ -1372,7 +1374,7 @@ export interface CatTokenBuilderOptions {
    * いないため、相互接続する peer と事前に合意した値を渡す。
    */
   claimLabels: C4mClaimLabels;
-  /** protected ヘッダに置く鍵識別子 (`kid`) */
+  /** protected ヘッダに置く鍵識別子 (`kid`)。文字列は発行時に UTF-8 の bstr へ変換する */
   keyId?: CoseKeyId;
   /** COSE ヘッダの `typ`。未指定の場合は `"CAT"` を使う */
   typ?: string;
@@ -1390,7 +1392,11 @@ export class CatTokenBuilder {
    * オブジェクトを後から変更しても、発行するトークンの解釈は変わらない。
    */
   readonly claimLabels: C4mClaimLabels;
-  /** protected ヘッダに置く鍵識別子 (`kid`)。未指定の場合は置かない */
+  /**
+   * protected ヘッダに置く鍵識別子 (`kid`)。未指定の場合は置かない
+   *
+   * 文字列は発行時に UTF-8 の bstr へ変換し、バイト列は元の内容で出力する。
+   */
   keyIdentifier: CoseKeyId | undefined;
   /** COSE ヘッダの `typ`。未指定の場合は `"CAT"` を使う */
   typeHeader: string | undefined;
@@ -1508,7 +1514,7 @@ export class CatTokenBuilder {
     return this;
   }
 
-  /** `kid` を設定する */
+  /** `kid` を設定する。文字列は発行時に UTF-8 の bstr へ変換する */
   keyId(keyId: CoseKeyId): this {
     this.keyIdentifier = keyId;
     return this;
@@ -1604,13 +1610,18 @@ export class CatTokenBuilder {
    *
    * COSE のヘッダのエンコードは `encodeCoseHeader` に任せる (同じ規則が 2 箇所に
    * 分かれると、crit の扱いなどが片方だけ変わる)。
+   * CAT の `kid` は RFC 8392 Section 7.1 / RFC 9052 Section 3.1 に従い、文字列で
+   * 指定された場合も UTF-8 の bstr として出力する。汎用 COSE の符号化ではテキストの
+   * `kid` を保持するため、変換は CAT の発行時にこの箇所だけで行う。
    */
   private encodeProtectedHeaderBytes(algorithm: Algorithm): Uint8Array {
     const header = createCoseHeader();
     header.algorithm = algorithm;
     header.algorithmIdentifier = algorithmIdentifier(algorithm);
     header.typ = cborTextString(this.typeHeader ?? CAT_CONTENT_TYPE);
-    header.keyId = this.keyIdentifier;
+    if (this.keyIdentifier !== undefined) {
+      header.keyId = coseKeyIdBytes(coseKeyIdAsBytes(this.keyIdentifier));
+    }
     return encodeCbor(encodeCoseHeader(header));
   }
 }
