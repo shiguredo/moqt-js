@@ -155,6 +155,8 @@ export type {
   PublishNamespaceOptions,
   NamespacePublication,
   IncomingSubscribeTracksRequest,
+  UnsupportedSubscribeTracksRequest,
+  UnsupportedSubscribeTracksHandler,
   SubscribeTracksDecision,
   SubscribeTracksHandler,
 } from "./session/publicTypes";

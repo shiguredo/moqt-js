@@ -42,6 +42,8 @@ export type {
   NamespacePublicationCallbacks,
   NamespaceSubscriptionCallbacks,
   IncomingSubscribeTracksRequest,
+  UnsupportedSubscribeTracksRequest,
+  UnsupportedSubscribeTracksHandler,
   SubscribeTracksDecision,
   SubscribeTracksHandler,
   NamespaceSubscription,

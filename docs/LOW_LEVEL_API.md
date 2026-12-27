@@ -25,13 +25,14 @@ const session = await connect(url, callbacks?, options?)
 
 #### `ConnectCallbacks`
 
-| 名前                       | 説明                                            |
-| -------------------------- | ----------------------------------------------- |
-| `close`                    | `WebTransport.closed` の結果を受け取る          |
-| `error`                    | セッションレベルのエラーを受け取る              |
-| `debug`                    | 送受信した MOQT メッセージの raw 情報を受け取る |
-| `goaway`                   | `GOAWAY` 受信時に新しい Session URI を受け取る  |
-| `authorizeSubscribeTracks` | 受信した `SUBSCRIBE_TRACKS` の受理可否を返す    |
+| 名前                         | 説明                                                         |
+| ---------------------------- | ------------------------------------------------------------ |
+| `close`                      | `WebTransport.closed` の結果を受け取る                       |
+| `error`                      | セッションレベルのエラーを受け取る                           |
+| `debug`                      | 送受信した MOQT メッセージの raw 情報を受け取る              |
+| `goaway`                     | `GOAWAY` 受信時に新しい Session URI を受け取る               |
+| `authorizeSubscribeTracks`   | 受信した `SUBSCRIBE_TRACKS` の受理可否を返す                 |
+| `unsupportedSubscribeTracks` | UTF-8 文字列に変換できない受信 `SUBSCRIBE_TRACKS` を通知する |
 
 #### 受信 `SUBSCRIBE_TRACKS` の受理
 
@@ -47,6 +48,20 @@ Message Parameters を持ち、戻り値の `SubscribeTracksDecision` で受理 
 `RequestErrorCode` (既定は UNAUTHORIZED) を指定する。省略時は、prefix が active な
 `PUBLISH_NAMESPACE` または公開済み Track に一致すれば受理し、一致しなければ
 `DOES_NOT_EXIST` で拒否する。
+
+Track Namespace はバイト列の組であり、UTF-8 である必要はない
+(draft-ietf-moq-transport-23 §2.4.1)。正当な Request ID と初期パラメータの検証を
+通過した後、文字列に変換できない prefix の要求は `authorizeSubscribeTracks` へ渡さず、
+拒否する前に `ConnectCallbacks.unsupportedSubscribeTracks` へ `UnsupportedSubscribeTracksRequest`
+(Request ID、元の prefix の各フィールド、受信した Message Parameters) を通知する。
+通知は受理判定ではなく、Promise の完了は待たない。
+通知先の同期例外や Promise の reject は受信処理へ伝播させず、通知先を省略しても
+要求は `DOES_NOT_EXIST` の `REQUEST_ERROR` で拒否して応答ストリームを FIN する。
+`REQUEST_ERROR` はプロトコル違反ではなく、本実装が文字列で扱えない要求に対する
+不提供の応答である。対象は初回の `SUBSCRIBE_TRACKS` のみで、`REQUEST_UPDATE` の
+`TRACK_NAMESPACE_PREFIX` は通知せず従来どおり扱う。先頭が `.` 単体または `.session` の
+予約名前空間は文字列変換より先に拒否し、後続が非 UTF-8 でも通知しない。正常な UTF-8 の
+未認識の `.foo` と 0 フィールドの prefix は従来どおり認可判定へ進む。
 
 `PUBLISH` を送れない Track は `PUBLISH_SKIPPED` で通知し、アプリがその Track を新たに
 公開するまで `PUBLISH` を送らない (§3.6.3)。

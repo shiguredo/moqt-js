@@ -20,7 +20,10 @@ import {
 } from "./createMedia/locmaf";
 import { deriveHevcCodecString } from "./cmaf";
 import { matchNamespacePrefix } from "./session/params";
-import type { SubscribeTracksHandler } from "./session/publicTypes";
+import type {
+  SubscribeTracksHandler,
+  UnsupportedSubscribeTracksRequest,
+} from "./session/publicTypes";
 import type { NamespacePublication, PublishOptions, Session } from "./session";
 import { isErrorNotifiedByPublisher, type Publisher, type SendObjectParams } from "./publisher";
 import { MOQTPropertyId, MSFPropertyId, encodeProperties } from "./properties";
@@ -1840,6 +1843,13 @@ export class MediaPublisherImpl implements MediaPublisher {
         ? { pendingSubgroup: this.options.pendingSubgroup }
         : {}),
       authorizeSubscribeTracks: this.createSubscribeTracksHandler(),
+      ...(this.callbacks.onUnsupportedSubscribeTracks !== undefined
+        ? {
+            unsupportedSubscribeTracks: (request: UnsupportedSubscribeTracksRequest) => {
+              return this.callbacks.onUnsupportedSubscribeTracks?.(request);
+            },
+          }
+        : {}),
       onSessionClose: () => {
         // void の同期コールバックであり、解放の完了は待たずに進める。handleSessionClose は
         // 解放の失敗を内部で onError に流すため、ここで回収するのは通知経路 (onError /

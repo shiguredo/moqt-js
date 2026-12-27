@@ -82,6 +82,7 @@ import type {
 } from "./codec/types";
 import type { AudioTimestampClock } from "./audioTimestampClock";
 import type { MediaConnectSettings } from "./createMedia/connect";
+import type { UnsupportedSubscribeTracksRequest } from "./session/publicTypes";
 import { resolveAudioPublishSettings, resolveVideoPublishSettings } from "./createMedia/settings";
 import type {
   ResolvedAudioPublishSettings,
@@ -2051,6 +2052,7 @@ function createStartConnectHarness(
   control: PublisherConnectControl & PublisherLifecycleControl & PublisherSessionCloseControl;
   errors: Error[];
   opened: OpenedPublisherConnection[];
+  openedSettings: MediaConnectSettings[];
   // publishNamespace の呼び出し (namespace と options)
   publishNamespaceCalls: {
     namespace: string[];
@@ -2072,11 +2074,13 @@ function createStartConnectHarness(
     PublisherLifecycleControl &
     PublisherSessionCloseControl;
   const opened: OpenedPublisherConnection[] = [];
+  const openedSettings: MediaConnectSettings[] = [];
   const publishNamespaceCalls: {
     namespace: string[];
     options: { authorizationToken?: AuthorizationToken } | undefined;
   }[] = [];
   control.openSession = (settings: MediaConnectSettings) => {
+    openedSettings.push(settings);
     const catalog = options.createCatalogPublisher?.() ?? createRecordingSendPublisher();
     const eventLog = options.announce?.eventLog;
     // catalog Publisher の done も操作順に記録できるよう、記録先があるときだけ包む
@@ -2239,7 +2243,7 @@ function createStartConnectHarness(
     });
     return Promise.resolve(session);
   };
-  return { publisher, control, errors, opened, publishNamespaceCalls };
+  return { publisher, control, errors, opened, openedSettings, publishNamespaceCalls };
 }
 
 /**
@@ -2260,6 +2264,45 @@ test("start: announceNamespace が無効なら namespace を告知しない", as
   assert.equal(explicitFalse.publishNamespaceCalls.length, 0);
   assert.isNull(explicitFalse.publisher.namespacePublication);
   await explicitFalse.publisher.close();
+});
+
+/**
+ * 高レベル API の onUnsupportedSubscribeTracks を、接続設定の
+ * unsupportedSubscribeTracks として connectMediaSession へ渡し、呼び出し時に
+ * 利用者の callbacks オブジェクトをレシーバに保つ。
+ */
+test("start: onUnsupportedSubscribeTracks をレシーバを保って接続設定へ渡す", async () => {
+  let called = false;
+  const handler = function handler(
+    this: { marker?: boolean },
+    _request: UnsupportedSubscribeTracksRequest,
+  ): void {
+    this.marker = true;
+    called = true;
+  };
+  const harness = createStartConnectHarness({ onUnsupportedSubscribeTracks: handler });
+  await harness.publisher.start({} as MediaStream);
+
+  assert.equal(harness.openedSettings.length, 1);
+  const settings = harness.openedSettings[0];
+  if (settings === undefined) {
+    throw new Error("接続設定が記録されていない");
+  }
+  const fakeReceiver: { label: string; marker?: boolean } = { label: "caller" };
+  void settings.unsupportedSubscribeTracks?.call(fakeReceiver, {
+    requestId: 1n,
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+    parameters: [],
+  });
+  assert.isTrue(called);
+  assert.isUndefined(fakeReceiver.marker);
+  await harness.publisher.close();
+
+  const omitted = createStartConnectHarness();
+  await omitted.publisher.start({} as MediaStream);
+  assert.equal(omitted.openedSettings.length, 1);
+  assert.isUndefined(omitted.openedSettings[0]?.unsupportedSubscribeTracks);
+  await omitted.publisher.close();
 });
 
 /**

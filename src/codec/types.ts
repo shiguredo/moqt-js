@@ -508,6 +508,20 @@ export interface MediaPublisherCallbacks {
    * onClose は変わらない。
    */
   onGoaway?: (newSessionUri: string) => void;
+  /**
+   * UTF-8 文字列に変換できない受信 SUBSCRIBE_TRACKS の通知
+   *
+   * draft-ietf-moq-transport-23 §2.4.1 / §3.6: Track Namespace はバイト列の組であり、
+   * UTF-8 である必要はない。文字列の認可 API では扱えない要求を拒否する前に、
+   * Request ID、元の prefix の各フィールド、受信した Message Parameters を渡す。
+   * 通知は受理判定ではない。Promise の完了は待たず、同期例外や Promise の reject は
+   * 受信処理へ伝播させない。対象は初回の SUBSCRIBE_TRACKS のみで、REQUEST_UPDATE は
+   * 通知しない。省略時も要求は DOES_NOT_EXIST で拒否する。
+   * 先頭が `.` 単体または `.session` の予約名前空間は通知せず拒否する。
+   * 通知後は DOES_NOT_EXIST の REQUEST_ERROR を返して応答ストリームを FIN し、
+   * セッションは閉じない。
+   */
+  onUnsupportedSubscribeTracks?: import("../session/publicTypes").UnsupportedSubscribeTracksHandler;
   onError?: (error: Error) => void;
   onClose?: () => void;
 }
