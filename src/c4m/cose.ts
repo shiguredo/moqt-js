@@ -50,6 +50,12 @@ export const HEADER_CONTENT_TYPE = 3n;
 /** ヘッダパラメータ `kid` (RFC 9052 Section 3.1) */
 export const HEADER_KEY_ID = 4n;
 
+/** ヘッダパラメータ `IV` (RFC 9052 Section 3.1) */
+export const HEADER_IV = 5n;
+
+/** ヘッダパラメータ `Partial IV` (RFC 9052 Section 3.1) */
+export const HEADER_PARTIAL_IV = 6n;
+
 /** ヘッダパラメータ `typ` (RFC 9596 Section 2) */
 export const HEADER_TYPE = 16n;
 
@@ -347,11 +353,63 @@ function isUnderstoodHeaderLabel(label: CborValue): boolean {
 }
 
 /**
+ * 一つのヘッダマップのラベルを検証する
+ *
+ * RFC 9052 Section 3: マップ内のラベルは一意でなければならない。同じラベルが複数
+ * 現れた場合は、整数ラベルなら `duplicateHeaderParameter`、テキスト文字列ラベルなら
+ * `invalidStructure` で拒否する。RFC 9052 Section 3.1: IV (ラベル 5) と Partial IV
+ * (ラベル 6) は同じセキュリティ層に併記してはならない。ここでは一つのマップ内の
+ * 併記を拒否し、protected / unprotected をまたぐ併記は decodeMergedHeader が検査する。
+ *
+ * ラベルの型 (整数かテキスト文字列) もこの関数で検証する (RFC 9052 Section 1.5)。
+ * 符号化側は同じ条件を出力マップに課す (RFC 9052 Section 9 の生成禁止)。
+ */
+function assertHeaderLabelConstraints(entries: Array<[CborValue, CborValue]>): void {
+  const seen = new Set<string>();
+  let hasIv = false;
+  let hasPartialIv = false;
+  for (const [key] of entries) {
+    const label = cborAsInteger(key);
+    let identity: string;
+    if (label === undefined) {
+      if (key.type !== "textString") {
+        throw new CoseError("unexpectedType", "header label");
+      }
+      identity = `t:${key.value}`;
+    } else {
+      identity = `i:${String(label)}`;
+      if (label === HEADER_IV) {
+        if (hasPartialIv) {
+          throw new CoseError("ivAndPartialIvPresent");
+        }
+        hasIv = true;
+      } else if (label === HEADER_PARTIAL_IV) {
+        if (hasIv) {
+          throw new CoseError("ivAndPartialIvPresent");
+        }
+        hasPartialIv = true;
+      }
+    }
+    if (seen.has(identity)) {
+      if (label !== undefined) {
+        throw new CoseError("duplicateHeaderParameter", label);
+      }
+      throw new CoseError(
+        "invalidStructure",
+        "the same header parameter label appears more than once",
+      );
+    }
+    seen.add(identity);
+  }
+}
+
+/**
  * protected ヘッダのマップからデコードする
  *
  * `crit` の各ラベルが同じ protected ヘッダに存在し、かつ理解できることを検証する
  * (RFC 9052 Section 3.1 は「protected ヘッダに無いラベルを `crit` が指す場合は
- * 致命的エラー」と定める)。解釈できない `alg` もエラーにする。
+ * 致命的エラー」と定める)。解釈できない `alg` もエラーにする。同じマップ内の
+ * ラベル重複と IV / Partial IV の併記も拒否する。
  *
  * @param value - protected ヘッダの CBOR データ項目
  */
@@ -368,7 +426,8 @@ export function decodeProtectedHeader(value: CborValue): CoseHeader {
  *
  * RFC 9052 Section 3.1 は `crit` を protected ヘッダに置くことを MUST、RFC 9596
  * Section 2 は `typ` (ラベル 16) を unprotected ヘッダに置かないことを MUST と
- * するため、どちらもエラーにする。
+ * するため、どちらもエラーにする。同じマップ内のラベル重複と IV / Partial IV の
+ * 併記も拒否する。
  *
  * @param value - unprotected ヘッダの CBOR データ項目
  */
@@ -387,16 +446,10 @@ function decodeHeaderEntries(
   entries: Array<[CborValue, CborValue]>,
   bucket: HeaderBucket,
 ): CoseHeader {
+  assertHeaderLabelConstraints(entries);
   const header = createCoseHeader();
   for (const [key, entry] of entries) {
     const label = cborAsInteger(key);
-    // RFC 9052 Section 1.5: ラベルは整数かテキスト文字列 (int / tstr) でなければ
-    // ならない。それ以外のラベルを持つヘッダは不正な入力として拒否する
-    // (解釈しないパラメータとして `raw` に残すことも許されるが、同じマップの
-    // 重複判定 (正規化したエンコードの比較) と基準が食い違うため拒否する)
-    if (label === undefined && key.type !== "textString") {
-      throw new CoseError("unexpectedType", "header label");
-    }
     if (label === HEADER_ALGORITHM) {
       const identifier = cborAsInteger(entry);
       if (identifier === undefined) {
@@ -463,6 +516,8 @@ function decodeHeaderEntries(
 
 /**
  * ヘッダを CBOR のマップへエンコードする
+ *
+ * 出力マップのラベル重複と IV / Partial IV の併記は拒否する。
  */
 export function encodeCoseHeader(header: CoseHeader): CborValue {
   const entries: Array<[CborValue, CborValue]> = [];
@@ -486,11 +541,6 @@ export function encodeCoseHeader(header: CoseHeader): CborValue {
     entries.push([cborInteger(HEADER_CONTENT_TYPE), header.contentType]);
   }
   for (const entry of header.raw) {
-    // RFC 9052 Section 1.5: 不正なラベル (整数でもテキスト文字列でもない) を持つ
-    // メッセージを作ってはならない
-    if (cborAsInteger(entry[0]) === undefined && entry[0].type !== "textString") {
-      throw new CoseError("unexpectedType", "header label");
-    }
     entries.push([entry[0], entry[1]]);
   }
   if (header.critical.length > 0) {
@@ -510,6 +560,8 @@ export function encodeCoseHeader(header: CoseHeader): CborValue {
     }
     entries.push([cborInteger(HEADER_CRITICAL), cborArray([...header.critical])]);
   }
+  // 専用フィールドと raw を合わせた出力マップも、デコード時と同じラベル規則を満たす
+  assertHeaderLabelConstraints(entries);
   return cborMap(entries);
 }
 
@@ -572,6 +624,7 @@ export type CoseErrorCode =
   | "unprotectedTypeHeader"
   | "unprotectedAlgorithm"
   | "duplicateHeaderParameter"
+  | "ivAndPartialIvPresent"
   | "algorithmClassMismatch"
   | "detachedPayloadUnsupported";
 
@@ -619,7 +672,9 @@ function buildCoseErrorMessage(
     case "unprotectedAlgorithm":
       return "alg must be in the protected header (RFC 9052 Section 3.1)";
     case "duplicateHeaderParameter":
-      return `header parameter ${String(detail)} is present in both buckets`;
+      return `header parameter ${String(detail)} appears more than once`;
+    case "ivAndPartialIvPresent":
+      return "IV and Partial IV header parameters must not both be present in the same security layer (RFC 9052 Section 3.1)";
     case "algorithmClassMismatch":
       return "COSE tag and algorithm class do not match";
     case "detachedPayloadUnsupported":
@@ -726,9 +781,11 @@ function hasTag(value: CborValue, expected: bigint): boolean {
  * protected / unprotected を統合したヘッダを返す
  *
  * protected ヘッダが空の場合は unprotected だけを返す。`alg` は protected に必須で、
- * 同じラベルが両方のバケットにある場合は `duplicateHeaderParameter` で拒否する
- * (RFC 9052 Section 3 は「同じラベルが両方に現れないことを検証すること」を SHOULD
- * とし、拒否しない場合は protected を優先する MUST を定める)。
+ * 同じラベルが両方のバケットにある場合は、整数ラベルなら `duplicateHeaderParameter`、
+ * テキスト文字列ラベルなら `invalidStructure` で拒否する (RFC 9052 Section 3 は
+ * 「同じラベルが両方に現れないことを検証すること」を SHOULD とし、拒否しない場合は
+ * protected を優先する MUST を定める)。protected と unprotected をまたぐ
+ * IV / Partial IV の併記も拒否する (RFC 9052 Section 3.1)。
  */
 export function coseMessageHeader(message: CoseMessage): CoseHeader {
   const protectedBytes =
@@ -861,6 +918,19 @@ function decodeMergedHeader(
         "the same header parameter label is present in both buckets",
       );
     }
+  }
+  // RFC 9052 Section 3.1: IV と Partial IV は同じセキュリティ層に併記できない。
+  // それぞれ単独のマップでは正常でも、protected / unprotected をまたぐと併記になる
+  const protectedHasIv = protectedEntries.some(([key]) => cborAsInteger(key) === HEADER_IV);
+  const protectedHasPartialIv = protectedEntries.some(
+    ([key]) => cborAsInteger(key) === HEADER_PARTIAL_IV,
+  );
+  const unprotectedHasIv = unprotected.some(([key]) => cborAsInteger(key) === HEADER_IV);
+  const unprotectedHasPartialIv = unprotected.some(
+    ([key]) => cborAsInteger(key) === HEADER_PARTIAL_IV,
+  );
+  if ((protectedHasIv && unprotectedHasPartialIv) || (protectedHasPartialIv && unprotectedHasIv)) {
+    throw new CoseError("ivAndPartialIvPresent");
   }
   const unprotectedHeader = decodeUnprotectedHeader(cborMap(unprotected));
   // `alg` は protected ヘッダで認証されなければならない (RFC 9052 Section 3.1)

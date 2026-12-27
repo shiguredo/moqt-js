@@ -42,7 +42,9 @@ import {
   HEADER_ALGORITHM,
   HEADER_CONTENT_TYPE,
   HEADER_CRITICAL,
+  HEADER_IV,
   HEADER_KEY_ID,
+  HEADER_PARTIAL_IV,
   HEADER_TYPE,
   TAG_COSE_MAC0,
   TAG_COSE_SIGN1,
@@ -97,6 +99,7 @@ const COSE_ERROR_CODES: readonly CoseErrorCode[] = [
   "unprotectedTypeHeader",
   "unprotectedAlgorithm",
   "duplicateHeaderParameter",
+  "ivAndPartialIvPresent",
   "algorithmClassMismatch",
   "detachedPayloadUnsupported",
 ];
@@ -292,16 +295,36 @@ const RAW_ENTRY_ARBITRARY: fc.Arbitrary<[CborValue, CborValue]> = fc.tuple(
 );
 
 /**
+ * エントリー配列に IV (ラベル 5) と Partial IV (ラベル 6) が両方含まれるかを返す
+ *
+ * RFC 9052 Section 3.1 は両者を同じセキュリティ層に併記することを禁止している。
+ * 正常系の生成器はこの条件を満たす入力だけを生成し、片方だけの入力は残す。
+ */
+function hasBothIvLabels(entries: ReadonlyArray<[CborValue, CborValue]>): boolean {
+  let hasIv = false;
+  let hasPartialIv = false;
+  for (const [key] of entries) {
+    const label = cborAsInteger(key);
+    if (label === HEADER_IV) {
+      hasIv = true;
+    } else if (label === HEADER_PARTIAL_IV) {
+      hasPartialIv = true;
+    }
+  }
+  return hasIv && hasPartialIv;
+}
+
+/**
  * `raw` に置ける (ラベル, 値) の組を重複なく生成する
  */
-const RAW_ENTRIES_ARBITRARY: fc.Arbitrary<Array<[CborValue, CborValue]>> = fc.uniqueArray(
-  RAW_ENTRY_ARBITRARY,
-  {
+const RAW_ENTRIES_ARBITRARY: fc.Arbitrary<Array<[CborValue, CborValue]>> = fc
+  .uniqueArray(RAW_ENTRY_ARBITRARY, {
     selector: (entry) => normalizedKeyIdentity(entry[0]),
     maxLength: 3,
     size: "max",
-  },
-);
+  })
+  // IV と Partial IV を併記する protected ヘッダは不正なので生成しない
+  .filter((entries) => !hasBothIvLabels(entries));
 
 /**
  * kid (ラベル 4) の値を作る
@@ -421,14 +444,33 @@ function headerUsedLabels(header: CoseHeader): CborValue[] {
 function unprotectedEntriesArbitrary(
   usedLabels: readonly CborValue[],
 ): fc.Arbitrary<Array<[CborValue, CborValue]>> {
+  const usedHasIv = usedLabels.some((used) => cborEquals(used, cborInteger(HEADER_IV)));
+  const usedHasPartialIv = usedLabels.some((used) =>
+    cborEquals(used, cborInteger(HEADER_PARTIAL_IV)),
+  );
   return fc
     .uniqueArray(UNPROTECTED_ENTRY_ARBITRARY, {
       selector: (entry) => normalizedKeyIdentity(entry[0]),
       maxLength: 4,
       size: "max",
     })
-    .filter((entries) =>
-      entries.every(([key]) => !usedLabels.some((used) => cborEquals(used, key))),
+    .filter(
+      (entries) =>
+        entries.every(([key]) => {
+          if (usedLabels.some((used) => cborEquals(used, key))) {
+            return false;
+          }
+          const label = cborAsInteger(key);
+          // protected ヘッダに IV があれば Partial IV を、Partial IV があれば IV を
+          // unprotected ヘッダに置く組み合わせを生成しない
+          if (usedHasIv && label === HEADER_PARTIAL_IV) {
+            return false;
+          }
+          if (usedHasPartialIv && label === HEADER_IV) {
+            return false;
+          }
+          return true;
+        }) && !hasBothIvLabels(entries),
     );
 }
 
