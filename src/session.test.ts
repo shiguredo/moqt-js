@@ -16196,8 +16196,52 @@ test("fetch: 送信前の失敗では REGISTER を予約しない", async () => 
  * 組み立てたバイト列のチャンク列 (SETUP のフレーミング。先頭の Type がストリーム種別を
  * 兼ねる) を順に流す。先頭 varint の分割到着も再現できる。
  * transport.close で渡された終了コードは closeCalls に記録する。
+ *
+ * @param serverControlChunks - サーバーの制御ストリームへ順に流すバイト列
+ * @param options.finishServerControl - true ならチャンク送出後に制御ストリームを FIN する
+ * @param options.closeIncomingUnidirectionalStreams - true なら受信単方向ストリームの
+ *   列挙も終了する (制御ストリームが現れないまま接続が終わった状況を作る)
  */
-function createSetupExchangeTransport(serverControlChunks: Uint8Array[]): {
+function createSetupExchangeTransport(
+  serverControlChunks: Uint8Array[],
+  options: {
+    readonly finishServerControl?: boolean;
+    readonly closeIncomingUnidirectionalStreams?: boolean;
+  } = {},
+): {
+  transport: WebTransport;
+  sentChunks: Uint8Array[];
+  closeCalls: WebTransportCloseInfo[];
+} {
+  const serverControlStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of serverControlChunks) {
+        controller.enqueue(chunk);
+      }
+      if (options.finishServerControl === true) {
+        controller.close();
+      }
+    },
+  });
+  return createSetupExchangeTransportFromServerControlStream(serverControlStream, {
+    closeIncomingUnidirectionalStreams: options.closeIncomingUnidirectionalStreams === true,
+  });
+}
+
+/**
+ * サーバー制御ストリームを外から渡して SETUP 交換用のテスト用 WebTransport を作る
+ *
+ * サーバーの制御ストリームは呼び出し側が閉じるかエラーにした状態を渡す。
+ * transport.closed は解決せず、transport.close の呼び出しは closeCalls に記録する。
+ *
+ * @param serverControlStream - サーバーの制御ストリーム
+ * @param options.closeIncomingUnidirectionalStreams - true なら受信単方向ストリームの
+ *   列挙も終了する
+ */
+function createSetupExchangeTransportFromServerControlStream(
+  serverControlStream: ReadableStream<Uint8Array>,
+  options: { readonly closeIncomingUnidirectionalStreams?: boolean } = {},
+): {
   transport: WebTransport;
   sentChunks: Uint8Array[];
   closeCalls: WebTransportCloseInfo[];
@@ -16209,19 +16253,15 @@ function createSetupExchangeTransport(serverControlChunks: Uint8Array[]): {
       sentChunks.push(chunk);
     },
   });
-  const serverControlStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const chunk of serverControlChunks) {
-        controller.enqueue(chunk);
-      }
-    },
-  });
   const transport = {
     closed: new Promise<WebTransportCloseInfo>(() => {}),
     createUnidirectionalStream: async () => clientControlStream,
     incomingUnidirectionalStreams: new ReadableStream<ReadableStream<Uint8Array>>({
       start(controller) {
         controller.enqueue(serverControlStream);
+        if (options.closeIncomingUnidirectionalStreams === true) {
+          controller.close();
+        }
       },
     }),
     incomingBidirectionalStreams: new ReadableStream<WebTransportBidirectionalStream>({
@@ -16238,6 +16278,32 @@ function createSetupExchangeTransport(serverControlChunks: Uint8Array[]): {
     },
   } as unknown as WebTransport;
   return { transport, sentChunks, closeCalls };
+}
+
+/**
+ * initialChunks をすべて返した後に read を指定のエラーで失敗させる制御ストリーム
+ *
+ * initialChunks が空の場合は最初の read で失敗する。
+ *
+ * @param initialChunks - エラー前に順に返すチャンク
+ * @param error - 後続の read で失敗させるエラー
+ */
+function createFailingSetupControlStream(
+  initialChunks: readonly Uint8Array[],
+  error: Error,
+): ReadableStream<Uint8Array> {
+  let nextIndex = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = initialChunks[nextIndex];
+      if (chunk !== undefined) {
+        nextIndex += 1;
+        controller.enqueue(chunk);
+        return;
+      }
+      controller.error(error);
+    },
+  });
 }
 
 /**
@@ -16344,6 +16410,27 @@ test("initialize: 制御ストリームの先頭 varint が分割されても SE
 });
 
 /**
+ * draft-ietf-moq-transport-23 §9.1 / §6.4.1:
+ * SETUP の Type・Length・本文のすべての境界をまたいでバイト列が分割されても、
+ * ControlStreamReader がメッセージを組み立てて SETUP を 1 通受理する。
+ */
+test("initialize: SETUP の Type・Length・本文が 1 バイトずつ分割されても受理する", async () => {
+  const serverSetupPayload = encodeSetupPayload(
+    createSetup({ maxAuthTokenCacheSize: 1024, moqtImplementation: false }),
+  );
+  const serverSetupMessage = buildServerSetupControlBytes(serverSetupPayload);
+  // Type の varint、Message Length の varint、本文のすべてのバイト境界で分割する
+  const { transport } = createSetupExchangeTransport(
+    Array.from(serverSetupMessage, (byte) => Uint8Array.of(byte)),
+  );
+  const session = new SessionImpl(transport, {});
+
+  await session.initialize();
+
+  assert.equal(session.peerMaxAuthTokenCacheSize, 1024n);
+});
+
+/**
  * draft-ietf-moq-transport-23 §9.1.8:
  * ピアの SETUP が広告した MAX_CONTROL_MESSAGE_SIZE を送信上限として保持し、
  * writer の上限を SETUP 受信後に更新する。ローカル受信上限とピア送信上限は
@@ -16438,6 +16525,265 @@ test("initialize: SETUP の Message Length がローカル上限を超えたら 
   await waitForMacrotask();
   assert.equal(closeCalls.length, 1);
   assert.equal(closeCalls[0]?.closeCode, SessionErrorCode.FIELD_LENGTH_EXCEEDED);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §6.3:
+ * SETUP の Type 0x2F00 を受信して制御ストリームと識別した後、SETUP が完成する前に
+ * FIN が届いた場合は、ピアがセッション中に制御ストリームを閉じたものとして
+ * CLOSED_CONTROL_STREAM でセッションを閉じる。
+ */
+test("initialize: SETUP の Type 確定後に制御ストリームが FIN したら CLOSED_CONTROL_STREAM で閉じる", async () => {
+  const serverSetupMessage = buildServerSetupControlBytes(
+    encodeSetupPayload(createSetup({ moqtImplementation: "peer" })),
+  );
+  const cases: { readonly name: string; readonly bytes: Uint8Array }[] = [
+    // Type の varint だけを受信した後に FIN する
+    { name: "Type のみ", bytes: encodeVarint(MessageType.SETUP) },
+    // SETUP の宣言 Length と本文の一部を受信した後に FIN する
+    {
+      name: "本文の途中まで",
+      bytes: serverSetupMessage.slice(0, -1),
+    },
+  ];
+  for (const { name, bytes } of cases) {
+    const { transport, closeCalls } = createSetupExchangeTransport([bytes], {
+      finishServerControl: true,
+    });
+    const notified: Error[] = [];
+    const session = new SessionImpl(transport, {
+      error: (error: Error) => {
+        notified.push(error);
+      },
+    });
+
+    let rejected: unknown;
+    try {
+      await session.initialize();
+    } catch (error) {
+      rejected = error;
+    }
+
+    assert.instanceOf(rejected, SessionError);
+    assert.equal(
+      (rejected as SessionError).code,
+      SessionErrorCode.CLOSED_CONTROL_STREAM,
+      `${name}: 初期化は CLOSED_CONTROL_STREAM の SessionError で失敗する`,
+    );
+    assert.equal(session.state, "closed", `${name}: セッションが閉じる`);
+    assert.equal(
+      session.controlReceiveStream?.locked,
+      false,
+      `${name}: reader のロックが解放される`,
+    );
+    await waitForCondition(() => closeCalls.length > 0, `${name}: transport.close が呼ばれる`);
+    assert.equal(closeCalls.length, 1, `${name}: transport.close は 1 回だけ`);
+    assert.equal(
+      closeCalls[0]?.closeCode,
+      SessionErrorCode.CLOSED_CONTROL_STREAM,
+      `${name}: transport.close の終了コード`,
+    );
+    assert.equal(notified.length, 1, `${name}: error 通知は 1 回だけ`);
+    assert.instanceOf(notified[0], SessionError);
+    assert.equal(
+      (notified[0] as SessionError).code,
+      SessionErrorCode.CLOSED_CONTROL_STREAM,
+      `${name}: error 通知の終了コード`,
+    );
+    assert.strictEqual(rejected, notified[0], `${name}: 初期化の失敗と error 通知に同じ例外を使う`);
+  }
+});
+
+/**
+ * draft-ietf-moq-transport-23 §6.3:
+ * 制御ストリームと識別した後にピアの RESET_STREAM に該当する read 失敗が起きた場合も、
+ * CLOSED_CONTROL_STREAM でセッションを閉じる。
+ */
+test("initialize: SETUP の Type 確定後にピアのストリームエラーで CLOSED_CONTROL_STREAM で閉じる", async () => {
+  const serverSetupMessage = buildServerSetupControlBytes(
+    encodeSetupPayload(createSetup({ moqtImplementation: "peer" })),
+  );
+  // WebTransport の WebTransportError と同じく、source: "stream" はピアの
+  // ストリーム終了 (RESET_STREAM) を表す。Node のテスト環境には
+  // WebTransportError が無いため、同じプロパティを持つ Error を使う。
+  const cases: { readonly name: string; readonly chunks: Uint8Array[] }[] = [
+    { name: "Type のみ", chunks: [encodeVarint(MessageType.SETUP)] },
+    { name: "本文の途中まで", chunks: [serverSetupMessage.slice(0, -1)] },
+  ];
+  for (const { name, chunks } of cases) {
+    const streamError = Object.assign(new Error("stream reset by peer"), { source: "stream" });
+    const serverControlStream = createFailingSetupControlStream(chunks, streamError);
+    const { transport, closeCalls } =
+      createSetupExchangeTransportFromServerControlStream(serverControlStream);
+    const notified: Error[] = [];
+    const session = new SessionImpl(transport, {
+      error: (error: Error) => {
+        notified.push(error);
+      },
+    });
+
+    let rejected: unknown;
+    try {
+      await session.initialize();
+    } catch (error) {
+      rejected = error;
+    }
+
+    assert.instanceOf(rejected, SessionError);
+    assert.equal(
+      (rejected as SessionError).code,
+      SessionErrorCode.CLOSED_CONTROL_STREAM,
+      `${name}: 初期化は CLOSED_CONTROL_STREAM の SessionError で失敗する`,
+    );
+    assert.equal(
+      session.controlReceiveStream?.locked,
+      false,
+      `${name}: reader のロックが解放される`,
+    );
+    await waitForCondition(() => closeCalls.length > 0, `${name}: transport.close が呼ばれる`);
+    assert.equal(closeCalls.length, 1, `${name}: transport.close は 1 回だけ`);
+    assert.equal(closeCalls[0]?.closeCode, SessionErrorCode.CLOSED_CONTROL_STREAM);
+    assert.equal(notified.length, 1, `${name}: error 通知は 1 回だけ`);
+    assert.instanceOf(notified[0], SessionError);
+    assert.equal((notified[0] as SessionError).code, SessionErrorCode.CLOSED_CONTROL_STREAM);
+    assert.strictEqual(rejected, notified[0], `${name}: 初期化の失敗と error 通知に同じ例外を使う`);
+  }
+});
+
+/**
+ * WebTransport セッション全体の終了による read 失敗は、ピアが制御ストリームだけを
+ * 閉じたものではないため CLOSED_CONTROL_STREAM に変換せず、元の例外を伝播する。
+ */
+test("initialize: WebTransport セッション終了による read 失敗は元の例外を伝播する", async () => {
+  const sessionReadError = Object.assign(new Error("session closed by peer"), {
+    source: "session",
+  });
+  const serverControlStream = createFailingSetupControlStream(
+    [encodeVarint(MessageType.SETUP)],
+    sessionReadError,
+  );
+  const { transport, closeCalls } =
+    createSetupExchangeTransportFromServerControlStream(serverControlStream);
+  const notified: Error[] = [];
+  const session = new SessionImpl(transport, {
+    error: (error: Error) => {
+      notified.push(error);
+    },
+  });
+
+  let rejected: unknown;
+  try {
+    await session.initialize();
+  } catch (error) {
+    rejected = error;
+  }
+
+  assert.strictEqual(rejected, sessionReadError);
+  await waitForMacrotask();
+  assert.equal(closeCalls.length, 0);
+  assert.equal(notified.length, 0);
+});
+
+/**
+ * 既に終了したセッションでは、制御ストリームの FIN を CLOSED_CONTROL_STREAM として
+ * 再通知せず、これまでどおり FIN は NO_ERROR、read 失敗は元の例外で初期化を失敗させる。
+ */
+test("initialize: 終了済みのセッションでは制御ストリームの閉鎖を再通知しない", async () => {
+  const finTransport = createSetupExchangeTransport([encodeVarint(MessageType.SETUP)], {
+    finishServerControl: true,
+  });
+  const finNotified: Error[] = [];
+  const finSession = new SessionImpl(finTransport.transport, {
+    error: (error: Error) => {
+      finNotified.push(error);
+    },
+  });
+  (finSession as unknown as { sessionState: SessionState }).sessionState = "closed";
+
+  let finRejected: unknown;
+  try {
+    await finSession.initialize();
+  } catch (error) {
+    finRejected = error;
+  }
+
+  assert.instanceOf(finRejected, SessionError);
+  assert.equal((finRejected as SessionError).code, SessionErrorCode.NO_ERROR);
+  await waitForMacrotask();
+  assert.equal(finTransport.closeCalls.length, 0);
+  assert.equal(finNotified.length, 0);
+
+  const streamError = Object.assign(new Error("stream reset by peer"), { source: "stream" });
+  const failingStream = createFailingSetupControlStream(
+    [encodeVarint(MessageType.SETUP)],
+    streamError,
+  );
+  const readTransport = createSetupExchangeTransportFromServerControlStream(failingStream);
+  const readNotified: Error[] = [];
+  const readSession = new SessionImpl(readTransport.transport, {
+    error: (error: Error) => {
+      readNotified.push(error);
+    },
+  });
+  (readSession as unknown as { sessionState: SessionState }).sessionState = "closed";
+
+  let readRejected: unknown;
+  try {
+    await readSession.initialize();
+  } catch (error) {
+    readRejected = error;
+  }
+
+  assert.strictEqual(readRejected, streamError);
+  await waitForMacrotask();
+  assert.equal(readTransport.closeCalls.length, 0);
+  assert.equal(readNotified.length, 0);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §6.3:
+ * 制御ストリームの Type を識別する前の終了は従来どおり扱い、CLOSED_CONTROL_STREAM に
+ * しない。FIN では NO_ERROR の SessionError、read 失敗では元の例外で失敗させる。
+ */
+test("initialize: 制御ストリームの Type 確定前の終了は CLOSED_CONTROL_STREAM にしない", async () => {
+  // 0x2F00 の先頭 1 バイトだけを受信した後に FIN する。Type が揃っていないため
+  // 制御ストリームとして識別せず、次の受信ストリームを待つ。
+  const partialType = encodeVarint(MessageType.SETUP).slice(0, 1);
+  const finTransport = createSetupExchangeTransport([partialType], {
+    finishServerControl: true,
+    closeIncomingUnidirectionalStreams: true,
+  });
+  const finSession = new SessionImpl(finTransport.transport, {});
+
+  let finRejected: unknown;
+  try {
+    await finSession.initialize();
+  } catch (error) {
+    finRejected = error;
+  }
+
+  assert.instanceOf(finRejected, SessionError);
+  assert.equal((finRejected as SessionError).code, SessionErrorCode.NO_ERROR);
+  await waitForMacrotask();
+  assert.equal(finTransport.closeCalls.length, 0);
+
+  const streamError = Object.assign(new Error("stream reset before type"), {
+    source: "stream",
+  });
+  const failingStream = createFailingSetupControlStream([], streamError);
+  const readTransport = createSetupExchangeTransportFromServerControlStream(failingStream);
+  const readSession = new SessionImpl(readTransport.transport, {});
+
+  let readRejected: unknown;
+  try {
+    await readSession.initialize();
+  } catch (error) {
+    readRejected = error;
+  }
+
+  assert.strictEqual(readRejected, streamError);
+  await waitForMacrotask();
+  assert.equal(readTransport.closeCalls.length, 0);
 });
 
 /**

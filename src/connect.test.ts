@@ -13,7 +13,7 @@
 
 import { test, assert } from "vite-plus/test";
 import { connect } from "./connect";
-import { SessionErrorCode } from "./error";
+import { SessionError, SessionErrorCode } from "./error";
 import { ControlStreamReader, ControlStreamWriter } from "./controlStream";
 import { concatUint8Arrays } from "./testSupport/helpers";
 import { decodeVarint, encodeVarint } from "./varint";
@@ -37,14 +37,27 @@ import {
  * - `ready` は解決済みで、`new WebTransport` の後も止まらない
  * - `protocol` はサーバーが選択したプロトコル (既定は draft-23 の "moqt-23")
  * - `createUnidirectionalStream()` が返すストリームでクライアントの送信バイト列を記録する
- * - `incomingUnidirectionalStreams` はサーバーの制御ストリーム
- *   (SETUP メッセージ 1 通。先頭 varint がストリーム種別を兼ねる) を返す
+ * - `incomingUnidirectionalStreams` はサーバーの制御ストリームを返す。既定では
+ *   フレーミング済みの SETUP メッセージ 1 通 (先頭 varint がストリーム種別を兼ねる) を
+ *   流し、options で任意のチャンク列と終了を指定できる
  * - `closed` はテストの間ずっと解決しない
  *
  * @param protocol - サーバーが選択したプロトコル。空文字列は「選択なし」を表す
+ * @param options.serverControlChunks - サーバーの制御ストリームへ流すバイト列。
+ *   省略すると正常な SETUP メッセージ 1 通を流す
+ * @param options.finishServerControl - true ならチャンク送出後に制御ストリームを FIN する
+ * @param options.holdControlSendStreamClose - true ならクライアントの制御送信ストリームの
+ *   close 完了を保留し、connect() の後始末が先に走る状況を作る
  * @returns 差し替えを戻す `restore`、`new WebTransport` に渡された URL、送信バイト列
  */
-function installSetupHandshakeTransport(protocol = "moqt-23"): {
+function installSetupHandshakeTransport(
+  protocol = "moqt-23",
+  options: {
+    readonly serverControlChunks?: readonly Uint8Array[];
+    readonly finishServerControl?: boolean;
+    readonly holdControlSendStreamClose?: boolean;
+  } = {},
+): {
   restore(): void;
   createdUrls: string[];
   sentChunks: Uint8Array[];
@@ -57,16 +70,27 @@ function installSetupHandshakeTransport(protocol = "moqt-23"): {
     write(chunk) {
       sentChunks.push(chunk);
     },
+    ...(options.holdControlSendStreamClose === true
+      ? {
+          close: () => new Promise<void>(() => {}),
+        }
+      : {}),
   });
 
   // サーバーの SETUP はクライアント側の検証を通る最小の内容にする
   const serverSetup = encodeSetupPayload(createSetup({ moqtImplementation: false }));
   const serverControlWriter = new ControlStreamWriter();
+  const serverControlChunks = options.serverControlChunks ?? [
+    serverControlWriter.encode(MessageType.SETUP, serverSetup),
+  ];
   const serverControlStream = new ReadableStream<Uint8Array>({
     start(controller) {
-      // 制御ストリームの先頭 varint は SETUP メッセージの Type 0x2F00 が兼ねるため、
-      // ストリームタイプを別に前置せずフレーミング済み SETUP だけを流す
-      controller.enqueue(serverControlWriter.encode(MessageType.SETUP, serverSetup));
+      for (const chunk of serverControlChunks) {
+        controller.enqueue(chunk);
+      }
+      if (options.finishServerControl === true) {
+        controller.close();
+      }
     },
   });
 
@@ -417,4 +441,34 @@ test("connect: WebTransport が想定外のプロトコルを選択した場合�
   assert.deepEqual(fake.sentChunks, []);
   assert.equal(fake.closeCalls.length, 1);
   assert.equal(fake.closeCalls[0]?.closeCode, SessionErrorCode.PROTOCOL_VIOLATION);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §6.3:
+ * SETUP の Type を識別した後に制御ストリームが FIN した場合、connect() の後始末が
+ * sessionClose の制御送信ストリーム終了待ちより先に transport.close を呼んでも、
+ * 最初の終了コードを INTERNAL_ERROR にせず CLOSED_CONTROL_STREAM にする。
+ */
+test("connect: SETUP 受信中の制御ストリーム閉鎖は最初の終了コードを CLOSED_CONTROL_STREAM にする", async () => {
+  const fake = installSetupHandshakeTransport("moqt-23", {
+    serverControlChunks: [encodeVarint(MessageType.SETUP)],
+    finishServerControl: true,
+    holdControlSendStreamClose: true,
+  });
+  let thrown: Error | undefined;
+  try {
+    await connect("moqt://example.com/moqt");
+  } catch (error) {
+    thrown = error instanceof Error ? error : new Error(String(error));
+  } finally {
+    fake.restore();
+  }
+
+  assert.isDefined(thrown);
+  assert.instanceOf(thrown, SessionError);
+  assert.equal((thrown as SessionError).code, SessionErrorCode.CLOSED_CONTROL_STREAM);
+  // 制御送信ストリームの close は未完了のままなので、sessionClose からの
+  // transport.close はまだ呼ばれておらず、connect() の後始末が最初の 1 回になる
+  assert.equal(fake.closeCalls.length, 1);
+  assert.equal(fake.closeCalls[0]?.closeCode, SessionErrorCode.CLOSED_CONTROL_STREAM);
 });

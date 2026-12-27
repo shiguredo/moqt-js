@@ -36,7 +36,7 @@ import {
   processSetupAuthorizationTokens,
   setupTokenRegistration,
 } from "./authTokenCache";
-import { toSessionCloseError } from "./errors";
+import { isPeerStreamError, toSessionCloseError } from "./errors";
 import { sessionHandleFieldLengthExceeded } from "./lifecycle";
 import { concatChunks } from "./stream";
 import type { SessionState } from "./publicTypes";
@@ -655,8 +655,11 @@ export function connectionDecodeAndValidateSetup(
  * @param controlStream - サーバーが開いた制御ストリーム (単方向)
  * @param controlBuffer - ストリーム先頭から読み取り済みのバイト列 (先頭 varint を含む)
  * @returns 1 件以上の制御メッセージ列 (先頭が SETUP)
- * @throws SessionError - SETUP の Message Length がローカル上限を超えた場合。
- *   FIELD_LENGTH_EXCEEDED でセッションを閉じてから reject する。
+ * @throws SessionError - SETUP の Message Length がローカル上限を超えた場合は
+ *   FIELD_LENGTH_EXCEEDED、Type 確定後にピア起因の FIN または source: "stream" の
+ *   read 失敗が起きた場合は CLOSED_CONTROL_STREAM、終了済みセッションの FIN は
+ *   NO_ERROR で reject する。WebTransport セッション終了起源の read 失敗や、
+ *   終了済みセッションの read 失敗は元の例外を伝播する。
  */
 export async function connectionReadSetupMessages(
   session: ConnectionSessionInternal,
@@ -675,6 +678,19 @@ export async function connectionReadSetupMessages(
     while (messages.length === 0) {
       const { value: chunk, done } = await reader.read();
       if (done || !chunk) {
+        // draft-ietf-moq-transport-23 §6.3:
+        // 制御ストリームと識別した後、SETUP が完成する前に FIN が届いた場合は、
+        // ピアがセッション中に制御ストリームを閉じたものとして
+        // CLOSED_CONTROL_STREAM でセッションを閉じる。
+        // セッションが既に終了している場合は再通知せず、従来どおり NO_ERROR で
+        // 初期化を失敗させる。
+        const closeError = connectionCloseControlStreamBeforeSetup(
+          session,
+          "Control stream closed before SETUP was complete",
+        );
+        if (closeError !== null) {
+          throw closeError;
+        }
         throw new SessionError("Connection closed before SETUP", SessionErrorCode.NO_ERROR);
       }
       messages = controlReader.feed(chunk);
@@ -685,17 +701,59 @@ export async function connectionReadSetupMessages(
     // SETUP 自身の Message Length がローカル上限を超えた場合は FIELD_LENGTH_EXCEEDED で
     // セッションを閉じる。initialize() の reject だけではピアに終了コードが伝わらない。
     // それ以外の SessionError (接続断など) は呼び出し元の reject に委ねる。
-    sessionHandleFieldLengthExceeded(
-      session,
-      (sessionError) => {
-        session.closeWithError(sessionError);
-      },
-      error,
-    );
+    if (
+      sessionHandleFieldLengthExceeded(
+        session,
+        (sessionError) => {
+          session.closeWithError(sessionError);
+        },
+        error,
+      )
+    ) {
+      throw error;
+    }
+    // draft-ietf-moq-transport-23 §6.3:
+    // 制御ストリームと識別した後、ピアの RESET_STREAM に該当する read 失敗が
+    // 起きた場合も CLOSED_CONTROL_STREAM でセッションを閉じる。WebTransport
+    // セッション全体の終了 (source: "session") や終了済みセッションの失敗は
+    // 変換せず、元の例外を伝播させる。
+    if (isPeerStreamError(error)) {
+      const closeError = connectionCloseControlStreamBeforeSetup(
+        session,
+        `Control stream reset by peer before SETUP was complete: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      if (closeError !== null) {
+        throw closeError;
+      }
+    }
     throw error;
   } finally {
     reader.releaseLock();
   }
+}
+
+/**
+ * SETUP 完成前の制御ストリーム終了を CLOSED_CONTROL_STREAM として扱う
+ *
+ * draft-ietf-moq-transport-23 §6.3: 制御ストリームとして識別した後に閉じた場合は
+ * CLOSED_CONTROL_STREAM でセッションを閉じる。既に終了したセッションでは再通知せず、
+ * null を返す。呼び出し側は非 null の場合は同じ SessionError を throw して初期化を
+ * 失敗させる。null の場合、FIN では NO_ERROR の SessionError を、read 失敗では
+ * 元の例外を throw する。
+ * この仕様はドラフトであり、将来変更される可能性がある。
+ */
+function connectionCloseControlStreamBeforeSetup(
+  session: ConnectionSessionInternal,
+  message: string,
+): SessionError | null {
+  if (session.sessionState !== "connected") {
+    return null;
+  }
+  const error = new SessionError(message, SessionErrorCode.CLOSED_CONTROL_STREAM);
+  session.closeWithError(error);
+  return error;
 }
 
 /**
