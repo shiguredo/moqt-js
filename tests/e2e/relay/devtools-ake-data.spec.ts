@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { formatTrackNamespace } from "../../../src/fullTrackName";
 import { expectAkeStore, expectNoAkeStore } from "../akeStorage";
 import { DEVTOOLS_URL, SESSION_HISTORY_URL } from "../urls";
@@ -29,11 +29,7 @@ interface DevtoolsPublisherStats {
 }
 
 /** devtools を実リレーへ向けて開き、publisher の URL パラメータを組み立てる */
-async function openPublisherDevtools(
-  browser: Browser,
-  moqtUri: string,
-): Promise<{ page: Page; context: Awaited<ReturnType<Browser["newContext"]>> }> {
-  const context = await browser.newContext();
+async function openPublisherDevtools(context: BrowserContext, moqtUri: string): Promise<Page> {
   const page = await context.newPage();
   const params = new URLSearchParams({
     url: moqtUri,
@@ -49,7 +45,7 @@ async function openPublisherDevtools(
   await expect(page.getByTestId("moqt-uri")).toHaveValue(moqtUri);
   await expect(page.getByTestId("namespace-warning")).toHaveCount(0);
 
-  return { page, context };
+  return page;
 }
 
 /** デバッグパネルを開く */
@@ -88,11 +84,8 @@ async function waitForPublisherSending(page: Page): Promise<void> {
     .toBe(true);
 }
 
-/** 閲覧ページを開き、セッションが一覧に出るまで Refresh を押す */
-async function openDataPageWithSession(page: Page): Promise<Page> {
-  const dataPage = await page.context().newPage();
-  await dataPage.goto(SESSION_HISTORY_URL);
-
+/** 記録側とは別のタブから、保存したセッションが見えることを確かめる */
+async function waitForSavedSession(dataPage: Page): Promise<void> {
   // Ake の自動コミットは約 5 秒ごとに行われる。閲覧ページは自動更新しないため、
   // コミットされるまで Refresh を押して一覧に出ることを確かめる
   await expect(async () => {
@@ -100,8 +93,6 @@ async function openDataPageWithSession(page: Page): Promise<Page> {
 
     await expect(dataPage.getByTestId("session-item")).toHaveCount(1, { timeout: 1000 });
   }).toPass({ timeout: 30_000 });
-
-  return dataPage;
 }
 
 test("Publisher は SETUP だけでは保存せず、Publish を開始してから保存したデータを閲覧できる", async ({
@@ -114,8 +105,9 @@ test("Publisher は SETUP だけでは保存せず、Publish を開始してか�
     return;
   }
 
-  const { page, context } = await openPublisherDevtools(browser, moqtUri);
+  const context = await browser.newContext();
   try {
+    const page = await openPublisherDevtools(context, moqtUri);
     // 開いただけでは Ake のストアを作らない
     await openDebugPanel(page);
 
@@ -152,7 +144,9 @@ test("Publisher は SETUP だけでは保存せず、Publish を開始してか�
     });
     await expect(page.getByTestId("ake-storage-status")).toContainText(/Logs: [1-9]/);
 
-    const dataPage = await openDataPageWithSession(page);
+    const dataPage = await context.newPage();
+    await dataPage.goto(SESSION_HISTORY_URL);
+    await waitForSavedSession(dataPage);
 
     await expect(dataPage.getByTestId("download-session")).toBeEnabled({ timeout: 15_000 });
 
@@ -240,7 +234,82 @@ test("Subscriber を開始したときだけ Ake への保存が始まる", asyn
   }
 });
 
-test("保存したセッションと全データを削除できる", async ({ browser }) => {
+/** 削除は保存済みの行を消すだけで、別タブからの統計や heartbeat の追記は止めない */
+async function saveSessionAndClosePublisher(dataPage: Page, moqtUri: string): Promise<string> {
+  const publisherPage = await openPublisherDevtools(dataPage.context(), moqtUri);
+  await publisherPage.getByTestId("publisher-publish-button").click();
+  await waitForPublisherSending(publisherPage);
+  await openDebugPanel(publisherPage);
+
+  const status = publisherPage.getByTestId("ake-storage-status");
+  await expect(status).toContainText("Ake: Saving", { timeout: 15_000 });
+  await expect(status).toContainText(/Stats: [1-9]/, { timeout: 15_000 });
+  await waitForSavedSession(dataPage);
+  const sessionId = await dataPage.getByTestId("session-item").getAttribute("data-session-id");
+  if (!sessionId) {
+    throw new Error("Missing data-session-id on the saved session");
+  }
+
+  // タブを閉じても最後の heartbeat が新しいうちは一覧で Live と判定され得る。
+  // 表示や固定時間ではなく、記録中に保持していた Web Lock が解放されたことを確かめる。
+  const holdsSessionLock = () =>
+    dataPage.evaluate(async (name) => {
+      const { held } = await navigator.locks.query();
+      return (held ?? []).some((lock) => lock.name === name);
+    }, `moqt-devtools-session:${sessionId}`);
+  await expect.poll(holdsSessionLock, { message: `記録中の ${sessionId} のロック` }).toBe(true);
+  await publisherPage.close();
+  await expect.poll(holdsSessionLock, { message: `${sessionId} のロックの解放` }).toBe(false);
+  return sessionId;
+}
+
+/** 一覧の更新漏れと保存行の残存を区別する。統計やログの内容はタブから取り出さない */
+async function readSavedRows(dataPage: Page, sessionId: string) {
+  return dataPage.evaluate(async (id) => {
+    const readerUrl = "/src/ake/reader.ts";
+    const reader = (await import(readerUrl)) as typeof import("../../../devtools/src/ake/reader");
+    const { stats, logs, sessions } = await reader.readSessionArchiveData(id);
+    const latest = sessions.at(-1);
+    return {
+      stats: stats.length,
+      logs: logs.length,
+      sessions: sessions.length,
+      lastEvent: latest?.event,
+      lastSequence: latest?.sequence,
+    };
+  }, sessionId);
+}
+
+/** 削除操作そのものによる一覧の更新と、対象の 3 テーブルからの削除を確かめる */
+async function deleteSavedData(
+  dataPage: Page,
+  sessionId: string,
+  button: "delete-session" | "delete-all-data",
+): Promise<void> {
+  const before = await readSavedRows(dataPage, sessionId);
+  console.log(`Ake の削除前 (${button}) 対象 ${sessionId}`, before);
+  expect(before.sessions, `削除前に ${sessionId} が保存されている`).toBeGreaterThan(0);
+  await dataPage.getByTestId(button).click();
+  await expect(dataPage.getByTestId("confirm-dialog")).toBeVisible();
+  await dataPage.getByTestId("confirm-delete").click();
+
+  // 手動で更新せず、削除処理による一覧の更新を待つ。失敗した場合も判定を残したまま、
+  // 一覧に残った ID とストアに残った行をそれぞれ記録する。
+  const sessionItems = dataPage.getByTestId("session-item");
+  await expect.soft(sessionItems).toHaveCount(0, { timeout: 10_000 });
+  const remainingIds = await sessionItems.evaluateAll((items) =>
+    items.map(({ dataset: { sessionId: remainingId } }) => remainingId),
+  );
+  console.log(`Ake の削除後 (${button}) 一覧に残った ID`, remainingIds);
+  const after = await readSavedRows(dataPage, sessionId);
+  console.log(`Ake の削除後 (${button}) 対象 ${sessionId}`, after);
+  await expect(dataPage.getByTestId("session-history-action-error")).toHaveCount(0);
+  await expect(dataPage.getByTestId("session-history-error")).toHaveCount(0);
+  expect(after).toMatchObject({ stats: 0, logs: 0, sessions: 0 });
+  await expect(dataPage.getByTestId("session-history-page")).toContainText("No saved sessions yet");
+}
+
+test("保存したセッションと全データを削除できる", async ({ page: dataPage }) => {
   test.setTimeout(TEST_TIMEOUT_MS);
 
   const moqtUri = requireRelayUri();
@@ -248,65 +317,14 @@ test("保存したセッションと全データを削除できる", async ({ br
     return;
   }
 
-  const { page, context } = await openPublisherDevtools(browser, moqtUri);
-  try {
-    await page.getByTestId("publisher-publish-button").click();
-    await waitForPublisherSending(page);
-    await openDebugPanel(page);
+  await dataPage.goto(SESSION_HISTORY_URL);
+  const firstSessionId = await saveSessionAndClosePublisher(dataPage, moqtUri);
+  await deleteSavedData(dataPage, firstSessionId, "delete-session");
+  await expectAkeStore(dataPage);
 
-    await expect(page.getByTestId("ake-storage-status")).toContainText("Ake: Saving", {
-      timeout: 15_000,
-    });
-    await expect(page.getByTestId("ake-storage-status")).toContainText(/Stats: [1-9]/, {
-      timeout: 15_000,
-    });
-
-    const dataPage = await openDataPageWithSession(page);
-    await dataPage.getByTestId("delete-session").click();
-
-    await expect(dataPage.getByTestId("confirm-dialog")).toBeVisible();
-
-    await dataPage.getByTestId("confirm-delete").click();
-
-    await expect(dataPage.getByTestId("session-item")).toHaveCount(0, { timeout: 10_000 });
-    await expect(dataPage.getByTestId("session-history-page")).toContainText(
-      "No saved sessions yet",
-    );
-
-    // 削除した後に新しいセッションを作り、全削除も確かめる
-    await page.reload();
-    await page.getByTestId("publisher-publish-button").click();
-    await waitForPublisherSending(page);
-    await openDebugPanel(page);
-
-    await expect(page.getByTestId("ake-storage-status")).toContainText("Ake: Saving", {
-      timeout: 15_000,
-    });
-    await expect(page.getByTestId("ake-storage-status")).toContainText(/Stats: [1-9]/, {
-      timeout: 15_000,
-    });
-
-    await expect(async () => {
-      await dataPage.getByTestId("refresh-session-history").click();
-
-      await expect(dataPage.getByTestId("session-item")).toHaveCount(1, { timeout: 1000 });
-    }).toPass({ timeout: 30_000 });
-
-    // 記録側のタブがストアを開いたままだと全削除できないため、コミットを確認してから閉じる
-    await page.close();
-    await dataPage.waitForTimeout(500);
-
-    await dataPage.getByTestId("delete-all-data").click();
-
-    await expect(dataPage.getByTestId("confirm-dialog")).toBeVisible();
-
-    await dataPage.getByTestId("confirm-delete").click();
-
-    await expect(dataPage.getByTestId("session-item")).toHaveCount(0, { timeout: 10_000 });
-    await expect(dataPage.getByTestId("session-history-page")).toContainText(
-      "No saved sessions yet",
-    );
-  } finally {
-    await context.close();
-  }
+  // 同じストアに新しいセッションを保存し、今度はストアごと削除する。
+  const secondSessionId = await saveSessionAndClosePublisher(dataPage, moqtUri);
+  expect(secondSessionId).not.toBe(firstSessionId);
+  await deleteSavedData(dataPage, secondSessionId, "delete-all-data");
+  await expectNoAkeStore(dataPage);
 });
