@@ -275,9 +275,18 @@ export type CoseKeyId =
 
 /**
  * `kid` をバイト列として返す
+ *
+ * テキスト文字列は UTF-8 に変換する。孤立サロゲートを含む不正な UTF-16 は
+ * TextEncoder が U+FFFD に置換する前に `CborError("invalidUtf8")` で拒否する。
  */
 export function coseKeyIdAsBytes(keyId: CoseKeyId): Uint8Array {
-  return keyId.type === "bytes" ? keyId.value : TEXT_ENCODER.encode(keyId.value);
+  if (keyId.type === "bytes") {
+    return keyId.value;
+  }
+  if (!keyId.value.isWellFormed()) {
+    throw new CborError("invalidUtf8");
+  }
+  return TEXT_ENCODER.encode(keyId.value);
 }
 
 /**

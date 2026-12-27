@@ -53,9 +53,15 @@ import {
 import { resolveClaimLabels } from "./claimLabels";
 import { IANA_CWT_CLAIM_KEYS, MOQT_CLAIM_LABEL_KEYS } from "./cwtClaimKeys";
 import {
+  HEADER_KEY_ID,
   type Algorithm,
   type CoseKeyId,
+  type CoseMac0,
+  type CoseMessage,
   algorithmIdentifier,
+  createCoseHeader,
+  encodeCoseHeader,
+  encodeCoseMessage,
   coseMessageSigningInput,
   decodeCoseMessage,
 } from "./cose";
@@ -735,8 +741,113 @@ test("COSE 形式は ES256 では COSE_Sign1 になる", async () => {
   const token = CatToken.decode(tokenBytes, CLAIM_LABELS);
   assert.equal(token.format(), "coseSign1");
   assert.equal(token.header().algorithm, "Es256");
-  assert.deepEqual(token.header().keyId, { type: "text", value: "key-1" });
+  assert.deepEqual(token.header().keyId, {
+    type: "bytes",
+    value: TEXT_ENCODER.encode("key-1"),
+  });
   await token.verify(cryptoImpl, es256PublicKey());
+});
+
+test("CAT 発行の kid は文字列を UTF-8 の bstr、バイト列をそのまま出力し、未指定なら追加しない", async () => {
+  // RFC 9052 Section 3.1 は kid を bstr と定める。発行結果の wire の型を確認するため、
+  // header() ではなく protected ヘッダのラベル 4 を直接読む。text は UTF-8、bytes は
+  // 元の内容で出力し、空の値を明示した場合は空の bstr を追加する (未指定とは区別する)
+  const keyIdCases: Array<{
+    keyId: CoseKeyId;
+    expected: Uint8Array;
+    fromOptions: boolean;
+  }> = [
+    {
+      keyId: { type: "text", value: "鍵-1" },
+      expected: TEXT_ENCODER.encode("鍵-1"),
+      fromOptions: true,
+    },
+    {
+      keyId: { type: "text", value: "𠮷-1" },
+      expected: TEXT_ENCODER.encode("𠮷-1"),
+      fromOptions: false,
+    },
+    { keyId: { type: "text", value: "" }, expected: new Uint8Array(0), fromOptions: false },
+    {
+      keyId: { type: "bytes", value: new Uint8Array([0, 1, 254, 255]) },
+      expected: new Uint8Array([0, 1, 254, 255]),
+      fromOptions: false,
+    },
+    {
+      keyId: { type: "bytes", value: new Uint8Array(0) },
+      expected: new Uint8Array(0),
+      fromOptions: false,
+    },
+  ];
+  for (const { keyId, expected, fromOptions } of keyIdCases) {
+    const options: CatTokenBuilderOptions = fromOptions
+      ? { claimLabels: CLAIM_LABELS, keyId }
+      : { claimLabels: CLAIM_LABELS };
+    const builder = new CatTokenBuilder(options);
+    if (!fromOptions) {
+      builder.keyId(keyId);
+    }
+    const tokenBytes = await builder
+      .issuer("https://auth.example.com")
+      .buildCose(cryptoImpl, hmacKey());
+    const token = CatToken.decode(tokenBytes, CLAIM_LABELS);
+    const entry = cborMapGet(decodeCbor(token.protectedHeader()), cborUnsigned(HEADER_KEY_ID));
+    assert.deepEqual(entry, cborByteString(expected));
+    assert.deepEqual(token.header().keyId, { type: "bytes", value: expected });
+    await token.verify(cryptoImpl, hmacKey());
+  }
+
+  const noKeyIdBytes = await new CatTokenBuilder({ claimLabels: CLAIM_LABELS })
+    .issuer("https://auth.example.com")
+    .buildCose(cryptoImpl, hmacKey());
+  const noKeyIdToken = CatToken.decode(noKeyIdBytes, CLAIM_LABELS);
+  assert.isUndefined(
+    cborMapGet(decodeCbor(noKeyIdToken.protectedHeader()), cborUnsigned(HEADER_KEY_ID)),
+  );
+  assert.isUndefined(noKeyIdToken.header().keyId);
+  await noKeyIdToken.verify(cryptoImpl, hmacKey());
+});
+
+test("CAT 発行は孤立サロゲートを含むテキスト kid を拒否する", async () => {
+  // TextEncoder が孤立サロゲートを U+FFFD に置換する前に、CBOR の文字列符号化と
+  // 同じ invalidUtf8 で拒否する
+  const error = await captureRejectedError(() =>
+    new CatTokenBuilder({ claimLabels: CLAIM_LABELS })
+      .issuer("https://auth.example.com")
+      .keyId({ type: "text", value: "\uD800" })
+      .buildCose(cryptoImpl, hmacKey()),
+  );
+  assert.ok(error instanceof CatError);
+  assert.equal(error.code, "cbor");
+});
+
+test("従来のテキスト kid を持つ CAT を受け取って検証できる", async () => {
+  // CatTokenBuilder は text の kid を bstr に正規化するため、従来の tstr の kid を
+  // 持つトークンは汎用 COSE のヘッダー組み立てで手組みし、受信互換を確認する
+  const claims = createCatClaims();
+  claims.issuer = "https://auth.example.com";
+  const header = createCoseHeader();
+  header.algorithm = "HmacSha256";
+  header.algorithmIdentifier = 5;
+  header.typ = cborTextString(CAT_CONTENT_TYPE);
+  header.keyId = { type: "text", value: "legacy-key" };
+  const protectedBytes = encodeCbor(encodeCoseHeader(header));
+  const mac0: CoseMac0 = {
+    protected: protectedBytes,
+    unprotected: [],
+    payload: encodeCbor(encodeCatClaims(claims, CLAIM_LABELS)),
+    tag: new Uint8Array(0),
+    coseTagged: true,
+    cwtTagged: true,
+  };
+  const message: CoseMessage = { type: "mac0", mac0 };
+  mac0.tag = await cryptoImpl.sign("HmacSha256", hmacKey(), coseMessageSigningInput(message));
+  const tokenBytes = encodeCoseMessage(message, { coseTag: true, cwtTag: true });
+  const token = CatToken.decode(tokenBytes, CLAIM_LABELS);
+  const entry = cborMapGet(decodeCbor(token.protectedHeader()), cborUnsigned(HEADER_KEY_ID));
+  assert.deepEqual(entry, cborTextString("legacy-key"));
+  assert.deepEqual(token.header().keyId, { type: "text", value: "legacy-key" });
+  await token.verify(cryptoImpl, hmacKey());
 });
 
 test("COSE 形式は Ed25519 でも往復できる", async () => {

@@ -26,6 +26,7 @@ import {
   isMlDsaAlgorithm,
   coseKeyIdAsBytes,
   coseKeyIdBytes,
+  coseKeyIdText,
   coseMessageHeader,
   coseMessagePayload,
   coseMessageSignature,
@@ -55,7 +56,7 @@ import {
   decodeCborPartial,
   encodeCbor,
 } from "./cbor";
-import { assertCoseError, decodeHex, encodeHex } from "./testSupport";
+import { assertCborError, assertCoseError, decodeHex, encodeHex } from "./testSupport";
 
 /** protected ヘッダ (`alg` のみ) の CBOR バイト列を作る */
 function protectedHeader(algorithmIdentifierValue: number): Uint8Array {
@@ -532,6 +533,11 @@ test("kid はバイト文字列とテキスト文字列の両方を受け付け�
   assert.deepEqual(bytesHeader.keyId, { type: "bytes", value: new Uint8Array([0xab]) });
 });
 
+test("coseKeyIdAsBytes: 孤立サロゲートを含むテキスト kid を拒否する", () => {
+  // TextEncoder は孤立サロゲートを U+FFFD に置換する前に CborError で拒否する
+  assertCborError(() => coseKeyIdAsBytes(coseKeyIdText("\uD800")), "invalidUtf8");
+});
+
 test("ヘッダの型エラーを拒否する", () => {
   assertCoseError(() => decodeProtectedHeader(cborUnsigned(1n)), "unexpectedType", "header map");
   assertCoseError(
@@ -771,6 +777,8 @@ test("ヘッダのエンコードで kid はバイト文字列とテキスト文
     critical: [],
     raw: [],
   });
+  // 汎用 COSE の符号化は kid の型を保ち、テキスト文字列は tstr のまま出力する
+  assert.deepEqual(cborMapGet(textKeyId, cborInteger(HEADER_KEY_ID)), cborTextString("key-1"));
   assert.deepEqual(cborMapGet(textKeyId, cborInteger(HEADER_TYPE)), cborTextString("CAT"));
   assert.deepEqual(cborMapGet(textKeyId, cborInteger(HEADER_CONTENT_TYPE)), cborUnsigned(0n));
   assert.deepEqual(cborMapGet(textKeyId, cborInteger(HEADER_ALGORITHM)), cborInteger(5));

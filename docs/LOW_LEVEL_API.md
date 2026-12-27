@@ -306,6 +306,10 @@ C4M 02 の Token Type 1 (CAT) のワイヤ形式は COSE (COSE_Mac0 / COSE_Sign1
 
 - Token Type 1 の Token Value (`CatToken.decodeMoqtAuthToken`) は CBOR でエンコードされた
   CWT (COSE_Mac0 / COSE_Sign1) だけを受理する。Base64 テキストは受理しない
+- CAT 発行時の COSE ヘッダの `kid` (ラベル 4) は bstr とする。`CatTokenBuilder` に文字列で
+  渡した `kid` は UTF-8 のバイト列に変換し、バイト列は元の内容で出力する。未指定なら
+  `kid` を追加しない。汎用 COSE の符号化・復号では `kid` の型を保ち、受信側は従来の
+  tstr の `kid` も保持して検証する
 - `moqt` claim の namespace / track のマッチ値 (`bin-match`) は draft-ietf-moq-c4m-02 §2.1 の
   CDDL (`bstr` / `[match-type, match-value]`) と付録 A.5 のベクタに従う。§2.1.2 には
   `{ /exact/ 0: ... }` の map 形式で書いた例があるが、CDDL と付録 A に反するため採用しない
