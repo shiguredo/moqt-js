@@ -3,7 +3,7 @@
 - Created: 2026-12-27
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-locmaf-optional-fields
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-27
 
 ## 目的
 
@@ -17,9 +17,11 @@ draft-einarsson-moq-locmaf-02 §5 は LOCMAF の全 role に `packagingMetadata`
 ## 設計方針
 
 - 元の packaging を判別できる形で共通の検証を再利用し、`locmaf` に `loc` 専用の必須項目表を適用しない。任意項目に仮の値を補わない。`tracks` と `publishTracks` のどちらでも同じ規則とする。
-- MSF §5.2.19 の role による `codec` の要件など packaging に依存しない検証、指定された任意項目の型検査、初期化データの参照、対応 version の確認は残す。`loc` と `cmaf` 自体の検査は緩めない。
+- MSF §5.2.19 は固有のコーデックを持つトラックに `codec` を要求する。`locmaf` では MSF §5.2.7 の role を手掛かりに、`video`、`audio`、`audiodescription`、`signlanguage` の 4 種で引き続き `codec` を必須とする。後ろの 2 種は現在 `loc` 専用の表だけで欠落を検出しているため、`validateRoleSpecificRules` の既存検査だけに頼らない。
+- `video` と `audio` の `bitrate`、音声コーデック指定時の `samplerate` と `channelConfig` などの共通検証、指定された任意項目の型検査、初期化データの参照、対応 version の確認は残す。`loc` と `cmaf` 自体の検査は緩めない。
 
 ## 完了条件
 
 - 上記 2 例を CMSF のカタログ検証と購読時の処理で受理し、省略した項目が省略されたままになることをテストする。
-- `initRef` の欠落、参照切れ、version の欠落・非対応、必須の `codec` の欠落、不正な任意項目を引き続き拒否する。`loc` と `cmaf` の既存制約も確認する。
+- `locmaf` の上記 4 種の role で `codec` の欠落を引き続き拒否することを `tracks` と `publishTracks` の両方でテストする。`audiodescription` の `lang` と `signlanguage` の `framerate` は省略できることも確認する。
+- `initRef` の欠落、参照切れ、version の欠落・非対応、不正な任意項目を引き続き拒否する。`loc` と `cmaf` の既存制約も確認する。
