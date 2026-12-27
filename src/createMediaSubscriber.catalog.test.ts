@@ -240,6 +240,310 @@ test("processCatalogPayload: catalogNamespace の継承で重複する delta は
   }
 });
 
+test("processCatalogPayload: 変数と継承を解決した add 重複は後続の remove があっても拒否する (§5.2.2 / §5.2.3 / §5.3 / §5.4)", () => {
+  // 名前空間を省略した既存 track は catalogNamespace を継承する。add の %ns% を解決した後は
+  // 同じ Full Track Name になるため、後続の remove が重複を解消するとしても add 時点で拒否する
+  const current = makeCatalog([{ name: "v", packaging: "loc", isLive: true }]);
+  const payload = encodeCatalogDelta({
+    deltaUpdate: true,
+    generatedAt: 1720367991000,
+    operations: [
+      {
+        type: "add",
+        tracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "%ns%" }],
+      },
+      { type: "remove", tracks: [{ name: "%prefix%" }] },
+    ],
+  });
+  const result = processCatalogPayload(current, payload, {
+    catalogNamespace: "ns",
+    variables: { prefix: "v", ns: "ns" },
+  });
+
+  assert.equal(result.kind, "error");
+  assert.strictEqual(result.catalog, current);
+  if (result.kind === "error") {
+    assert.match(result.error.message, /add track 'v' already exists in the catalog per §5\.3/);
+  }
+});
+
+test("processCatalogPayload: delta の remove は変数参照でも解決済みの名前でも対象を見つける", () => {
+  const initial = processCatalogPayload(
+    null,
+    encodeCatalog(makeCatalog([{ name: "%prefix%", packaging: "loc", isLive: true }])),
+    { catalogNamespace: "ns", variables: { prefix: "v", ns: "ns" } },
+  );
+  assert.equal(initial.kind, "full");
+  if (initial.kind !== "full" || initial.catalog === null) {
+    throw new Error("変数を含む full catalog が受理されなかった");
+  }
+  assert.equal(initial.catalog.tracks[0]?.name, "v");
+
+  // 受け取り時に %prefix% から解決した名前を、後続の delta でも変数参照と解決済みの
+  // 名前の両方で照合できる。名前空間も変数参照で指定し、catalogNamespace の継承と照合する
+  for (const name of ["%prefix%", "v"]) {
+    const result = processCatalogPayload(
+      initial.catalog,
+      encodeCatalogDelta({
+        deltaUpdate: true,
+        generatedAt: 1720367991000,
+        operations: [{ type: "remove", tracks: [{ name, namespace: "%ns%" }] }],
+      }),
+      { catalogNamespace: "ns", variables: { prefix: "v", ns: "ns" } },
+    );
+    assert.equal(result.kind, "delta");
+    if (result.kind !== "delta" || result.catalog === null) {
+      throw new Error("変数参照の remove が適用されなかった");
+    }
+    assert.lengthOf(result.catalog.tracks, 0);
+  }
+});
+
+test("processCatalogPayload: delta の update は変数で親と改名先を照合し、同じ delta の remove で改名後を消せる", () => {
+  const current = makeCatalog([{ name: "v", packaging: "loc", isLive: true }]);
+  const result = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [
+        {
+          type: "update",
+          tracks: [
+            {
+              parentName: "%parent%",
+              parentNamespace: "%ns%",
+              name: "%next%",
+              bitrate: 2000,
+            },
+          ],
+        },
+        { type: "remove", tracks: [{ name: "w" }] },
+      ],
+    }),
+    {
+      catalogNamespace: "ns",
+      variables: { parent: "v", next: "w", ns: "ns" },
+    },
+  );
+
+  assert.equal(result.kind, "delta");
+  if (result.kind !== "delta" || result.catalog === null) {
+    throw new Error("変数を含む update と remove が適用されなかった");
+  }
+  assert.lengthOf(result.catalog.tracks, 0);
+});
+
+test("processCatalogPayload: delta の clone は変数で親を照合し、追加する値も置換する", () => {
+  const current = makeCatalog([{ name: "v", packaging: "loc", isLive: true, namespace: "ns" }]);
+  const result = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [
+        {
+          type: "clone",
+          tracks: [
+            {
+              name: "copy",
+              parentName: "%parent%",
+              parentNamespace: "%ns%",
+              label: "%label%",
+            } as unknown as CatalogTrack,
+          ],
+        },
+      ],
+    }),
+    { variables: { parent: "v", ns: "ns", label: "copy-label" } },
+  );
+
+  assert.equal(result.kind, "delta");
+  assert.equal(result.catalog?.tracks.length, 2);
+  assert.equal(result.catalog?.tracks[1]?.name, "copy");
+  assert.equal(result.catalog?.tracks[1]?.label, "copy-label");
+  // clone は packaging を親から継承する
+  assert.equal(result.catalog?.tracks[1]?.packaging, "loc");
+});
+
+test("processCatalogPayload: 変数を指定しない update は明示した name で改名し、name 省略時や変数参照は置換しない", () => {
+  const current = makeCatalog([{ name: "v", packaging: "loc", isLive: true, bitrate: 1000 }]);
+  const renamed = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [{ type: "update", tracks: [{ parentName: "v", name: "w", bitrate: 2000 }] }],
+    }),
+  );
+  assert.equal(renamed.kind, "delta");
+  if (renamed.kind !== "delta" || renamed.catalog === null) {
+    throw new Error("明示した name の update が適用されなかった");
+  }
+  assert.equal(renamed.catalog.tracks[0]?.name, "w");
+  assert.equal(renamed.catalog.tracks[0]?.bitrate, 2000);
+
+  const kept = processCatalogPayload(
+    renamed.catalog,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [{ type: "update", tracks: [{ parentName: "w", bitrate: 3000 }] }],
+    }),
+  );
+  assert.equal(kept.kind, "delta");
+  if (kept.kind !== "delta" || kept.catalog === null) {
+    throw new Error("name を省略した update が適用されなかった");
+  }
+  assert.equal(kept.catalog.tracks[0]?.name, "w");
+  assert.equal(kept.catalog.tracks[0]?.bitrate, 3000);
+
+  // 変数を指定しない場合は、明示した %next% を置換せずにそのまま保持する
+  const unresolved = processCatalogPayload(
+    kept.catalog,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [{ type: "update", tracks: [{ parentName: "w", name: "%next%" }] }],
+    }),
+  );
+  assert.equal(unresolved.kind, "delta");
+  assert.equal(unresolved.catalog?.tracks[0]?.name, "%next%");
+});
+
+test("processCatalogPayload: update の変数で解決した改名先が既存トラックと重複すれば後続の remove があっても拒否する", () => {
+  const current = makeCatalog([
+    { name: "v", packaging: "loc", isLive: true },
+    { name: "w", packaging: "loc", isLive: true },
+  ]);
+  const result = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [
+        { type: "update", tracks: [{ parentName: "v", name: "%next%" }] },
+        { type: "remove", tracks: [{ name: "w" }] },
+      ],
+    }),
+    { variables: { next: "w" } },
+  );
+
+  assert.equal(result.kind, "error");
+  assert.strictEqual(result.catalog, current);
+  if (result.kind === "error") {
+    assert.match(result.error.message, /update track 'w' already exists in the catalog per §5\.3/);
+  }
+});
+
+test("processCatalogPayload: 変数で解決した add が publishTracks と重複すれば後続の remove があっても拒否する", () => {
+  const current: Catalog = {
+    ...makeCatalog([{ name: "keep", packaging: "loc", isLive: true }]),
+    publishTracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "ns" }],
+  };
+  const result = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [
+        {
+          type: "add",
+          tracks: [{ name: "%prefix%", packaging: "loc", isLive: true }],
+        },
+        { type: "remove", tracks: [{ name: "v" }] },
+      ],
+    }),
+    { catalogNamespace: "ns", variables: { prefix: "v" } },
+  );
+
+  assert.equal(result.kind, "error");
+  assert.strictEqual(result.catalog, current);
+  if (result.kind === "error") {
+    assert.match(result.error.message, /add track 'v' already exists in the catalog per §5\.3/);
+  }
+});
+
+test("processCatalogPayload: 契約外の未置換 current でも置換後の継承 namespace 重複を最終検査で拒否する", () => {
+  // 通常 current は同じ変数で置換済みだが、直接呼び出しで未置換の current が渡された場合の
+  // 防御として、置換後は名前空間を継承して同じ Full Track Name になる add を受理しない
+  const current = makeCatalog([{ name: "%prefix%", packaging: "loc", isLive: true }]);
+  const result = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [
+        {
+          type: "add",
+          tracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "ns" }],
+        },
+      ],
+    }),
+    { catalogNamespace: "ns", variables: { prefix: "v" } },
+  );
+
+  assert.equal(result.kind, "error");
+  assert.strictEqual(result.catalog, current);
+  if (result.kind === "error") {
+    assert.match(result.error.message, /duplicate track name 'v' under namespace 'ns'/);
+  }
+});
+
+test("processCatalogPayload: 契約外の未置換 current でも置換後の publishTracks との継承 namespace 重複を最終検査で拒否する", () => {
+  // 未置換の current を渡す契約外の入力でも、置換前は名前が異なり名前空間も継承前なので
+  // 重複として見えない。置換後に catalogNamespace を継承して同じ Full Track Name になる
+  const current: Catalog = {
+    ...makeCatalog([{ name: "%prefix%", packaging: "loc", isLive: true }]),
+    publishTracks: [{ name: "v", packaging: "loc", isLive: true, namespace: "ns" }],
+  };
+  const result = processCatalogPayload(
+    current,
+    encodeCatalogDelta({
+      deltaUpdate: true,
+      generatedAt: 1720367991000,
+      operations: [{ type: "add", tracks: [{ name: "keep", packaging: "loc", isLive: true }] }],
+    }),
+    { catalogNamespace: "ns", variables: { prefix: "v" } },
+  );
+
+  assert.equal(result.kind, "error");
+  assert.strictEqual(result.catalog, current);
+  if (result.kind === "error") {
+    assert.match(
+      result.error.message,
+      /duplicate track name 'v' under namespace 'ns' in publishTracks/,
+    );
+  }
+});
+
+test("processCatalogPayload: depends と accessibility の変数も置換する (§5.4)", () => {
+  const payload = encodeRaw({
+    version: "draft-02",
+    tracks: [
+      {
+        name: "video",
+        packaging: "loc",
+        isLive: true,
+        depends: ["%dep%"],
+        accessibility: [{ scheme: "urn:scte:dash:cc:cea-608:2015", value: "%caption%" }],
+      },
+      { name: "%dep%", packaging: "loc", isLive: true },
+    ],
+  });
+  const result = processCatalogPayload(null, payload, {
+    variables: { dep: "audio", caption: "cc1" },
+  });
+
+  assert.equal(result.kind, "full");
+  if (result.kind !== "full" || result.catalog === null) {
+    throw new Error("変数を含む full catalog が受理されなかった");
+  }
+  const video = result.catalog.tracks[0];
+  assert.deepEqual(video?.depends, ["audio"]);
+  assert.equal(video?.accessibility?.[0]?.value, "cc1");
+});
+
 test("catalog の delta 適用: catalog namespace を継承して重複を検出し、onError へ通知する", () => {
   // MediaSubscriberOptions.namespace を "/" で連結した値を継承に使う (実装固有の規約)
   const { control, catalogs, errors } = createDeltaTestSubscriber(["live", "room1"]);

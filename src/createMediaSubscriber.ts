@@ -69,6 +69,7 @@ import {
   applyCatalogDelta,
   assertCompressionScope,
   decompressObjectPayload,
+  resolveCatalogDeltaVariables,
   resolveCatalogVariables,
   resolveObjectCompression,
   resolveTrackCompression,
@@ -471,9 +472,9 @@ export function resolvePublishDoneError(publishDone: PublishDoneInfo): Error | n
  * CMSF の delta update と CMSF catalog の変数置換は現在扱わない。CMSF の delta は明示的な
  * エラーにし、CMSF catalog に variables が渡された場合も静かに未置換のまま扱わずエラーにする。
  *
- * @param current 現在の catalog (未受信なら null)
+ * @param current 現在の catalog (未受信なら null)。変数指定時は同じ変数で置換済みの値を渡す
  * @param payload Catalog Object の payload
- * @param options delta の適用に使う catalog namespace
+ * @param options delta の適用に使う catalog namespace と、照合・値に適用する変数
  */
 export function processCatalogPayload(
   current: MediaSubscriberCatalog | null,
@@ -530,15 +531,27 @@ export function processCatalogPayload(
           ),
         };
       }
-      const catalog = applyCatalogDelta(current, message, options);
+      // §5.3 / §5.4: delta の照合 (remove の対象、update / clone の親) と追加・変更する値に
+      // 変数を反映してから適用する。合成後のカタログ全体は下で再検証する
+      const delta =
+        options?.variables === undefined
+          ? message
+          : resolveCatalogDeltaVariables(message, options.variables);
+      const catalog = applyCatalogDelta(current, delta, options);
       // §5.4: delta の適用結果にも変数置換を適用する
-      return {
-        kind: "delta",
-        catalog:
-          options?.variables === undefined
-            ? catalog
-            : resolveCatalogVariables(catalog, options.variables),
-      };
+      if (options?.variables === undefined) {
+        return { kind: "delta", catalog };
+      }
+      const resolvedCatalog = resolveCatalogVariables(catalog, options.variables);
+      // §5.2.3 / §13.5: 置換後のカタログで、catalog namespace を継承した後の
+      // Full Track Name も一意であることを確かめる。current は置換済みである前提だが、
+      // 直接呼び出しで未置換の値が渡された場合の防御としても最終検査を行う
+      assertTrackNameUnique(
+        resolvedCatalog.tracks,
+        resolvedCatalog.publishTracks,
+        options.catalogNamespace,
+      );
+      return { kind: "delta", catalog: resolvedCatalog };
     }
     // §5.2.3: full catalog でも、namespace を継承した後の Full Track Name が一意でなければ
     // invalid。decode は購読先の namespace を知らないため、ここで検証する

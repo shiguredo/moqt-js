@@ -772,6 +772,7 @@ export function validateUpdateCatalogTrack(value: unknown): UpdateTrack {
 
   // name を宣言した場合だけ Track Name の変更になる。宣言しなければ親の名前を引き継ぐ
   const renames = "name" in obj;
+  let newName: string | undefined;
   if (renames) {
     const name = obj["name"];
     if (typeof name !== "string") {
@@ -780,6 +781,7 @@ export function validateUpdateCatalogTrack(value: unknown): UpdateTrack {
       );
     }
     assertCatalogTrackName(name, `update track '${parentName}'`);
+    newName = name;
   }
 
   // packaging / isLive は省略できる。宣言された場合だけ型を検証する
@@ -798,10 +800,11 @@ export function validateUpdateCatalogTrack(value: unknown): UpdateTrack {
 
   // フィールド単位の検証は clone と同じく共通処理に委ねる。packaging / role / audio codec の
   // 条件付き MUST は親から継承する値で決まるため skip し、applyCatalogDelta が合成後に再検証する。
-  // name は parentName を仮の表示名として渡し、宣言が無ければ後で取り除く
+  // 明示した name は変数参照も含めてそのまま保持する。宣言が無ければ合成時に親の名前を
+  // 引き継ぐため、検証用の表示名だけを渡して name は後で取り除く。
   const track = buildValidatedCatalogTrack(
     obj,
-    parentName,
+    newName ?? parentName,
     packagingRaw as PackagingType | undefined,
     isLiveRaw,
     { skipPackagingRequiredFields: true },

@@ -12,7 +12,15 @@
 import { KNOWN_CATALOG_ROOT_FIELDS, validateCatalog } from "./catalogValidation";
 import { KNOWN_TRACK_FIELDS } from "./catalogTrackValidation";
 import { setOwnField } from "./ownFields";
-import type { AuthInfo, Catalog, CatalogTrack, InitDataEntry } from "./types";
+import type {
+  AuthInfo,
+  Catalog,
+  CatalogDelta,
+  CatalogTrack,
+  InitDataEntry,
+  RemoveTrack,
+  UpdateTrack,
+} from "./types";
 
 // =============================================================================
 // Variable Substitution と置換後の参照検証
@@ -74,15 +82,7 @@ export function resolveCatalogVariables(
   catalog: Catalog,
   variables: Readonly<Record<string, string>>,
 ): Catalog {
-  // 変数値の制約検証。変数名の文字集合は draft-02 で撤廃されたため検証しない。
-  // 値の制約は注入対策として §5.4.1 が定めているため残す
-  for (const [name, value] of Object.entries(variables)) {
-    if (!VARIABLE_VALUE_PATTERN.test(value)) {
-      throw new Error(
-        `invalid variable value for '${name}': '${value}' contains disallowed characters per §5.4.1`,
-      );
-    }
-  }
+  validateVariableValues(variables);
 
   // §13.5: 置換前に入力を検証する。型を迂回した値で TypeError にせず、plain Error を返す
   const input = validateCatalog(catalog);
@@ -108,6 +108,63 @@ export function resolveCatalogVariables(
   // §13.5: 置換後の値で catalog 全体を再検証する。条件付き MUST の条件 (role / codec /
   // mimeType) が変わり得るため、参照切れだけでなく全体を通す
   return validateCatalog(result);
+}
+
+/**
+ * 変数値の制約を検証する (draft-ietf-moq-msf-02 §5.4.1)
+ *
+ * 変数名の文字集合は draft-02 で撤廃されたため検証しない。値の制約は注入対策として
+ * §5.4.1 が定めているため残す。
+ */
+function validateVariableValues(variables: Readonly<Record<string, string>>): void {
+  for (const [name, value] of Object.entries(variables)) {
+    if (!VARIABLE_VALUE_PATTERN.test(value)) {
+      throw new Error(
+        `invalid variable value for '${name}': '${value}' contains disallowed characters per §5.4.1`,
+      );
+    }
+  }
+}
+
+/**
+ * CatalogDelta の操作に現れる変数参照を置換する (draft-ietf-moq-msf-02 §5.4 / §5.3)
+ *
+ * 購読側で変数が指定された場合に、remove の照合キーと update / clone の親、追加・変更する
+ * 値を `applyCatalogDelta` へ渡す前に置換する。各操作の部分フィールドには full catalog の
+ * 必須条件を課さず、置換後のカタログ全体の検証は `resolveCatalogVariables` が行う。
+ *
+ * `applyCatalogDelta` 自体は変数置換を行わないため、この関数を呼ぶのは購読側の経路に
+ * 限る。入力を変更せず、新しい delta を返す。
+ */
+export function resolveCatalogDeltaVariables(
+  delta: CatalogDelta,
+  variables: Readonly<Record<string, string>>,
+): CatalogDelta {
+  validateVariableValues(variables);
+  const operations = delta.operations.map((operation) => {
+    if (operation.type === "remove") {
+      return {
+        ...operation,
+        tracks: operation.tracks.map((track) => substituteRemoveTrack(track, variables)),
+      };
+    }
+    if (operation.type === "update") {
+      return {
+        ...operation,
+        tracks: operation.tracks.map((track) => substituteTrack(track, variables)),
+      };
+    }
+    if (operation.type === "add" || operation.type === "clone") {
+      return {
+        ...operation,
+        tracks: operation.tracks.map((track) => substituteTrack(track, variables)),
+      };
+    }
+    // 型上は到達しない。手組みの delta を直接渡す経路でも黙って通さない
+    const opType = (operation as { type?: unknown }).type;
+    throw new Error(`invalid catalog delta: unknown operation type '${String(opType)}' per §5.1.6`);
+  });
+  return { ...delta, operations };
 }
 
 function substituteString(
@@ -139,8 +196,16 @@ function substituteString(
 function substituteTrack(
   track: CatalogTrack,
   variables: Readonly<Record<string, string>>,
-): CatalogTrack {
-  const result: CatalogTrack = { ...track };
+): CatalogTrack;
+function substituteTrack(
+  track: UpdateTrack,
+  variables: Readonly<Record<string, string>>,
+): UpdateTrack;
+function substituteTrack(
+  track: CatalogTrack | UpdateTrack,
+  variables: Readonly<Record<string, string>>,
+): CatalogTrack | UpdateTrack {
+  const result: CatalogTrack | UpdateTrack = { ...track };
   // 動的キーで書き戻すため、既知 / 未知フィールドで共用する Record ビューを用意する
   const trackRecord = track as unknown as Record<string, unknown>;
   const resultRecord = result as unknown as Record<string, unknown>;
@@ -164,49 +229,61 @@ function substituteTrack(
     "trackBaseKey",
   ];
   for (const key of stringFields) {
-    const value = track[key];
+    const value = trackRecord[key];
     if (typeof value === "string") {
       setOwnField(resultRecord, key, substituteString(value, variables, `tracks[].${key}`));
     }
   }
   // depends は (string | number)[]。Number は renderGroup 参照であり置換の対象外
-  if (track.depends !== undefined) {
-    result.depends = track.depends.map((d, i) =>
-      typeof d === "string" ? substituteString(d, variables, `tracks[].depends[${i}]`) : d,
+  const depends = trackRecord["depends"];
+  if (depends !== undefined) {
+    setOwnField(
+      resultRecord,
+      "depends",
+      (depends as (string | number)[]).map((d, i) =>
+        typeof d === "string" ? substituteString(d, variables, `tracks[].depends[${i}]`) : d,
+      ),
     );
   }
   // accessibility は { scheme, value }[]
-  if (track.accessibility !== undefined) {
-    result.accessibility = track.accessibility.map((entry, i) => ({
-      scheme: substituteString(entry.scheme, variables, `tracks[].accessibility[${i}].scheme`),
-      value: substituteString(entry.value, variables, `tracks[].accessibility[${i}].value`),
-    }));
+  const accessibility = trackRecord["accessibility"];
+  if (accessibility !== undefined) {
+    setOwnField(
+      resultRecord,
+      "accessibility",
+      (accessibility as { scheme: string; value: string }[]).map((entry, i) => ({
+        scheme: substituteString(entry.scheme, variables, `tracks[].accessibility[${i}].scheme`),
+        value: substituteString(entry.value, variables, `tracks[].accessibility[${i}].value`),
+      })),
+    );
   }
   // authInfo はキーと値が string のとき置換 (キーは scheme 識別子のため、ここでは値のみ走査)
-  if (track.authInfo !== undefined) {
+  const authInfo = trackRecord["authInfo"];
+  if (authInfo !== undefined) {
     const replaced: AuthInfo = {};
-    for (const [k, v] of Object.entries(track.authInfo)) {
+    for (const [k, v] of Object.entries(authInfo as AuthInfo)) {
       if (typeof v === "string") {
         setOwnField(replaced, k, substituteString(v, variables, `tracks[].authInfo.${k}`));
       } else {
         setOwnField(replaced, k, v);
       }
     }
-    result.authInfo = replaced;
+    setOwnField(resultRecord, "authInfo", replaced);
   }
   // connectionURI は publish track の接続先 URI。変数置換の対象に含める
-  if (track.connectionURI !== undefined) {
-    result.connectionURI = substituteString(
-      track.connectionURI,
-      variables,
-      "tracks[].connectionURI",
+  const connectionURI = trackRecord["connectionURI"];
+  if (typeof connectionURI === "string") {
+    setOwnField(
+      resultRecord,
+      "connectionURI",
+      substituteString(connectionURI, variables, "tracks[].connectionURI"),
     );
   }
   // 未知フィールド（KNOWN_TRACK_FIELDS 以外）にも %var% 置換を適用する（§5.4、§5.6.14 例 c4m）。
   // §5.4 にネスト再帰規則は無いが、本実装ではネスト object / array 内の string も走査する
   // （再帰方針は本実装で定義しテストで固定する）。
   // result は spread 済みのため setOwnField に揃えても挙動は変わらない
-  for (const key of Object.keys(track)) {
+  for (const key of Object.keys(trackRecord)) {
     if (!KNOWN_TRACK_FIELDS.has(key)) {
       setOwnField(
         resultRecord,
@@ -216,6 +293,27 @@ function substituteTrack(
     }
   }
   return result;
+}
+
+/**
+ * remove operation の照合キーに変数置換を適用する
+ *
+ * remove は name が必須で namespace が任意である。置換で空文字になった name は
+ * `applyCatalogDelta` の検証で拒否される。
+ */
+function substituteRemoveTrack(
+  track: RemoveTrack,
+  variables: Readonly<Record<string, string>>,
+): RemoveTrack {
+  return {
+    ...track,
+    name: substituteString(track.name, variables, "remove[].name"),
+    ...(track.namespace === undefined
+      ? {}
+      : {
+          namespace: substituteString(track.namespace, variables, "remove[].namespace"),
+        }),
+  };
 }
 
 /**
