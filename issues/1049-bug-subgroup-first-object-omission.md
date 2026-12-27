@@ -1,7 +1,7 @@
 # Subgroup の先頭を見送ったときの FIRST_OBJECT と終了方法を整合させる
 
 - Created: 2026-12-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-subgroup-first-object-omission
 - Polished: 2026-12-27
 
@@ -35,3 +35,13 @@ draft-ietf-moq-transport-23 §2.2 / §11.3.1 の `FIRST_OBJECT` は元の Publis
 - Group の終了処理が始まる前に他の購読で受け付けられた Object は、FIN 後もその購読のストリームへ配信される。`endOfSubgroup`、`ObjectStatus.END_OF_GROUP`、`closeSubgroup()`、`done(TRACK_ENDED)` の FIN の後は、同じ Track のどの購読も同じ Group へ新たに送信できず、新しいストリームを開かない。ただし終了処理開始前に受け付けられた送信を配信するため、既存の購読が未オープンのストリームを開く場合はある。他の購読がその Group のストリームを開いている、または開こうとしている場合も、終了処理開始前に受け付けられた送信を配信した後に省略の有無に応じて FIN または RESET で閉じる。
 - すべての購読が RESET で閉じた Group と、ストリームを開かずに終了した購読が確定させた Group の値は解放される。同じ Group を再訪すると、前の Subgroup ではなく新しい Object を先頭とする Subgroup を開く。
 - `REQUEST_UPDATE` 拒否による購読終了 (`UPDATE_FAILED`) と、`done(EXPIRED_AUTH_TOKEN)` による終了は、対象購読の Subgroup を RESET で閉じ、同じ Track の他の購読が同じ Group へ送信し続けられる。他の購読の Group ストリームを FIN で閉じない。
+
+## 解決方法
+
+- 見送り履歴を Group ID と Subgroup ID の組で管理し、`requiresSubgroupReset` が閉じるストリームの Subgroup だけを参照するようにした。`FIRST_OBJECT` は Subgroup の先頭 Object と Object ID が一致するときだけ立て、先頭を見送った場合はその Object を欠落として RESET する。
+- 同じ Track の公開済み購読で、Group ごとの Subgroup ID と Publisher Priority、終了した Group、終了処理中の Group を共有するようにした。受付済みで未実行の送信、未オープンのストリーム、開いているストリームが確定値を使っている間は解放しない。
+- FIN で完了した Group は Track 全体で完了とする。FIN 完了時には他の購読の Group ストリームも、終了処理開始前に受け付けた送信を配信し切ってから、省略履歴に応じて FIN または RESET で閉じる。RESET の場合は同じ Group へ再送できる。
+- 購読単位の早期終了 (`REQUEST_UPDATE` 拒否の `UPDATE_FAILED` と `done(EXPIRED_AUTH_TOKEN)`) は、Group 完了の FIN とせず、開いている Subgroup を RESET で閉じる。`done(TRACK_ENDED)` の FIN だけを Track 全体の完了として扱う。
+- 終了待ちの送信、FIN 拒否時の状態、見送り送信、再 publish、閉じた Group の状態を購読ごとおよび Track 単位で解放する。終了した Group の記録は 64 Group ごとのビット集合で保持する。
+- Group ID / Object ID / Publisher Priority の検証を、フィルタ評価と Subgroup の確定より前に移し、不正な送信が Track 共通の確定値を残さないようにした。
+- 見送り、Track 共有、FIN / RESET、状態解放、再 publish、購読単位の早期終了を検証する単体テストとプロパティテストを追加し、公開文書と完了条件を更新した。`vp test run`（6497 件）、`vp check`、`vp exec tsc --noEmit`、`prek run` が成功した。
