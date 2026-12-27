@@ -23,7 +23,7 @@ import {
   type CatalogDelta,
   type CatalogTrack,
 } from "./msf";
-import { encodeCmsfCatalog, isCmsfCatalog } from "./cmsf";
+import { encodeCmsfCatalog, isCmsfCatalog, type CmsfCatalog, type CmsfCatalogTrack } from "./cmsf";
 
 import {
   isVideoKeyFrameObject,
@@ -39,7 +39,7 @@ import { type MoqtObject } from "./dataStream";
 import type { AuthorizationToken, Location } from "./message";
 
 import { useValueToken } from "./testSupport/helpers";
-import { makeLocmafVideoFixture } from "./testSupport/locmafFixtures";
+import { makeLocmafMediaFixtures, makeLocmafVideoFixture } from "./testSupport/locmafFixtures";
 
 import {
   createTestSubscriber,
@@ -59,6 +59,47 @@ import {
 /** 任意の object を JSON バイト列にする (テスト入力の組み立て用) */
 function encodeRaw(value: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(value));
+}
+
+/** CMSF の full カタログを LOCMAF 映像 1 本で作る */
+function cmsfVideoCatalog(isLive: boolean, namespace?: string): CmsfCatalog {
+  const fixture = makeLocmafVideoFixture();
+  const track: CmsfCatalogTrack = { ...fixture.track, isLive };
+  if (namespace !== undefined) track.namespace = namespace;
+  return { ...fixture.catalog, tracks: [track] };
+}
+
+/** CMSF の full カタログに、同じ LOCMAF 映像と新しい LOCMAF 音声を含める */
+function cmsfVideoWithNewAudio(videoIsLive: boolean): CmsfCatalog {
+  const media = makeLocmafMediaFixtures();
+  return {
+    ...media.catalog,
+    tracks: [{ ...media.video.track, isLive: videoIsLive }, media.audio.track],
+  };
+}
+
+/** full 更新の isLive 遷移拒否と、直前のカタログの維持を確認する */
+function assertFullUpdateLiveTransitionRejected(
+  current: MediaSubscriberCatalog,
+  payload: Uint8Array,
+  options?: Parameters<typeof processCatalogPayload>[2],
+): void {
+  const result = processCatalogPayload(current, payload, options);
+  assert.equal(result.kind, "error");
+  assert.strictEqual(result.catalog, current, "直前のカタログを保つ");
+  if (result.kind === "error") {
+    assert.match(result.error.message, /must not change isLive from false to true per §5\.2\.8/);
+  }
+}
+
+/** MSF の最小トラックを作る */
+function msfTrack(name: string, isLive: boolean, namespace?: string): CatalogTrack {
+  return {
+    name,
+    packaging: "loc",
+    isLive,
+    ...(namespace === undefined ? {} : { namespace }),
+  };
 }
 
 test("processCatalogPayload: フルカタログは current を置換する", () => {
@@ -93,6 +134,207 @@ test("processCatalogPayload: null からのフルカタログは置換する", (
 
   assert.equal(result.kind, "full");
   assert.deepStrictEqual(result.catalog, next);
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.8 / draft-ietf-moq-cmsf-02 §2:
+ * full カタログ更新で同じ Full Track Name の isLive が false から true に戻る更新を、
+ * MSF 同士、CMSF 同士、形式の切り替えのすべてで拒否し、直前のカタログを保つ。
+ */
+test("processCatalogPayload: full 更新で isLive の false → true を MSF / CMSF と切り替えで拒否する", () => {
+  const msfFalse = makeCatalog([msfTrack("video", false)]);
+  const msfTrue = makeCatalog([msfTrack("video", true)]);
+  const cmsfFalse = cmsfVideoCatalog(false);
+  const cmsfTrue = cmsfVideoCatalog(true);
+  const cases: { current: MediaSubscriberCatalog; payload: Uint8Array }[] = [
+    { current: msfFalse, payload: encodeCatalog(msfTrue) },
+    { current: cmsfFalse, payload: encodeCmsfCatalog(cmsfTrue) },
+    { current: msfFalse, payload: encodeCmsfCatalog(cmsfTrue) },
+    { current: cmsfFalse, payload: encodeCatalog(msfTrue) },
+  ];
+  for (const { current, payload } of cases) {
+    assertFullUpdateLiveTransitionRejected(current, payload);
+  }
+  // 対象トラックが配列の 2 件目以降にある場合も検出する
+  const multipleFalse = makeCatalog([msfTrack("audio", true), msfTrack("video", false)]);
+  const multipleTrue = makeCatalog([msfTrack("audio", true), msfTrack("video", true)]);
+  assertFullUpdateLiveTransitionRejected(multipleFalse, encodeCatalog(multipleTrue));
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.8 / §5.2.2 / §5.4 / draft-ietf-moq-cmsf-02 §2:
+ * isLive 遷移の判定は名前空間の継承と変数置換後の Full Track Name で行う。
+ * 置換後に別の Full Track Name になる場合は拒否しない。
+ */
+test("processCatalogPayload: full 更新の isLive 遷移は名前空間の継承と変数置換後の Full Track Name で判定する", () => {
+  const omittedFalse = makeCatalog([msfTrack("video", false)]);
+  const explicitTrue = makeCatalog([msfTrack("video", true, "live")]);
+  assertFullUpdateLiveTransitionRejected(omittedFalse, encodeCatalog(explicitTrue), {
+    catalogNamespace: "live",
+  });
+
+  const explicitFalse = makeCatalog([msfTrack("video", false, "live")]);
+  const omittedTrue = makeCatalog([msfTrack("video", true)]);
+  assertFullUpdateLiveTransitionRejected(explicitFalse, encodeCatalog(omittedTrue), {
+    catalogNamespace: "live",
+  });
+
+  const variableNext = makeCatalog([msfTrack("%track%", true, "%ns%")]);
+  assertFullUpdateLiveTransitionRejected(omittedFalse, encodeCatalog(variableNext), {
+    catalogNamespace: "live",
+    variables: { track: "video", ns: "live" },
+  });
+
+  const other = processCatalogPayload(omittedFalse, encodeCatalog(variableNext), {
+    catalogNamespace: "live",
+    variables: { track: "audio", ns: "live" },
+  });
+  assert.equal(other.kind, "full");
+
+  // CMSF でも名前空間の省略 / 明示と継承の一致を判定する
+  assertFullUpdateLiveTransitionRejected(
+    cmsfVideoCatalog(false),
+    encodeCmsfCatalog(cmsfVideoCatalog(true, "live")),
+    { catalogNamespace: "live" },
+  );
+  assertFullUpdateLiveTransitionRejected(
+    cmsfVideoCatalog(false, "live"),
+    encodeCmsfCatalog(cmsfVideoCatalog(true)),
+    { catalogNamespace: "live" },
+  );
+
+  // 複数フィールドの名前空間でも継承が一致する
+  assertFullUpdateLiveTransitionRejected(
+    makeCatalog([msfTrack("video", false)]),
+    encodeCatalog(makeCatalog([msfTrack("video", true, "live/room1")])),
+    { catalogNamespace: "live/room1" },
+  );
+
+  // 名前と名前空間の境界がずれる文字列は別の Full Track Name として扱う
+  const separatorDistinct = processCatalogPayload(
+    makeCatalog([msfTrack("b/c", false, "a")]),
+    encodeCatalog(makeCatalog([msfTrack("c", true, "a/b")])),
+  );
+  assert.equal(separatorDistinct.kind, "full");
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.8 / draft-ietf-moq-cmsf-02 §2:
+ * 直前と今回の tracks / publishTracks をすべて照合対象に含める。
+ */
+test("processCatalogPayload: full 更新の isLive 遷移は tracks と publishTracks をまとめて照合する", () => {
+  const publishFalse: Catalog = {
+    version: "draft-02",
+    tracks: [],
+    publishTracks: [msfTrack("video", false)],
+  };
+  assertFullUpdateLiveTransitionRejected(
+    publishFalse,
+    encodeCatalog(makeCatalog([msfTrack("video", true)])),
+  );
+
+  const trackFalse = makeCatalog([msfTrack("video", false)]);
+  const publishTrue: Catalog = {
+    version: "draft-02",
+    tracks: [],
+    publishTracks: [msfTrack("video", true)],
+  };
+  assertFullUpdateLiveTransitionRejected(trackFalse, encodeCatalog(publishTrue));
+
+  // CMSF でも publishTracks の非 live を照合対象に含める
+  const cmsfFalseCatalog = cmsfVideoCatalog(false);
+  const cmsfTrack = cmsfFalseCatalog.tracks[0];
+  if (cmsfTrack === undefined) {
+    throw new Error("CMSF の映像トラックが見つからない");
+  }
+  const cmsfPublishFalse: CmsfCatalog = {
+    ...cmsfFalseCatalog,
+    tracks: [],
+    publishTracks: [{ ...cmsfTrack, isLive: false }],
+  };
+  assertFullUpdateLiveTransitionRejected(
+    cmsfPublishFalse,
+    encodeCmsfCatalog(cmsfVideoCatalog(true)),
+  );
+});
+
+/**
+ * draft-ietf-moq-msf-02 §5.2.8 / draft-ietf-moq-cmsf-02 §2:
+ * true から false、同じ値の継続、新規トラック、別名前空間の同名トラック、並び替えは
+ * 許容する。直前のカタログに該当トラックがなければ履歴をさかのぼらない。
+ */
+test("processCatalogPayload: full 更新で isLive の許容される遷移を MSF / CMSF と切り替えで受理する", () => {
+  // MSF 同士: true → false
+  const live = makeCatalog([msfTrack("video", true), msfTrack("audio", true)]);
+  const vod = makeCatalog([msfTrack("video", false), msfTrack("audio", true)]);
+  assert.equal(processCatalogPayload(live, encodeCatalog(vod)).kind, "full");
+  // 同値の継続と並び替え
+  const reordered = makeCatalog([msfTrack("audio", true), msfTrack("video", false)]);
+  assert.equal(processCatalogPayload(vod, encodeCatalog(reordered)).kind, "full");
+  // publishTracks の live 同士も同値の継続として許容する
+  const publishLive: Catalog = {
+    version: "draft-02",
+    tracks: [msfTrack("audio", true)],
+    publishTracks: [msfTrack("video", true)],
+  };
+  assert.equal(processCatalogPayload(publishLive, encodeCatalog(publishLive)).kind, "full");
+  // 別名前空間の同名トラック
+  assert.equal(
+    processCatalogPayload(
+      makeCatalog([msfTrack("video", false, "ns1")]),
+      encodeCatalog(makeCatalog([msfTrack("video", true, "ns2")])),
+    ).kind,
+    "full",
+  );
+  // 直前のカタログに無いトラックは許容し、削除を挟んだ過去の状態は追跡しない
+  const removed = processCatalogPayload(
+    makeCatalog([msfTrack("video", false)]),
+    encodeCatalog(makeCatalog([msfTrack("audio", true)])),
+  );
+  assert.equal(removed.kind, "full");
+  if (removed.kind === "full") {
+    const reappeared = processCatalogPayload(
+      removed.catalog,
+      encodeCatalog(makeCatalog([msfTrack("video", true), msfTrack("audio", true)])),
+    );
+    assert.equal(reappeared.kind, "full");
+  }
+  // CMSF 同士: true → false、同値、新規トラック、別名前空間
+  assert.equal(
+    processCatalogPayload(cmsfVideoCatalog(true), encodeCmsfCatalog(cmsfVideoCatalog(false))).kind,
+    "full",
+  );
+  assert.equal(
+    processCatalogPayload(cmsfVideoCatalog(false), encodeCmsfCatalog(cmsfVideoCatalog(false))).kind,
+    "full",
+  );
+  assert.equal(
+    processCatalogPayload(cmsfVideoCatalog(true), encodeCmsfCatalog(cmsfVideoWithNewAudio(true)))
+      .kind,
+    "full",
+  );
+  assert.equal(
+    processCatalogPayload(
+      cmsfVideoCatalog(false, "ns1"),
+      encodeCmsfCatalog(cmsfVideoCatalog(true, "ns2")),
+    ).kind,
+    "full",
+  );
+  // MSF → CMSF と CMSF → MSF の true → false
+  assert.equal(
+    processCatalogPayload(
+      makeCatalog([msfTrack("video", true)]),
+      encodeCmsfCatalog(cmsfVideoCatalog(false)),
+    ).kind,
+    "full",
+  );
+  assert.equal(
+    processCatalogPayload(
+      cmsfVideoCatalog(true),
+      encodeCatalog(makeCatalog([msfTrack("video", false)])),
+    ).kind,
+    "full",
+  );
 });
 
 test("processCatalogPayload: 変数を置換してから適用する (§5.4 / §11.5.2)", () => {

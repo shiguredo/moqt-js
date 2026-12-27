@@ -2159,7 +2159,8 @@ test("applyCatalogDelta: update で Table 6 の必須フィールドを落とせ
 });
 
 test("applyCatalogDelta: isLive の false → true 遷移を拒否する (§5.2.8)", () => {
-  // §5.2.8: A True value MUST never follow a False value.
+  // §5.2.8: A True value MUST NOT follow a False value in a catalog update.
+  // 仕様の節番号と要件は将来の版で変わり得る。
   const current: Catalog = {
     version: "draft-02",
     tracks: [{ name: "a", packaging: "loc", isLive: false, trackDuration: 1000 }],
