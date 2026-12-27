@@ -8,7 +8,9 @@ import {
   HEADER_ALGORITHM,
   HEADER_CRITICAL,
   HEADER_CONTENT_TYPE,
+  HEADER_IV,
   HEADER_KEY_ID,
+  HEADER_PARTIAL_IV,
   HEADER_TYPE,
   TAG_COSE_MAC0,
   TAG_COSE_SIGN1,
@@ -23,12 +25,14 @@ import {
   algorithmFromJoseName,
   isMlDsaAlgorithm,
   coseKeyIdAsBytes,
+  coseKeyIdBytes,
   coseMessageHeader,
   coseMessagePayload,
   coseMessageSignature,
   coseMessageSigningInput,
   createCoseHeader,
   decodeCoseMessage,
+  decodeCoseMessageValue,
   decodeProtectedHeader,
   decodeUnprotectedHeader,
   encodeCoseHeader,
@@ -336,6 +340,183 @@ test("ヘッダは解釈しないパラメータを往復できる", () => {
   };
   const encoded = encodeCoseHeader(header);
   assert.deepEqual(decodeProtectedHeader(encoded), header);
+});
+
+test("同じヘッダマップのラベル重複と IV / Partial IV の併記を拒否する", () => {
+  const duplicateEntries = cborMap([
+    [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([1]))],
+    [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([2]))],
+  ]);
+  const ivLabelOrders = [
+    [HEADER_IV, HEADER_PARTIAL_IV],
+    [HEADER_PARTIAL_IV, HEADER_IV],
+  ] as const;
+  const ivAndPartialIv = ivLabelOrders.map((labels) =>
+    cborMap(
+      labels.map((label, index) => [
+        cborInteger(label),
+        cborByteString(new Uint8Array([index + 1])),
+      ]),
+    ),
+  );
+  for (const decode of [decodeProtectedHeader, decodeUnprotectedHeader]) {
+    assertCoseError(() => decode(duplicateEntries), "duplicateHeaderParameter", HEADER_KEY_ID);
+    for (const entries of ivAndPartialIv) {
+      assertCoseError(() => decode(entries), "ivAndPartialIvPresent");
+    }
+  }
+
+  // 整数ラベル 4 とテキスト文字列ラベル "4" は別のラベルとして共存できる
+  for (const decode of [decodeProtectedHeader, decodeUnprotectedHeader]) {
+    const mixed = decode(
+      cborMap([
+        [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([1]))],
+        [cborTextString("4"), cborUnsigned(2n)],
+      ]),
+    );
+    assert.deepEqual(mixed.keyId, { type: "bytes", value: new Uint8Array([1]) });
+    assert.deepEqual(mixed.raw, [[cborTextString("4"), cborUnsigned(2n)]]);
+  }
+
+  // 同じテキスト文字列の重複は拒否する
+  const duplicateText = cborMap([
+    [cborTextString("custom"), cborUnsigned(1n)],
+    [cborTextString("custom"), cborUnsigned(2n)],
+  ]);
+  for (const decode of [decodeProtectedHeader, decodeUnprotectedHeader]) {
+    assertCoseError(() => decode(duplicateText), "invalidStructure");
+  }
+
+  // 専用フィールドと raw を合わせた出力マップも同じ規則で検査する
+  const duplicateRaw = createCoseHeader();
+  duplicateRaw.raw.push(
+    [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([1]))],
+    [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([2]))],
+  );
+  assertCoseError(() => encodeCoseHeader(duplicateRaw), "duplicateHeaderParameter", HEADER_KEY_ID);
+
+  const duplicateDedicated = createCoseHeader();
+  duplicateDedicated.keyId = coseKeyIdBytes(new Uint8Array([1]));
+  duplicateDedicated.raw.push([cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([2]))]);
+  assertCoseError(
+    () => encodeCoseHeader(duplicateDedicated),
+    "duplicateHeaderParameter",
+    HEADER_KEY_ID,
+  );
+
+  for (const labels of ivLabelOrders) {
+    const ivConflict = createCoseHeader();
+    ivConflict.raw.push(
+      ...labels.map((label, index): [CborValue, CborValue] => [
+        cborInteger(label),
+        cborByteString(new Uint8Array([index + 1])),
+      ]),
+    );
+    assertCoseError(() => encodeCoseHeader(ivConflict), "ivAndPartialIvPresent");
+  }
+});
+
+test("COSE メッセージのヘッダで領域をまたぐ IV / Partial IV の併記と重複ラベルを拒否する", () => {
+  // RFC 9052 Section 3.1 の反例: unprotected に IV と Partial IV を並べたメッセージと、
+  // protected に IV、unprotected に Partial IV を分けたメッセージ
+  assertCoseError(
+    () => decodeCoseMessage(decodeHex("d28443a10126a20541010641024040")),
+    "ivAndPartialIvPresent",
+  );
+  assertCoseError(
+    () => decodeCoseMessage(decodeHex("d28446a20126054101a10641024040")),
+    "ivAndPartialIvPresent",
+  );
+
+  // バイト列の重複ラベルは CBOR の重複キー検査が拒否する
+  assertCoseError(() => decodeCoseMessage(decodeHex("8443a10126a20441010441024040")), "cbor");
+
+  // 手組みの CborValue でも同じマップの重複ラベルを拒否する
+  const duplicateMessage = cborArray([
+    cborByteString(protectedHeader(-7)),
+    cborMap([
+      [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([1]))],
+      [cborInteger(HEADER_KEY_ID), cborByteString(new Uint8Array([2]))],
+    ]),
+    cborByteString(new Uint8Array(0)),
+    cborByteString(new Uint8Array(0)),
+  ]);
+  assertCoseError(
+    () => decodeCoseMessageValue(duplicateMessage),
+    "duplicateHeaderParameter",
+    HEADER_KEY_ID,
+  );
+
+  // protected と unprotected に分かれた併記は、ヘッダ取得と符号化でも拒否する
+  for (const [protectedLabel, unprotectedLabel] of [
+    [HEADER_IV, HEADER_PARTIAL_IV],
+    [HEADER_PARTIAL_IV, HEADER_IV],
+  ] as const) {
+    const protectedValue = createCoseHeader();
+    protectedValue.algorithm = "Es256";
+    protectedValue.algorithmIdentifier = -7;
+    protectedValue.raw.push([cborInteger(protectedLabel), cborByteString(new Uint8Array([1]))]);
+    const message: CoseMessage = {
+      type: "sign1",
+      sign1: {
+        protected: encodeCbor(encodeCoseHeader(protectedValue)),
+        unprotected: [[cborInteger(unprotectedLabel), cborByteString(new Uint8Array([2]))]],
+        payload: new Uint8Array(0),
+        signature: new Uint8Array(0),
+        coseTagged: false,
+        cwtTagged: false,
+      },
+    };
+    assertCoseError(() => coseMessageHeader(message), "ivAndPartialIvPresent");
+    assertCoseError(() => encodeCoseMessage(message), "ivAndPartialIvPresent");
+  }
+
+  // メッセージの種類とアルゴリズムが整合していれば、片方だけの IV / Partial IV は
+  // 通常の COSE_Sign1 / COSE_Mac0 として往復し、解釈しないラベルとして保持される
+  const sign1Header = createCoseHeader();
+  sign1Header.algorithm = "Es256";
+  sign1Header.algorithmIdentifier = -7;
+  const sign1: CoseMessage = {
+    type: "sign1",
+    sign1: {
+      protected: encodeCbor(encodeCoseHeader(sign1Header)),
+      unprotected: [[cborInteger(HEADER_IV), cborByteString(new Uint8Array([1]))]],
+      payload: new Uint8Array([2]),
+      signature: new Uint8Array([3]),
+      coseTagged: false,
+      cwtTagged: false,
+    },
+  };
+  const sign1Bytes = encodeCoseMessage(sign1, { coseTag: false, cwtTag: false });
+  const decodedSign1 = decodeCoseMessage(sign1Bytes);
+  assert.equal(decodedSign1.type, "sign1");
+  assert.deepEqual(coseMessageHeader(decodedSign1).raw, [
+    [cborInteger(HEADER_IV), cborByteString(new Uint8Array([1]))],
+  ]);
+  assert.deepEqual(encodeCoseMessage(decodedSign1, { coseTag: false, cwtTag: false }), sign1Bytes);
+
+  const macHeader = createCoseHeader();
+  macHeader.algorithm = "HmacSha256";
+  macHeader.algorithmIdentifier = 5;
+  macHeader.raw.push([cborInteger(HEADER_PARTIAL_IV), cborByteString(new Uint8Array([4]))]);
+  const mac0: CoseMessage = {
+    type: "mac0",
+    mac0: {
+      protected: encodeCbor(encodeCoseHeader(macHeader)),
+      unprotected: [],
+      payload: new Uint8Array([5]),
+      tag: new Uint8Array([6]),
+      coseTagged: false,
+      cwtTagged: false,
+    },
+  };
+  const mac0Bytes = encodeCoseMessage(mac0, { coseTag: false, cwtTag: false });
+  const decodedMac0 = decodeCoseMessage(mac0Bytes);
+  assert.equal(decodedMac0.type, "mac0");
+  assert.deepEqual(coseMessageHeader(decodedMac0).raw, [
+    [cborInteger(HEADER_PARTIAL_IV), cborByteString(new Uint8Array([4]))],
+  ]);
+  assert.deepEqual(encodeCoseMessage(decodedMac0, { coseTag: false, cwtTag: false }), mac0Bytes);
 });
 
 test("kid はバイト文字列とテキスト文字列の両方を受け付ける", () => {
