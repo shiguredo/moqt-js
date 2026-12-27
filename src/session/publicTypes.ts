@@ -115,6 +115,32 @@ export interface IncomingSubscribeTracksRequest {
 }
 
 /**
+ * UTF-8 文字列に変換できない受信 SUBSCRIBE_TRACKS
+ *
+ * draft-ietf-moq-transport-23 §2.4.1 (Track Naming): Track Namespace はバイト列の組であり、
+ * UTF-8 である必要はない。文字列の認可 API では扱えない要求を、拒否する前にアプリへ
+ * 通知するために渡す。名前空間の各フィールドは置換文字へ変換せず、受信した元の
+ * バイト列のまま渡す。AUTHORIZATION_TOKEN は REGISTER / USE_ALIAS の処理を済ませた
+ * うえで、受信した Message Parameters にそのまま含める。この仕様はドラフトであり、
+ * 将来変更される可能性がある。
+ */
+export interface UnsupportedSubscribeTracksRequest {
+  readonly requestId: bigint;
+  readonly trackNamespacePrefix: readonly Uint8Array[];
+  readonly parameters: readonly Parameter[];
+}
+
+/**
+ * 受信 SUBSCRIBE_TRACKS が文字列に変換できないことの通知コールバック
+ *
+ * 通知は受理判定ではない。moqt-js は通知の完了を待たず、同期例外や
+ * Promise の reject を受信処理へ伝播させない。
+ */
+export type UnsupportedSubscribeTracksHandler = (
+  request: UnsupportedSubscribeTracksRequest,
+) => void | Promise<void>;
+
+/**
  * 受信 SUBSCRIBE_TRACKS の受理判定
  *
  * `accept` が false のときは REQUEST_ERROR を返して応答ストリームを FIN する。
@@ -166,6 +192,20 @@ export interface ConnectCallbacks {
    * 一致すれば受理し、一致しなければ DOES_NOT_EXIST で拒否する。
    */
   authorizeSubscribeTracks?: SubscribeTracksHandler;
+  /**
+   * UTF-8 文字列に変換できない受信 SUBSCRIBE_TRACKS の通知
+   *
+   * draft-ietf-moq-transport-23 §2.4.1 / §3.6: Track Namespace はバイト列の組であり、
+   * UTF-8 である必要はない。文字列の認可 API では扱えない要求を、DOES_NOT_EXIST で
+   * 拒否する前に、Request ID、元の prefix の各フィールド、受信した Message Parameters を
+   * 渡す。通知は受理判定ではない。省略時も要求は DOES_NOT_EXIST で拒否し、通知の完了は
+   * 待たず、通知先の同期例外や Promise の reject は受信処理へ伝播させない。
+   * 対象は初回の SUBSCRIBE_TRACKS のみで、REQUEST_UPDATE は通知しない。
+   * 先頭が `.` 単体または `.session` の予約名前空間は通知せず拒否する。
+   * 通知後は DOES_NOT_EXIST の REQUEST_ERROR を返して応答ストリームを FIN し、
+   * セッションは閉じない。
+   */
+  unsupportedSubscribeTracks?: UnsupportedSubscribeTracksHandler;
 }
 
 /**

@@ -204,6 +204,13 @@ interface MediaPublisherCallbacks {
   // GOAWAY を受信したときに呼ばれる。新しい Session URI が 0 バイトなら空文字列が
   // 渡り、現在の URI の再利用を意味する。再接続はアプリが行う (下記「GOAWAY の扱い」)
   onGoaway?: (newSessionUri: string) => void;
+  // UTF-8 文字列に変換できない受信 SUBSCRIBE_TRACKS の通知。
+  // Request ID、元の prefix の各フィールド、受信した Message Parameters を渡す。
+  // 通知は受理判定ではなく、Promise の完了は待たない。同期例外や Promise の reject は
+  // 受信処理へ伝播させない。省略時も DOES_NOT_EXIST の REQUEST_ERROR を返して FIN する。
+  onUnsupportedSubscribeTracks?: (
+    request: UnsupportedSubscribeTracksRequest,
+  ) => void | Promise<void>;
   onError?: (error: Error) => void;
   onClose?: () => void;
 }
@@ -237,6 +244,21 @@ interface MediaPublisherCallbacks {
 `SUBSCRIBE_TRACKS_ID` 付きで返す (draft-ietf-moq-transport-23 §3.6 / §9.19.21)。
 `authorizeSubscribeTracks` を指定した場合は、その判定を優先する。拒否時は
 `REQUEST_ERROR` を返して応答ストリームを FIN し、セッションは閉じない。
+
+Track Namespace はバイト列の組であり、UTF-8 である必要はない
+(draft-ietf-moq-transport-23 §2.4.1)。正当な Request ID と初期パラメータの検証を
+通過した後、文字列に変換できない prefix の要求は `authorizeSubscribeTracks` へ渡さず、
+拒否する前に `MediaPublisherCallbacks.onUnsupportedSubscribeTracks` へ
+`UnsupportedSubscribeTracksRequest` (Request ID、元の prefix の各フィールド、受信した
+Message Parameters) を通知する。通知は受理判定ではなく、Promise の完了は待たない。
+同期例外や Promise の reject は受信処理へ伝播させない。通知先の有無や失敗によらず、
+要求は `DOES_NOT_EXIST` の `REQUEST_ERROR` で拒否して応答ストリームを FIN し、
+セッションは閉じない。`REQUEST_ERROR` はプロトコル違反ではなく、本実装が文字列で
+扱えない要求に対する不提供の応答である。対象は初回の `SUBSCRIBE_TRACKS` のみで、
+`REQUEST_UPDATE` の `TRACK_NAMESPACE_PREFIX` は通知せず従来どおり扱う。先頭が `.` 単体
+または `.session` の予約名前空間は文字列変換より先に拒否し、後続が非 UTF-8 でも通知
+しない。正常な UTF-8 の未認識の `.foo` と 0 フィールドの prefix は従来どおり認可判定へ
+進む。
 
 制限: 結果 `PUBLISH` には `FILL_PARAMETERS` を載せない。`FILL_PARAMETERS` を載せた
 `PUBLISH` は publisher に fill fetch ストリームを開く義務を負わせる

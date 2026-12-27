@@ -52,7 +52,7 @@ import {
   type BidiSessionInternal,
 } from "./bidi";
 import { publishedTracksHasMatch, publishedTracksOnSubscriptionAccepted } from "./publishedTracks";
-import type { SubscribeTracksDecision } from "./publicTypes";
+import type { SubscribeTracksDecision, UnsupportedSubscribeTracksRequest } from "./publicTypes";
 
 /**
  * 受信 SUBSCRIBE_TRACKS 処理が必要とする SessionImpl のビュー
@@ -183,16 +183,36 @@ export async function incomingSubscribeTracksHandleFirstMessage(
     return;
   }
 
-  const trackNamespacePrefix = trackNamespaceToStrings(decoded.trackNamespacePrefix);
-
   // draft-ietf-moq-transport-23 §2.4.3 (Reserved Namespaces) / §6.5:
   // 予約 namespace の要求は DOES_NOT_EXIST で拒否する。0 フィールドの prefix は
   // 全 Track 購読であり、予約 namespace ではない (拒否しない)。
+  // 文字列への変換より先に判定し、後続のフィールドが非 UTF-8 でも通知しない。
   if (isRejectedReceiveNamespace(decoded.trackNamespacePrefix.tuple)) {
     await incomingSendRequestErrorAndClose(
       stream,
       RequestErrorCode.DOES_NOT_EXIST,
       "request references reserved namespace",
+      session.peerMaxControlMessageSize,
+    );
+    return;
+  }
+
+  let trackNamespacePrefix: string[];
+  try {
+    trackNamespacePrefix = trackNamespaceToStrings(decoded.trackNamespacePrefix);
+  } catch {
+    // draft-ietf-moq-transport-23 §2.4.1: Track Namespace はバイト列の組であり、
+    // UTF-8 である必要はない。文字列で扱えない要求は、拒否する前に元のバイト列を
+    // アプリへ通知する。通知は受理判定ではなく、結果が失敗しても応答は妨げない。
+    incomingSubscribeTracksNotifyUnsupported(session, {
+      requestId: decoded.requestId,
+      trackNamespacePrefix: [...decoded.trackNamespacePrefix.tuple],
+      parameters: decoded.parameters,
+    });
+    await incomingSendRequestErrorAndClose(
+      stream,
+      RequestErrorCode.DOES_NOT_EXIST,
+      "track namespace prefix is not supported",
       session.peerMaxControlMessageSize,
     );
     return;
@@ -367,6 +387,33 @@ function incomingSubscribeTracksDecodeInitialState(
   }
 
   return { paused, rangeFilters };
+}
+
+/**
+ * 文字列に変換できない SUBSCRIBE_TRACKS をアプリへ通知する
+ *
+ * draft-ietf-moq-transport-23 §2.4.1 / §2.4.3: 文字列に変換できない prefix は、
+ * 未認識の予約名前空間であっても、拒否する前に元の要求をアプリへ渡す。
+ * 通知は受理判定ではない。通知の完了は待たず、同期例外や Promise の reject は
+ * 受信処理へ伝播させない。呼び出し側は通知の結果にかかわらず DOES_NOT_EXIST で拒否する。
+ */
+function incomingSubscribeTracksNotifyUnsupported(
+  session: IncomingSubscribeTracksSessionInternal,
+  request: UnsupportedSubscribeTracksRequest,
+): void {
+  const reportError = (error: unknown): void => {
+    session.emitCallbackErrorDebug?.("unsupportedSubscribeTracks", error);
+  };
+  try {
+    const handler = session.callbacks.unsupportedSubscribeTracks;
+    if (handler === undefined) {
+      return;
+    }
+    // 通知コールバックは callbacks オブジェクトをレシーバとして呼ぶ (this を保つ)
+    void Promise.resolve(handler.call(session.callbacks, request)).catch(reportError);
+  } catch (error) {
+    reportError(error);
+  }
 }
 
 /**

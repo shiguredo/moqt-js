@@ -32,12 +32,13 @@ import {
   createTestBidirectionalStream,
   createTestSessionInternal,
   waitForCondition,
+  waitForMacrotask,
 } from "../testSupport/bidi";
 import { concatUint8Arrays } from "../testSupport/helpers";
 import { decodeRequestErrorPayload, decodeRequestOkPayload } from "../message/session";
 import { encodeVarint } from "../varint";
 import type { SessionImpl } from "../session";
-import type { ConnectCallbacks } from "./publicTypes";
+import type { ConnectCallbacks, UnsupportedSubscribeTracksRequest } from "./publicTypes";
 import {
   incomingSubscribeTracksHandleFirstMessage,
   type IncomingSubscribeTracksSessionInternal,
@@ -99,16 +100,21 @@ async function handleSubscribeTracks(
   options: {
     requestId?: bigint;
     namespace?: string[];
+    trackNamespacePrefix?: readonly Uint8Array[];
     parameters?: Parameter[];
   } = {},
 ): Promise<void> {
   const requestId = options.requestId ?? 1n;
   const namespace = options.namespace ?? ["live"];
+  const trackNamespacePrefix =
+    options.trackNamespacePrefix !== undefined
+      ? { tuple: [...options.trackNamespacePrefix] }
+      : createTrackNamespace(namespace);
   const parameters = options.parameters ?? [];
   const payload = encodeSubscribeTracksPayload({
     type: MessageType.SUBSCRIBE_TRACKS,
     requestId,
-    trackNamespacePrefix: createTrackNamespace(namespace),
+    trackNamespacePrefix,
     parameters,
   });
   await incomingSubscribeTracksHandleFirstMessage(
@@ -998,4 +1004,415 @@ test("incomingSubscribeTracksHandleFirstMessage: STOP_SENDING で購読を削除
 
   // 読み取りループを終わらせる
   context.stream.readableController.close();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.4.1 (Track Naming) / §3.6 (Subscribing to Tracks by Prefix):
+ * Track Namespace はバイト列の組であり、UTF-8 である必要はない。文字列に変換できない
+ * prefix は文字列の認可 API へ進めず、アプリへ通知したうえで DOES_NOT_EXIST を返して
+ * 応答ストリームを FIN する。非 UTF-8 をプロトコル違反としてセッションを閉じない。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 文字列に変換できない prefix は通知なしでも DOES_NOT_EXIST で拒否する", async () => {
+  let authorizeCalls = 0;
+  const context = createSubscribeTracksTestContext({
+    authorizeSubscribeTracks() {
+      authorizeCalls += 1;
+      return { accept: true };
+    },
+  });
+  await handleSubscribeTracks(context, {
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+  });
+
+  const messages = context.writtenMessages();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.type, MessageType.REQUEST_ERROR);
+  assert.equal(
+    decodeRequestErrorPayload(messages[0].payload).errorCode,
+    BigInt(RequestErrorCode.DOES_NOT_EXIST),
+  );
+  assert.include(context.stream.events, "close");
+  assert.equal(authorizeCalls, 0);
+  assert.equal(context.session.sessionState, "connected");
+  assert.isFalse(context.session.requestStreams.has(1n));
+  assert.isUndefined(context.closed.error);
+  assert.equal(context.errors.length, 0);
+  assert.equal(context.session.incomingTracksSubscriptions.size, 0);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.4.1 / §2.4.3:
+ * 複数フィールドの名前空間の後続フィールドが非 UTF-8 の場合も、Request ID、元の
+ * prefix の各フィールド、受信した Message Parameters を 1 回だけ通知して拒否する。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 非 UTF-8 の prefix と受信内容を通知先へ 1 回渡す", async () => {
+  const notifications: UnsupportedSubscribeTracksRequest[] = [];
+  const parameters: Parameter[] = [{ type: MessageParameterType.PAUSED, value: Uint8Array.of(1) }];
+  const prefix = [
+    Uint8Array.of(0x66, 0x6f, 0x6f),
+    Uint8Array.of(0xff),
+    Uint8Array.of(0x62, 0x61, 0x72),
+  ];
+  const observedAtNotification = { written: -1, events: [] as string[] };
+  const context = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+      // 通知は拒否応答の書き込みより前に呼ばれる
+      observedAtNotification.written = context.stream.written.length;
+      observedAtNotification.events = [...context.stream.events];
+    },
+    authorizeSubscribeTracks() {
+      throw new Error("文字列に変換できない prefix を認可へ渡してはいけない");
+    },
+  });
+  await handleSubscribeTracks(context, {
+    requestId: 3n,
+    trackNamespacePrefix: prefix,
+    parameters,
+  });
+
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0]?.requestId, 3n);
+  assert.deepEqual(notifications[0]?.trackNamespacePrefix, prefix);
+  assert.deepEqual(notifications[0]?.parameters, parameters);
+  assert.equal(observedAtNotification.written, 0);
+  assert.notInclude(observedAtNotification.events, "write");
+  assert.notInclude(observedAtNotification.events, "close");
+  const messages = context.writtenMessages();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.type, MessageType.REQUEST_ERROR);
+  assert.equal(
+    decodeRequestErrorPayload(messages[0].payload).errorCode,
+    BigInt(RequestErrorCode.DOES_NOT_EXIST),
+  );
+  assert.include(context.stream.events, "close");
+  assert.isUndefined(context.closed.error);
+  assert.equal(context.errors.length, 0);
+  assert.equal(context.session.incomingTracksSubscriptions.size, 0);
+});
+
+/**
+ * 通知コールバックは session.callbacks オブジェクトをレシーバとして呼ばれる。
+ * 関数参照だけを取り出して呼ぶと、オブジェクトリテラルのメソッドで `this` が失われる。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 通知コールバックの this が callbacks を指す", async () => {
+  const receivers: unknown[] = [];
+  const context = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(this: unknown) {
+      receivers.push(this);
+    },
+  });
+  await handleSubscribeTracks(context, {
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+  });
+
+  const callbacks = (context.impl as unknown as { callbacks: ConnectCallbacks }).callbacks;
+  assert.equal(receivers.length, 1);
+  assert.strictEqual(receivers[0], callbacks);
+});
+
+/**
+ * 通知は受理判定ではなく、通知先の完了を待たない。同期例外、Promise の reject、
+ * 完了しない Promise のいずれでも、受信処理は例外を漏らさず DOES_NOT_EXIST で
+ * 応答して FIN する。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 通知先の例外や未完了 Promise で応答を止めない", async () => {
+  const handlers: {
+    readonly name: string;
+    readonly handler: (request: UnsupportedSubscribeTracksRequest) => void | Promise<void>;
+  }[] = [
+    {
+      name: "同期例外",
+      handler() {
+        throw new Error("notification threw synchronously");
+      },
+    },
+    {
+      name: "Promise の reject",
+      handler() {
+        return Promise.reject(new Error("notification rejected"));
+      },
+    },
+    {
+      name: "完了しない Promise",
+      handler() {
+        return new Promise<void>(() => {});
+      },
+    },
+  ];
+  for (const { name, handler } of handlers) {
+    const context = createSubscribeTracksTestContext({
+      unsupportedSubscribeTracks: handler,
+    });
+    await handleSubscribeTracks(context, {
+      trackNamespacePrefix: [Uint8Array.of(0xff)],
+    });
+
+    const messages = context.writtenMessages();
+    assert.equal(messages.length, 1, name);
+    const message = messages[0];
+    if (message === undefined) {
+      throw new Error(`${name}: REQUEST_ERROR メッセージが無い`);
+    }
+    assert.equal(message.type, MessageType.REQUEST_ERROR, name);
+    assert.equal(
+      decodeRequestErrorPayload(message.payload).errorCode,
+      BigInt(RequestErrorCode.DOES_NOT_EXIST),
+      name,
+    );
+    assert.include(context.stream.events, "close", name);
+    assert.isUndefined(context.closed.error, name);
+    assert.equal(context.errors.length, 0, name);
+    assert.equal(context.session.incomingTracksSubscriptions.size, 0, name);
+  }
+  await waitForMacrotask();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.4.3 (Reserved Namespaces) / §6.5:
+ * `.` 単体と `.session` は後続のフィールドが非 UTF-8 でも通知せず DOES_NOT_EXIST で
+ * 拒否する。一方、先頭フィールドが `0x2e 0xff` や `.foo` で後続が非 UTF-8 の場合は
+ * 拒否対象の予約名前空間ではないため、元の要求を通知する。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 予約名前空間の判定を文字列変換より先に行う", async () => {
+  const encoder = new TextEncoder();
+  const cases: {
+    readonly name: string;
+    readonly prefix: readonly Uint8Array[];
+    readonly notified: boolean;
+  }[] = [
+    {
+      name: "`.` 単体と後続の非 UTF-8",
+      prefix: [Uint8Array.of(0x2e), Uint8Array.of(0xff)],
+      notified: false,
+    },
+    {
+      name: "`.session` と後続の非 UTF-8",
+      prefix: [encoder.encode(".session"), Uint8Array.of(0xff)],
+      notified: false,
+    },
+    {
+      name: "先頭の非 UTF-8 が 0x2e 0xff",
+      prefix: [Uint8Array.of(0x2e, 0xff)],
+      notified: true,
+    },
+    {
+      name: "未認識の `.foo` と後続の非 UTF-8",
+      prefix: [encoder.encode(".foo"), Uint8Array.of(0xff)],
+      notified: true,
+    },
+  ];
+  for (const { name, prefix, notified } of cases) {
+    const notifications: UnsupportedSubscribeTracksRequest[] = [];
+    const context = createSubscribeTracksTestContext({
+      unsupportedSubscribeTracks(request) {
+        notifications.push(request);
+      },
+    });
+    await handleSubscribeTracks(context, { trackNamespacePrefix: prefix });
+
+    assert.equal(notifications.length, notified ? 1 : 0, name);
+    if (notified) {
+      assert.deepEqual(notifications[0]?.trackNamespacePrefix, prefix, name);
+    }
+    const messages = context.writtenMessages();
+    assert.equal(messages.length, 1, name);
+    const message = messages[0];
+    if (message === undefined) {
+      throw new Error(`${name}: REQUEST_ERROR メッセージが無い`);
+    }
+    assert.equal(message.type, MessageType.REQUEST_ERROR, name);
+    assert.equal(
+      decodeRequestErrorPayload(message.payload).errorCode,
+      BigInt(RequestErrorCode.DOES_NOT_EXIST),
+      name,
+    );
+    assert.include(context.stream.events, "close", name);
+    assert.isUndefined(context.closed.error, name);
+    assert.equal(context.session.incomingTracksSubscriptions.size, 0, name);
+  }
+});
+
+/**
+ * 正常な UTF-8 の未認識予約名前空間 `.foo`、`.session` と完全一致しない `.sessionX`、
+ * 0 フィールドの prefix は、通知を行わず従来どおり文字列の認可判定へ進む。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 正常な UTF-8 と 0 フィールドは認可へ進む", async () => {
+  const encoder = new TextEncoder();
+  for (const prefix of [
+    [encoder.encode(".foo")],
+    [encoder.encode(".sessionX")],
+    [],
+  ] as Uint8Array[][]) {
+    const notifications: UnsupportedSubscribeTracksRequest[] = [];
+    let authorizeCalls = 0;
+    const context = createSubscribeTracksTestContext({
+      unsupportedSubscribeTracks(request) {
+        notifications.push(request);
+      },
+      authorizeSubscribeTracks() {
+        authorizeCalls += 1;
+        return { accept: true };
+      },
+    });
+    await handleSubscribeTracks(context, { trackNamespacePrefix: prefix });
+
+    assert.equal(notifications.length, 0);
+    assert.equal(authorizeCalls, 1);
+    const [message] = context.writtenMessages();
+    assert.equal(message?.type, MessageType.REQUEST_OK);
+    assert.notInclude(context.stream.events, "close");
+    assert.equal(context.session.incomingTracksSubscriptions.size, 1);
+  }
+});
+
+/**
+ * Request ID と初期パラメータの検証は、その後の予約名前空間判定と文字列変換より
+ * 先に実行する。したがって、非 UTF-8 の prefix でも Request ID 不正は
+ * INVALID_REQUEST_ID でセッションを閉じ、予約名前空間と不正な PAUSED の組は
+ * INVALID_PARAMETER でセッションを閉じ、通知も error 応答も行わない。
+ */
+test("incomingSubscribeTracksHandleFirstMessage: 非 UTF-8 でも Request ID と初期パラメータを先に検証する", async () => {
+  const notifications: UnsupportedSubscribeTracksRequest[] = [];
+  const invalidId = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+    },
+  });
+  await handleSubscribeTracks(invalidId, {
+    requestId: 2n,
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+  });
+  assert.equal(invalidId.closed.error?.code, SessionErrorCode.INVALID_REQUEST_ID);
+  assert.equal(notifications.length, 0);
+  assert.equal(invalidId.writtenMessages().length, 0);
+
+  const invalidPaused = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+    },
+  });
+  await handleSubscribeTracks(invalidPaused, {
+    trackNamespacePrefix: [new TextEncoder().encode(".session")],
+    parameters: [{ type: MessageParameterType.PAUSED, value: Uint8Array.of(2) }],
+  });
+  assert.equal(invalidPaused.closed.error?.code, SessionErrorCode.INVALID_PARAMETER);
+  assert.equal(notifications.length, 0);
+  assert.equal(invalidPaused.writtenMessages().length, 0);
+
+  const invalidPausedWithUnsupportedPrefix = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+    },
+  });
+  await handleSubscribeTracks(invalidPausedWithUnsupportedPrefix, {
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+    parameters: [{ type: MessageParameterType.PAUSED, value: Uint8Array.of(2) }],
+  });
+  assert.equal(
+    invalidPausedWithUnsupportedPrefix.closed.error?.code,
+    SessionErrorCode.INVALID_PARAMETER,
+  );
+  assert.equal(notifications.length, 0);
+  assert.equal(invalidPausedWithUnsupportedPrefix.writtenMessages().length, 0);
+
+  const invalidScopeWithUnsupportedPrefix = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+    },
+  });
+  await handleSubscribeTracks(invalidScopeWithUnsupportedPrefix, {
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+    parameters: [{ type: MessageParameterType.SUBSCRIBE_TRACKS_ID, value: Uint8Array.of(4) }],
+  });
+  assert.equal(
+    invalidScopeWithUnsupportedPrefix.closed.error?.code,
+    SessionErrorCode.INVALID_PARAMETER,
+  );
+  assert.equal(notifications.length, 0);
+  assert.equal(invalidScopeWithUnsupportedPrefix.writtenMessages().length, 0);
+
+  const duplicatedFilter = encodeRangeFilter({
+    type: "subgroup",
+    setId: 0,
+    ranges: [{ start: 0n, end: 0n }],
+  });
+  const invalidFilterWithUnsupportedPrefix = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+    },
+  });
+  invalidFilterWithUnsupportedPrefix.impl.localMaxFilterRanges = 10;
+  await handleSubscribeTracks(invalidFilterWithUnsupportedPrefix, {
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+    parameters: [
+      { type: MessageParameterType.SUBGROUP_FILTER, value: duplicatedFilter },
+      { type: MessageParameterType.SUBGROUP_FILTER, value: duplicatedFilter },
+    ],
+  });
+  const invalidFilterMessage = invalidFilterWithUnsupportedPrefix.writtenMessages()[0];
+  if (invalidFilterMessage === undefined) {
+    throw new Error("INVALID_FILTER の REQUEST_ERROR が無い");
+  }
+  assert.equal(invalidFilterMessage.type, MessageType.REQUEST_ERROR);
+  assert.equal(
+    decodeRequestErrorPayload(invalidFilterMessage.payload).errorCode,
+    BigInt(RequestErrorCode.INVALID_FILTER),
+  );
+  assert.equal(notifications.length, 0);
+
+  const invalidIdAndFilter = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks(request) {
+      notifications.push(request);
+    },
+  });
+  invalidIdAndFilter.impl.localMaxFilterRanges = 10;
+  await handleSubscribeTracks(invalidIdAndFilter, {
+    requestId: 2n,
+    trackNamespacePrefix: [Uint8Array.of(0xff)],
+    parameters: [
+      { type: MessageParameterType.SUBGROUP_FILTER, value: duplicatedFilter },
+      { type: MessageParameterType.SUBGROUP_FILTER, value: duplicatedFilter },
+    ],
+  });
+  assert.equal(invalidIdAndFilter.closed.error?.code, SessionErrorCode.INVALID_REQUEST_ID);
+  assert.equal(notifications.length, 0);
+  assert.equal(invalidIdAndFilter.writtenMessages().length, 0);
+});
+
+/**
+ * 本番の受信入口 incomingPublishHandleBidirectionalStream 経由でも、非 UTF-8 の
+ * SUBSCRIBE_TRACKS で通知先が例外を投げた場合に受信処理の Promise を reject せず、
+ * DOES_NOT_EXIST を 1 回返して FIN する。
+ */
+test("incomingPublishHandleBidirectionalStream: 非 UTF-8 の SUBSCRIBE_TRACKS で通知の例外が受信処理から漏れない", async () => {
+  const context = createSubscribeTracksTestContext({
+    unsupportedSubscribeTracks() {
+      throw new Error("notification failed");
+    },
+  });
+  const stream = createTestBidirectionalStream();
+  const payload = encodeSubscribeTracksPayload({
+    type: MessageType.SUBSCRIBE_TRACKS,
+    requestId: 1n,
+    trackNamespacePrefix: { tuple: [Uint8Array.of(0xff)] },
+    parameters: [],
+  });
+  stream.readableController.enqueue(
+    new ControlStreamWriter().encode(MessageType.SUBSCRIBE_TRACKS, payload),
+  );
+
+  await incomingPublishHandleBidirectionalStream(context.session, stream.stream);
+
+  const messages = new ControlStreamReader().feed(concatUint8Arrays(stream.written));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.type, MessageType.REQUEST_ERROR);
+  assert.equal(
+    decodeRequestErrorPayload(messages[0].payload).errorCode,
+    BigInt(RequestErrorCode.DOES_NOT_EXIST),
+  );
+  assert.include(stream.events, "close");
+  assert.isUndefined(context.closed.error);
+  assert.equal(context.errors.length, 0);
+  assert.equal(context.session.incomingTracksSubscriptions.size, 0);
 });
