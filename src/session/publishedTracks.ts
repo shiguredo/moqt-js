@@ -40,6 +40,7 @@ import { fullTrackNameKey } from "../fullTrackName";
 import { RequestError } from "../error";
 import type { BidiSessionInternal } from "./bidi";
 import type { IncomingTracksSubscriptionState, PublishedTrackState } from "./types";
+import { createPublishedSendHistory, disposePublishedSendHistory } from "./publishedSendHistory";
 import {
   requestsPublishFromSubscribeTracks,
   requestsTokenUnlessDelete,
@@ -207,6 +208,10 @@ export function publishedTracksRegisterPublisher(
         firstObjectId: null,
       },
       sharedLargestLocation: { largest: null },
+      // draft-ietf-moq-transport-23 §11.1.1 / §11.2.1 / §2.1.2:
+      // 同じ Track の全購読で送信履歴を共有し、終端ビットとステータスが宣言する
+      // 非存在の範囲と実際に送った Object の矛盾を検出する。
+      sharedSendHistory: createPublishedSendHistory(),
       publishers: new Set(),
       publisherAuthorizationTokens: new Map(),
       subscriptions: new Set(),
@@ -227,6 +232,7 @@ export function publishedTracksRegisterPublisher(
   publisher.setPublishedTrackContext(key, "app", track);
   publisher.setSharedSubgroupState(track.sharedSubgroup);
   publisher.setSharedLargestLocation(track.sharedLargestLocation);
+  publisher.setSharedSendHistory(track.sharedSendHistory);
   publisher.setTrackProperties(track.trackProperties);
 
   for (const subscription of session.incomingTracksSubscriptions.values()) {
@@ -367,6 +373,9 @@ async function publishedTracksCloseTrack(
   track: PublishedTrackState,
 ): Promise<void> {
   const { key } = track;
+  // draft-ietf-moq-transport-23 §11.1.1 / §11.2.1:
+  // Track の終了で共有履歴を解放する。購読の終了だけでは解放しない。
+  disposePublishedSendHistory(track.sharedSendHistory);
   if (session.publishedTracks.get(key) === track) {
     session.publishedTracks.delete(key);
   }
@@ -520,6 +529,7 @@ function publishedTracksPublishTrackIfMatching(
           // 確立した場合は、Track 共通の Subgroup ID を EXPLICIT で使う。
           publisher.setSharedSubgroupState(track.sharedSubgroup);
           publisher.setSharedLargestLocation(track.sharedLargestLocation);
+          publisher.setSharedSendHistory(track.sharedSendHistory);
           // INCLUDE_PROPERTIES=0 で PUBLISH から省略しても、送信条件には元の値を使う。
           publisher.setTrackProperties(track.trackProperties);
           publishedTracksApplySubscriptionFilters(publisher, subscription);

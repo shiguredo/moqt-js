@@ -206,6 +206,7 @@ draft-ietf-moq-msf-02 §11.5.3: track に紐づくトークンは、そのトラ
 - 同じ Track の同じ (Group, Object) を複数の購読へ送るときは、Subgroup ID と Publisher Priority を揃える。Track は Group ごとに確定した値を保持し、すべての購読が参照する
 - `SubgroupHeader` の `END_OF_GROUP` ビット (§11.3.1) は立てない。`FIN` の受信で相手側の `DATA_STREAM_TIMEOUT` は解除できるため、同ビットの「FIN から Group の最終 Object を推論する」経路は使わない
 - `sendDatagram()` の `endOfGroup` とは別のものである。あちらは Datagram の wire で Group の最後を示すビット (§11.2.1) を立てる。同じパラメータオブジェクトを使い回さないこと
+- `sendObject()` と `sendDatagram()` は、同じ Track の共有履歴に対して、`END_OF_GROUP` ビット (`sendDatagram()` の `endOfGroup`) が宣言した終端を超える実 Object、既知の実 Object より小さい ID での終端ビットの宣言、`END_OF_GROUP` / `END_OF_TRACK` ステータスと終端ビット付き Datagram の矛盾を拒否する (draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §11.2.1 / §12.1 条件 10)。終端ビット付きの Datagram 自身も実 Object として扱い、同じ Track の全購読の先行送信と未確定の書き込みも照合する。`sendObject()` は返値の Promise を reject し、`sendDatagram()` は同期 throw する。確定履歴は Track ごとに初回確定順で直近 1024 Group を保持し、破棄された Group の確定履歴に依存する矛盾は検出できない (END_OF_TRACK の終端境界は Group の上限と関係なく保持する)。1024 は仕様値ではなく本実装の上限である。非存在を保証する責任はアプリケーションに残る
 
 `closeSubgroup()` は、送信を止める時点で「その Subgroup に続く Object は無い」と分かったときに、Object を送らずに開いている Subgroup を閉じる (draft-ietf-moq-transport-23 §11.3.2)。`sendObject()` の `endOfSubgroup` は「送信する Object が Subgroup の最後である」ことを示す経路であり、送る Object が無い場合は使えない。
 

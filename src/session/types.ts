@@ -16,6 +16,7 @@ import type { AuthorizationToken } from "../message/authorizationToken";
 import type { Parameter, RangeFilterSpec } from "../message/parameter";
 import type { FullTrackNameKey } from "../fullTrackName";
 import type { DeliveryTimeoutProperties, Property } from "../properties";
+import type { PublishedSendHistory } from "./publishedSendHistory";
 import type {
   PublisherImpl,
   ResolvedSubgroup,
@@ -227,6 +228,15 @@ export interface PublishedTrackState {
   readonly sharedSubgroup: SharedSubgroupState;
   /** §3.1.4: 同じ Track の全購読が更新・参照する最大位置。 */
   readonly sharedLargestLocation: SharedLargestLocation;
+  /**
+   * END_OF_GROUP ビットと END_OF_GROUP / END_OF_TRACK ステータスの送信履歴
+   *
+   * draft-ietf-moq-transport-23 §11.1.1 / §11.2.1 / §2.1.2 / §12.1 (条件 10):
+   * 同じ Track の全 PUBLISH subscription が共有し、宣言した非存在の範囲と実際に
+   * 送った Object の矛盾を検出する。個々の購読が終了しても消さず、公開 Track または
+   * セッションの終了で解放する。
+   */
+  readonly sharedSendHistory: PublishedSendHistory;
   /** アプリが publish した Publisher (最後の 1 つが終了するまで registry に残す) */
   readonly publishers: Set<PublisherImpl>;
   /**

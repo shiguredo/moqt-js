@@ -14,6 +14,7 @@ import {
 import { PublisherImpl, isErrorNotifiedByPublisher, type SharedSubgroupState } from "./publisher";
 import { encodeProperties, MOQTPropertyId, TrackPropertyId } from "./properties";
 import { exceedsDeliveryTimeout, readSubscriptionDeliveryTimeouts } from "./session/params";
+import { createPublishedSendHistory } from "./session/publishedSendHistory";
 import { createPublishReadTestContext, waitForMacrotask } from "./testSupport/bidi";
 import { encodeVarint, MAX_VARINT } from "./varint";
 
@@ -1166,4 +1167,274 @@ test("closeSubgroup は error コールバックが throw しても reject し�
   };
 
   await publisher.closeSubgroup();
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §11.1.1 / §12.1 (条件 10):
+ * 書き込みが終わる前の予約とも矛盾を検査し、先の送信を待たない呼び出しも拒否する。
+ */
+test("未確定の終端ビットの予約と矛盾する sendObject を拒否する", async () => {
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["namespace"], "track", 0n, 0n, (error) => {
+    errors.push(error);
+  });
+  let sent = 0;
+  publisher.onSendObject = async (params) => {
+    params.reservation?.commit();
+    sent++;
+  };
+  const history = createPublishedSendHistory();
+  publisher.setSharedSendHistory(history);
+  const reservation = publisher.reserveDatagramSend({
+    groupId: 5,
+    objectId: 5,
+    payload: new Uint8Array([1]),
+    endOfGroup: true,
+  });
+  if (reservation === undefined || reservation instanceof ProtocolViolationError) {
+    throw new Error("終端ビットの予約が拒否された");
+  }
+  // 書き込みが終わる前 (確定前) でも、予約と矛盾する送信を拒否する。
+  let rejected: unknown = null;
+  try {
+    await publisher.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(errors, [rejected]);
+  assert.equal(sent, 0, "矛盾する Object は委譲先へ渡さない");
+  // 予約を解除すると、同じ送信が通る。
+  reservation.release();
+  await publisher.sendObject({ groupId: 5, objectId: 6, payload: new Uint8Array([2]) });
+  assert.equal(sent, 1);
+});
+
+/**
+ * draft-ietf-moq-transport-23 §2.1.2 / §12.1 (条件 10):
+ * 予約は onSendObject 未設定、同期 throw、委譲先の resolve のどの経路でも解放し、
+ * 後続の正当な送信を妨げない。
+ */
+test("共有履歴の予約は onSendObject 未設定・同期 throw・resolve で解放される", async () => {
+  const history = createPublishedSendHistory();
+  // onSendObject 未設定
+  const noCallback = new PublisherImpl(["namespace"], "track", 0n, 0n);
+  noCallback.setSharedSendHistory(history);
+  await noCallback.sendObject({ groupId: 5, objectId: 0, payload: new Uint8Array([1]) });
+  assert.equal(history.reservations.size, 0, "onSendObject 未設定でも予約を残さない");
+  assert.equal(history.groups.size, 0);
+  // 同期 throw
+  const throwing = new PublisherImpl(["namespace"], "track", 0n, 1n);
+  throwing.setSharedSendHistory(history);
+  throwing.onSendObject = () => {
+    throw new Error("同期 throw");
+  };
+  let thrown: unknown = null;
+  try {
+    await throwing.sendObject({
+      groupId: 5,
+      objectId: 1,
+      payload: new Uint8Array(0),
+      status: ObjectStatus.END_OF_GROUP,
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  assert.instanceOf(thrown, Error);
+  assert.equal(history.reservations.size, 0, "同期 throw でも予約を残さない");
+  // commit / release を呼ばないで resolve
+  const resolving = new PublisherImpl(["namespace"], "track", 0n, 2n);
+  resolving.setSharedSendHistory(history);
+  resolving.onSendObject = async () => {};
+  await resolving.sendObject({
+    groupId: 5,
+    objectId: 2,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  assert.equal(history.reservations.size, 0, "委譲先が resolve しても予約を残さない");
+  const resolvingObject = new PublisherImpl(["namespace"], "track", 0n, 3n);
+  resolvingObject.setSharedSendHistory(history);
+  resolvingObject.onSendObject = async () => {};
+  await resolvingObject.sendObject({ groupId: 6, objectId: 0, payload: new Uint8Array([3]) });
+  assert.equal(history.reservations.size, 0, "通常 Object でも予約を残さない");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 同じ送信の onOmitted が二度呼ばれても解除は一度だけにし、後から受理した
+ * END_OF_TRACK の記録を取り消さない。
+ */
+test("同じ送信の onOmitted を二度呼んでも後の END_OF_TRACK の記録を消さない", async () => {
+  const history = createPublishedSendHistory();
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["namespace"], "track", 0n, 0n, (error) => {
+    errors.push(error);
+  });
+  publisher.setSharedSendHistory(history);
+  let omitFirst: (() => void) | undefined;
+  let rejectFirst: ((error: Error) => void) | undefined;
+  let calls = 0;
+  publisher.onSendObject = (params) => {
+    calls += 1;
+    if (calls === 1) {
+      // 最初の送信は onOmitted を保持し、後から二度目の onOmitted と reject を起こす。
+      omitFirst = () => params.onOmitted?.();
+      return new Promise<void>((_resolve, reject) => {
+        rejectFirst = reject;
+      });
+    }
+    return Promise.resolve();
+  };
+  const first = publisher.sendObject({
+    groupId: 5,
+    objectId: 0,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  // 最初の送信の見送りが決まり、END_OF_TRACK の記録が解除される。
+  omitFirst?.();
+  // 解除後に次の END_OF_TRACK が受理される。
+  await publisher.sendObject({
+    groupId: 6,
+    objectId: 0,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_TRACK,
+  });
+  // 最初の送信の遅延した失敗通知 (二度目の onOmitted と reject) が後の記録を消さない。
+  omitFirst?.();
+  rejectFirst?.(new Error("最初の送信が失敗した"));
+  await first.catch(() => {});
+  // 後の END_OF_TRACK の記録が残っているため、次の END_OF_TRACK は拒否される。
+  let rejected: unknown = null;
+  try {
+    await publisher.sendObject({
+      groupId: 7,
+      objectId: 0,
+      payload: new Uint8Array(0),
+      status: ObjectStatus.END_OF_TRACK,
+    });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(errors, [rejected], "拒否は一度だけ通知する");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 同じ送信の onOmitted が二度呼ばれても解除は一度だけにし、後から受理した
+ * END_OF_GROUP の記録を取り消さない。
+ */
+test("同じ送信の onOmitted を二度呼んでも後の END_OF_GROUP の記録を消さない", async () => {
+  const history = createPublishedSendHistory();
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["namespace"], "track", 0n, 1n, (error) => {
+    errors.push(error);
+  });
+  publisher.setSharedSendHistory(history);
+  let omitFirst: (() => void) | undefined;
+  let rejectFirst: ((error: Error) => void) | undefined;
+  let calls = 0;
+  publisher.onSendObject = (params) => {
+    calls += 1;
+    if (calls === 1) {
+      // 最初の送信は onOmitted を保持し、後から二度目の onOmitted と reject を起こす。
+      omitFirst = () => params.onOmitted?.();
+      return new Promise<void>((_resolve, reject) => {
+        rejectFirst = reject;
+      });
+    }
+    return Promise.resolve();
+  };
+  const first = publisher.sendObject({
+    groupId: 5,
+    objectId: 0,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  // 最初の送信の見送りが決まり、Group 5 の END_OF_GROUP の記録が解除される。
+  omitFirst?.();
+  // 解除後に同じ Group 5 の END_OF_GROUP が受理される。
+  await publisher.sendObject({
+    groupId: 5,
+    objectId: 1,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  // 最初の送信の遅延した失敗通知 (二度目の onOmitted と reject) が後の記録を消さない。
+  omitFirst?.();
+  rejectFirst?.(new Error("最初の送信が失敗した"));
+  await first.catch(() => {});
+  // 後の END_OF_GROUP の記録が残っているため、同じ Group 5 への送信は拒否される。
+  let rejected: unknown = null;
+  try {
+    await publisher.sendObject({ groupId: 5, objectId: 2, payload: new Uint8Array([1]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(errors, [rejected], "拒否は一度だけ通知する");
+});
+
+/**
+ * draft-ietf-moq-transport-23 §11.1.1 / §12.1 (条件 10):
+ * 別 Group の END_OF_GROUP を挟んで同じ Group の記録が上書きされた後でも、
+ * 古い送信の初回の解除が新しい世代の記録を消さない。
+ */
+test("古い END_OF_GROUP 送信の解除は後から受理した同じ Group の記録を消さない", async () => {
+  const history = createPublishedSendHistory();
+  const errors: Error[] = [];
+  const publisher = new PublisherImpl(["namespace"], "track", 0n, 0n, (error) => {
+    errors.push(error);
+  });
+  publisher.setSharedSendHistory(history);
+  let omitFirst: (() => void) | undefined;
+  let rejectFirst: ((error: Error) => void) | undefined;
+  let calls = 0;
+  publisher.onSendObject = (params) => {
+    calls += 1;
+    if (calls === 1) {
+      // 最初の送信 (Group 5) だけを後から失敗させる。
+      omitFirst = () => params.onOmitted?.();
+      return new Promise<void>((_resolve, reject) => {
+        rejectFirst = reject;
+      });
+    }
+    return Promise.resolve();
+  };
+  // A: Group 5 の END_OF_GROUP を受理する (未完了)。
+  const first = publisher.sendObject({
+    groupId: 5,
+    objectId: 0,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  // B: Group 6 の END_OF_GROUP を受理する。Group 5 の記録は上書きされる。
+  await publisher.sendObject({
+    groupId: 6,
+    objectId: 0,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  // C: Group 5 の END_OF_GROUP を受理する。これが Group 5 の新しい記録になる。
+  await publisher.sendObject({
+    groupId: 5,
+    objectId: 1,
+    payload: new Uint8Array(0),
+    status: ObjectStatus.END_OF_GROUP,
+  });
+  // A が失敗し、初回の onOmitted と reject が届く。
+  omitFirst?.();
+  rejectFirst?.(new Error("最初の送信が失敗した"));
+  await first.catch(() => {});
+  // C の Group 5 の記録が残っているため、Group 5 への送信は拒否される。
+  let rejected: unknown = null;
+  try {
+    await publisher.sendObject({ groupId: 5, objectId: 2, payload: new Uint8Array([1]) });
+  } catch (error) {
+    rejected = error;
+  }
+  assert.instanceOf(rejected, ProtocolViolationError);
+  assert.deepEqual(errors, [rejected], "拒否は一度だけ通知する");
 });
