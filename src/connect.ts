@@ -5,7 +5,7 @@
  */
 
 import { type ConnectCallbacks, type ConnectOptions, type Session, SessionImpl } from "./session";
-import { SessionErrorCode } from "./error";
+import { SessionError, SessionErrorCode } from "./error";
 import { normalizeMoqtUri } from "./moqtUri";
 import { assertMaxControlMessageSize } from "./message";
 import { assertMsfConnectionSupported } from "./msf";
@@ -180,9 +180,16 @@ export async function connect(
   } catch (error) {
     // 初期化に失敗すると Session を返せず、呼び出し元は WebTransport を閉じられない。
     // 接続を開いたまま残さないよう、ここで閉じる (閉鎖済みなら close は no-op)。
+    // SETUP 受信中の制御ストリーム閉鎖 (§6.3) は sessionClose が制御送信ストリームの終了を
+    // 待つため、その完了より先にこの後始末が実行され得る。ピアへ正しい終了コードを
+    // 伝えるため、この失敗だけは CLOSED_CONTROL_STREAM を使う。
+    const closeCode =
+      error instanceof SessionError && error.code === SessionErrorCode.CLOSED_CONTROL_STREAM
+        ? error.code
+        : SessionErrorCode.INTERNAL_ERROR;
     try {
       transport.close({
-        closeCode: SessionErrorCode.INTERNAL_ERROR,
+        closeCode,
         reason: error instanceof Error ? error.message : String(error),
       });
     } catch {

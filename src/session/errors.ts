@@ -62,7 +62,8 @@ export function isSessionClosedError(error: Error): boolean {
  * 例外: 制御ストリームの RESET_STREAM は §6.3 の MUST (「A control stream
  * MUST NOT be closed at the underlying transport layer during the session's
  * lifetime.」) により CLOSED_CONTROL_STREAM でセッションを閉じる。この判定は
- * 呼び出し側の startControlMessageLoop が行う。
+ * SETUP 受信中の connectionReadSetupMessages と、確立後の startControlMessageLoop が
+ * それぞれ行う。
  *
  * source プロパティは WebTransportError の instanceof 成否に関わらず直接読む
  * (テスト環境の Node には WebTransportError グローバルが存在しないため)。
