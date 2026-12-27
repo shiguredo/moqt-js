@@ -155,18 +155,32 @@ export function cborFloat(value: number): CborValue {
 }
 
 /**
- * 上記以外の単純値のデータ項目を作る (major type 7 の 0 〜 19 と 32 〜 255)
+ * 単純値のデータ項目を作る (major type 7 の 0 〜 255)
  *
- * RFC 8949 Section 3.3 のとおり単純値は 0 〜 255 である。8 ビットに収まらない値を
- * 受け付けるとエンコード時に黙って切り捨てられるため、ここで拒否する。
+ * RFC 8949 Section 3.3 のとおり単純値は 0 〜 255 である。不正な `CborValue` を
+ * 生成させないため、ここで拒否する。`CborValue` を直接組み立てた場合は `encodeCbor`
+ * 側でも同じ検査を行う。
  * 20 〜 23 は false / true / null / undefined として別の型で表すため、simple と
- * してはエンコードできない。24 〜 31 は予約値であり、これもエンコード時に拒否する。
+ * してはエンコードできない。24 〜 31 は予約値である。これらはここでは構築でき、
+ * `encodeCbor` が `invalidSimpleValue` で拒否する。
  */
 export function cborSimple(value: number): CborValue {
+  assertSimpleValueNumber(value);
+  return { type: "simple", value };
+}
+
+/**
+ * 単純値の数値を検査する
+ *
+ * RFC 8949 Section 3.3 のとおり単純値は 0 〜 255 の整数である。8 ビットに収まらない
+ * 値や整数でない値は、エンコード時に別の値へ切り捨てられるか不正なバイト列になるため、
+ * `cborSimple` と `encodeCbor` の simple 分岐の両方でここを通して拒否する。
+ * 20 〜 31 の拒否は含まず、`encodeCbor` の simple 分岐で別に行う。
+ */
+function assertSimpleValueNumber(value: number): void {
   if (!Number.isInteger(value) || value < 0 || value > 255) {
     throw new CborError("invalidSimpleValue", Number.isFinite(value) ? value : undefined);
   }
-  return { type: "simple", value };
 }
 
 /** null (major type 7 の 22) */
@@ -390,7 +404,8 @@ function cborMapEntriesEqual(
  * CBOR のデータ項目をエンコードする
  *
  * RFC 8949 Section 4.2 の決定論的エンコードに従う。マップに重複するキーがある場合は
- * `duplicateMapKey` で失敗する。
+ * `duplicateMapKey` で失敗する。単純値が 0 〜 255 の整数でない場合、または
+ * 20 〜 31 の場合は `invalidSimpleValue` で失敗する。
  *
  * @param value - エンコードするデータ項目
  * @returns エンコードしたバイト列
@@ -530,6 +545,9 @@ function encodeCborValue(value: CborValue, depth: number, output: number[]): voi
       encodeFloat(value.value, output);
       return;
     case "simple":
+      // cborSimple と同じ検査をここでも行い、CborValue を直接組み立てた場合でも
+      // 整数でない値と 8 ビットに収まらない値を拒否する
+      assertSimpleValueNumber(value.value);
       if (value.value <= 19) {
         output.push(0xe0 | value.value);
         return;

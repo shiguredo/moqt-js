@@ -248,12 +248,85 @@ test("単純値と特殊値を往復できる", () => {
   assert.deepEqual(decodeCbor(new Uint8Array([0xf6])), CBOR_NULL);
   assert.deepEqual(decodeCbor(new Uint8Array([0xf7])), CBOR_UNDEFINED);
   assert.deepEqual(decodeCbor(new Uint8Array([0xf8, 0x20])), cborSimple(32));
+  assert.deepEqual(encodeCbor(CBOR_FALSE), new Uint8Array([0xf4]));
   assert.deepEqual(encodeCbor(CBOR_TRUE), new Uint8Array([0xf5]));
   assert.deepEqual(encodeCbor(CBOR_NULL), new Uint8Array([0xf6]));
   assert.deepEqual(encodeCbor(CBOR_UNDEFINED), new Uint8Array([0xf7]));
   assert.deepEqual(encodeCbor(cborSimple(32)), new Uint8Array([0xf8, 0x20]));
   assert.deepEqual(encodeCbor(cborSimple(5)), new Uint8Array([0xe5]));
-  assertCborError(() => encodeCbor(cborSimple(25)), "invalidSimpleValue", 25);
+});
+
+test("単純値の符号化は整数と範囲を検査する", () => {
+  // RFC 8949 Section 3.3 の単純値は 0 〜 255 の整数である。cborSimple を通さず
+  // CborValue を直接組み立てた場合も、符号化時に同じ invalidSimpleValue で拒否する
+  const invalidValues: Array<{ value: number; detail: number | undefined }> = [
+    { value: -1, detail: -1 },
+    { value: 256, detail: 256 },
+    { value: 1.5, detail: 1.5 },
+    { value: Number.NaN, detail: undefined },
+    { value: Number.POSITIVE_INFINITY, detail: undefined },
+    { value: Number.NEGATIVE_INFINITY, detail: undefined },
+  ];
+  for (const { value, detail } of invalidValues) {
+    const simple: CborValue = { type: "simple", value };
+    const error = assertCborError(() => encodeCbor(simple), "invalidSimpleValue");
+    // assertCborError は detail が undefined のとき比較を省略するため、全行で明示する
+    assert.strictEqual(error.detail, detail);
+  }
+
+  // 20 〜 23 は専用の型、24 〜 31 は予約値であり、simple としては符号化できない
+  for (let value = 20; value <= 31; value += 1) {
+    // 構築は成功し、符号化の時点で拒否する契約を固定する
+    const simple = cborSimple(value);
+    assert.deepEqual(simple, { type: "simple", value });
+    assertCborError(() => encodeCbor(simple), "invalidSimpleValue", value);
+  }
+
+  // コンテナーの中でも再帰的に同じ検査を行う
+  assertCborError(
+    () => encodeCbor(cborArray([{ type: "simple", value: 256 }])),
+    "invalidSimpleValue",
+    256,
+  );
+  // 正常な値と不正な値が混在するマップでも拒否する
+  assertCborError(
+    () =>
+      encodeCbor(
+        cborMap([
+          [cborInteger(1), cborInteger(2)],
+          [cborInteger(3), { type: "simple", value: -1 }],
+        ]),
+      ),
+    "invalidSimpleValue",
+    -1,
+  );
+  // マップのキーも符号化の対象であり、範囲外の単純値を fail-closed で拒否する
+  assertCborError(
+    () =>
+      encodeCbor(
+        cborMap([
+          [{ type: "simple", value: 256 }, cborInteger(1)],
+          [cborInteger(1), cborInteger(2)],
+        ]),
+      ),
+    "invalidSimpleValue",
+    256,
+  );
+});
+
+test("単純値の境界を符号化して復号できる", () => {
+  // 0 と 19 は追加バイトなしの埋め込み、32 と 255 は f8 に続く 1 バイトで表す
+  const cases: Array<{ value: number; hex: string }> = [
+    { value: 0, hex: "e0" },
+    { value: 19, hex: "f3" },
+    { value: 32, hex: "f820" },
+    { value: 255, hex: "f8ff" },
+  ];
+  for (const { value, hex } of cases) {
+    const encoded = encodeCbor(cborSimple(value));
+    assert.equal(encodeHex(encoded), hex);
+    assert.deepEqual(decodeCbor(encoded), cborSimple(value));
+  }
 });
 
 test("タグは保持される", () => {
