@@ -36,6 +36,7 @@ codec wrapper は直接実行と Worker 実行の共通の入口である。
 ```text
 Subscriber の Object
   → 任意の復号前遅延、LOC の解釈と復号順の判定
+  → 音声は AudioJitterBuffer (符号化パケットを保持し、再生時刻に合わせて復号)
   → AudioDecoderWrapper / VideoDecoderWrapper
   → AudioData / VideoFrame
   → MediaPlayout
@@ -69,19 +70,22 @@ DevTools の Subscriber で共有する。DevTools も同じアダプターと d
 MediaSubscriber と DevTools は `MediaPlayout` を共通の入口として使う。
 同じ再生判断をそれぞれに実装せず、受信と復号、表示用の状態だけを呼び出し側が持つ。
 
-| モジュール                                                        | 責務                                                 |
-| ----------------------------------------------------------------- | ---------------------------------------------------- |
-| `src/playout/mediaPlayout.ts`                                     | 公開する入口、入力情報、音声と映像の組み立て、統計   |
-| `src/playout/timeline.ts`                                         | 基準の時計、到着の学習、表示時刻、A/V 同期           |
-| `src/playout/audioPlayoutSession.ts`                              | 音声のコピー、伸縮、予約、出力時計、停止の待機       |
-| `src/playout/audioPlayout.ts`                                     | 予約時刻、圧縮と伸長の予算、時計の対応               |
-| `src/playout/audioOutputRenderer.ts`                              | AudioWorklet の準備、実音の範囲、停止と graph の解放 |
-| `src/playout/audioRenderQueue.ts`                                 | 連続した PCM の読み出しとレート変換                  |
-| `src/playout/audioRenderProcessor.ts` / `audioRenderConcealer.ts` | 出力時計で実音と未着を選び、補間と復帰を処理         |
-| `src/playout/audioExpansion.ts`                                   | 出力側の周期補間と非周期音の生成                     |
-| `src/playout/audioTimeStretch.ts`                                 | 波形の周期判定と時間圧縮、時間伸長                   |
-| `src/playout/audioReceiveCatchUp.ts`                              | 復号の詰まりを観測し、再構築の必要を通知             |
-| `src/playout/videoPlayoutSession.ts` / `buffer.ts`                | 映像の表示待ち、選択、表示の実績                     |
+| モジュール                                                        | 責務                                                         |
+| ----------------------------------------------------------------- | ------------------------------------------------------------ |
+| `src/playout/mediaPlayout.ts`                                     | 公開する入口、入力情報、音声と映像の組み立て、統計           |
+| `src/playout/timeline.ts`                                         | 基準の時計、到着の学習、表示時刻、A/V 同期                   |
+| `src/playout/audioJitterBuffer.ts`                                | 符号化音声パケットの保持と、再生時刻に合わせた復号の取り出し |
+| `src/playout/audioPlayoutSession.ts`                              | 音声のコピー、伸縮、予約、出力時計、停止の待機               |
+| `src/playout/audioPlayout.ts`                                     | 予約時刻、圧縮と伸長の予算、時計の対応                       |
+| `src/playout/audioOutputRenderer.ts`                              | AudioWorklet の準備、実音の範囲、停止と graph の解放         |
+| `src/playout/audioRenderQueue.ts`                                 | 連続した PCM の読み出しとレート変換                          |
+| `src/playout/audioRenderProcessor.ts` / `audioRenderConcealer.ts` | 出力時計で実音と未着を選び、補間と復帰を処理                 |
+| `src/playout/audioExpansion.ts`                                   | 出力側の周期補間と非周期音の生成                             |
+| `src/playout/audioConcealment.ts`                                 | ピッチ周期の解析と欠落補間の続き音の生成                     |
+| `src/playout/audioTimeStretch.ts`                                 | 波形の周期を使った時間圧縮と時間伸長                         |
+| `src/playout/audioRenderStatistics.ts`                            | 描画カウンタと境界しきい値の共有定義                         |
+| `src/playout/audioReceiveCatchUp.ts`                              | 復号の詰まりを観測し、再構築の必要を通知                     |
+| `src/playout/videoPlayoutSession.ts` / `buffer.ts`                | 映像の表示待ち、選択、表示の実績                             |
 
 ### 音声の再生の組み立て (AudioPlayoutSession)
 
@@ -91,6 +95,12 @@ MediaSubscriber と DevTools は `MediaPlayout` を共通の入口として使�
 AudioRenderQueue が連続フレームをまたいでレート変換し、AudioRenderConcealer が未着と復帰を接続する。
 フレームごとに AudioBufferSourceNode を開始、停止する方式は使わない。
 補間のために到着側で続き音を毎フレーム生成する旧経路は持たない。
+
+音声 Object は復号前に `AudioJitterBuffer` へ入る。jitter buffer は TIMESTAMP 順にパケットを
+保持し、時間軸がパケットの到着から求めた目標の再生時刻に合わせて復号へ渡す。
+復号の出力は `MediaPlayout` へ渡し、時間軸はパケットの到着を基準に音声の表示時刻を決める。
+ライブラリと DevTools は同じ jitter buffer を使い、符号化パケットの保持と復号の取り出しを
+それぞれに実装しない。
 
 先行予約で出力チャンネル数を増やしても、補間の履歴と停止フェードを引き継ぐ。
 Worklet にはチャンネル配置を伝える無音の ConstantSourceNode も接続する。

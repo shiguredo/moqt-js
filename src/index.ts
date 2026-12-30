@@ -412,6 +412,15 @@ export type {
   MediaPlayoutVideoStats,
 } from "./playout/mediaPlayout";
 
+// 受信した音声パケットを再生時刻まで保持し、必要なときに復号へ渡す jitter buffer。
+// 高レベル購読と DevTools は同じ実装を使う
+export {
+  AudioJitterBuffer,
+  type AudioJitterBufferOptions,
+  type AudioJitterBufferStats,
+  type AudioJitterPacket,
+} from "./playout/audioJitterBuffer";
+
 // 映像の表示待ちのキューの上限の既定値 (MediaPlayoutOptions.maxQueuedFrames)
 export { JITTER_BUFFER_MAX_QUEUED_FRAMES } from "./playout/buffer";
 

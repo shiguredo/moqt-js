@@ -70,6 +70,13 @@
  * ブラウザ API に依存しない (時刻と値は呼び出し側が渡す)。
  */
 
+import {
+  AUDIO_PUBLISH_CATCH_UP_COOLDOWN_MS,
+  AUDIO_PUBLISH_CATCH_UP_CONFIRM_MS,
+  AUDIO_PUBLISH_CATCH_UP_GROWTH_MS,
+  AUDIO_PUBLISH_CATCH_UP_MIN_MS,
+} from "../audioPublishCatchUp";
+
 /**
  * 健全時の遅れ (床) を求める、直近の窓 (ミリ秒)
  *
@@ -95,21 +102,21 @@ export const AUDIO_RECEIVE_CATCH_UP_FLOOR_WINDOW_MS = 5_000;
 /**
  * 床が小さく観測されたときに許す、遅れの上限 (ミリ秒)
  *
- * 配信側の `AUDIO_PUBLISH_CATCH_UP_MIN_MS` と同じ値である。音声の 1 パケットは 20 ms で
+ * 配信側の `AUDIO_PUBLISH_CATCH_UP_MIN_MS` と同じ値を使う。音声の 1 パケットは 20 ms で
  * あり、これは 3 パケット分にあたる。復号の出力は投入から 1 パケット以上遅れて返るため、
  * 健全な状態でも 10〜20 ms の遅れがある。床を実際より小さく観測しても、上限がこれより
  * 下がらないようにする
  */
-export const AUDIO_RECEIVE_CATCH_UP_MIN_MS = 60;
+export const AUDIO_RECEIVE_CATCH_UP_MIN_MS = AUDIO_PUBLISH_CATCH_UP_MIN_MS;
 
 /**
  * 健全時の遅れからさらに許す遅れ (ミリ秒)
  *
- * 配信側の `AUDIO_PUBLISH_CATCH_UP_GROWTH_MS` と同じ値である (2 パケット分)。遅れは経路と
+ * 配信側の `AUDIO_PUBLISH_CATCH_UP_GROWTH_MS` と同じ値を使う (2 パケット分)。遅れは経路と
  * 復号の揺らぎで数十 ms 動く (実測: 手元の負荷なしで 18〜28 ms、CPU を 4 倍に遅くした負荷で
  * 20〜45 ms) ため、1 音の揺らぎで始めない幅としてこれを許す
  */
-export const AUDIO_RECEIVE_CATCH_UP_GROWTH_MS = 40;
+export const AUDIO_RECEIVE_CATCH_UP_GROWTH_MS = AUDIO_PUBLISH_CATCH_UP_GROWTH_MS;
 
 /**
  * 健全時の遅れを超えた分がこれを超えたら、持続を待たずに始める (ミリ秒)
@@ -132,7 +139,7 @@ export const AUDIO_RECEIVE_CATCH_UP_JUMP_MS = 100;
 /**
  * 追いつきを始める前に、上限を超えた状態が続くことを要求する時間 (ミリ秒)
  *
- * 配信側の `AUDIO_PUBLISH_CATCH_UP_CONFIRM_MS` と同じ値である。1 音の観測だけで始めると、
+ * 配信側の `AUDIO_PUBLISH_CATCH_UP_CONFIRM_MS` と同じ値を使う。1 音の観測だけで始めると、
  * 経路と復号が一瞬つまずいただけでも始まる。実測 (手元の 1 台、CPU を 6 倍に遅くした負荷の
  * 前の 8 秒、250 ms ごとの観測) では、復号の出力の遅れは 20〜45 ms で動き、上限
  * (床 21.4 ms + 40 ms = 61.4 ms) を超えたのは 250 ms ごとの観測で 1 回だけで、次には戻って
@@ -142,12 +149,12 @@ export const AUDIO_RECEIVE_CATCH_UP_JUMP_MS = 100;
  * `AUDIO_RECEIVE_CATCH_UP_JUMP_MS` を超える遅れ (音声を映像へ合わせられない状態) は、
  * この持続を待たずに始める。待つと、その間に映像だけが先へ進んでずれが開くためである
  */
-export const AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS = 100;
+export const AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS = AUDIO_PUBLISH_CATCH_UP_CONFIRM_MS;
 
 /**
  * 追いつきを始めた後、次を始めない時間 (ミリ秒)
  *
- * 配信側の `AUDIO_PUBLISH_CATCH_UP_COOLDOWN_MS` と同じ値である。遅れが上限へ戻るまで
+ * 配信側の `AUDIO_PUBLISH_CATCH_UP_COOLDOWN_MS` と同じ値を使う。遅れが上限へ戻るまで
  * (作り直しが効くまで) は、この間隔で作り直しを繰り返す。
  *
  * 1 回の作り直しで戻らない状態がある。実測 (CPU を 6 倍に遅くしてメインスレッドを 60 ms
@@ -159,7 +166,7 @@ export const AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS = 100;
  * 1 秒にするのは、配信側と同じ間隔であり、遅れが伸び続けている間だけ始まる (上限へ戻れば
  * 止まる) ためである。上限をまたぐたびに始め直す状態にはならない (床と上限は窓と共に動く)
  */
-export const AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS = 1_000;
+export const AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS = AUDIO_PUBLISH_CATCH_UP_COOLDOWN_MS;
 
 /**
  * 追いつきで音が飛んだとみなす、1 音の長さを超える最小の跳び (ミリ秒)
@@ -318,12 +325,6 @@ export class AudioReceiveCatchUp {
   private startedAtMs: number | null = null;
   /** 直前に観測した音の終端 (マイクロ秒)。次の開始との差から飛んだ長さを測る */
   private lastEndTimestampMicros: number | null = null;
-  /** 直前に観測した時刻 (ミリ秒)。観測が窓の長さより途切れたかを見る */
-  private lastObservedAtMs: number | null = null;
-  /** 観測が途切れる前に観測した床 (ミリ秒)。途切れた後、窓の長さの分だけ保つ */
-  private heldFloorMs: number | null = null;
-  /** 途切れる前の床を保つ期限 (ミリ秒)。保たないときは null */
-  private heldFloorUntilMs: number | null = null;
   private catchUpStarts = 0;
   private skippedFrames = 0;
   private skippedMs = 0;
@@ -343,17 +344,14 @@ export class AudioReceiveCatchUp {
     // 意図した遅延は復号器に溜まった遅れではない。購読側が復号を遅らせている場合も、
     // 復号器が詰まっていない限り追いつきを始めないよう、出力の遅れから差し引く
     const intentionalDelayMs = Math.max(0, observation.intentionalDelayMs ?? 0);
-    // 復号が足している遅れ。入力の遅れが測れないときは出力の遅れそのものを使う。負になる
-    // のは 2 つの遅れを別の時点で測ったときの丸めであり、健全な状態として 0 に寄せる
+    // 復号が足している遅れ。入力の遅れが測れないときは 0 として扱う。負になるのは 2 つの
+    // 遅れを別の時点で測ったときの丸めであり、健全な状態として 0 に寄せる
     const inputLagMs = observation.inputLagMs ?? null;
-    const decodeLagMs =
-      inputLagMs === null
-        ? Math.max(0, lagMs - intentionalDelayMs)
-        : Math.max(0, lagMs - inputLagMs - intentionalDelayMs);
+    const decodeLagMs = Math.max(0, lagMs - (inputLagMs ?? 0) - intentionalDelayMs);
     this.lastLagMs = lagMs;
     this.lastInputLagMs = inputLagMs;
     this.lastDecodeLagMs = decodeLagMs;
-    this.maxLagMs = this.maxLagMs === null ? lagMs : Math.max(this.maxLagMs, lagMs);
+    this.maxLagMs = Math.max(this.maxLagMs ?? lagMs, lagMs);
     this.updateFloor(observation.nowMs, decodeLagMs);
     const limitMs = this.limitMs();
 
@@ -367,7 +365,15 @@ export class AudioReceiveCatchUp {
       return { rebuildDecoder: false };
     }
     this.overLimitSinceMs ??= observation.nowMs;
-    if (!this.shouldStart(observation.nowMs, decodeLagMs)) {
+    // 追いつきを始めてよいか。音声を映像へ合わせられない遅れ (床から
+    // AUDIO_RECEIVE_CATCH_UP_JUMP_MS を超えた分) はその場で始め、上限を超えた状態が
+    // AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS 続いた場合も始める。どちらも直近に始めていれば
+    // AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS たっていることを要求する
+    const coolingDown =
+      this.startedAtMs !== null && observation.nowMs - this.startedAtMs < this.cooldownMs;
+    const jump = decodeLagMs > (this.floorMs ?? 0) + this.jumpMs;
+    const confirmed = observation.nowMs - this.overLimitSinceMs >= this.confirmMs;
+    if (coolingDown || (!jump && !confirmed)) {
       return { rebuildDecoder: false };
     }
     // 遅れが上限へ戻るまで始め直す。実測 (CPU を 6 倍に遅くしてメインスレッドを
@@ -408,9 +414,6 @@ export class AudioReceiveCatchUp {
     this.catchingUp = false;
     this.startedAtMs = null;
     this.lastEndTimestampMicros = null;
-    this.lastObservedAtMs = null;
-    this.heldFloorMs = null;
-    this.heldFloorUntilMs = null;
     this.catchUpStarts = 0;
     this.skippedFrames = 0;
     this.skippedMs = 0;
@@ -420,28 +423,6 @@ export class AudioReceiveCatchUp {
   /** いまの遅れの上限 (ミリ秒)。床からの増加と絶対値の下限の大きい方 */
   private limitMs(): number {
     return Math.max(this.minMs, (this.floorMs ?? 0) + this.growthMs);
-  }
-
-  /**
-   * 追いつきを始めてよいか
-   *
-   * 2 つの経路を持つ。健全時の遅れ (床) から `AUDIO_RECEIVE_CATCH_UP_JUMP_MS` を超えて
-   * 遅れている場合は、音声を映像へ合わせられない状態であり、その場で始める。上限を超えた
-   * 状態が `AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS` 続いた場合も始める。どちらも、直近に始めて
-   * いれば `AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS` たっていることを要求する (詳しくは各定数の
-   * コメント)。見る値は「復号が足している遅れ」である (`observe` を参照)
-   */
-  private shouldStart(nowMs: number, decodeLagMs: number): boolean {
-    if (this.startedAtMs !== null && nowMs - this.startedAtMs < this.cooldownMs) {
-      return false;
-    }
-    if (decodeLagMs > (this.floorMs ?? 0) + this.jumpMs) {
-      return true;
-    }
-    if (this.overLimitSinceMs === null) {
-      return false;
-    }
-    return nowMs - this.overLimitSinceMs >= this.confirmMs;
   }
 
   /**
@@ -456,29 +437,25 @@ export class AudioReceiveCatchUp {
    * @param decodeLagMs - 復号が足している遅れ (ミリ秒)。出力の遅れ - 入力の遅れ - 意図した遅延
    */
   private updateFloor(nowMs: number, decodeLagMs: number): void {
-    const previousAtMs = this.lastObservedAtMs;
-    this.lastObservedAtMs = nowMs;
-    if (previousAtMs !== null && nowMs - previousAtMs > this.floorWindowMs) {
-      this.heldFloorMs = this.floorMs;
-      this.heldFloorUntilMs = nowMs + this.floorWindowMs;
+    // 直前に観測した時刻は、窓へ積んだ最後の標本の時刻である
+    const previousAtMs = this.floorSamples.at(-1)?.atMs ?? null;
+    // 観測が窓の長さより途切れたときは、途切れる前の床を窓の長さの分だけ保つ。途切れている
+    // 間に溜まった分をそのまま床にすると、遅れが健全な値とみなされ、追いつきが始まらない
+    // (実測: 10 秒の観測のうち 5 秒を超えて途切れた後、遅れが 150 ms のまま固定され、
+    // 始まらなかった)。仮の標本として窓へ入れ、他の標本と同じ規則で古くなったら捨てる
+    if (
+      previousAtMs !== null &&
+      this.floorMs !== null &&
+      nowMs - previousAtMs > this.floorWindowMs
+    ) {
+      this.floorSamples.push({ atMs: nowMs, lagMs: this.floorMs });
     }
     this.floorSamples.push({ atMs: nowMs, lagMs: decodeLagMs });
     const oldestMs = nowMs - this.floorWindowMs;
     while (this.floorSamples.length > 0 && (this.floorSamples[0]?.atMs ?? 0) <= oldestMs) {
       this.floorSamples.shift();
     }
-    let floorMs = decodeLagMs;
-    for (const sample of this.floorSamples) {
-      floorMs = Math.min(floorMs, sample.lagMs);
-    }
-    if (
-      this.heldFloorMs !== null &&
-      this.heldFloorUntilMs !== null &&
-      nowMs < this.heldFloorUntilMs
-    ) {
-      floorMs = Math.min(floorMs, this.heldFloorMs);
-    }
-    this.floorMs = floorMs;
+    this.floorMs = Math.min(...this.floorSamples.map((sample) => sample.lagMs));
   }
 
   /**
@@ -496,11 +473,11 @@ export class AudioReceiveCatchUp {
     if (previousEndMicros === null) {
       return;
     }
-    const gapMicros = observation.timestampMicros - previousEndMicros;
-    if (gapMicros <= AUDIO_RECEIVE_CATCH_UP_SKIP_MIN_MS * 1_000) {
+    if (!this.catchingUp) {
       return;
     }
-    if (!this.catchingUp) {
+    const gapMicros = observation.timestampMicros - previousEndMicros;
+    if (gapMicros <= AUDIO_RECEIVE_CATCH_UP_SKIP_MIN_MS * 1_000) {
       return;
     }
     const skippedMs = gapMicros / 1_000;

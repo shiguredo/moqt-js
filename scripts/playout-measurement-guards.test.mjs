@@ -45,6 +45,7 @@ test("欠落、順序ずれ、短い復号出力、非有限のサンプルを�
 test("収録時間と実再生、実表示、対応する A/V の組をすべて要求する", () => {
   const complete = {
     seconds: 10,
+    sampleRate: 48000,
     capturedSamples: 480000,
     audioCount: 450,
     videoCount: 270,
@@ -66,6 +67,7 @@ test("最短の 2 秒でも初期 1 秒を除いた実再生と実表示を採�
   // 50 fps の音声と 30 fps の映像は、初期区間を除くと同時刻の組が 10 組になる。
   const shortest = {
     seconds: 2,
+    sampleRate: 48000,
     capturedSamples: 96000,
     audioCount: 50,
     videoCount: 30,
@@ -76,6 +78,37 @@ test("最短の 2 秒でも初期 1 秒を除いた実再生と実表示を採�
   // 初期区間の除外によって、空の観測まで採用してはならない。
   assert.isFalse(hasAvCoverage({ ...shortest, pairCount: 0 }, 5));
   assert.isFalse(hasAvCoverage({ ...shortest, seconds: 1 }, 5));
+});
+
+test("44.1 kHz と 48 kHz の実再生を同じ条件で判定する", () => {
+  // 収録サンプル数だけをサンプルレートに合わせ、他の条件は同じに保つ。
+  for (const sampleRate of [44100, 48000]) {
+    const measurement = {
+      seconds: 10,
+      sampleRate,
+      capturedSamples: sampleRate * 9,
+      audioCount: 450,
+      videoCount: 270,
+      pairCount: 270,
+    };
+    assert.isTrue(hasAvCoverage(measurement), `${sampleRate} Hz の収録を採用すること`);
+    // 1 サンプルでも足りない収録は、サンプルレートによらず拒否する。
+    assert.isFalse(
+      hasAvCoverage({ ...measurement, capturedSamples: sampleRate * 9 - 1 }),
+      `${sampleRate} Hz の欠落を拒否すること`,
+    );
+  }
+  const base = {
+    seconds: 10,
+    sampleRate: 48000,
+    capturedSamples: 432000,
+    audioCount: 450,
+    videoCount: 270,
+    pairCount: 270,
+  };
+  // レートが無い・不正な収録を、サンプル数の都合で採用しない。
+  assert.isFalse(hasAvCoverage({ ...base, sampleRate: Number.NaN }));
+  assert.isFalse(hasAvCoverage({ ...base, sampleRate: 0 }));
 });
 
 test("対象が 0 件なら測定環境も結果も保存する前に失敗する", () => {

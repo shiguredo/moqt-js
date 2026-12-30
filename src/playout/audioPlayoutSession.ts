@@ -31,6 +31,7 @@ import {
   arrivalPlayoutDelaySeconds,
   type AudioPlayoutDecision,
 } from "./audioPlayout";
+import { AUDIO_JITTER_BUFFER_DECODE_LEAD_MS } from "./audioJitterBuffer";
 import { smoothSpliceHead } from "../audioSpliceFade";
 import { isTimeStretchAvailable, stretchForPlayout, type AudioSamples } from "./audioTimeStretch";
 import type {
@@ -57,10 +58,6 @@ import type { Location } from "../message/types";
 
 /** フレーム長の半分以上の媒体欠落は、予約が連続していても実音の継ぎ目を接続する。 */
 const MEDIA_GAP_SPLICE_FRAME_RATIO = 0.5;
-// 予約の先行量 (3 ms) だけを引いた後続の再生位置を締切にする。欠けた Object の後着を
-// 1 ms でも長く待つため、復号のための追加の余裕は引かない。復号が数 ms 遅れた分は
-// 再生側の押し直しで吸収する。間に合うことは保証しない。
-const AUDIO_RECOVERY_DECODE_MARGIN_MS = 0;
 
 /**
  * Web Audio のうち、音声の再生で使う部分
@@ -263,6 +260,8 @@ export interface AudioPlayoutRequest {
    * この値を引いた「復号が足している遅れ」で復号器の作り直しを決める
    */
   readonly intentionalDelayMs?: number;
+  /** パケットレベル jitter buffer から復号へ渡した音か。到着の観測をパケット側で行う */
+  readonly packetBuffered?: boolean;
   /** 音声と映像で共有する表示時刻の時間軸 */
   readonly timeline: PlayoutTimeline;
   /**
@@ -387,12 +386,19 @@ export class AudioPlayoutSession {
   private lastDrainPositionMs = 0;
   private nextRepairId = 1;
   private draining = false;
+  // パケットレベル jitter buffer が時間軸へ到着を記録しているか
+  private packetTimeline = false;
   // 共有の推定値と、実際に使った予約の深さを計器で混同しない。
   private readonly minDelayMs: number;
   private targetDelayValueMs: number;
 
   get targetDelayMs(): number {
     return this.targetDelayValueMs;
+  }
+
+  /** パケットレベル jitter buffer が時間軸へ到着を記録する。順序回復の締切計算にも使う */
+  enablePacketTimeline(): void {
+    this.packetTimeline = true;
   }
 
   constructor(options: AudioPlayoutSessionOptions) {
@@ -548,9 +554,16 @@ export class AudioPlayoutSession {
       // 後から届いた復旧の分を推定から除く案は、TIMESTAMP の古さでも位置の順序でも
       // 改善しなかった (docs/archive/playout/AUDIO_PLAYOUT_LATENCY.md)
       if (wallClockTimestamp !== null) {
+        // パケットレベル jitter buffer が意図的に待たせた分は復号器の遅れではない。
+        // 出力の遅れから jitter buffer の予算を引いた残りを復号器の遅れとして観測する
+        const rawLagMs = performance.timeOrigin + arrivalMs - wallClockTimestamp / 1_000;
+        const bufferedDelayMs =
+          request.packetBuffered === true
+            ? (request.timeline.playoutDelayMs ?? this.minDelayMs)
+            : 0;
         catchUpStarted = this.catchUp.observe({
           nowMs: arrivalMs,
-          lagMs: performance.timeOrigin + arrivalMs - wallClockTimestamp / 1_000,
+          lagMs: Math.max(0, rawLagMs - bufferedDelayMs),
           // 復号が足している遅れ (出力の遅れ - 入力の遅れ - 意図した遅延) で作り直しを
           // 決める。入力の遅れは呼び出し側が Object の到着時点で測り、復号の出力で引いて
           // ここへ渡す。
@@ -564,7 +577,12 @@ export class AudioPlayoutSession {
         }).rebuildDecoder;
       }
 
-      this.updateOutputClock(context, request.timeline, arrivalMs, wallClockTimestamp);
+      this.updateOutputClock(
+        context,
+        request.timeline,
+        arrivalMs,
+        request.packetBuffered === true ? null : wallClockTimestamp,
+      );
       const targetMs =
         wallClockTimestamp === null
           ? null
@@ -721,10 +739,22 @@ export class AudioPlayoutSession {
       ...successor,
       epoch: timeline.audioPresentationEpoch,
     });
-    if (start === null) return null;
+    if (start === null) {
+      if (!this.packetTimeline || successor.kind !== "wallClock") return null;
+      const targetMs = timeline.presentationPerformanceMs("audio", successor.timestampMicroseconds);
+      if (targetMs === null) return null;
+      // jitter buffer が後続を復号へ渡す時刻より前に、欠けた音を戻せる期限を返す
+      const deadlineMs =
+        targetMs -
+        AUDIO_JITTER_BUFFER_DECODE_LEAD_MS -
+        AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS * 1_000;
+      return deadlineMs > nowMs ? deadlineMs : null;
+    }
+    // 予約の先行量 (3 ms) だけを引いた後続の再生位置を締切にする。欠けた Object の後着を
+    // 1 ms でも長く待つため、復号のための追加の余裕は引かない。復号が数 ms 遅れた分は
+    // 再生側の押し直しで吸収する。間に合うことは保証しない。
     const slackMs =
-      (start - output.context.currentTime - AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS) * 1_000 -
-      AUDIO_RECOVERY_DECODE_MARGIN_MS;
+      (start - output.context.currentTime - AUDIO_PLAYOUT_PUSH_START_LEAD_SECONDS) * 1_000;
     return slackMs > 0 ? nowMs + slackMs : null;
   }
 

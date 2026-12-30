@@ -5,13 +5,17 @@
 過去の計測を再現する場合は、記録当時のリビジョンの計測コードを使う。
 診断の入口は [音声再生の診断](AUDIO_GLITCH_CAUSES.md) を参照すること。
 フレーム境界の波形比較と修正内容は [2026-11-06 の音声 playout 見直し](PLAYOUT_AUDIO_REVIEW.md) にある。
+波形のレート変換、継ぎ目、低い声の欠落補間の回帰は E2E の
+[media-playout-resampling.spec.ts](../tests/e2e/media-playout-resampling.spec.ts) と
+[media-playout-low-pitch.spec.ts](../tests/e2e/media-playout-low-pitch.spec.ts) を回帰ゲートとして確認する。
+この文書の計測スクリプトは、再現可能な計測と記録の保存に使う。
 
 ## 計測する境界
 
 | 計測                   | 入力と条件                                  | 分かること                                      |
 | ---------------------- | ------------------------------------------- | ----------------------------------------------- |
 | DSP の単体計測         | PCM、レート、加工の上限                     | 周期判定、継ぎ目、加工した長さ                  |
-| Worklet の波形計測     | 復号 PCM、出力レート、媒体時刻と再生目標    | レート変換、欠落前後の補間、継ぎ目              |
+| Worklet の波形比較     | 復号 PCM、出力レート、媒体時刻と再生目標    | レート変換、欠落前後の補間、継ぎ目 (E2E)        |
 | Chrome WebRTC との比較 | 受信 transform で複製した同じ Opus パケット | 実 NetEq 経路と SDK の遅延、出力の差            |
 | 実リレーの比較         | 実際の配信と購読、受信列、復号と再生の記録  | QUIC を含む経路の振る舞い                       |
 | 実機の音響測定         | 同じ入力と実際の出力機器                    | Bluetooth、スピーカー、外部出力までの遅延と症状 |
@@ -41,7 +45,7 @@ PLAYOUT_BROWSER_CHANNEL=chrome PLAYOUT_AV_SECONDS=6 \
 
 | モード                                | 用途                                            |
 | ------------------------------------- | ----------------------------------------------- |
-| `dsp` / `waveform`                    | 加工の単体計測、レート変換と継ぎ目              |
+| `dsp`                                 | 加工の単体計測                                  |
 | `render` / `speech` / `live` / `long` | 合成入力と発話の再生、長時間の出力              |
 | `datagram` / `datagramLive`           | 制御した媒体欠落と再生                          |
 | `relay` / `avRelay`                   | 実リレーを使う音声と A/V の計測                 |
@@ -50,7 +54,7 @@ PLAYOUT_BROWSER_CHANNEL=chrome PLAYOUT_AV_SECONDS=6 \
 | `webrtc`                              | 同じ Opus パケットによる Chrome WebRTC との比較 |
 
 `all` は DSP、合成音声、発話、Datagram のあらかじめ決めた条件を実行する。
-`relay`、`avRelay`、`replay`、`av`、`waveform`、`webrtc` は個別に指定する。
+`relay`、`avRelay`、`replay`、`av`、`webrtc` は個別に指定する。
 `--help` でモードの一覧を確認できる。
 
 ## 計測条件を選ぶ
@@ -70,6 +74,9 @@ PLAYOUT_BROWSER_CHANNEL=chrome PLAYOUT_AV_SECONDS=6 \
 
 生データ、環境、ソースと音源のハッシュ、WAV / Float32 は
 investigation-logs/playout-quality-2026-10-28/runs/ の実行ごとのディレクトリへ保存する。
+この保存先は既定であり、`PLAYOUT_LOG_DIR` を指定するとそのディレクトリへ上書きできる。
+相対パスは作業ディレクトリ基準で解決する。日本語音源は保存先にかかわらず
+investigation-logs/playout-quality-2026-10-28/speech-input から読む。
 日付を含むパスは既存の保存先の名前であり、実行日は各環境記録を読む。
 収録中はソースを変更せず、解析、ビルド、別の媒体試験を並行しない。
 
@@ -97,6 +104,7 @@ vp exec node scripts/summarize-webrtc-playout.mjs "$run_directory"
 ```
 
 RUN_DIRECTORY は実行時に生成されたディレクトリ名へ置き換える。
+保存先を上書きした場合は `$PLAYOUT_LOG_DIR` 配下の実行ディレクトリを渡す。
 
 時間伸縮する出力には、全体で 1 個の相関や遅延を当てない。
 局所的に照合し、原音の活動量、相関、競合ピークとの差で採否を決める。
@@ -110,6 +118,20 @@ RUN_DIRECTORY は実行時に生成されたディレクトリ名へ置き換え
 A/V は映像の直前 40 ms 以内の音声と組にし、それぞれの媒体時刻から求めた遅延の差を読む。
 音声と映像の実際の組数を結果に残し、同じ TIMESTAMP の組数へ固定しない。
 集計の百分位の定義と標本数はスクリプトごとに確認する。異なる定義の過去の表を上書きしない。
+
+## DevTools の実経路を測る
+
+実リレーと DevTools の購読経路を通して、遅延と A/V 同期を計測する。
+日本語音源を使う場合は `PLAYOUT_SPEECH_SOURCE` に `julius`、`kyoko`、`eddy`、`grandpa` のいずれかを指定する。
+
+```bash
+PLAYOUT_RELAY_URI=<moqt-uri> vp exec node scripts/investigate-devtools-latency.mjs
+```
+
+`PLAYOUT_AV_SECONDS` は 10 から 120 の整数 (既定 20)、`PLAYOUT_BROWSER_CHANNEL` は
+`chromium` または `chrome`、`PLAYOUT_STARTUP_STALL_MS` は 0 から 500 の整数 (既定 0) を指定できる。
+結果は investigation-logs/devtools-audio-latency/ に保存する。
+この保存先も `PLAYOUT_LOG_DIR` で上書きできる。
 
 ## 結果を記録する
 

@@ -258,6 +258,7 @@ export async function measure(caseName, { seconds, arrivalTrace }) {
         discontinuities === 0 &&
         hasAvCoverage({
           seconds,
+          sampleRate: RATE,
           capturedSamples: samples.length,
           audioCount: activeAudio.length,
           videoCount: activeVideo.length,

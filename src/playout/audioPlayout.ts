@@ -3,7 +3,7 @@ import { AUDIO_PLAYOUT_DELAY_FLOOR_MS, audioArrivalPlayoutDelayMs } from "./time
 /** 波形を継続的に加工しないための、時間伸縮の不感帯。 */
 export const AUDIO_PLAYOUT_STRETCH_MIN_SECONDS = 0.02;
 export const AUDIO_PLAYOUT_DELAY_SECONDS = AUDIO_PLAYOUT_DELAY_FLOOR_MS / 1000;
-export const AUDIO_PLAYOUT_MAX_DELAY_SECONDS = 0.3;
+const AUDIO_PLAYOUT_MAX_DELAY_SECONDS = 0.3;
 export const AUDIO_PLAYOUT_BACKLOG_SECONDS =
   AUDIO_PLAYOUT_MAX_DELAY_SECONDS - AUDIO_PLAYOUT_DELAY_SECONDS;
 /** 描画量子とメッセージ配送のための先行量。実投入直前にも時計を読み直す。 */

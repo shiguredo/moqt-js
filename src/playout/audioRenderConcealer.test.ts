@@ -481,3 +481,38 @@ test("停止のフェード中に出力が広がっても、描画した値か�
     "停止を延長しないこと",
   );
 });
+
+test("予約キューの出力を補間器の入出力にそのまま使っても、入力 PCM を変えず同じ波形を出す", () => {
+  const sampleRate = 48_000;
+  const input = tone(1440);
+  const saved = input.slice();
+  const block = { start: 0, sampleRate, channels: [input] };
+  const createRenderer = () =>
+    new AudioRenderConcealer(sampleRate, { ranges: [{ start: 0, end: 1440 }] });
+  // 従来どおり、キュー用と補間器用に別のバッファを使う経路
+  const separateQueue = new AudioRenderQueue(sampleRate);
+  const separateRenderer = createRenderer();
+  separateQueue.enqueue(block);
+  const queuePcm = new Float32Array(1440);
+  separateQueue.process([queuePcm], 0);
+  const separateReal = new Float32Array(1440);
+  separateRenderer.process([queuePcm], [separateReal], 0);
+  const separateGap = new Float32Array(128);
+  separateQueue.process([separateGap], 1440);
+  const separateGapOut = new Float32Array(128);
+  separateRenderer.process([separateGap], [separateGapOut], 1440);
+  // キューが描いた出力バッファを、そのまま補間器の入力と出力に使う経路
+  const sharedQueue = new AudioRenderQueue(sampleRate);
+  const sharedRenderer = createRenderer();
+  sharedQueue.enqueue(block);
+  const sharedReal = new Float32Array(1440);
+  sharedQueue.process([sharedReal], 0);
+  assert.deepEqual(sharedReal, queuePcm, "キューは予約した PCM をそのまま出力へ写すこと");
+  sharedRenderer.process([sharedReal], [sharedReal], 0);
+  const sharedGap = new Float32Array(128);
+  sharedQueue.process([sharedGap], 1440);
+  sharedRenderer.process([sharedGap], [sharedGap], 1440);
+  assert.deepEqual(sharedReal, separateReal, "実音の描画が別バッファの経路と一致すること");
+  assert.deepEqual(sharedGap, separateGapOut, "欠落の描画が別バッファの経路と一致すること");
+  assert.deepEqual(input, saved, "予約した入力 PCM を変更しないこと");
+});

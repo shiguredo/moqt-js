@@ -543,6 +543,39 @@ export class MediaPlayout {
     this.audioInputs.remember(timestampMicros, input);
   }
 
+  /**
+   * パケットレベルの jitter buffer が受け取った音声パケットの到着を記録する
+   *
+   * 復号の出力の到着ではなく、符号化パケットの到着から基準の遅れと揺らぎを学習する。
+   * `trackAudioDecodeInput` に `packetBuffered: true` を記録した音だけ、復号の出力側で
+   * 到着を重ねて記録しない。
+   *
+   * @param timestampMicros - パケットの TIMESTAMP (Unix epoch マイクロ秒)
+   * @param arrivalWallClockMs - パケットを jitter buffer へ入れた時刻 (Unix epoch ミリ秒)
+   */
+  observeAudioPacket(timestampMicros: number, arrivalWallClockMs: number): void {
+    if (this.audio === null) {
+      return;
+    }
+    this.audio.session.enablePacketTimeline();
+    this.timeline.observe("audio", arrivalWallClockMs, timestampMicros);
+  }
+
+  /**
+   * 音声パケットの目標再生時刻を performance.now() と同じ軸で返す
+   *
+   * パケットレベルの jitter buffer が復号を始める時刻を決めるために使う。時間軸がまだ
+   * 基準を決めていない、または音声を構成していないときは null。
+   *
+   * @param timestampMicros - パケットの TIMESTAMP (Unix epoch マイクロ秒)
+   */
+  audioPresentationPerformanceMs(timestampMicros: number): number | null {
+    if (this.audio === null) {
+      return null;
+    }
+    return this.timeline.presentationPerformanceMs("audio", timestampMicros);
+  }
+
   /** @internal 直前の PCM 予約を起点とする復号投入の締切。未観測なら復号を待たせない。 */
   missingAudioDecodeDeadline(
     preceding: Location,
@@ -700,6 +733,7 @@ export class MediaPlayout {
       useTimeline: this.useTimeline,
       enforceTarget: this.useTimeline && counterpartPresent,
       output: this.audioOutput,
+      packetBuffered: matched?.packetBuffered === true,
     });
     return { ...result, timestampKind };
   }
@@ -875,8 +909,7 @@ export class MediaPlayout {
     this.timeline.reset();
     this.clearAudioDecodeInputs();
     this.audio?.session.resetMediaOrder();
-    this.videoInputs.clear();
-    this.video?.session.clear();
+    this.clearVideoQueue();
   }
 
   /**

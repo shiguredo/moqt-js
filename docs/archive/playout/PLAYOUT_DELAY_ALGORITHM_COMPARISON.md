@@ -221,13 +221,15 @@ DevTools の計測では、購読開始前から復号出力の到着、音声�
 
 ## 再投入する方法
 
-起動時の到着列の最初の 2 秒を、[相対時刻の fixture](../../../scripts/fixtures/playout-startup-arrivals.json) として保存した。
+起動時の到着列の最初の 2 秒を、相対時刻の fixture として保存した。
+この fixture は現行コードから参照されないため削除している。
 各行はトラック、媒体時刻、復号出力の到着時刻で、単位は ms である。接続先、絶対日時、音声データは含めない。
 この再投入では回線を使わず、日本語の実 Opus 往復と実 Web Audio に同じ到着条件を与える。
 回線を使った検証とは区別する。
 
 日本語音源を準備した後、基準の複製と候補を次のように比較できる。
 基準は `a011728e8c01563b35ecf5c345535d0a6c209e1e` とし、結果へハッシュを記録する。
+以下のコマンドは当時の記録であり、fixture と `scripts/prepare-playout-delay-variants.mjs` は現存しない。
 
 ```sh
 vp exec node scripts/prepare-playout-delay-variants.mjs investigation-logs/delay-variants

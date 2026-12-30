@@ -1,7 +1,7 @@
 /** 未着時の補間を先に用意し、有声音だけでなく非周期音でも有限の続き音を作る。 */
 import { test, assert } from "vite-plus/test";
 import { expandAudio, generateUnvoiced } from "./audioExpansion";
-import { concealSamples } from "./audioTimeStretch";
+import { concealSamples } from "./audioConcealment";
 
 function noise(length: number): Float32Array<ArrayBuffer> {
   let state = 731;

@@ -12,13 +12,12 @@
  */
 
 import { test, assert } from "vite-plus/test";
+import { compressSamples, preemptivelyExpandSamples } from "./audioTimeStretch";
 import {
-  compressSamples,
-  preemptivelyExpandSamples,
   concealSamples,
   TIME_STRETCH_CONCEAL_FADE_MS,
   type AudioSamples,
-} from "./audioTimeStretch";
+} from "./audioConcealment";
 
 /** Opus の 1 フレーム (20 ms、48 kHz) */
 const SAMPLE_RATE = 48_000;

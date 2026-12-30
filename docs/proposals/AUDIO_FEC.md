@@ -68,7 +68,7 @@ A/V の自動予算は到着の揺らぎと出力の先行量から通常 50〜1
 
 ### 2.3 冗長化以外の欠落対策
 
-- 補間: `concealSamples()` が直前の音の波形を繰り返して穴を埋める (`src/playout/audioTimeStretch.ts`)。情報を復元するのではなく波形を作る処理である
+- 補間: `concealSamples()` が直前の音の波形を繰り返して穴を埋める (`src/playout/audioConcealment.ts`)。情報を復元するのではなく波形を作る処理である
 - 追いつき: `AudioReceiveCatchUp` が復号の出力の遅れを見て復号器を作り直す (`src/playout/audioReceiveCatchUp.ts`)。遅れの解消であり欠落の回復ではない
 - 再生予算: `PlayoutTimeline` が直近 2 秒の到着の揺らぎと、実出力時計の先行量から A/V の音声予算を通常 50〜100 ms に決める。音声だけの到着基準の予算は 50 ms。旧ヒストグラムと、穴や圧縮による上限拡大は持たない。実際の待ちはこの予算を超え得る
 - 入出力の対応: raw Opus の入力 `TIMESTAMP` を直接 / Worker の復号出力へ戻し、Datagram で欠落した媒体位置を保つ。PLC には圧縮前の履歴を使い、補間と実音をクロスフェードで接続する

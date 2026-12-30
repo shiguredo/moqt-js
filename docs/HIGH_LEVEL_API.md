@@ -1604,7 +1604,7 @@ configure の sampleRate に関係なく常に 48 kHz を返すため、Opus で
 `staleMedia` の件数は `playoutDrops` にも含まれる。差し込み送信後に Worklet が拒否した音は
 別の計器 (`repairRejectedFrames` / `repairRejectedMs`) に数える。
 
-`framesReceived` / `bytesReceived` は復号器へ渡す判定まで進んだ Object を数える
+`framesReceived` / `bytesReceived` は復号器へ渡す判定 (音声では jitter buffer へ入れる判定) まで進んだ Object を数える
 (`bytesReceived` は payload と properties の長さの合計)。映像は統計の加算が復号順の判定より
 前にあるため、Group の順序と欠落で復号しないと決めた Object も数え、理由別に
 `staleFramesDropped` / `missingReferenceFramesDropped` へ別途加算する。初期 configure の完了まで

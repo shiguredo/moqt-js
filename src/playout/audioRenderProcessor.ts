@@ -14,6 +14,12 @@ import type {
   AudioRenderRepairResult,
   AudioRenderedPresentation,
 } from "./audioOutputRenderer";
+import {
+  type AudioRenderCounters,
+  audioRenderCountersOf,
+  emptyAudioRenderCounters,
+  sameAudioRenderCounters,
+} from "./audioRenderStatistics";
 
 // AudioWorklet 専用のグローバルだけを宣言し、メインスレッドの DOM 型へ追加しない。
 declare const sampleRate: number;
@@ -25,29 +31,6 @@ declare function registerProcessor(name: string, processor: typeof AudioRenderPr
 
 /** 描画の統計を確かめる間隔 (出力サンプル数)。48 kHz で約 21 ms ごとである */
 const REPORT_INTERVAL_FRAMES = 1024;
-
-/** メインスレッドへ通知する描画の統計。すべて累積または最大であり、前回と同じなら送らない */
-interface RenderedCounters {
-  readonly concealedFrames: number;
-  readonly uncoveredFrames: number;
-  readonly concealments: number;
-  readonly gaps: number;
-  readonly uncoveredMaxFrames: number;
-  readonly boundaryStepMax: number;
-  readonly boundaryStepCount: number;
-}
-
-function sameCounters(left: RenderedCounters, right: RenderedCounters): boolean {
-  return (
-    left.concealedFrames === right.concealedFrames &&
-    left.uncoveredFrames === right.uncoveredFrames &&
-    left.concealments === right.concealments &&
-    left.gaps === right.gaps &&
-    left.uncoveredMaxFrames === right.uncoveredMaxFrames &&
-    left.boundaryStepMax === right.boundaryStepMax &&
-    left.boundaryStepCount === right.boundaryStepCount
-  );
-}
 
 /** 初回の解析と予測の実行を、媒体の投入前のモジュール登録時に済ませる。 */
 function prepareSignalProcessing(): void {
@@ -70,8 +53,8 @@ function prepareSignalProcessing(): void {
     const queue = new AudioRenderQueue(sampleRate);
     queue.enqueue({ start: 0, sampleRate, channels });
     queue.process(output, 0);
-    // 実際の DSP の開始、未着、復帰を準備する。出力ノードへ接続せず、状態も引き継がない。
-    renderer.process(channels, output, 0);
+    // 実際の DSP の開始、未着、復帰を準備する。本番と同じく出力バッファを補間器の入出力に渡す
+    renderer.process(output, output, 0);
     const quantum = [new Float32Array(128), new Float32Array(128)];
     renderer.process([], quantum, frames);
     renderer.control({ type: "range", start: frames + 128, end: frames + 256 });
@@ -88,7 +71,6 @@ prepareSignalProcessing();
 class AudioRenderProcessor extends AudioWorkletProcessor {
   private readonly concealer: AudioRenderConcealer;
   private readonly queue = new AudioRenderQueue(sampleRate);
-  private input: Float32Array[] = [];
   private nextFrame = 0;
   private nextReport = 0;
   private disposeFrame = Infinity;
@@ -104,15 +86,7 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
     };
   };
   // 直近に通知した統計。受け側も同じ初期値から差分を取るため、0 のままの間は送らない
-  private lastReported: RenderedCounters = {
-    concealedFrames: 0,
-    uncoveredFrames: 0,
-    concealments: 0,
-    gaps: 0,
-    uncoveredMaxFrames: 0,
-    boundaryStepMax: 0,
-    boundaryStepCount: 0,
-  };
+  private lastReported: AudioRenderCounters = emptyAudioRenderCounters();
 
   constructor(options: AudioWorkletNodeOptions) {
     super();
@@ -166,12 +140,11 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
   process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
     const output = outputs[0] ?? [];
     const frames = output[0]?.length ?? 0;
-    if (this.input.length !== output.length || this.input[0]?.length !== frames)
-      this.input = output.map(() => new Float32Array(frames));
     const firstFrame = Math.max(currentFrame, this.nextFrame);
     this.nextFrame = firstFrame + frames;
-    this.queue.process(this.input, firstFrame, this.recordPresentation);
-    this.concealer.process(this.input, output, firstFrame);
+    // キューが描いた PCM を出力バッファへ直接書き、補間器にも同じバッファを入出力として渡す
+    this.queue.process(output, firstFrame, this.recordPresentation);
+    this.concealer.process(output, output, firstFrame);
     const finished = firstFrame >= this.disposeFrame && !this.concealer.fadingStop;
     if (currentFrame >= this.nextReport || finished) {
       this.nextReport = currentFrame + REPORT_INTERVAL_FRAMES;
@@ -182,10 +155,8 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
   }
 
   /**
-   * 統計が変わったときだけメインスレッドへ通知する。
-   * 欠落の無い定常状態で間隔ごとに送り続けると、音声 1 本あたり毎秒約 47 回の
-   * メッセージでメインスレッドを起こすことになる。受け側は前回との差分を取るため、
-   * 変わった時点の値だけで足りる。終了時は最後の値を必ず送る。
+   * 統計が変わったときだけメインスレッドへ通知する。定常状態で毎回送ると音声 1 本あたり
+   * 毎秒約 47 回のメッセージになるため、受け側は前回との差分を取り、終了時は必ず送る。
    */
   private report(force: boolean): void {
     const sample = this.presentation;
@@ -199,16 +170,8 @@ class AudioRenderProcessor extends AudioWorkletProcessor {
       } satisfies AudioRenderedPositionMessage);
       this.presentation = null;
     }
-    const counters: RenderedCounters = {
-      concealedFrames: this.concealer.concealedFrames,
-      uncoveredFrames: this.concealer.uncoveredFrames,
-      concealments: this.concealer.concealments,
-      gaps: this.concealer.gaps,
-      uncoveredMaxFrames: this.concealer.uncoveredMaxFrames,
-      boundaryStepMax: this.concealer.boundaryStepMax,
-      boundaryStepCount: this.concealer.boundaryStepCount,
-    };
-    if (!force && sameCounters(counters, this.lastReported)) return;
+    const counters = audioRenderCountersOf(this.concealer);
+    if (!force && sameAudioRenderCounters(counters, this.lastReported)) return;
     this.lastReported = counters;
     this.port.postMessage({ type: "rendered", ...counters });
   }

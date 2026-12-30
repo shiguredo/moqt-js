@@ -385,6 +385,7 @@ export async function measure(caseName, { seconds, relayUrl, certificateHash }) 
     );
     const enoughOutput = hasAvCoverage({
       seconds,
+      sampleRate: RATE,
       capturedSamples: samples.length,
       audioCount: activeAudio.length,
       videoCount: activeVideo.length,

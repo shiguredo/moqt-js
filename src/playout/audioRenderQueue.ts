@@ -30,6 +30,13 @@ interface QueuedBlock extends AudioRenderBlock {
   readonly repair: boolean;
 }
 
+/** 出力チャンネルへ写す元の PCM と、その対応するチャンネル番号 */
+interface AudioRenderChannelRoute {
+  readonly sourceChannel: number;
+  readonly source: Float32Array;
+  readonly destination: Float32Array;
+}
+
 /** 欠落や形式変更を越えてフィルターの材料を読み取らない。 */
 function isContinuous(before: QueuedBlock, after: QueuedBlock): boolean {
   return (
@@ -63,9 +70,8 @@ function rangesOverlap(previousEnd: number, nextStart: number): boolean {
 }
 
 /**
- * 出力数は先行予約を含む最大チャンネル数であり、少ない形式を speakers の配置へ広げる。
- * 根拠: Web Audio API §4.4 (Up Mixing Speaker Layouts)。仕様は将来変わる可能性がある。
- * 規定のない配置は discrete と同じく、入力順を維持して余りを無音にする。
+ * 少ないチャンネル形式を出力数へ広げる。根拠: Web Audio API §4.4 (Up Mixing Speaker Layouts)。
+ * 規定のない配置は入力順を維持して余りを無音にする。
  */
 export function audioSourceChannelForOutput(
   inputChannels: number,
@@ -82,14 +88,8 @@ export function audioSourceChannelForOutput(
 }
 
 /**
- * 復号フレームを連続した PCM として読む。
- *
- * フレームごとに AudioBufferSourceNode を開始・停止すると、端数サンプルの境界で
- * 補間に必要な隣のサンプルが失われる。ここでは出力時計から入力位置を求め、連続する
- * 次フレームの先頭も補間に使う。通常の境界でフェードや音の加算は行わない。
- * ダウンサンプリングは前後の予約済み PCM を使う帯域制限補間とし、追加の待機や
- * 群遅延を加えない。前後が未着なら端点を延長する。同率とアップサンプリングは
- * 線形補間を使う。形式変更・欠落の境界で別の音を混ぜない。
+ * 復号フレームを連続した PCM として読む。出力時計から入力位置を求め、次フレームの先頭も
+ * 補間に使う。ダウンサンプリングは帯域制限補間、同率とアップサンプリングは線形補間を使う。
  */
 export class AudioRenderQueue {
   private blocks: QueuedBlock[] = [];
@@ -158,38 +158,25 @@ export class AudioRenderQueue {
   ): void {
     for (const channel of output) channel.fill(0);
     const frames = output[0]?.length ?? 0;
-    for (let index = 0; index < frames; index++) {
-      const frame = firstFrame + index;
-      while (
-        this.blocks[this.head] !== undefined &&
-        frame >= (this.blocks[this.head]?.end ?? Infinity) - frameTolerance(frame)
-      )
-        this.head++;
-      const block = this.blocks[this.head];
-      if (block === undefined || frame < block.start - frameTolerance(frame)) continue;
-      if (block !== this.presentedBlock) {
-        this.presentedBlock = block;
-        // 全体を描けた媒体先頭だけを通知する。遅れて途中から描いた音に、欠けた先頭の
-        // 時刻を割り当てない。圧縮後の内部位置を線形に近似して同期精度を偽らない。
-        // 逆順で届いた修復の先頭は、到着順に学習する単独の提示実績へ戻さない。
-        if (
-          !block.repair &&
-          block.presentation !== undefined &&
-          frame - block.start < 1 + frameTolerance(frame)
-        )
-          onPresentation?.(block);
-      }
-      const position = Math.max(0, ((frame - block.start) * block.sampleRate) / this.outputRate);
-      // 整数位置の丸め誤差で前のサンプルへ戻らない。
-      const rounded = Math.round(position);
-      const sourcePosition =
-        Math.abs(position - rounded) < (frameTolerance(frame) * block.sampleRate) / this.outputRate
-          ? rounded
-          : position;
-      const sourceIndex = Math.floor(sourcePosition);
-      const fraction = sourcePosition - sourceIndex;
-      const following = this.blocks[this.head + 1];
-      const continuous = following !== undefined && isContinuous(block, following);
+    const outputRate = this.outputRate;
+    // ブロックごとに不変な値 (チャンネル対応、連続性、位相の進み) はブロックが変わったときだけ求める。
+    let activeBlock: QueuedBlock | null = null;
+    let routes: AudioRenderChannelRoute[] = [];
+    let following: QueuedBlock | undefined;
+    let continuous = false;
+    let sameRate = false;
+    let rate = 1;
+    let blockStart = 0;
+    let blockSampleRate = 0;
+    const activateBlock = (block: QueuedBlock): void => {
+      activeBlock = block;
+      following = this.blocks[this.head + 1];
+      continuous = following !== undefined && isContinuous(block, following);
+      sameRate = block.sampleRate === outputRate;
+      rate = block.sampleRate / outputRate;
+      blockStart = block.start;
+      blockSampleRate = block.sampleRate;
+      routes = [];
       for (let channel = 0; channel < output.length; channel++) {
         const sourceChannel = audioSourceChannelForOutput(
           block.channels.length,
@@ -198,17 +185,55 @@ export class AudioRenderQueue {
         );
         const source = block.channels[sourceChannel];
         const destination = output[channel];
-        if (source === undefined || destination === undefined) continue;
-        if (block.kernel !== null) {
-          destination[index] = this.filteredSample(block, sourceChannel, sourceIndex, fraction);
-          continue;
+        if (source !== undefined && destination !== undefined)
+          routes.push({ sourceChannel, source, destination });
+      }
+    };
+    for (let index = 0; index < frames; index++) {
+      const frame = firstFrame + index;
+      const tolerance = frameTolerance(frame);
+      while (
+        this.blocks[this.head] !== undefined &&
+        frame >= (this.blocks[this.head]?.end ?? Infinity) - tolerance
+      )
+        this.head++;
+      const block = this.blocks[this.head];
+      if (block === undefined || frame < block.start - tolerance) continue;
+      if (block !== activeBlock) activateBlock(block);
+      if (block !== this.presentedBlock) {
+        this.presentedBlock = block;
+        // 全体を描けた媒体先頭だけを通知する。途中から描いた音や修復の先頭は通知しない。
+        if (!block.repair && block.presentation !== undefined && frame - blockStart < 1 + tolerance)
+          onPresentation?.(block);
+      }
+      const position = Math.max(0, (frame - blockStart) * rate);
+      const rounded = Math.round(position);
+      const sourcePosition =
+        Math.abs(position - rounded) < (tolerance * blockSampleRate) / outputRate
+          ? rounded
+          : position;
+      const sourceIndex = Math.floor(sourcePosition);
+      const fraction = sourcePosition - sourceIndex;
+      const kernel = block.kernel;
+      for (const route of routes) {
+        if (kernel !== null) {
+          route.destination[index] = this.filteredSample(
+            block,
+            route.sourceChannel,
+            sourceIndex,
+            fraction,
+          );
+        } else if (sameRate && fraction === 0) {
+          // 同率で整数位置では補間の重みが 0 になるため 1 サンプルを直接写す
+          route.destination[index] = route.source[sourceIndex] ?? route.source.at(-1) ?? 0;
+        } else {
+          const before = route.source[sourceIndex] ?? route.source.at(-1) ?? 0;
+          const after =
+            route.source[sourceIndex + 1] ??
+            (continuous ? following?.channels[route.sourceChannel]?.[0] : undefined) ??
+            before;
+          route.destination[index] = before + (after - before) * fraction;
         }
-        const before = source[sourceIndex] ?? source.at(-1) ?? 0;
-        const after =
-          source[sourceIndex + 1] ??
-          (continuous ? following.channels[sourceChannel]?.[0] : undefined) ??
-          before;
-        destination[index] = before + (after - before) * fraction;
       }
     }
     // 過去の PCM はフィルターの半幅だけ残す。短いフレームが続く場合も必要な履歴を保つ。
