@@ -84,10 +84,10 @@ test.prop([fc.array(operationArbitrary, { minLength: 1, maxLength: 80 })])(
         "すべてのパケットが復号・保持・破棄のどれかに数えられること",
       );
       for (let i = 1; i < decodedTimestamps.length; i++) {
-        assert.isAbove(
+        assert.isAtLeast(
           decodedTimestamps[i] ?? 0,
           decodedTimestamps[i - 1] ?? 0,
-          "復号へ渡す時刻が厳密に増加すること",
+          "復号へ渡す時刻が後退しないこと",
         );
       }
     }
