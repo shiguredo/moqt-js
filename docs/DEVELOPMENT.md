@@ -76,6 +76,11 @@ vp exec playwright install --with-deps chromium
 | `vp run e2e-test:production` | SDK の dist/ を使うアプリの production ビルドと実 Worker | 不要     |
 | `vp run e2e-test:relay`      | 接続、配信、購読、FETCH、媒体の往復、production 経路     | 必要     |
 
+Playwright の project は上の 3 つに加え、ブラウザー別の再生確認用に
+`firefox-playout`、`webkit-playout`、`webkit`、`webkit-relay` がある。
+`webkit` と `webkit-relay` は macOS の開発機で実行する。
+`webkit-playout` は CI の専用 job でも実行する。
+
 production の試験は、利用側 Vite で最小アプリをビルドし、Worker の参照先が自己完結して
 実ブラウザーで初期化できることを確認する。
 
@@ -126,6 +131,26 @@ vp exec playwright test --project=webkit
 vp exec playwright test --project=webkit-relay
 ```
 
+### ブラウザー別の再生確認
+
+出力のブラウザー間の違いは、専用の project を手動で実行して確認する。
+Firefox は次のコマンドで実行する。CI では実行しない。
+
+```bash
+vp exec playwright install firefox
+vp exec playwright test --project=firefox-playout
+```
+
+WebKit の出力確認は macOS の開発機で実行する。CI の `webkit-playout` job と同じコマンドである。
+
+```bash
+vp exec playwright install webkit
+vp exec playwright test --project=webkit-playout
+```
+
+両 project はネイティブのリサンプラーとの一致を要求する 44.1 kHz の試験を除外する。
+その比較は Chromium の `vp run e2e-test` で行う。
+
 ## DevTools の publisher の namespace 告知
 
 DevTools の Publisher パネルの `PUBLISH_NAMESPACE` チェックボックス (Announce namespace) を
@@ -151,4 +176,6 @@ Track Namespace Prefix はすべての namespace に一致し (§2.4.2)、SUBSCR
 E2E の合格件数と実際の発話の品質は分けて評価する。
 同じ入力の保存、出力時計、収録の採否、WebRTC との比較は
 [再生の計測](PLAYOUT_MEASUREMENT.md) にまとめている。
+波形のレート変換と欠落補間の回帰は E2E の `media-playout-resampling.spec.ts` と
+`media-playout-low-pitch.spec.ts` が担い、`scripts/` は再現可能な計測に使う。
 過去のテスト件数と監査結果は [調査記録](archive/README.md) に残す。

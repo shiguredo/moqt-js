@@ -8,6 +8,7 @@ import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 import { measureOutputPath } from "./playout-output-path.mjs";
 import { installTimingTrace, summarizeTimingTrace } from "./devtools-latency-trace.mjs";
+import { resolvePlayoutLogDirectory } from "./playout-log-directory.mjs";
 import { fingerprintTree, fingerprintFiles } from "./playout-source-fingerprint.mjs";
 
 if (process.argv[2] === "--help") {
@@ -37,6 +38,7 @@ const measurementFiles = [
   "devtools/vite.config.ts",
   "scripts/investigate-devtools-latency.mjs",
   "scripts/playout-output-path.mjs",
+  "scripts/playout-log-directory.mjs",
   "scripts/playout-av-relay.mjs",
   "scripts/playout-audio-input.mjs",
   "scripts/devtools-latency-trace.mjs",
@@ -287,8 +289,12 @@ try {
     ) &&
     last.audio.playedFrames - first.audio.playedFrames >= elapsedSeconds * 30 &&
     last.framesDecoded - first.framesDecoded >= elapsedSeconds * 15;
-  mkdirSync("investigation-logs/devtools-audio-latency", { recursive: true });
-  const file = `investigation-logs/devtools-audio-latency/${Date.now()}-${speechName}.json`;
+  // 保存先は既存のディレクトリを既定とし、PLAYOUT_LOG_DIR で上書きできる。
+  const logDirectory = resolvePlayoutLogDirectory({
+    defaultDirectory: "investigation-logs/devtools-audio-latency",
+  });
+  mkdirSync(logDirectory, { recursive: true });
+  const file = `${logDirectory}/${Date.now()}-${speechName}.json`;
   writeFileSync(
     file,
     JSON.stringify(

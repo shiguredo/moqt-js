@@ -28,6 +28,23 @@
 `createMediaSubscriber` を使う場合は、この入口の API を直接呼ばない。moqt-devtools は入口を
 直接使い、毎フレームの API とライフサイクルの API の両方を呼ぶ。
 
+## パケットレベルの jitter buffer
+
+高レベル購読と moqt-devtools は、受信した音声 Object を復号せずに `AudioJitterBuffer` へ入れ、
+時間軸が決めた再生時刻に合わせて復号へ渡す。低レベルで同じ構成を使う場合は、次の API を
+組み合わせる。
+
+- `observeAudioPacket(timestampMicros, arrivalWallClockMs)` — 符号化パケットの到着を時間軸へ記録する。
+  復号の出力側では到着を記録しない
+- `audioPresentationPerformanceMs(timestampMicros)` — パケットの目標再生時刻を `performance.now()` と
+  同じ軸で返す。`AudioJitterBuffer` の `targetPerformanceMs` に渡す
+- `trackAudioDecodeInput` に `{ ..., packetBuffered: true }` を記録してから復号し、復号の出力を
+  `pushAudio` へ渡す
+
+`AudioJitterBuffer<T>` は TIMESTAMP 順のパケットバッファ、件数とバイト数の上限、同時に復号へ
+渡す件数の上限、`decodeLeadMs` 前の復号、遅着と上限超過の破棄、停止時の `flush` を持つ。
+時間軸とタイマーはオプションで差し替えられる。統計は `snapshot()` で読む。
+
 ## 待ち時間と直接出力
 
 `audio.minDelayMs` は待ち時間の下限であり、0〜100 ms、既定は 50 ms である。
@@ -319,6 +336,8 @@ track が同じ値を持つことは MUST だが、音声と映像で同じ値�
 - `present` へ渡る型: `VideoPlayoutPresentation`
 - 高レベル購読が公開する型: `VideoPlayoutTimingSnapshot` (映像の再生の累積値)
 - 既定値: `JITTER_BUFFER_MAX_QUEUED_FRAMES`
+- パケットレベルの jitter buffer: `AudioJitterBuffer` (公開クラス)、`AudioJitterBufferOptions`、
+  `AudioJitterBufferStats`、`AudioJitterPacket`
 
 `AudioPlayoutTimingStats` のメソッド引数と戻り値の型 (`AudioPlayoutBasis` /
 `AudioPlayoutMiss`) も公開している。
@@ -487,6 +506,9 @@ interface MediaPlayoutAudioDecodeInput {
   // 復号へ渡すまで実際に保持した時間 (ミリ秒)。復号前の遅延の段を使うときは、
   // 設定値ではなく実際に保持した時間を渡す
   intentionalDelayMs?: number | null;
+  // パケットレベル jitter buffer から復号へ渡した音か。true のとき、復号の出力側では
+  // 到着を記録しない (パケットの到着を observeAudioPacket で記録している)
+  packetBuffered?: boolean;
 }
 
 // 復号へ渡した映像 Object の情報。内部の記録型の別名であり、形は次のとおりである

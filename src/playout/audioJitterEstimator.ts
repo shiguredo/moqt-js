@@ -102,14 +102,11 @@ export class AudioJitterEstimator {
   private readonly maxJitterMs: number;
   // 確定した区間の標本。古い順に並ぶ
   private readonly peaks: Peak[] = [];
-  // 進行中の区間が加わる前に、直近の確定済みの分布を一度だけ評価する
-  private closedQuantileMs = 0;
-  private repeatedMs = 0;
-  private secondLargestMs = 0;
   private previousAtMs = -Infinity;
   private previousOffsetMs: number | null = null;
   private pendingBurst: Burst | null = null;
   private lastBurst: Burst | null = null;
+  // 一括遅着の反復で確定した予算 (ミリ秒)。反復を確認していなければ 0
   private repeatedBurstMs = 0;
   private open: OpenInterval | null = null;
   // 直前の区間の最小値 (ミリ秒)。区間が連続していなければ null
@@ -152,10 +149,9 @@ export class AudioJitterEstimator {
         atMs - open.startedAtMs >= 2 * AUDIO_JITTER_PEAK_INTERVAL_MS ? null : open.minOffsetMs;
     }
     this.open ??= { startedAtMs: atMs, minOffsetMs: offsetMs, maxOffsetMs: null };
-    this.open.minOffsetMs = Math.min(this.open.minOffsetMs, offsetMs);
-    if (regular) {
-      this.open.maxOffsetMs = Math.max(this.open.maxOffsetMs ?? offsetMs, offsetMs);
-    }
+    const interval = this.open;
+    interval.minOffsetMs = Math.min(interval.minOffsetMs, offsetMs);
+    if (regular) interval.maxOffsetMs = Math.max(interval.maxOffsetMs ?? offsetMs, offsetMs);
   }
 
   /** 直近に一括遅着があり、次の停滞で後続が追いつくかどうかを判別している間だけ真。 */
@@ -171,9 +167,8 @@ export class AudioJitterEstimator {
 
   /** 区間境界をまたいでも、遅れた先頭とそれに追いつく後続を 1 回だけ数える。 */
   private observeBurst(atMs: number, offsetMs: number, regular: boolean): void {
-    if (atMs < this.previousAtMs) {
-      this.resetBursts();
-    } else if (this.lastBurst !== null && atMs - this.lastBurst.atMs > BURST_WINDOW_MS) {
+    if (atMs < this.previousAtMs) this.resetBursts();
+    else if (this.lastBurst !== null && atMs - this.lastBurst.atMs > BURST_WINDOW_MS) {
       this.lastBurst = null;
       this.repeatedBurstMs = 0;
     }
@@ -228,7 +223,7 @@ export class AudioJitterEstimator {
   targetMs(): number | null {
     const openJitterMs = this.open === null ? null : this.jitterOf(this.open);
     if (this.peaks.length === 0 && openJitterMs === null) return null;
-    let quantileMs = this.closedQuantileMs;
+    let quantileMs = weightedQuantile(this.peaks, AUDIO_JITTER_QUANTILE);
     if (openJitterMs !== null && openJitterMs > quantileMs) {
       quantileMs = weightedQuantile(
         [...this.peaks, { jitterMs: openJitterMs, weight: 1 }],
@@ -237,28 +232,31 @@ export class AudioJitterEstimator {
     }
     // 水準の段差だけでも大きな標本が 2 つできるため、区間の最大値からは 3 つに共通する
     // 遅れまで広げる。後続の追いつきを確認した一括遅着だけは 2 回で反映する。
+    const recent = this.peaks.slice(-REPEAT_INTERVALS).map((peak) => peak.jitterMs);
+    const repeatedMs = recent.toSorted((left, right) => right - left)[2] ?? 0;
+    const secondLargestMs =
+      recent.slice(1 - REPEAT_INTERVALS).toSorted((left, right) => right - left)[1] ?? 0;
     quantileMs = Math.max(
       quantileMs,
-      this.repeatedMs,
+      repeatedMs,
       this.repeatedBurstMs,
-      Math.min(this.secondLargestMs, openJitterMs ?? 0),
+      Math.min(secondLargestMs, openJitterMs ?? 0),
     );
-    const steppedMs = Math.ceil(quantileMs / AUDIO_JITTER_STEP_MS) * AUDIO_JITTER_STEP_MS;
+    const stepMs = AUDIO_JITTER_STEP_MS;
+    const steppedMs = Math.ceil(quantileMs / stepMs) * stepMs;
     // 刻み 1 つ以下の揺らぎへ、刻み 1 つ分の待ちを足さない
-    let targetMs = quantileMs <= AUDIO_JITTER_STEP_MS ? Math.ceil(quantileMs) : steppedMs;
+    let targetMs = quantileMs <= stepMs ? Math.ceil(quantileMs) : steppedMs;
     const last = this.lastTargetMs;
-    if (
+    // 刻みを超える目標から下げるとき、刻みの上半分にいる間は 1 つ上に留まる。2 つ以上
+    // 離れていれば、その手前までは下げる。遅れが全く無い (分位が 0 の) ときは、留まる
+    // 理由が無いため 0 まで下げる
+    const holding =
       last !== null &&
-      last > AUDIO_JITTER_STEP_MS &&
+      last > stepMs &&
       steppedMs < last &&
       steppedMs > 0 &&
-      quantileMs > steppedMs - AUDIO_JITTER_STEP_MS / 2
-    ) {
-      // 刻みを超える目標から下げるとき、刻みの上半分にいる間は 1 つ上に留まる。2 つ以上
-      // 離れていれば、その手前までは下げる。遅れが全く無い (分位が 0 の) ときは、留まる
-      // 理由が無いため 0 まで下げる
-      targetMs = Math.min(last, steppedMs + AUDIO_JITTER_STEP_MS);
-    }
+      quantileMs > steppedMs - stepMs / 2;
+    if (holding && last !== null) targetMs = Math.min(last, steppedMs + stepMs);
     this.lastTargetMs = targetMs;
     return targetMs;
   }
@@ -266,9 +264,6 @@ export class AudioJitterEstimator {
   /** 記録をすべて消す (基準の取り直し、購読のやり直し) */
   reset(): void {
     this.peaks.length = 0;
-    this.closedQuantileMs = 0;
-    this.repeatedMs = 0;
-    this.secondLargestMs = 0;
     this.resetBursts();
     this.open = null;
     this.previousMinOffsetMs = null;
@@ -300,21 +295,13 @@ export class AudioJitterEstimator {
     // 減衰だけでは、すべての区間で遅れていた経路が改善しても約 90 秒待たされる。
     // 分位の結果だけを制限すると単発の遅着で古い分布が復活するため、標本自体を抑える。
     // 10 秒おきの遅着など、続いている遅れの重みはそのまま残す。
-    const firstRecent = this.peaks.length - RECOVERY_INTERVALS;
-    if (firstRecent > 0) {
-      let recentMaxMs = 0;
-      for (const peak of this.peaks.slice(firstRecent)) {
-        recentMaxMs = Math.max(recentMaxMs, peak.jitterMs);
-      }
-      for (const peak of this.peaks.slice(0, firstRecent)) {
-        peak.jitterMs = Math.min(peak.jitterMs, recentMaxMs);
-      }
+    const recentMaxMs = Math.max(
+      0,
+      ...this.peaks.slice(-RECOVERY_INTERVALS).map((peak) => peak.jitterMs),
+    );
+    for (const peak of this.peaks.slice(0, -RECOVERY_INTERVALS)) {
+      peak.jitterMs = Math.min(peak.jitterMs, recentMaxMs);
     }
-    this.closedQuantileMs = weightedQuantile(this.peaks, AUDIO_JITTER_QUANTILE);
-    const recent = this.peaks.slice(-REPEAT_INTERVALS).map((peak) => peak.jitterMs);
-    this.repeatedMs = recent.toSorted((left, right) => right - left)[2] ?? 0;
-    this.secondLargestMs =
-      recent.slice(1 - REPEAT_INTERVALS).sort((left, right) => right - left)[1] ?? 0;
   }
 }
 
@@ -324,13 +311,9 @@ export class AudioJitterEstimator {
  * 重みの合計が `FULL_WEIGHT` に満たない分は、遅れ 0 の標本として先に数える。小さい方から
  * 重みを足し、合計の `ratio` に達した最初の値を返す。
  */
-function weightedQuantile(
-  samples: readonly { readonly jitterMs: number; readonly weight: number }[],
-  ratio: number,
-): number {
+function weightedQuantile(samples: readonly Peak[], ratio: number): number {
   const sorted = [...samples].sort((left, right) => left.jitterMs - right.jitterMs);
-  let recorded = 0;
-  for (const sample of sorted) recorded += sample.weight;
+  const recorded = sorted.reduce((sum, sample) => sum + sample.weight, 0);
   const total = Math.max(recorded, FULL_WEIGHT);
   // 浮動小数点の誤差で、最後の標本まで足しても閾値に届かないことを避ける
   const threshold = total * ratio - total * 1e-12;

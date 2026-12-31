@@ -1,12 +1,10 @@
 /**
  * 実際の未着時に出力側で生成する、最大 100 ms の続き音。
- * NetEq Expand の有声 / 無声の分離を参考に、周期が確かな場合は既存の周期補間を使い、
- * それ以外は線形予測フィルターに非周期の励振を入れる。周期音の音量は周期全体を含む区間で、
- * 非周期音の音量は末尾の短い区間で求める。上流とビット一致する移植ではない。
- * 根拠: WebRTC 031cc215615895d7ae039d4098c2716d7acf2dc3 の Expand::AnalyzeSignal / Process。
- * 上流の処理は変更され得るため、係数だけの一致を互換性の根拠にしない。
+ * NetEq Expand の有声 / 無声の分離を参考に、周期が確かな場合は周期補間を使い、それ以外は
+ * 線形予測フィルターに非周期の励振を入れる (WebRTC 031cc215615895d7ae039d4098c2716d7acf2dc3 の
+ * Expand::AnalyzeSignal / Process が参考。上流とビット一致する移植ではない)。
  */
-import { concealSamples, type AudioSamples } from "./audioTimeStretch";
+import { concealSamples, type AudioSamples } from "./audioConcealment";
 
 export const AUDIO_EXPANSION_SECONDS = 0.1;
 const AUDIO_EXPANSION_END_GAIN = 0.5;
@@ -83,11 +81,9 @@ function recentInnovation(
 /**
  * 線形予測フィルターに非周期の励振を入れて、無声の続き音を合成する。
  *
- * 励振は線形合同法の一様雑音であり、RMS を残差の大きさ (`innovation`) に合わせる。
- * 各サンプルは励振に直前 `PREDICTOR_ORDER` 個の出力 (最初は実音の末尾 `tail`) の
- * 予測を足し、実音のピーク (`limit`) で打ち切る。予測の積和は係数の順に倍精度で足し、
- * 出力だけを Float32 へ丸める。音量の制約と減衰は呼び出し側で行う。
- *
+ * 励振は線形合同法の一様雑音で RMS を残差の大きさ (`innovation`) に合わせる。各サンプルは
+ * 励振に直前 `PREDICTOR_ORDER` 個の出力 (最初は `tail`) の予測を足し、`limit` で打ち切る。
+ * 予測の積和は倍精度で足し、出力だけを Float32 へ丸める。音量の制約と減衰は呼び出し側で行う。
  * @param coefficients - 線形予測係数 (`PREDICTOR_ORDER` 個)
  * @param tail - 直前の実音 (時系列順)。末尾 `PREDICTOR_ORDER` 個を予測の履歴にする
  * @param frames - 生成するサンプル数

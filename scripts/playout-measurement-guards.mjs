@@ -12,19 +12,26 @@ export function requireAudioFrame(frame, index, frames) {
 
 /** コールバックだけでなく、実表示と音声に対応する組を必要とする。 */
 export function hasAvCoverage(
-  { seconds, capturedSamples, audioCount, videoCount, pairCount, captureErrors = [] },
+  { seconds, sampleRate, capturedSamples, audioCount, videoCount, pairCount, captureErrors = [] },
   minimumPairsPerSecond = 15,
 ) {
   // 先頭 1 秒は音声と映像の初期化を含むため、呼び出し側も集計から除外している。
   const observedSeconds = seconds - 1;
   return (
-    [seconds, capturedSamples, audioCount, videoCount, pairCount, minimumPairsPerSecond].every(
-      (value) => Number.isFinite(value),
-    ) &&
+    [
+      seconds,
+      sampleRate,
+      capturedSamples,
+      audioCount,
+      videoCount,
+      pairCount,
+      minimumPairsPerSecond,
+    ].every((value) => Number.isFinite(value)) &&
     seconds >= 2 &&
+    sampleRate > 0 &&
     captureErrors.length === 0 &&
     minimumPairsPerSecond > 0 &&
-    capturedSamples >= 48000 * (seconds - 1) &&
+    capturedSamples >= sampleRate * (seconds - 1) &&
     audioCount >= observedSeconds * 30 &&
     videoCount >= observedSeconds * 15 &&
     pairCount >= observedSeconds * minimumPairsPerSecond

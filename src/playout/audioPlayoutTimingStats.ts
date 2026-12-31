@@ -27,6 +27,7 @@
  */
 
 import type { AudioPlayoutBasis } from "./audioPlayout";
+import { AUDIO_RENDER_BOUNDARY_STEP_THRESHOLD } from "./audioRenderStatistics";
 import { TimedValues } from "./timedValues";
 import { summarizeTimings, type TimingSummary } from "./timingSummary";
 
@@ -45,7 +46,7 @@ const MAX_PENDING_RESERVATIONS = 2_048;
  * 異常とする (実リレーの波形計測の判定と同じ倍率)。自然な差分は音の種類で変わるため、
  * 値を絶対値で決めるのではなく、記録した最大値と併せて読む
  */
-export const AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD = 0.05;
+export const AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD = AUDIO_RENDER_BOUNDARY_STEP_THRESHOLD;
 
 /**
  * 鳴らさなかった理由
@@ -212,7 +213,7 @@ export interface AudioPlayoutTimingSnapshot {
    * フィルタの表 (8 / 16 / 32 / 48 kHz) と解析信号の変換 (24 / 44.1 kHz) のどちらにも
    * 対応しない復号レート (96 kHz など) でも、連続する音の微小な速度補正は行う。
    * 補間はレート変換後の出力側で別に判断するため、この値だけで補間の可否は決めない
-   * (`src/playout/audioTimeStretch.ts` の `isTimeStretchAvailable`)
+   * (`src/playout/audioConcealment.ts` の `isTimeStretchAvailable`)
    */
   readonly stretchUnavailableFrames: number;
   /**
@@ -302,34 +303,9 @@ export const EMPTY_AUDIO_PLAYOUT_TIMING: AudioPlayoutTimingSnapshot = {
   slackMs: null,
   startDelayMs: null,
   latenessMs: null,
-  playedFrames: 0,
-  playedMs: 0,
-  repairScheduledFrames: 0,
-  repairRejectedFrames: 0,
-  repairRejectedMs: 0,
-  arrivalPlannedFrames: 0,
-  missedFrames: 0,
-  missedMs: 0,
+  ...createAudioPlayoutCounters(),
   missedByReason: emptyMissTotals(),
   recentMisses: [],
-  stretchUnavailableFrames: 0,
-  sampleRateMismatchFrames: 0,
-  contextSampleRate: null,
-  decodedSampleRate: null,
-  mediaIntervalCount: 0,
-  mediaGapCount: 0,
-  mediaGapMs: 0,
-  lateReservationGapCount: 0,
-  lateReservationGapMs: 0,
-  gapCount: 0,
-  gapMs: 0,
-  gapMaxMs: 0,
-  lateStartCount: 0,
-  lateStartMaxMs: 0,
-  pushStartCount: 0,
-  pushStartMaxMs: 0,
-  boundaryStepCount: 0,
-  boundaryStepMax: 0,
   lastDrain: null,
 };
 
@@ -377,6 +353,68 @@ interface PendingAudioRepair extends AudioReservationInterval {
   state: "awaiting" | "accepted" | "stopped";
 }
 
+/** 累積の計器。reset でまとめて 0 に戻し、snapshot へそのまま載せる。 */
+interface AudioPlayoutCounters {
+  playedFrames: number;
+  playedMs: number;
+  repairScheduledFrames: number;
+  repairRejectedFrames: number;
+  repairRejectedMs: number;
+  arrivalPlannedFrames: number;
+  missedFrames: number;
+  missedMs: number;
+  stretchUnavailableFrames: number;
+  sampleRateMismatchFrames: number;
+  contextSampleRate: number | null;
+  decodedSampleRate: number | null;
+  mediaIntervalCount: number;
+  mediaGapCount: number;
+  mediaGapMs: number;
+  lateReservationGapCount: number;
+  lateReservationGapMs: number;
+  gapCount: number;
+  gapMs: number;
+  gapMaxMs: number;
+  lateStartCount: number;
+  lateStartMaxMs: number;
+  pushStartCount: number;
+  pushStartMaxMs: number;
+  boundaryStepCount: number;
+  boundaryStepMax: number;
+}
+
+/** 何も記録していない累積の計器 */
+function createAudioPlayoutCounters(): AudioPlayoutCounters {
+  return {
+    playedFrames: 0,
+    playedMs: 0,
+    repairScheduledFrames: 0,
+    repairRejectedFrames: 0,
+    repairRejectedMs: 0,
+    arrivalPlannedFrames: 0,
+    missedFrames: 0,
+    missedMs: 0,
+    stretchUnavailableFrames: 0,
+    sampleRateMismatchFrames: 0,
+    contextSampleRate: null,
+    decodedSampleRate: null,
+    mediaIntervalCount: 0,
+    mediaGapCount: 0,
+    mediaGapMs: 0,
+    lateReservationGapCount: 0,
+    lateReservationGapMs: 0,
+    gapCount: 0,
+    gapMs: 0,
+    gapMaxMs: 0,
+    lateStartCount: 0,
+    lateStartMaxMs: 0,
+    pushStartCount: 0,
+    pushStartMaxMs: 0,
+    boundaryStepCount: 0,
+    boundaryStepMax: 0,
+  };
+}
+
 function remainingAudioMs(reservation: AudioReservationInterval, positionMs: number): number {
   return Math.max(0, reservation.endMs - Math.max(reservation.startMs, positionMs));
 }
@@ -401,41 +439,11 @@ export class AudioPlayoutTimingStats {
   private prunedPositionMs = Number.NEGATIVE_INFINITY;
   // 差し込みの配送結果は予約 ID で引く。受理前は停止台帳へ入れず、PCM も保持しない。
   private readonly awaitingRepairs = new Map<number, PendingAudioRepair>();
-  private playedFrames = 0;
-  private playedMs = 0;
-  private repairScheduledFrames = 0;
-  private repairRejectedFrames = 0;
-  private repairRejectedMs = 0;
-  private arrivalPlannedFrames = 0;
-  private missedFrames = 0;
-  private missedMs = 0;
+  private counters = createAudioPlayoutCounters();
   private missedTotals = emptyMissTotals();
   private recentMisses: AudioMissEvent[] = [];
   // 直近の停止で行った drain の結果 (購読の開始 (reset) で消す)
   private lastDrain: MediaPlayoutDrainStats | null = null;
-  private stretchUnavailableFrames = 0;
-  // AudioContext と復号フレームのサンプルレート (Hz)。違った回数を累積で数える
-  private sampleRateMismatchFrames = 0;
-  private contextSampleRate: number | null = null;
-  private decodedSampleRate: number | null = null;
-  // 末尾への予約が確定した時点で、媒体時刻の欠けと連続した音の遅着を分ける。
-  private mediaIntervalCount = 0;
-  private mediaGapCount = 0;
-  private mediaGapMs = 0;
-  private lateReservationGapCount = 0;
-  private lateReservationGapMs = 0;
-  // 補間で埋まらなかった無音の区間 (回数・合計 ms・最大 ms)
-  private gapCount = 0;
-  private gapMs = 0;
-  private gapMaxMs = 0;
-  // 予約した時刻を currentTime が追い越した回数と最大 (ms)
-  private lateStartCount = 0;
-  private lateStartMaxMs = 0;
-  private pushStartCount = 0;
-  private pushStartMaxMs = 0;
-  // バッファ境界の段差 (しきい値を超えた回数と最大)
-  private boundaryStepCount = 0;
-  private boundaryStepMax = 0;
 
   /**
    * @param windowMs - 分布を求める直近の窓 (ミリ秒)。既定値を置かないのは、窓の長さが
@@ -504,15 +512,15 @@ export class AudioPlayoutTimingStats {
     this.startDelays.push(arrivalMs, startDelayMs);
     if (basis === "arrival") {
       // 到着基準の計画に載せた音である (時間軸が予定を決めていても使っていない)
-      this.arrivalPlannedFrames++;
+      this.counters.arrivalPlannedFrames++;
     }
     if (slackMs !== null && latenessMs !== null) {
       this.slacks.push(arrivalMs, slackMs);
       this.latenesses.push(arrivalMs, latenessMs);
     }
     this.lastPlay = { targetMs, arrivalMs, startMs, slackMs, startDelayMs, latenessMs };
-    this.playedFrames++;
-    this.playedMs += durationMs;
+    this.counters.playedFrames++;
+    this.counters.playedMs += durationMs;
   }
 
   /**
@@ -659,34 +667,9 @@ export class AudioPlayoutTimingStats {
       slackMs: summarizeTimings(this.slacks.current()),
       startDelayMs: summarizeTimings(this.startDelays.current()),
       latenessMs: summarizeTimings(this.latenesses.current()),
-      playedFrames: this.playedFrames,
-      playedMs: this.playedMs,
-      repairScheduledFrames: this.repairScheduledFrames,
-      repairRejectedFrames: this.repairRejectedFrames,
-      repairRejectedMs: this.repairRejectedMs,
-      arrivalPlannedFrames: this.arrivalPlannedFrames,
-      missedFrames: this.missedFrames,
-      missedMs: this.missedMs,
+      ...this.counters,
       missedByReason,
       recentMisses: [...this.recentMisses],
-      stretchUnavailableFrames: this.stretchUnavailableFrames,
-      sampleRateMismatchFrames: this.sampleRateMismatchFrames,
-      contextSampleRate: this.contextSampleRate,
-      decodedSampleRate: this.decodedSampleRate,
-      mediaIntervalCount: this.mediaIntervalCount,
-      mediaGapCount: this.mediaGapCount,
-      mediaGapMs: this.mediaGapMs,
-      lateReservationGapCount: this.lateReservationGapCount,
-      lateReservationGapMs: this.lateReservationGapMs,
-      gapCount: this.gapCount,
-      gapMs: this.gapMs,
-      gapMaxMs: this.gapMaxMs,
-      lateStartCount: this.lateStartCount,
-      lateStartMaxMs: this.lateStartMaxMs,
-      pushStartCount: this.pushStartCount,
-      pushStartMaxMs: this.pushStartMaxMs,
-      boundaryStepCount: this.boundaryStepCount,
-      boundaryStepMax: this.boundaryStepMax,
       lastDrain: this.lastDrain,
     };
   }
@@ -694,14 +677,14 @@ export class AudioPlayoutTimingStats {
   /** 予約時点の媒体の欠けと、連続した音を予約できなかった時間を排他的に集計する。 */
   recordReservationGap(mediaGapMs: number | null, plannedGapMs: number): void {
     if (mediaGapMs === null || !Number.isFinite(mediaGapMs) || mediaGapMs < 0) return;
-    this.mediaIntervalCount++;
+    this.counters.mediaIntervalCount++;
     if (mediaGapMs > 0) {
-      this.mediaGapCount++;
-      this.mediaGapMs += mediaGapMs;
+      this.counters.mediaGapCount++;
+      this.counters.mediaGapMs += mediaGapMs;
     } else if (Number.isFinite(plannedGapMs) && plannedGapMs > 1e-6) {
       // 予約の計算と同じく、秒の加減算の誤差 (1 ns 以下) だけを除く。
-      this.lateReservationGapCount++;
-      this.lateReservationGapMs += plannedGapMs;
+      this.counters.lateReservationGapCount++;
+      this.counters.lateReservationGapMs += plannedGapMs;
     }
   }
 
@@ -710,16 +693,16 @@ export class AudioPlayoutTimingStats {
     if (!Number.isFinite(maximumMs) || maximumMs < 0) return;
     if (!Number.isFinite(milliseconds) || milliseconds < 0 || !Number.isInteger(count) || count < 0)
       return;
-    this.gapMs += milliseconds;
-    this.gapCount += count;
-    this.gapMaxMs = Math.max(this.gapMaxMs, maximumMs);
+    this.counters.gapMs += milliseconds;
+    this.counters.gapCount += count;
+    this.counters.gapMaxMs = Math.max(this.counters.gapMaxMs, maximumMs);
   }
 
   /** 描画済みの境界だけを計上し、予約 PCM の差を実出力の差として扱わない。 */
   recordRenderedBoundary(maximum: number, count: number): void {
     if (!Number.isFinite(maximum) || maximum < 0 || !Number.isInteger(count) || count < 0) return;
-    this.boundaryStepMax = Math.max(this.boundaryStepMax, maximum);
-    this.boundaryStepCount += count;
+    this.counters.boundaryStepMax = Math.max(this.counters.boundaryStepMax, maximum);
+    this.counters.boundaryStepCount += count;
   }
 
   /**
@@ -731,8 +714,8 @@ export class AudioPlayoutTimingStats {
     if (!Number.isFinite(lateMs) || !(lateMs > 0)) {
       return;
     }
-    this.lateStartCount += 1;
-    this.lateStartMaxMs = Math.max(this.lateStartMaxMs, lateMs);
+    this.counters.lateStartCount += 1;
+    this.counters.lateStartMaxMs = Math.max(this.counters.lateStartMaxMs, lateMs);
   }
 
   /**
@@ -745,8 +728,8 @@ export class AudioPlayoutTimingStats {
     if (!Number.isFinite(pushMs) || !(pushMs > 0)) {
       return;
     }
-    this.pushStartCount += 1;
-    this.pushStartMaxMs = Math.max(this.pushStartMaxMs, pushMs);
+    this.counters.pushStartCount += 1;
+    this.counters.pushStartMaxMs = Math.max(this.counters.pushStartMaxMs, pushMs);
   }
 
   /**
@@ -756,7 +739,7 @@ export class AudioPlayoutTimingStats {
    * `isTimeStretchAvailable` で確かめて呼ぶ。数えるだけで鳴らし方は変えない
    */
   recordStretchUnavailable(): void {
-    this.stretchUnavailableFrames++;
+    this.counters.stretchUnavailableFrames++;
   }
 
   /**
@@ -778,10 +761,10 @@ export class AudioPlayoutTimingStats {
     ) {
       return;
     }
-    this.contextSampleRate = contextSampleRate;
-    this.decodedSampleRate = decodedSampleRate;
+    this.counters.contextSampleRate = contextSampleRate;
+    this.counters.decodedSampleRate = decodedSampleRate;
     if (contextSampleRate !== decodedSampleRate) {
-      this.sampleRateMismatchFrames++;
+      this.counters.sampleRateMismatchFrames++;
     }
   }
 
@@ -796,7 +779,7 @@ export class AudioPlayoutTimingStats {
     reservation: AudioContextReservation,
   ): void {
     const durationMs = Math.max(0, mediaDurationMs);
-    this.repairScheduledFrames++;
+    this.counters.repairScheduledFrames++;
     // 遅着をきっかけに開始位置を決め直さない。比較用の目標の有無ではなく空きの基準を使う。
     this.recordPlayPlan(arrivalMs, targetMs, startMs, durationMs, basis);
     this.awaitingRepairs.set(repairId, {
@@ -820,8 +803,8 @@ export class AudioPlayoutTimingStats {
       repair.state = "accepted";
       this.appendPending(repair);
     } else {
-      this.repairRejectedFrames++;
-      this.repairRejectedMs += repair.durationMs;
+      this.counters.repairRejectedFrames++;
+      this.counters.repairRejectedMs += repair.durationMs;
     }
   }
 
@@ -844,35 +827,10 @@ export class AudioPlayoutTimingStats {
     this.latenesses.clear();
     this.lastPlay = null;
     this.clearReservations();
-    this.playedFrames = 0;
-    this.playedMs = 0;
-    this.repairScheduledFrames = 0;
-    this.repairRejectedFrames = 0;
-    this.repairRejectedMs = 0;
-    this.arrivalPlannedFrames = 0;
-    this.missedFrames = 0;
-    this.missedMs = 0;
+    this.counters = createAudioPlayoutCounters();
     this.missedTotals = emptyMissTotals();
     this.recentMisses = [];
     this.lastDrain = null;
-    this.stretchUnavailableFrames = 0;
-    this.sampleRateMismatchFrames = 0;
-    this.contextSampleRate = null;
-    this.decodedSampleRate = null;
-    this.mediaIntervalCount = 0;
-    this.mediaGapCount = 0;
-    this.mediaGapMs = 0;
-    this.lateReservationGapCount = 0;
-    this.lateReservationGapMs = 0;
-    this.gapCount = 0;
-    this.gapMs = 0;
-    this.gapMaxMs = 0;
-    this.lateStartCount = 0;
-    this.pushStartCount = 0;
-    this.pushStartMaxMs = 0;
-    this.lateStartMaxMs = 0;
-    this.boundaryStepCount = 0;
-    this.boundaryStepMax = 0;
   }
 
   /** 鳴り終わった予約を落とす */
@@ -900,8 +858,8 @@ export class AudioPlayoutTimingStats {
     slackMs: number | null;
   }): void {
     const durationMs = Math.max(0, miss.durationMs);
-    this.missedFrames++;
-    this.missedMs += durationMs;
+    this.counters.missedFrames++;
+    this.counters.missedMs += durationMs;
     const total = this.missedTotals[miss.reason];
     this.missedTotals[miss.reason] = { count: total.count + 1, ms: total.ms + durationMs };
     this.recentMisses.push({

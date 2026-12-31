@@ -4,21 +4,26 @@ import processorUrl from "./audioRenderProcessor.ts?worker&url";
 import type { AudioPlayoutOutput } from "./audioPlayoutSession";
 import type { AudioRenderControl } from "./audioRenderConcealer";
 import type { AudioRenderedPositionSpan } from "./audioRenderPosition";
-import type { AudioSamples } from "./audioTimeStretch";
+import type { AudioSamples } from "./audioConcealment";
 import {
   audioRenderFrameAtOrAfter,
   type AudioRenderBlockMessage,
   type AudioRenderPresentation,
 } from "./audioRenderQueue";
+import {
+  audioRenderStatisticsDelta,
+  emptyAudioRenderCounters,
+  type AudioRenderCounters,
+  type AudioRenderStatistics,
+} from "./audioRenderStatistics";
+
+export type { AudioRenderStatistics } from "./audioRenderStatistics";
 
 export interface AudioRenderedPresentation extends Omit<AudioRenderPresentation, "unmodified"> {
   readonly contextTimeSeconds: number;
 }
 
-/**
- * 実音を描画した報告。実績 (sample) と、実音と補間を区別した描画位置 (spans) を
- * 同じ通知にまとめる。片方だけの報告もある。
- */
+/** 実音を描画した報告。実績 (sample) と描画位置 (spans) を同じ通知にまとめる */
 export interface AudioRenderedPositionReport {
   readonly sample?: AudioRenderedPresentation;
   readonly spans?: readonly AudioRenderedPositionSpan[];
@@ -46,25 +51,9 @@ export function resumeAudioOutput(context: AudioContext, notify: (error: Error) 
   });
 }
 
-export interface AudioRenderStatistics {
-  readonly type: "rendered";
-  readonly concealedFrames: number;
-  readonly uncoveredFrames: number;
-  readonly concealments: number;
-  readonly gaps: number;
-  readonly uncoveredMaxFrames: number;
-  readonly boundaryStepMax: number;
-  readonly boundaryStepCount: number;
-}
-
 /**
- * 準備で実出力の時計が動き出すまで待つ上限 (ミリ秒)
- *
- * 通常は数ミリ秒で動き出すが、headless Chrome を CPU 負荷の高い環境で動かすと、出力の
- * レンダリングが始まるまで 1 秒を超えることがある (Apple Silicon のローカルで E2E 全体を
- * 1 ブラウザーで連続実行し、CPU 負荷を 8 本かけたときに 1000 ms では足りず失敗した)。
- * CI の runner はさらに遅いため余裕を持たせる。動き出した時点で待ちを抜けるため、通常の
- * 待ち時間は増えない
+ * 準備で実出力の時計が動き出すまで待つ上限 (ミリ秒)。headless Chrome は CPU 負荷が高いと
+ * 開始まで 1 秒を超えることがあるため余裕を持たせ、動き出した時点で待ちを抜ける。
  */
 const AUDIO_OUTPUT_CLOCK_START_WAIT_MS = 3_000;
 
@@ -85,9 +74,8 @@ function prepareContext(context: BaseAudioContext): Promise<void> {
 }
 
 /**
- * 通常音の予約先を固定し、AudioWorklet の準備と終了を所有する。
- * prepare() が完了してから予約する。準備中だけ別の音声経路を使うことはしない。
- * 再生のタイマーは持たず、補間と停止は出力時計のサンプル位置で処理する。
+ * 通常音の予約先を固定し、AudioWorklet の準備と終了を所有する。prepare() が完了してから
+ * 予約し、補間と停止は出力時計のサンプル位置で処理する。
  */
 export class AudioOutputRenderer {
   private readonly context: BaseAudioContext;
@@ -96,16 +84,7 @@ export class AudioOutputRenderer {
   private stopFrame = Infinity;
   private disposing = false;
   private failure: Error | null = null;
-  private lastStatistics: AudioRenderStatistics = {
-    type: "rendered",
-    concealedFrames: 0,
-    uncoveredFrames: 0,
-    concealments: 0,
-    gaps: 0,
-    uncoveredMaxFrames: 0,
-    boundaryStepMax: 0,
-    boundaryStepCount: 0,
-  };
+  private lastStatistics: AudioRenderCounters = emptyAudioRenderCounters();
 
   constructor(
     readonly output: AudioPlayoutOutput,
@@ -139,8 +118,7 @@ export class AudioOutputRenderer {
         trackPositions: this.trackPositions,
       },
     });
-    // Firefox は未接続の入力では出力を 1 チャンネルに保つため、無音の実入力を接続する。
-    // 実音は Worklet 内の PCM からだけ作る。入力はチャンネル配置の伝播にだけ使う。
+    // Firefox は未接続の入力で出力を 1 チャンネルに保つため、無音の入力を配置伝播だけに使う。
     const layoutSource = this.context.createConstantSource();
     layoutSource.offset.value = 0;
     layoutSource.connect(node);
@@ -179,16 +157,7 @@ export class AudioOutputRenderer {
         return;
       }
       const statistics = event.data;
-      this.onRendered({
-        type: "rendered",
-        concealedFrames: statistics.concealedFrames - this.lastStatistics.concealedFrames,
-        uncoveredFrames: statistics.uncoveredFrames - this.lastStatistics.uncoveredFrames,
-        concealments: statistics.concealments - this.lastStatistics.concealments,
-        gaps: statistics.gaps - this.lastStatistics.gaps,
-        uncoveredMaxFrames: statistics.uncoveredMaxFrames,
-        boundaryStepMax: statistics.boundaryStepMax,
-        boundaryStepCount: statistics.boundaryStepCount - this.lastStatistics.boundaryStepCount,
-      });
+      this.onRendered(audioRenderStatisticsDelta(statistics, this.lastStatistics));
       this.lastStatistics = statistics;
     };
     this.node = node;
@@ -206,8 +175,7 @@ export class AudioOutputRenderer {
       this.context.state !== "running"
     )
       return;
-    // 動き始めの暫定時計で最初の予約を固定すると、実時計への切り替え分が後続にも残る。
-    // 音声を投入する前の準備でだけ待つ。再生中の取り出しにタイマーは使わない。
+    // 暫定時計で最初の予約を固定しないよう、音声投入前の準備でだけ実時計の開始を待つ
     const deadline = performance.now() + AUDIO_OUTPUT_CLOCK_START_WAIT_MS;
     while (this.context.state === "running") {
       const timestamp = this.output.context.getOutputTimestamp();
@@ -264,7 +232,7 @@ export class AudioOutputRenderer {
       if (Number.isFinite(this.stopFrame))
         this.stopFrame = Math.max(this.stopFrame, audioRenderFrameAtOrAfter(endFrame));
     }
-    // 前の PCM は伸長の履歴としてメインスレッドにも残る。コピーだけを transfer する。
+    // 前の PCM は伸長の履歴としてメインスレッドにも残るため、コピーだけを transfer する
     const samples = channels.map((channel) => new Float32Array(channel));
     this.node?.port.postMessage(
       {

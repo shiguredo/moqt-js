@@ -51,6 +51,8 @@ import {
   type ClearKeyMap,
   type MediaSubscriberCatalog,
   type MediaSubscriberTrack,
+  AudioJitterBuffer,
+  type AudioJitterPacket,
 } from "moqt-js";
 import { addLog } from "../signals/debugLog";
 import { activateAkeRecorder } from "../ake/recorder";
@@ -1362,6 +1364,17 @@ interface DelayedAudioObject {
   readonly configurationOnly?: boolean;
 }
 
+/** パケットレベル jitter buffer が保持する音声パケット */
+interface BufferedAudioObject {
+  readonly item: DelayedAudioObject;
+  readonly current: sub.SubscriberInstance;
+  readonly record: MediaPlayoutAudioDecodeInput;
+  readonly timestamp: number;
+  readonly flushed: boolean;
+  readonly source: number;
+  readonly decoder: AudioDecoderWrapper;
+}
+
 /** Object が占めるバイト数 (受信統計と同じ定義) */
 function objectBufferedBytes(obj: MoqtObject): number {
   return obj.payload.byteLength + (obj.properties?.byteLength ?? 0);
@@ -1769,7 +1782,11 @@ export function useSubscriber(
   // LOC の音声の配送を媒体順に復号へ渡す順序器。購読ごとに 1 つ持ち、停止・破棄・
   // 購読の世代が変わるところで破棄する。対象は Catalog が宣言する LOC の raw Opus と
   // AAC-LC であり、それ以外の packaging / codec では使わない
-  const audioDecodeOrderRef = useRef<AudioDecodeOrder<DelayedAudioObject> | null>(null);
+  // 音声の復号順と、受信した符号化音声を保持する jitter buffer を 1 つにまとめる
+  const audioDecodeRef = useRef<{
+    order: AudioDecodeOrder<DelayedAudioObject> | null;
+    jitterBuffer: AudioJitterBuffer<BufferedAudioObject> | null;
+  }>({ order: null, jitterBuffer: null });
   // LOCMAF の映像と音声の再生アダプター。購読の開始時に作り、停止で捨てる
   const videoLocmafPlaybackRef = useRef<LocmafTrackPlayback | null>(null);
   const audioLocmafPlaybackRef = useRef<LocmafTrackPlayback | null>(null);
@@ -1794,9 +1811,11 @@ export function useSubscriber(
    * lateAudioObjectsDropped には数えない。
    */
   function resetAudioDecodeOrder(): void {
-    const order = audioDecodeOrderRef.current;
-    audioDecodeOrderRef.current = null;
+    const order = audioDecodeRef.current.order;
+    audioDecodeRef.current.order = null;
     order?.reset();
+    // 古い購読のパケットを残さない。購読の再開では同じ jitter buffer を新しい世代で使う
+    audioDecodeRef.current.jitterBuffer?.clear();
   }
 
   /** 購読の開始と終了で、LOCMAF の再生アダプターと壁時計の写像を持ち越さない */
@@ -1812,12 +1831,13 @@ export function useSubscriber(
     // appendAudioPreDecodeRef 経由で復号チェーンへ積まれるため、flush の後に外す。
     // 順序器の保留は、段の flush の通知で解除され得る。保留件数は段より先に取り、
     // 残った保留は段の後で flush する (二重に数えたり、数え落としたりしない)
-    const order = audioDecodeOrderRef.current;
+    const order = audioDecodeRef.current.order;
     let flushed = order?.pendingCount ?? 0;
     capturingAudioFlushRef.current = true;
     try {
       flushed += preDecodeDelayRef.current?.flushAudio() ?? 0;
       order?.flush();
+      audioDecodeRef.current.jitterBuffer?.flush();
     } finally {
       capturingAudioFlushRef.current = false;
     }
@@ -2745,6 +2765,8 @@ export function useSubscriber(
     // PUBLISH へ引き継いだときは、新しい publisher の位置に戻すため reset する
     const audioConfigLocation = new AudioConfigLocation();
     let audioSource = 0;
+    // 受信した符号化音声を保持する jitter buffer。LOCMAF と jitter buffer 無効時は null
+    let jitterBuffer: AudioJitterBuffer<BufferedAudioObject> | null = null;
 
     const recentAudioObjects = new RecentObjectLocations();
 
@@ -2848,6 +2870,36 @@ export function useSubscriber(
           arrivalWallClockMs,
           performance.timeOrigin + performance.now(),
         );
+        const playout = mediaPlayoutRef.current;
+        if (
+          jitterBuffer !== null &&
+          mediaTime?.kind === "wallClock" &&
+          timestamp !== null &&
+          playout !== null &&
+          item.source === audioSource
+        ) {
+          // 符号化パケットのまま再生時刻まで保持し、必要なときに復号へ渡す
+          const insertionWallClockMs = performance.timeOrigin + performance.now();
+          playout.observeAudioPacket(timestamp, insertionWallClockMs);
+          jitterBuffer.insert({
+            timestampMicros: timestamp,
+            arrivalWallClockMs: insertionWallClockMs,
+            flushed,
+            bytes: objectBufferedBytes(obj),
+            value: {
+              item,
+              current,
+              record: { ...record, packetBuffered: true },
+              timestamp,
+              flushed,
+              source: item.source,
+              decoder: audioDecoderInstance,
+            },
+          });
+          // 停止の flush で流れた Object は、後続の復号チェーンを待たずに復号へ流す
+          if (flushed) jitterBuffer.flush();
+          return;
+        }
         mediaPlayoutRef.current?.trackAudioDecodeInput(timestamp ?? 0, record);
 
         // 復号へ渡した音の通し番号を採番する。停止の flush で流した音は、復号の出力が
@@ -2891,6 +2943,8 @@ export function useSubscriber(
         const description = new Uint8Array(config);
         instance.audioDecoderConfigured.value = false;
         try {
+          // 古い設定で溜まっているパケットは、新しい設定へ切り替える前に復号へ流す
+          audioDecodeRef.current.jitterBuffer?.flush();
           // configure は未処理の出力を捨てる。復号の通し番号の対応と drain の flush の
           // 待ちをそのままにすると、以後の対応がずれて drain が早く終わる
           await audioDecoderInstance.configure(audioCodec, sampleRate, channels, description);
@@ -2934,6 +2988,25 @@ export function useSubscriber(
     // LOC の音声の配送を媒体順へ戻す順序器。Subgroup と datagram の両方を同じ 1 本へ
     // 通す (同じ Track の音声は 1 本の順序で扱う。draft-ietf-moq-transport-23 §11)。
     resetAudioDecodeOrder();
+    if (settings.jitterBufferEnabled.value && locmafPlayback === null) {
+      jitterBuffer = new AudioJitterBuffer<BufferedAudioObject>({
+        targetPerformanceMs: (timestampMicros) =>
+          mediaPlayoutRef.current?.audioPresentationPerformanceMs(timestampMicros) ?? null,
+        decode: (packet: AudioJitterPacket<BufferedAudioObject>) => {
+          const { current, item, record, timestamp, flushed, source, decoder } = packet.value;
+          if (getCurrentAudioSubscriber(decoder) !== current || source !== audioSource) {
+            return false;
+          }
+          if (!current.audioDecoderConfigured.value) return false;
+          mediaPlayoutRef.current?.trackAudioDecodeInput(timestamp, record);
+          audioStopRef.current.noteAudioDecode(flushed);
+          decoder.decode(item.object.payload, "key", timestamp);
+          current.audioChunksDecoded.value += 1;
+          return true;
+        },
+      });
+      audioDecodeRef.current.jitterBuffer = jitterBuffer;
+    }
     const audioOrder = createLocAudioDecodeOrder<DelayedAudioObject>(audioCodec, audioTrack, {
       submit: enqueueAudioDecode,
       recoveryState: () => {
@@ -2961,7 +3034,7 @@ export function useSubscriber(
         }
       },
     });
-    audioDecodeOrderRef.current = audioOrder;
+    audioDecodeRef.current.order = audioOrder;
 
     /**
      * 復号前の段を通った音声 Object を、順序器または復号チェーンへ渡す
@@ -3042,7 +3115,7 @@ export function useSubscriber(
     // 発行前に失敗させる (以前はトークン無しで SUBSCRIBE を出し、relay の REQUEST_ERROR 待ち
     // になっていた)
     const resetCurrentAudioOrder = () => {
-      if (audioDecodeOrderRef.current === audioOrder) resetAudioDecodeOrder();
+      if (audioDecodeRef.current.order === audioOrder) resetAudioDecodeOrder();
     };
     const audioSubscriberInstance = await subscribeTrack(
       session,
@@ -3253,6 +3326,7 @@ export function useSubscriber(
     }
     // 復号の出力が 1 つ届いた。通し番号を投入順に取り出して、停止の flush の待ちから
     // 外す (待ちの判定は捨てる判定より先に行う)
+    audioDecodeRef.current.jitterBuffer?.noteDecoded();
     audioStopRef.current.noteAudioDecoded();
 
     try {
@@ -4764,6 +4838,8 @@ export function useSubscriber(
       .then(clearStoppedPlayout, clearStoppedPlayout);
     // 復号前の段とタイマーを破棄する (flush 済み。停止後に復号へ流さない)
     resetPreDecodeDelay();
+    audioDecodeRef.current.jitterBuffer?.clear();
+    audioDecodeRef.current.jitterBuffer = null;
     // 切り捨てられた分 (予約済みで鳴らなかった音) まで反映してから止める
     stopAudioPlayoutTiming();
 

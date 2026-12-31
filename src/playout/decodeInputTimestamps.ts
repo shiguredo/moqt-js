@@ -212,6 +212,8 @@ export interface AudioDecodeInputRecord {
   readonly inputLagMs?: number | null;
   /** 復号へ渡すまで実際に保持した時間 (ミリ秒) */
   readonly intentionalDelayMs?: number | null;
+  /** パケットレベル jitter buffer から復号へ渡した音か。到着の観測をパケット側で行う */
+  readonly packetBuffered?: boolean;
 }
 
 /**
@@ -299,6 +301,7 @@ export class AudioDecodeInputs {
         location: record.location ?? null,
         inputLagMs: record.inputLagMs ?? null,
         intentionalDelayMs: record.intentionalDelayMs ?? null,
+        packetBuffered: record.packetBuffered === true,
       });
     }
 

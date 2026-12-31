@@ -485,7 +485,7 @@ export interface PlayoutDelayBreakdown {
    * 時計のずれとみなす、基準の差の水準からの隔たりの幅 (ミリ秒)
    *
    * `baseDriftMsPerSecond` と並ぶが**次元が違う** (あちらは動きの速さ、こちらは隔たりの幅)。
-   * 判定 (`baseDifferenceDrifted`) が使うのは隔たりの幅であり、動きの速さは計器として出す
+   * 判定 (ドリフト判定) が使うのは隔たりの幅であり、動きの速さは計器として出す
    * だけで判定には使わない。隔たりがこの幅を超えたまま `PLAYOUT_BASE_DRIFT_CONFIRM_MS`
    * 続いたとき (または 1 回の記録で段差として現れたとき) に時計のずれとみなす
    */
@@ -1180,7 +1180,7 @@ export class PlayoutTimeline {
     ) {
       return "unobserved";
     }
-    if (this.baseDifferenceDrifted()) {
+    if (this.baseDifferenceDriftedValue) {
       return "drift";
     }
     if (Math.abs(this.currentBaseDifferenceMs() ?? 0) > this.baseDifferenceLimitMs()) {
@@ -1192,11 +1192,16 @@ export class PlayoutTimeline {
 
   /** 直近の基準の差の動き (ミリ秒 / 秒)。まだ履歴が無ければ null */
   private baseDriftMsPerSecond(): number | null {
-    const history = this.baseDifferenceHistory();
-    if (history === null || history.spanMs <= 0) {
+    const oldest = this.baseDifferences.oldest();
+    if (
+      oldest === null ||
+      this.baseDifferenceValueMs === null ||
+      this.lastBaseDifferenceAtMs === null
+    ) {
       return null;
     }
-    return (history.movementMs * 1_000) / history.spanMs;
+    const spanMs = this.lastBaseDifferenceAtMs - oldest.atMs;
+    return spanMs > 0 ? ((this.baseDifferenceValueMs - oldest.value) * 1_000) / spanMs : null;
   }
 
   /**
@@ -1379,42 +1384,6 @@ export class PlayoutTimeline {
    */
   private recentBaseMs(stream: PlayoutStream, nowMs: number): number | null {
     return this.streams[stream].offsets.minAfter(nowMs - BASE_DIFFERENCE_RECENT_WINDOW_MS);
-  }
-
-  /**
-   * 基準の差が動き続けているか (時計がずれているとみなすか)
-   *
-   * 差が動いていないときの水準から `PLAYOUT_BASE_DRIFT_MS` を超えて離れたまま
-   * `PLAYOUT_BASE_DRIFT_CONFIRM_MS` 続いたかで決める (`updateBaseDifferenceDrift` が記録の
-   * たびに求める)。差が大きいだけでは動きとみなさないため、同期の制御で合わせられる差
-   * (経路と復号の遅い側) を時計のずれと誤判定しない。離れた幅が元へ戻る一過性の動きも
-   * 動き続けているとはみなさない
-   *
-   * 動きを見る値 (短い窓の最小値の差) は経路と復号の乱れでも動くため、待たずに判定する
-   * 段差では、表示時刻が使う基準 (窓全体の最小値) の差が同じ向きに動いていることも
-   * 確かめる (`updateBaseDifferenceDrift`)
-   */
-  private baseDifferenceDrifted(): boolean {
-    return this.baseDifferenceDriftedValue;
-  }
-
-  /**
-   * 基準の差の履歴の、最も古い記録から今までの動き (遅延の解析に使う)
-   *
-   * 履歴の値と今の差は同じ求め方でなければ比べられない。どちらも動きの判定が使う値
-   * (短い窓の最小値の差) である
-   *
-   * @returns 動いた幅 (ミリ秒) と、その幅を測った時間 (ミリ秒)。まだ記録が無ければ null
-   */
-  private baseDifferenceHistory(): { movementMs: number; spanMs: number } | null {
-    const oldest = this.baseDifferences.oldest();
-    if (oldest === null || this.baseDifferenceValueMs === null) {
-      return null;
-    }
-    return {
-      movementMs: this.baseDifferenceValueMs - oldest.value,
-      spanMs: this.lastBaseDifferenceAtMs === null ? 0 : this.lastBaseDifferenceAtMs - oldest.atMs,
-    };
   }
 
   /** 今の「音声の基準 - 映像の基準」(ミリ秒)。どちらかを観測していなければ null */
@@ -1843,7 +1812,7 @@ export class PlayoutTimeline {
    *   合わせられないため、同期の制御では足りない (キューが保持する時間は「表示時刻 -
    *   復号の出力時刻」= 2 つのトラックの基準の差 + 表示の遅れであり、基準の遅れそのものは
    *   含まない)
-   * - 基準の差が動き続けている (`baseDifferenceDrifted`)。これは経路の遅れではなく
+   * - 基準の差が動き続けている (ドリフト判定)。これは経路の遅れではなく
    *   TIMESTAMP の時計のずれであり、合わせると片側の表示の遅れが上限まで伸びる
    *
    * 大きい側 (遅れて届いている側) が、TIMESTAMP が壁時計からずれている側である
@@ -1859,7 +1828,7 @@ export class PlayoutTimeline {
     if (difference === null) {
       return null;
     }
-    if (Math.abs(difference) > this.baseDifferenceLimitMs() || this.baseDifferenceDrifted()) {
+    if (Math.abs(difference) > this.baseDifferenceLimitMs() || this.baseDifferenceDriftedValue) {
       return difference > 0 ? "audio" : "video";
     }
     return null;
@@ -1868,30 +1837,14 @@ export class PlayoutTimeline {
   private updateUnsharedStream(): PlayoutStream | null {
     const stream = this.currentUnsharedStream();
     if (stream === null) return this.heldUnsharedStream();
-    this.holdUnsharedStream(stream);
-    return stream;
-  }
-
-  /**
-   * 共有をやめた側を保持する (解除を早めてよいかの判断に使う、解除の時刻も記録する)
-   *
-   * 保持の間は閾値が動いても共有を戻さない (`PLAYOUT_BASE_UNSHARED_HOLD_MS`)。ただし解除の
-   * 原因が去って差が戻ったなら、解除を早めてよい (`updateUnsharedRelease`)。閾値
-   * (`baseDifferenceLimitMs`) だけが動いて解除した場合、差は同じ水準に留まっており、閾値が
-   * 戻ればまた解除される (往復する) ため、直近の解除の時刻を控えて往復を見る
-   * (`isUnsharedRepeatedly`)
-   *
-   * @param stream - 共有をやめる側
-   */
-  private holdUnsharedStream(stream: PlayoutStream): void {
     if (this.heldUnsharedStream() === null) {
-      // 新しく解除する。前の解除の時刻を控える (直近に往復していないかを見る)。
-      // 前の解除の判断 (戻った状態を数えた分) は持ち越さない
+      // 新しく解除する。前の解除の時刻を控え、前の判断で数えた戻り時間は持ち越さない
       this.previousUnsharedAtMs = this.lastUnsharedAtMs;
       this.unsharedReturnedSinceMs = null;
     }
     this.lastUnsharedAtMs = this.syncInputClockMs;
     this.lastUnsharedStream = stream;
+    return stream;
   }
 
   /**
@@ -1925,10 +1878,11 @@ export class PlayoutTimeline {
    * 往復し得る (保持の対象である)
    *
    * - 保持していること
-   * - 動きの判定 (`baseDifferenceDrifted`) が解けていること。離れた幅が続いている間
+   * - 動きの判定 (ドリフト判定) が解けていること。離れた幅が続いている間
    *   (真のドリフト) は、その幅が元の水準へ戻ったことにならない
-   * - 直近に往復していないこと (`isUnsharedRepeatedly`)。閾値 (表示の遅れの上限 - 再生の
-   *   遅れ) が動き続けている間は、差が閾値の内側にあっても解除と解除を繰り返す
+   * - 直近に往復していないこと (2 回の解除が保持時間の内側で起きていない)。閾値
+   *   (表示の遅れの上限 - 再生の遅れ) が動き続けている間は、差が閾値の内側にあっても
+   *   解除と解除を繰り返す
    * - 差が閾値 (`baseDifferenceLimitMs`) を超えていないこと (超えていれば合わせられない)
    * - 差が水準へ戻っていること (`baseDifferenceDeviationSinceMs` が消えていること)。記録の
    *   間隔ごとの変化 (`baseDifferenceQuietSinceMs`) ではなく水準への復帰を見るのは、負荷の
@@ -1945,7 +1899,15 @@ export class PlayoutTimeline {
     if (this.lastUnsharedStream === null || this.heldUnsharedStream() === null) {
       return false;
     }
-    if (this.baseDifferenceDrifted() || this.isUnsharedRepeatedly()) {
+    if (this.baseDifferenceDriftedValue) {
+      return false;
+    }
+    // 2 回の解除が保持時間の内側なら、閾値が動き続けて往復している。落ち着くまで解かない
+    if (
+      this.previousUnsharedAtMs !== null &&
+      this.lastUnsharedAtMs !== null &&
+      this.lastUnsharedAtMs - this.previousUnsharedAtMs < PLAYOUT_BASE_UNSHARED_HOLD_MS
+    ) {
       return false;
     }
     const differenceMs = this.currentBaseDifferenceMs();
@@ -1953,22 +1915,6 @@ export class PlayoutTimeline {
       return false;
     }
     return this.baseDifferenceDeviationSinceMs === null;
-  }
-
-  /**
-   * 直近に共有と解除を往復しているか
-   *
-   * 2 回の解除が `PLAYOUT_BASE_UNSHARED_HOLD_MS` の内側で起きていれば、閾値 (表示の遅れの
-   * 上限 - 再生の遅れ) が動き続けており、解除してもまた解除される。往復のたびに、同期が
-   * 足した分を戻して (間に合わないフレームを捨てる) すぐ足し直す (表示が待って止まる)
-   * ことになるため、落ち着くまで解かない
-   */
-  private isUnsharedRepeatedly(): boolean {
-    return (
-      this.previousUnsharedAtMs !== null &&
-      this.lastUnsharedAtMs !== null &&
-      this.lastUnsharedAtMs - this.previousUnsharedAtMs < PLAYOUT_BASE_UNSHARED_HOLD_MS
-    );
   }
 
   /**
@@ -2113,12 +2059,7 @@ export class PlayoutTimeline {
 
   /** 表示の遅れの上限 (ミリ秒) */
   private presentationDelayCapMs(): number {
-    return Math.min(this.maxPresentationDelayMs, this.queueCapMs());
-  }
-
-  /** キューが吸収できる表示の遅れ (ミリ秒) */
-  private queueCapMs(): number {
-    return playoutQueueCapMs(this.maxQueuedFrames, this.frameIntervalMs(this.streams.video));
+    return this.delayCapMs(this.frameIntervalMs(this.streams.video));
   }
 
   /**

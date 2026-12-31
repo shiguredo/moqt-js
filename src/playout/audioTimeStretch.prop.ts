@@ -3,10 +3,10 @@ import { fc } from "@fast-check/vitest";
 import {
   compressSamples,
   preemptivelyExpandSamples,
-  concealSamples,
   isTimeStretchAvailable,
   type AudioSamples,
 } from "./audioTimeStretch";
+import { concealSamples } from "./audioConcealment";
 
 /** 48 kHz、20 ms のフレームのサンプル数 */
 const FRAME_SAMPLES = 960;

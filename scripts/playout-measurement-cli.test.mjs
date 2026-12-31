@@ -11,9 +11,11 @@ test("再生計測のヘルプは現行のモードだけを案内する", () =>
     timeout: 5_000,
   });
   assert.equal(result.status, 0, result.stderr);
-  for (const mode of ["dsp", "render", "speech", "datagram", "replay", "av", "waveform", "webrtc"])
+  for (const mode of ["dsp", "render", "speech", "datagram", "replay", "av", "webrtc"])
     assert.match(result.stdout, new RegExp(`\\b${mode}\\b`));
   assert.notInclude(result.stdout, "deadlines");
+  // 波形の回帰は E2E が担うため、削除したモードを案内しない。
+  assert.notInclude(result.stdout, "waveform");
 });
 
 test("再生計測は使えないモードをブラウザーの起動前に拒否する", () => {
@@ -28,6 +30,17 @@ test("再生計測は使えないモードをブラウザーの起動前に拒�
   );
   assert.equal(result.status, 1, result.stderr);
   assert.include(result.stderr, "Invalid investigation mode: deadlines");
+});
+
+test("波形の回帰は E2E へ移し、計測スクリプトのモードから外す", () => {
+  // 波形比較は E2E の resampling と low-pitch が回帰ゲートであり、重複計測を復活させない。
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/investigate-playout-audio.mjs", "waveform"],
+    { encoding: "utf8", timeout: 5_000 },
+  );
+  assert.equal(result.status, 1, result.stderr);
+  assert.include(result.stderr, "Invalid investigation mode: waveform");
 });
 
 test("WebRTC 集計は現行の 4 系統と保存した伸長の実績を読む", () => {

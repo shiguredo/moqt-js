@@ -117,8 +117,12 @@ import {
   AUDIO_PLAYOUT_DRAIN_CLOSE_MAX_MS,
   AUDIO_PLAYOUT_DRAIN_MAX_MS,
 } from "./playout/audioPlayoutSession";
-import { PreDecodeDelayStage } from "./playout/preDecodeDelayStage";
+import {
+  PreDecodeDelayShortenSynchronizer,
+  PreDecodeDelayStage,
+} from "./playout/preDecodeDelayStage";
 import { AudioDrainFlush } from "./playout/audioDrainFlush";
+import { AudioJitterBuffer, type AudioJitterPacket } from "./playout/audioJitterBuffer";
 import {
   DEFAULT_AUDIO_SAMPLE_RATE,
   isSameCodecDescription,
@@ -218,6 +222,18 @@ interface PendingAudioObject {
   readonly arrivalWallClockMs: number;
   /** 復号期限を過ぎた Object は設定だけを後続へ反映する */
   readonly configurationOnly?: boolean;
+  /** 停止の flush で流した Object か。jitter buffer を挟んでも drain の待ちに使う */
+  readonly drainFlushed?: boolean;
+  /** パケットレベル jitter buffer から復号へ渡した Object か */
+  readonly packetBuffered?: boolean;
+  /** 受信統計を既に数えた Object か */
+  readonly receivedCounted?: boolean;
+}
+
+/** パケットレベル jitter buffer が保持する音声パケット */
+interface BufferedAudioObject {
+  readonly item: PendingAudioObject;
+  readonly timestampMicros: number;
 }
 
 type PendingVideoSourceEvent =
@@ -878,6 +894,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   // デコーダー
   private audioDecoder: AudioDecoderWrapper | null = null;
   private audioDecodeOrder: AudioDecodeOrder<PendingAudioObject> | null = null;
+  /** 受信した符号化音声を再生時刻まで保持し、必要なときに復号へ渡す jitter buffer */
+  private audioJitterBuffer: AudioJitterBuffer<BufferedAudioObject> | null = null;
   private videoDecoder: VideoDecoderWrapper | null = null;
   // LOCMAF track の再生アダプター。LOC の track では null
   private audioLocmaf: LocmafTrackPlayback | null = null;
@@ -945,8 +963,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   // 復号前の Object を時間で保持する段 (音声と映像で別々)。0 のときは null
   private readonly audioPreDecodeStage: PreDecodeDelayStage<PendingAudioObject> | null;
   private readonly videoPreDecodeStage: PreDecodeDelayStage<MoqtObject> | null;
-  // 音声と映像の短縮量を揃える操作の再入を止めるフラグ
-  private synchronizingPreDecodeDelay = false;
+  // 音声と映像の段の短縮量を揃える同期器
+  private readonly preDecodeDelayShortenSynchronizer = new PreDecodeDelayShortenSynchronizer();
 
   // 統計情報 (受信の分。音声の再生の分は getStats のたびに再生の入口 (MediaPlayout) から
   // 読み、映像の再生の累積値は購読自身が持つ)
@@ -1132,6 +1150,11 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       // 復号へ渡すまで実際に保持した時間を使う
       intentionalDelayMs: this.preDecodeDelayMs,
     });
+    this.audioJitterBuffer = new AudioJitterBuffer<BufferedAudioObject>({
+      targetPerformanceMs: (timestampMicros) =>
+        this.playout.audioPresentationPerformanceMs(timestampMicros),
+      decode: (packet) => this.decodeJitterBufferedAudio(packet),
+    });
     // catalog 購読フェーズへ、購読と解決に必要なものだけを明示的に渡す
     this.catalogSubscription = new CatalogSubscription({
       state: catalogState,
@@ -1202,35 +1225,13 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     });
   }
 
-  /**
-   * 音声と映像の段の実効的な遅延を揃える
-   *
-   * 上限超過による遅延の短縮はメディアごとのキューで起きる。片方だけ短くなると、表示時刻の
-   * 基準の遅れがメディアごとにずれ、A/V 同期を合わせられなくなる。短縮量の大きい方 (実効
-   * 的な遅延が短い方) に両方を揃え、同じ遅延で復号する。一方のキューが空になって短縮が
-   * 解除されたときは両方を解除し、次の Object から元の遅延へ戻す。
-   *
-   * 段の通知から呼ばれるため、揃える操作が再び通知しないようフラグで止める。
-   *
-   * @param reset - キューが空になって短縮が解除されたかどうか
-   */
+  /** 音声と映像の段の短縮量を揃える */
   private synchronizePreDecodeDelayShorten(reset: boolean): void {
-    const audioStage = this.audioPreDecodeStage;
-    const videoStage = this.videoPreDecodeStage;
-    if (audioStage === null || videoStage === null || this.synchronizingPreDecodeDelay) {
-      return;
-    }
-    const shortenMs = reset ? 0 : Math.max(audioStage.delayShortenMs, videoStage.delayShortenMs);
-    if (audioStage.delayShortenMs === shortenMs && videoStage.delayShortenMs === shortenMs) {
-      return;
-    }
-    this.synchronizingPreDecodeDelay = true;
-    try {
-      audioStage.setDelayShortenMs(shortenMs);
-      videoStage.setDelayShortenMs(shortenMs);
-    } finally {
-      this.synchronizingPreDecodeDelay = false;
-    }
+    this.preDecodeDelayShortenSynchronizer.synchronize(
+      this.audioPreDecodeStage,
+      this.videoPreDecodeStage,
+      reset,
+    );
   }
 
   /**
@@ -1415,6 +1416,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.audioDecodeStopped = false;
     this.capturingAudioDrainFlush = false;
     this.audioDrain.reset();
+    this.audioJitterBuffer?.clear();
     // 前の購読で打ち切った復帰の状態を持ち越さない
     this.audioDecoderRecovery.reset();
     this.audioDecoderReset = null;
@@ -1894,6 +1896,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       try {
         flushedObjects += this.audioPreDecodeStage?.flush() ?? 0;
         ordering?.flush();
+        // 予約へ入る前のパケットも、停止の drain では復号して予約へ流す
+        this.audioJitterBuffer?.flush();
       } finally {
         this.capturingAudioDrainFlush = false;
       }
@@ -1923,6 +1927,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     // 無効にしない (flush した音を復号する必要がある)
     this.audioDecoderRecovery.close();
     this.audioDecoderReset = null;
+    this.audioJitterBuffer?.clear();
     this.audioDecodeOrder?.reset();
     this.audioDecodeOrder = null;
     this.audioConfigChange = null;
@@ -2782,6 +2787,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     if (kind === "audio") {
       this.audioCatchUpGate.reset();
       this.audioDecodeOrder?.discardPending();
+      this.audioJitterBuffer?.clear();
       this.audioPreDecodeStage?.stop();
       this.audioConfigLocation.reset();
       const interrupted = this.audioConfigChange !== null || this.audioInitialConfigPending;
@@ -3131,6 +3137,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     delivery: AudioDelivery,
     arrivalWallClockMs: number,
     configurationOnly?: boolean,
+    drainFlushed?: boolean,
+    packetBuffered?: boolean,
+    receivedCounted?: boolean,
   ): void;
   private holdPendingObject(kind: "video", obj: MoqtObject, delivery: AudioDelivery): void;
   private holdPendingObject(
@@ -3139,6 +3148,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     delivery: AudioDelivery,
     arrivalWallClockMs?: number,
     configurationOnly?: boolean,
+    drainFlushed?: boolean,
+    packetBuffered?: boolean,
+    receivedCounted?: boolean,
   ): void {
     const isAudio = kind === "audio";
     // 件数はどちらのキューも配列の長さで見る (音声のキューだけが到着経路を持つ)
@@ -3178,6 +3190,9 @@ export class MediaSubscriberImpl implements MediaSubscriber {
         delivery,
         arrivalWallClockMs,
         ...(configurationOnly ? { configurationOnly } : {}),
+        ...(drainFlushed ? { drainFlushed } : {}),
+        ...(packetBuffered ? { packetBuffered } : {}),
+        ...(receivedCounted ? { receivedCounted } : {}),
       });
     } else {
       this.pendingVideoObjects.push(obj);
@@ -3457,19 +3472,99 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
   /** 設定された保持を終えた後も、既存の再生期限を越えて順序回復を待たない。 */
   private submitAudioObject(item: PendingAudioObject): void {
+    // 停止の flush で流した Object は、jitter buffer を挟んでも drain の待ちに数える
+    const submitted = this.capturingAudioDrainFlush ? { ...item, drainFlushed: true } : item;
     if (this.audioDecodeOrder === null) {
-      this.decodeAudioObject(item.object, item.delivery, item.arrivalWallClockMs);
-    } else this.audioDecodeOrder.push(item, this.capturingAudioDrainFlush);
+      this.enqueueAudioForDecode(submitted);
+    } else this.audioDecodeOrder.push(submitted, this.capturingAudioDrainFlush);
   }
 
-  private decodeOrderedAudioObject({
-    object,
-    delivery,
-    arrivalWallClockMs,
-    configurationOnly,
-  }: PendingAudioObject): void {
+  private decodeOrderedAudioObject(item: PendingAudioObject): void {
     try {
-      this.decodeAudioObject(object, delivery, arrivalWallClockMs, configurationOnly);
+      this.enqueueAudioForDecode(item);
+    } catch (error) {
+      this.notifyPreDecodeDueError(error);
+    }
+  }
+
+  /**
+   * 復号順が確定した音声 Object を、パケットレベル jitter buffer へ入れるか即座に復号する
+   *
+   * 標準 LOC の壁時計 TIMESTAMP を持つ音声だけを jitter buffer へ入れる。メディア時刻や
+   * TIMESTAMP を持たない音、LOCMAF、遅着した設定更新は従来どおり即座に復号する。設定更新は
+   * 溜まっている古い設定のパケットを先に流してから適用する。
+   *
+   * @param item - 復号順が確定した Object
+   */
+  private enqueueAudioForDecode(item: PendingAudioObject): void {
+    const buffer = this.audioJitterBuffer;
+    if (item.configurationOnly === true) {
+      buffer?.flush();
+    }
+    if (
+      buffer === null ||
+      item.configurationOnly === true ||
+      this.audioLocmaf !== null ||
+      this.audioDecodeOrder === null
+    ) {
+      this.decodeAudioObjectSafely(item);
+      return;
+    }
+    const fallbackToTrackConfig = this.lastAppliedAudioConfig === null;
+    const { mediaTime } = readLocAudioObject(
+      this.trackSubscriptions.audioSubscriber?.trackProperties,
+      item.object.properties,
+      fallbackToTrackConfig,
+    );
+    if (mediaTime === null || mediaTime.kind !== "wallClock") {
+      this.decodeAudioObjectSafely(item);
+      return;
+    }
+    const timestampMicros = mediaTime.timestampMicroseconds;
+    const arrivalWallClockMs = performance.timeOrigin + performance.now();
+    this.recordAudioObjectReceived(item.object, item.delivery);
+    this.playout.observeAudioPacket(timestampMicros, arrivalWallClockMs);
+    buffer.insert({
+      timestampMicros,
+      arrivalWallClockMs,
+      flushed: item.drainFlushed === true,
+      bytes: moqtObjectBufferedBytes(item.object),
+      value: { item, timestampMicros },
+    });
+  }
+
+  /** jitter buffer が再生時刻に合わせて取り出したパケットを復号へ渡す */
+  private decodeJitterBufferedAudio(packet: AudioJitterPacket<BufferedAudioObject>): boolean {
+    if (this.audioDecodeStopped || this.audioDecoder === null) return false;
+    try {
+      this.decodeAudioObject(
+        packet.value.item.object,
+        packet.value.item.delivery,
+        packet.value.item.arrivalWallClockMs,
+        false,
+        packet.flushed,
+        true,
+        true,
+      );
+      return true;
+    } catch (error) {
+      this.notifyPreDecodeDueError(error);
+      return false;
+    }
+  }
+
+  /** 即座に復号する経路の例外を onError へ流す */
+  private decodeAudioObjectSafely(item: PendingAudioObject): void {
+    try {
+      this.decodeAudioObject(
+        item.object,
+        item.delivery,
+        item.arrivalWallClockMs,
+        item.configurationOnly ?? false,
+        item.drainFlushed,
+        item.packetBuffered ?? false,
+        item.receivedCounted ?? false,
+      );
     } catch (error) {
       this.notifyPreDecodeDueError(error);
     }
@@ -3484,12 +3579,18 @@ export class MediaSubscriberImpl implements MediaSubscriber {
    * @param delivery - 到着経路
    * @param arrivalWallClockMs - Object の到着時刻 (Unix epoch ミリ秒)
    * @param configurationOnly - 遅着のため PCM は復号せず設定だけを適用するか
+   * @param drainFlushed - 停止の flush で流した Object か
+   * @param packetBuffered - パケットレベル jitter buffer から復号へ渡した Object か
+   * @param receivedCounted - 受信統計を既に数えた Object か
    */
   private decodeAudioObject(
     obj: MoqtObject,
     delivery: AudioDelivery,
     arrivalWallClockMs: number,
     configurationOnly = false,
+    drainFlushed = this.capturingAudioDrainFlush,
+    packetBuffered = false,
+    receivedCounted = false,
   ): void {
     // drain の終了後は復号しない。drain の間は、閉じた (closed) 購読でも flush した
     // Object を復号して予約する必要があるため、closed ではなくこのフラグで止める
@@ -3502,7 +3603,16 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     }
     if (this.audioConfigChange !== null) {
       if (!this.audioReceiveStopped)
-        this.holdPendingObject("audio", obj, delivery, arrivalWallClockMs, configurationOnly);
+        this.holdPendingObject(
+          "audio",
+          obj,
+          delivery,
+          arrivalWallClockMs,
+          configurationOnly,
+          drainFlushed,
+          packetBuffered,
+          receivedCounted,
+        );
       return;
     }
     // LOCMAF の音声は LOC の境界構成を持たないため、LOC の AUDIO_CONFIG を読まずに
@@ -3534,7 +3644,15 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     ) {
       if (!this.audioReceiveStopped) {
         this.audioDecoderConfigured = false;
-        const item = { object: obj, delivery, arrivalWallClockMs, configurationOnly };
+        const item: PendingAudioObject = {
+          object: obj,
+          delivery,
+          arrivalWallClockMs,
+          configurationOnly,
+          ...(drainFlushed ? { drainFlushed: true } : {}),
+          ...(packetBuffered ? { packetBuffered: true } : {}),
+          ...(receivedCounted ? { receivedCounted: true } : {}),
+        };
         void this.applyAudioObjectConfig(item, description.data.slice());
       }
       return;
@@ -3542,6 +3660,27 @@ export class MediaSubscriberImpl implements MediaSubscriber {
 
     if (configurationOnly || !this.audioDecoderConfigured) return;
 
+    if (!receivedCounted) this.recordAudioObjectReceived(obj, delivery);
+    const { timestamp, record } = audioDecodeInputOf(
+      mediaTime,
+      { group: obj.groupId, object: obj.objectId },
+      arrivalWallClockMs,
+      performance.timeOrigin + performance.now(),
+    );
+    this.playout.trackAudioDecodeInput(
+      timestamp ?? 0,
+      packetBuffered ? { ...record, packetBuffered: true } : record,
+    );
+
+    this.audioDrain.noteSubmit(drainFlushed);
+
+    // 復号。LOC は再生長を運ばないため duration は渡さない (AudioData.duration は復号結果の
+    // フレーム数とサンプルレートから求まる)
+    this.audioDecoder.decode(obj.payload, "key", timestamp);
+  }
+
+  /** 受信統計 (件数・経路・バイト数) を 1 件分数える */
+  private recordAudioObjectReceived(obj: MoqtObject, delivery: AudioDelivery): void {
     this.audioStats.framesReceived++;
     if (delivery === "datagram") {
       this.audioStats.datagramFramesReceived++;
@@ -3549,20 +3688,6 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       this.audioStats.subgroupFramesReceived++;
     }
     this.audioStats.bytesReceived += moqtObjectBufferedBytes(obj);
-
-    const { timestamp, record } = audioDecodeInputOf(
-      mediaTime,
-      { group: obj.groupId, object: obj.objectId },
-      arrivalWallClockMs,
-      performance.timeOrigin + performance.now(),
-    );
-    this.playout.trackAudioDecodeInput(timestamp ?? 0, record);
-
-    this.audioDrain.noteSubmit(this.capturingAudioDrainFlush);
-
-    // 復号。LOC は再生長を運ばないため duration は渡さない (AudioData.duration は復号結果の
-    // フレーム数とサンプルレートから求まる)
-    this.audioDecoder.decode(obj.payload, "key", timestamp);
   }
 
   /**
@@ -3695,8 +3820,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
     this.audioConfigChange = null;
     const pending = this.takePendingAudioObjects();
     if (this.closed || this.audioReceiveStopped) return;
-    if (this.audioDecoderConfigured && !item.configurationOnly) this.decodeOrderedAudioObject(item);
-    for (const object of pending) this.decodeOrderedAudioObject(object);
+    if (this.audioDecoderConfigured && !item.configurationOnly) this.decodeAudioObjectSafely(item);
+    for (const object of pending) this.decodeAudioObjectSafely(object);
   }
 
   /**
@@ -4418,6 +4543,8 @@ export class MediaSubscriberImpl implements MediaSubscriber {
       audioData.close();
       return;
     }
+    // パケットレベル jitter buffer が復号へ渡した件数を戻し、次に取り出すパケットを決めさせる
+    this.audioJitterBuffer?.noteDecoded();
     // 停止時の flush で復号へ流した Object の出力が届いた。drain はこの数が 0 になるまで待つ。
     this.audioDrain.noteOutput();
     // drain が終わった後 (recordStopped の後) に届いた復号の出力は予約しない。ここで渡すと、
@@ -4596,6 +4723,7 @@ export class MediaSubscriberImpl implements MediaSubscriber {
   private handleAudioDecoderError(error: Error): void {
     // 壊れた復号器へ渡したまま出力が来ない音の対応と、復号前の段・順序待ちを捨てる
     this.discardPendingAudioDecodes();
+    this.audioJitterBuffer?.clear();
     this.audioPreDecodeStage?.stop();
     this.audioDecodeOrder?.discardPending();
     this.notifyErrorSafely(error);

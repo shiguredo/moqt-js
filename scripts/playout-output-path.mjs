@@ -1,3 +1,8 @@
+/** 検出したフレーム位置と再生開始時刻から、出力経路の遅延 (ms) を求める。 */
+export function outputPathDelayMs({ frame, sampleRate, startSeconds }) {
+  return (frame / sampleRate - startSeconds) * 1000;
+}
+
 /** 実 MediaStream と media element の波形の受け渡しを、同じ設定の Context の直接出力と比較する。 */
 export async function measureOutputPath() {
   const results = [];
@@ -59,7 +64,11 @@ export async function measureOutputPath() {
       const detected = await captured;
       results.push({
         route,
-        delayMs: (detected.frame / 48000 - start) * 1000,
+        delayMs: outputPathDelayMs({
+          frame: detected.frame,
+          sampleRate: 48000,
+          startSeconds: start,
+        }),
         peak: detected.peak,
         baseLatencyMs: context.baseLatency * 1000,
         outputLatencyMs: context.outputLatency * 1000,

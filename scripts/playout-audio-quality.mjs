@@ -1,9 +1,6 @@
 /** 実ブラウザだけで読み込む調査用の音源、解析、収録。モックは使わない。 */
-import {
-  compressSamples,
-  concealSamples,
-  preemptivelyExpandSamples,
-} from "../src/playout/audioTimeStretch.ts";
+import { compressSamples, preemptivelyExpandSamples } from "../src/playout/audioTimeStretch.ts";
+import { concealSamples } from "../src/playout/audioConcealment.ts";
 import { createMediaPlayout } from "../src/playout/mediaPlayout.ts";
 import {
   AUDIO_PLAYOUT_MIN_LEAD_SECONDS,

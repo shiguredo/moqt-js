@@ -55,6 +55,56 @@ export interface PreDecodeDelayStageOverflow {
   readonly effectiveDelayMs: number;
 }
 
+/** 遅延の短縮量を揃えられる段。音声と映像の 2 つの段を揃えるのに使う */
+export interface PreDecodeDelayShortenable {
+  /** 上限超過で前倒ししている量 (ミリ秒) */
+  readonly delayShortenMs: number;
+  /** 上限超過で前倒しする量を設定する */
+  setDelayShortenMs(value: number): void;
+}
+
+/**
+ * 音声と映像の段の遅延の短縮量を揃える
+ *
+ * 上限超過による遅延の短縮はメディアごとのキューで起きる。片方だけ短くなると A/V の
+ * 表示時刻がずれるため、短縮量の大きい方 (実効的な遅延が短い方) に両方を揃える。一方の
+ * キューが空になって短縮が解除されたときは両方を解除する。段の通知から呼ばれるため、
+ * 揃える操作が再び通知しないよう、このクラスで再入を止める。
+ */
+export class PreDecodeDelayShortenSynchronizer {
+  private synchronizing = false;
+
+  /**
+   * 2 つの段の短縮量を揃える
+   *
+   * どちらかの段が無いときは何もしない。
+   *
+   * @param first - 揃える段
+   * @param second - 揃える段
+   * @param reset - キューが空になって短縮が解除されたかどうか
+   */
+  synchronize(
+    first: PreDecodeDelayShortenable | null,
+    second: PreDecodeDelayShortenable | null,
+    reset: boolean,
+  ): void {
+    if (first === null || second === null || this.synchronizing) {
+      return;
+    }
+    const shortenMs = reset ? 0 : Math.max(first.delayShortenMs, second.delayShortenMs);
+    if (first.delayShortenMs === shortenMs && second.delayShortenMs === shortenMs) {
+      return;
+    }
+    this.synchronizing = true;
+    try {
+      first.setDelayShortenMs(shortenMs);
+      second.setDelayShortenMs(shortenMs);
+    } finally {
+      this.synchronizing = false;
+    }
+  }
+}
+
 /** `PreDecodeDelayStage` の設定 */
 interface PreDecodeDelayStageOptions<T> {
   /** 復号まで保持する時間 (ミリ秒) */

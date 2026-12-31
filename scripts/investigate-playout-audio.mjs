@@ -2,6 +2,7 @@
  * 合成信号と日本語音声による playout の測定。実ブラウザで出力を保存する。
  * 実行: vp exec node scripts/investigate-playout-audio.mjs --help
  * 生データと試聴用 WAV は investigation-logs/playout-quality-2026-10-28/ に置く。
+ * PLAYOUT_LOG_DIR を指定した場合はそのディレクトリへ保存する。
  */
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
@@ -11,6 +12,7 @@ import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { measurePage } from "./playout-measurement-guards.mjs";
+import { resolvePlayoutLogDirectory } from "./playout-log-directory.mjs";
 import { fingerprintTree, fingerprintFiles } from "./playout-source-fingerprint.mjs";
 
 const stages = [
@@ -25,7 +27,6 @@ const stages = [
   "replay",
   "av",
   "avRelay",
-  "waveform",
   "webrtc",
 ];
 const mode = process.argv[2] ?? "all";
@@ -44,11 +45,12 @@ if (avTraceFile !== undefined && mode !== "av")
 const browserChannel = process.env.PLAYOUT_BROWSER_CHANNEL;
 if (browserChannel !== undefined && browserChannel !== "chrome")
   throw new Error("PLAYOUT_BROWSER_CHANNEL must be chrome when specified");
-const directory = resolve("investigation-logs/playout-quality-2026-10-28");
+const directory = resolvePlayoutLogDirectory();
+// 保存先を変えても、準備済みの日本語音源は既定の場所から読む。
+const speechInputDirectory = resolve("investigation-logs/playout-quality-2026-10-28/speech-input");
 const selectedCases = [];
 for (const stage of stages) {
-  if (["relay", "replay", "av", "avRelay", "waveform", "webrtc"].includes(stage) && mode === "all")
-    continue;
+  if (["relay", "replay", "av", "avRelay", "webrtc"].includes(stage) && mode === "all") continue;
   if (mode !== "all" && mode !== stage) continue;
   // 実時間とオフラインの条件を分け、ケースごとに結果を確定させる。
   const cases =
@@ -111,7 +113,7 @@ for (const stage of stages) {
                       "datagram|kyoko|random5|2",
                     ]
                   : stage === "speech" || stage === "datagram"
-                    ? JSON.parse(readFileSync(`${directory}/speech-input/manifest.json`, "utf8"))
+                    ? JSON.parse(readFileSync(`${speechInputDirectory}/manifest.json`, "utf8"))
                         .flatMap((entry) =>
                           Array.from(
                             { length: Math.ceil(entry.durationSeconds / 6) },
@@ -133,9 +135,7 @@ for (const stage of stages) {
                                 "burst3|2",
                               ].map((pattern) => `${name}|${pattern}`),
                         )
-                    : stage === "waveform"
-                      ? ["resampling", "low-pitch"]
-                      : [stage];
+                    : [stage];
   for (const caseName of cases) {
     if (!process.env.PLAYOUT_CASE_FILTER || caseName.includes(process.env.PLAYOUT_CASE_FILTER))
       selectedCases.push({ stage, caseName });
@@ -232,16 +232,14 @@ try {
     arrivalTraceSha256:
       avTraceContent === null ? null : createHash("sha256").update(avTraceContent).digest("hex"),
     sourceTree: fingerprintTree("src"),
-    speechInputs: existsSync(`${directory}/speech-input`)
-      ? fingerprintTree(`${directory}/speech-input`)
-      : null,
+    speechInputs: existsSync(speechInputDirectory) ? fingerprintTree(speechInputDirectory) : null,
     harnessFiles: fingerprintFiles([
       "package.json",
       "pnpm-lock.yaml",
       "tests/e2e/vite.config.ts",
       "scripts/investigate-playout-audio.mjs",
       "scripts/playout-audio-quality.mjs",
-      "scripts/playout-audio-waveforms.mjs",
+      "scripts/playout-log-directory.mjs",
       "scripts/playout-webrtc-comparison.mjs",
       "scripts/playout-encoded-opus-trace.mjs",
       "scripts/playout-offline-render.mjs",
@@ -273,12 +271,6 @@ try {
                 new URL("./playout-webrtc-comparison.mjs", harnessUrl).href
               );
               return harness.measure(caseName, avOptions);
-            }
-            if (stage === "waveform") {
-              const harness = await import(
-                new URL("./playout-audio-waveforms.mjs", harnessUrl).href
-              );
-              return harness.measure(caseName);
             }
             if (stage === "av" || stage === "avRelay") {
               const file = stage === "av" ? "./playout-av-latency.mjs" : "./playout-av-relay.mjs";
@@ -318,7 +310,7 @@ try {
       JSON.stringify(environment.harnessFiles) ===
         JSON.stringify(fingerprintFiles(Object.keys(environment.harnessFiles))) &&
       (environment.speechInputs === null ||
-        environment.speechInputs.sha256 === fingerprintTree(`${directory}/speech-input`).sha256);
+        environment.speechInputs.sha256 === fingerprintTree(speechInputDirectory).sha256);
     result = { ...result, sourcesUnchanged, valid: result.valid !== false && sourcesUnchanged };
     // 空の収録や、別の失敗で音が処理されなかった結果を正常値として残さない。
     if (stage === "live" || stage === "long" || stage === "datagramLive") {

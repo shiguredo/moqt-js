@@ -1,7 +1,10 @@
 import { expandAudio } from "./audioExpansion";
-import { AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD } from "./audioPlayoutTimingStats";
+import {
+  AUDIO_RENDER_BOUNDARY_STEP_THRESHOLD,
+  type AudioRenderCounters,
+} from "./audioRenderStatistics";
 import { crossFadeHead, smoothSpliceHead } from "../audioSpliceFade";
-import type { AudioSamples } from "./audioTimeStretch";
+import type { AudioSamples } from "./audioConcealment";
 import {
   audioRenderBlockEnd,
   audioRenderFrameAtOrAfter,
@@ -59,11 +62,10 @@ export function audioRenderRangeOf(
 
 /**
  * 出力時計で実音と欠落を選ぶ。正常区間は入力をそのまま通し、実際の欠落時だけ補間する。
- * 履歴は出力レートへ変換した後の PCM であり、補間のために別のリサンプラーを重ねない。
- * NetEq の GetAudio / Expand / Merge にある出力側の判断を参考にするが、上流の移植ではない。
- * 根拠は WebRTC 031cc215615895d7ae039d4098c2716d7acf2dc3 の neteq_impl.cc と merge.cc。
+ * NetEq の GetAudio / Expand / Merge を参考にするが上流の移植ではない
+ * (WebRTC 031cc215615895d7ae039d4098c2716d7acf2dc3 の neteq_impl.cc と merge.cc)。
  */
-export class AudioRenderConcealer {
+export class AudioRenderConcealer implements AudioRenderCounters {
   private nextFrame = 0;
   private ranges: AudioRenderRange[];
   private stopFrame: number;
@@ -117,7 +119,7 @@ export class AudioRenderConcealer {
   control(message: AudioRenderControl): void {
     if (message.type === "range") {
       this.ranges.push(message);
-      // drain 中に届いた実音も鳴らし切るが、その後に新しい予測音は足さない。
+      // drain 中に届いた実音は鳴らし切るが、その後に新しい予測音は足さない
       if (Number.isFinite(this.stopFrame)) this.stopFrame = Math.max(this.stopFrame, message.end);
     } else if (message.type === "stop") {
       const stopFrame = Math.min(this.stopFrame, message.frame);
@@ -126,8 +128,7 @@ export class AudioRenderConcealer {
         this.started &&
         stopFrame < this.nextFrame + this.fadeFrames
       ) {
-        // メインスレッドから届く停止が遅い場合、過去へフェードを予約することはできない。
-        // 最後に出した値から短く下げ、途中の予測音をゼロへ切り替えない。
+        // 遅い停止で過去へフェードを予約できないため、最後の出力値から短く下げる
         this.stopFadeValues = this.lastOutput.slice();
         this.stopFadeRemaining = this.fadeFrames;
       }
@@ -180,9 +181,7 @@ export class AudioRenderConcealer {
       this.expansion = channels.map((channel) =>
         new Float32Array(this.fadeFrames).fill(channel.at(-1) ?? 0),
       );
-    // 実音への復帰途中は、最後に描画した値と未加工の PCM が異なる。
-    // 再度の欠落で PCM の末尾へ跳ばず、実際の出力から新しい予測音へ接続する。
-    // 通常の周期予測は自然な変化幅を超える段差がある場合だけ接続する。
+    // 復帰途中の再度の欠落では、未加工の PCM ではなく最後に描画した値から接続する
     this.expansion =
       this.mergeRemaining > 0
         ? crossFadeHead(
@@ -238,7 +237,7 @@ export class AudioRenderConcealer {
       const history = this.history;
       const expansion = this.expansion;
       const expansionFrames = expansion[0]?.length ?? 0;
-      // 左右へ広げた履歴は独立して更新される。配列を共有すると後続のステレオが混ざる。
+      // 左右へ広げた履歴は独立して更新される (配列を共有すると後続のステレオが混ざる)
       this.history = sources.map(
         (source) => history[source]?.slice() ?? new Float32Array(this.historyLimit),
       );
@@ -252,8 +251,7 @@ export class AudioRenderConcealer {
       );
       return;
     }
-    // 出力は予約済みの最大チャンネル数を保つため、通常経路で減ることはない。
-    // 初回の確保と、直接利用で幅を減らした場合は履歴を取り直す。
+    // 出力幅は通常経路で減らない。初回の確保と幅を減らした場合は履歴を取り直す
     this.history = Array.from({ length: channels }, () => new Float32Array(this.historyLimit));
     this.historyFrames = 0;
     this.historyHead = 0;
@@ -271,15 +269,28 @@ export class AudioRenderConcealer {
     range: AudioRenderRange,
   ): AudioRenderMediaAnchor | null {
     this.beginReal(range, output.length);
-    const headGain = this.headRemaining > 0 ? 1 - this.headRemaining / this.headFrames : 1;
-    const realGain = this.mergeRemaining > 0 ? 1 - this.mergeRemaining / this.fadeFrames : 1;
-    const stopGain = Math.max(0, Math.min(1, (this.stopFrame - frame) / this.fadeFrames));
+    // 開始フェード・復帰の混合・停止フェードが無い通常の実音再生ではゲイン計算と予測音参照を省く。
+    const plain =
+      this.headRemaining === 0 &&
+      this.mergeRemaining === 0 &&
+      this.stopFrame - frame >= this.fadeFrames;
+    const headGain =
+      plain || this.headRemaining === 0 ? 1 : 1 - this.headRemaining / this.headFrames;
+    const realGain =
+      plain || this.mergeRemaining === 0 ? 1 : 1 - this.mergeRemaining / this.fadeFrames;
+    const stopGain = plain
+      ? 1
+      : Math.max(0, Math.min(1, (this.stopFrame - frame) / this.fadeFrames));
     for (let channel = 0; channel < output.length; channel++) {
       const value = input[channel]?.[index] ?? 0;
-      const prediction = this.expansion[channel]?.[this.expansionIndex] ?? 0;
       const samples = output[channel];
-      if (samples !== undefined)
-        samples[index] = (value * realGain + prediction * (1 - realGain)) * headGain * stopGain;
+      if (samples !== undefined) {
+        if (plain) samples[index] = value;
+        else {
+          const prediction = this.expansion[channel]?.[this.expansionIndex] ?? 0;
+          samples[index] = (value * realGain + prediction * (1 - realGain)) * headGain * stopGain;
+        }
+      }
       const history = this.history[channel];
       if (history !== undefined) history[this.historyHead] = value;
     }
@@ -291,16 +302,14 @@ export class AudioRenderConcealer {
       this.mergeRemaining--;
       this.expansionIndex++;
     }
-    return headGain === 1 && realGain === 1 && stopGain === 1 ? (range.media ?? null) : null;
+    return plain ? (range.media ?? null) : null;
   }
 
   /** 補間音を描画し、予測波形が実際に存在したかを返す。 */
   private renderGap(output: readonly Float32Array[], index: number): boolean {
     if (this.wasReal) {
       if (this.lastRealUsedHeadFade) {
-        // 初回の開始フェードが終わらないうちに欠落へ移った場合、履歴はフェード途中の
-        // 実音だけで、通常の予測音は未加工の振幅へ戻ってしまう。
-        // 最後に描画した値から 2 ms で減衰させ、開始フェードはここで終える。
+        // 開始フェードの途中で欠落へ移ったら、未加工の振幅へ戻らず最後の出力値から 2 ms で減衰する
         this.expansion = Array.from({ length: output.length }, (_, channel) =>
           new Float32Array(this.fadeFrames).fill(this.lastOutput[channel] ?? 0),
         );
@@ -344,8 +353,7 @@ export class AudioRenderConcealer {
   ): void {
     if (output.length !== this.history.length) this.resizeOutputChannels(output.length);
     const frames = output[0]?.length ?? 0;
-    // Chrome の連続 source の描画で、入力は次へ進むのに currentFrame が一量子前の値を
-    // 再び返すケースを実測した。処理済みのサンプル位置へ戻らず、実描画量で進める。
+    // Chrome は currentFrame が一量子前を返す場合があるため、処理済み位置へ戻らず実描画量で進める
     const firstFrame = Math.max(reportedFrame, this.nextFrame);
     this.nextFrame = firstFrame + frames;
     const position = this.position;
@@ -357,6 +365,8 @@ export class AudioRenderConcealer {
       const range = this.ranges[0];
       const real = range !== undefined && frame >= range.start && frame < this.stopFrame;
       const boundary = real !== this.wasReal || (real && frame === range.start);
+      // 境界計測と予測音の接続は直前のサンプルを参照するため、境界のときだけ書き出す。
+      if (boundary && index > 0) this.captureLastOutput(output, index - 1);
       let source: AudioRenderPositionSource = null;
       if (this.stopFadeRemaining > 0) {
         const gain = --this.stopFadeRemaining / this.fadeFrames;
@@ -375,9 +385,10 @@ export class AudioRenderConcealer {
         previousSource = source;
         spanStart = frame;
       }
-      this.observeBoundary(output, index, boundary);
+      if (boundary) this.measureBoundary(output, index);
       this.wasReal = real;
     }
+    if (frames > 0) this.captureLastOutput(output, frames - 1);
     position?.record(previousSource, spanStart, this.nextFrame);
   }
 
@@ -385,18 +396,22 @@ export class AudioRenderConcealer {
     return this.position?.takePositions() ?? EMPTY_AUDIO_RENDERED_POSITIONS;
   }
 
+  /** 出力の指定位置を、次の境界計測と予測音の接続に使う直前の値として控える。 */
+  private captureLastOutput(output: readonly Float32Array[], index: number): void {
+    for (let channel = 0; channel < output.length; channel++) {
+      this.lastOutput[channel] = output[channel]?.[index] ?? 0;
+    }
+  }
+
   /** 描画した境界を測り、予約時点の予測値と混同しない。 */
-  private observeBoundary(output: readonly Float32Array[], index: number, boundary: boolean): void {
+  private measureBoundary(output: readonly Float32Array[], index: number): void {
     let step = 0;
     for (let channel = 0; channel < output.length; channel++) {
       const value = output[channel]?.[index] ?? 0;
-      if (boundary) step = Math.max(step, Math.abs(value - (this.lastOutput[channel] ?? 0)));
-      this.lastOutput[channel] = value;
+      step = Math.max(step, Math.abs(value - (this.lastOutput[channel] ?? 0)));
     }
-    if (boundary) {
-      this.boundaryStepMax = Math.max(this.boundaryStepMax, step);
-      if (step > AUDIO_PLAYOUT_BOUNDARY_STEP_THRESHOLD) this.boundaryStepCount++;
-    }
+    this.boundaryStepMax = Math.max(this.boundaryStepMax, step);
+    if (step > AUDIO_RENDER_BOUNDARY_STEP_THRESHOLD) this.boundaryStepCount++;
   }
 }
 
