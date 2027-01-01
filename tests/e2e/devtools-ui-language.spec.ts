@@ -58,7 +58,7 @@ test("MOQT DevTools の画面の文言に日本語を使わない", async ({ pag
   const texts = await collectUiText(page);
 
   // 接続設定のヘルプは開いたときだけ描画するため、1 つずつ開いて集める
-  for (const name of ["MOQT", "LOC", "MSF", "C4M"]) {
+  for (const name of ["MOQT", "LOC", "LOCMAF", "MSF", "C4M"]) {
     await page.getByRole("button", { name, exact: true }).click();
     const closeButton = page.getByRole("button", { name: "Close", exact: true });
 

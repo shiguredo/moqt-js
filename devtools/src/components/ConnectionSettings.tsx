@@ -36,6 +36,7 @@ import type {
 const showMoqtHelp = signal(false);
 const showMsfHelp = signal(false);
 const showLocHelp = signal(false);
+const showLocmafHelp = signal(false);
 const showC4mHelp = signal(false);
 const showServerUrlCandidates = signal(false);
 
@@ -318,6 +319,83 @@ function LocHelpModal() {
               class="text-blue-600 hover:text-blue-800 hover:underline"
             >
               draft-ietf-moq-loc-05
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * LOCMAF のヘルプ
+ *
+ * draft-einarsson-moq-locmaf-02 の概要と、devtools の LOCMAF 配信 / 購読で
+ * 関係する要点 (catalog の packaging / version、CMAF Header、Group と delta、DRM) を出す。
+ * 仕様は draft であり、改訂で内容が変わる可能性がある。
+ */
+function LocmafHelpModal() {
+  if (!showLocmafHelp.value) return null;
+
+  return (
+    <div
+      class="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
+      onClick={() => (showLocmafHelp.value = false)}
+    >
+      <div
+        class="bg-white rounded-xl shadow-xl max-w-lg w-full mx-4 p-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div class="flex items-center justify-between mb-4">
+          <h3 class="text-lg font-semibold text-slate-700">
+            LOCMAF (Low Overhead CMAF for Media over QUIC)
+          </h3>
+          <button
+            onClick={() => (showLocmafHelp.value = false)}
+            aria-label="Close"
+            class="text-slate-400 hover:text-slate-600"
+          >
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M6 18L18 6M6 6l12 12"
+              />
+            </svg>
+          </button>
+        </div>
+        <div class="space-y-4 text-sm text-slate-600">
+          <div>
+            <p>
+              A compact packaging for low-latency CMAF media over MOQT. The first Object of a Group
+              carries a full CMAF chunk header, and later Objects carry only the differences from
+              the previous chunk. The mdat payload is passed through unchanged.
+            </p>
+          </div>
+          <div>
+            <h4 class="font-medium text-slate-700 mb-1">Key Points</h4>
+            <ul class="list-disc list-inside space-y-1 text-slate-500">
+              <li>Catalog - packaging &quot;locmaf&quot; in a CMSF catalog</li>
+              <li>Version - packagingMetadata &quot;version=0.4&quot; is required</li>
+              <li>CMAF Header - carried in initDataList and referenced by initRef</li>
+              <li>
+                Group - one MOQT Group per CMAF segment, sent on a single subgroup (no Datagram)
+              </li>
+              <li>
+                Delta encoding - full header at the start of each Group, delta headers after it
+              </li>
+              <li>DRM - CENC metadata travels in the reconstructed CMAF boxes</li>
+            </ul>
+          </div>
+          <div class="pt-2 border-t border-slate-200">
+            <a
+              href="https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-blue-600 hover:text-blue-800 hover:underline"
+            >
+              draft-einarsson-moq-locmaf-02
             </a>
           </div>
         </div>
@@ -766,7 +844,7 @@ function ConnectionSettingsHeader({ contentId }: { contentId: string }) {
   return (
     <>
       <h2
-        class={`text-lg font-semibold text-slate-700 flex items-center gap-2 ${open ? "mb-4" : ""}`}
+        class={`text-lg font-semibold text-slate-700 flex flex-wrap items-center gap-2 ${open ? "mb-4" : ""}`}
       >
         {/* 見出しの行を押すと設定の欄を開け閉めする。ヘルプのボタンを除く行いっぱいを押せる */}
         <button
@@ -822,7 +900,8 @@ function ConnectionSettingsHeader({ contentId }: { contentId: string }) {
 
 function ConnectionHelpButtons() {
   return (
-    <div class="flex items-center gap-2">
+    // 狭い画面ではヘルプのボタンを折り返し、見出しの行が横にはみ出さないようにする
+    <div class="flex flex-wrap items-center gap-2">
       <button
         onClick={() => (showMoqtHelp.value = true)}
         class="px-2 py-0.5 text-xs font-medium bg-green-100 text-green-700 rounded-full hover:bg-green-200 transition-colors flex items-center gap-1"
@@ -850,6 +929,20 @@ function ConnectionHelpButtons() {
           />
         </svg>
         LOC
+      </button>
+      <button
+        onClick={() => (showLocmafHelp.value = true)}
+        class="px-2 py-0.5 text-xs font-medium bg-teal-100 text-teal-700 rounded-full hover:bg-teal-200 transition-colors flex items-center gap-1"
+      >
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+          />
+        </svg>
+        LOCMAF
       </button>
       <button
         onClick={() => (showMsfHelp.value = true)}
@@ -986,6 +1079,7 @@ export function ConnectionSettings() {
       )}
       <MoqtHelpModal />
       <LocHelpModal />
+      <LocmafHelpModal />
       <MsfHelpModal />
       <C4mHelpModal />
       {custom ? (
